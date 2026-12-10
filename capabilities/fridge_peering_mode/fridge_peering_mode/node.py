@@ -366,6 +366,7 @@ PARAMS = {
     # cuRobo never swings left into the unmodeled open fridge door (0.0 disables).
     "model_door": False,
     "arm_left_wall_y_m": 0.30,
+    "curobo_forearm_obstacle": True,
     "door_width_m": 0.4477,
     "door_depth_m": 0.10668,
     "door_slab_m": 0.0445,
@@ -1061,12 +1062,14 @@ class Capability(UiGoalRetry, CapabilityEngine):
         tf = self.create_action_tf_buffer()
         front_tracker = FrontTracker(self, self.fpm_cfg, tf_buffer=tf)
         self.fpm_front = front_tracker
-        feed = ShelfFeed(self, ctx, self.fpm_cfg, tf, None)
+        feed = None
         try:
+            feed = ShelfFeed(self, ctx, self.fpm_cfg, tf, None)
             feed.start()
             return self._fpm_run(ctx, ui, feed, tf)
         finally:
-            feed.stop()
+            if feed is not None:
+                feed.stop()
             self.fpm_front = None
             front_tracker.close()
 

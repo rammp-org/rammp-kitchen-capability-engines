@@ -817,6 +817,8 @@ def container_raise(item, front, cfg, above=None) -> float:
     """The raise: grab_container_lift_m, or less under the shelf over the container (its room less
     grab_headroom_margin_m), at least shelf_grab's CAN_RAISE_FLOOR_M (Grab ready refuses less room
     than the lift and its margin)."""
+    if cfg.get("_confirm_ceiling"):
+        return min(float(cfg["grab_container_lift_m"]), float(cfg["grab_min_raise_m"]))
     room = sg.headroom(item, front, cfg, above) - float(cfg["grab_headroom_margin_m"])
     return max(sg.CAN_RAISE_FLOOR_M, min(float(cfg["grab_container_lift_m"]), room))
 
@@ -1123,6 +1125,14 @@ class ContainerStrategy:
             if on_closed is not None:
                 on_closed()
 
+        from ..obstacles import curobo_guard_boxes
+
+        if self.world is not None and not self.world.push(
+            sg.curobo_boxes(item, front, cfg, above) + curobo_guard_boxes(front, cfg), "grab"
+        ):
+            raise sg.GrabRefused("cuRobo did not take the fridge's and the shelves' boxes")
+        self.base_ok()
+        ctx.checkpoint()
         q_start = np.asarray(arm.raw_joints(), dtype=float)
         try:
             out = self._hybrid(grasp, stream, item, front, cfg, arm, ctx, log, execute, above,
@@ -1175,7 +1185,8 @@ class ContainerStrategy:
                 centre, lift, located, held) -> dict:  # fmt: skip
         """grasp.grab's hybrid route from `point` (the detection, through `located`), the pre-grasp
         solved and the push and raise body-checked first as the can's are."""
-        extra = {"STREAM_SPEED_SCALE": 2.0} if hasattr(grasp, "STREAM_SPEED_SCALE") else {}
+        # 1.66x keeps HYBRID_RAISE_SPEED_MPS (0.03) <= STREAM_MAX_MPS (0.05 m/s) on gen_1_5.
+        extra = {"STREAM_SPEED_SCALE": 1.66} if hasattr(grasp, "STREAM_SPEED_SCALE") else {}
         with sg.constants(
             grasp,
             locate_edge=located,
@@ -1197,7 +1208,7 @@ class ContainerStrategy:
                     urdf_xml,
                     targets,
                     q_now,
-                    {k: getattr(grasp, k) for k in sg.PRE_CONSTANTS},
+                    {k: getattr(grasp, k) for k in sg.PRE_CONSTANTS if hasattr(grasp, k)},
                     ctx.checkpoint,
                     float(cfg["grab_ik_timeout_s"]),
                     p_grasp,

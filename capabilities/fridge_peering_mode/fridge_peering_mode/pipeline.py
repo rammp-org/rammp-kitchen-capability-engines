@@ -391,6 +391,24 @@ class Pipeline(Recovering):
         route, how = self.cache.get(item)
         self.cache.pause()  # no other item's route while this one grabs (resumed by run)
         v._ctx.checkpoint()
+        # RouteCache pre-computes procedural routes without cuRobo so browsing stays cheap; on
+        # Grab press, upgrade to single-shot demo-seeded cuRobo (~210 ms) when enabled, keeping
+        # the cached procedural route as an instant fallback.
+        if (
+            cfg.get("use_curobo_move_out", True)
+            and route is not None
+            and route.path is not None
+            and route.variant != "cuRobo"
+        ):
+            if self._frames is None:
+                self._frames = self.frames()
+            T_B_S, fwd_c = self._frames
+            T_pre_c = strat.pre_look(item, v._front, cfg, self.env(item, v._front, 0.0))
+            cu_route = self._plan_curobo_route(
+                item, q_now, T_B_S, T_pre_c, fwd_c, v._ctx.checkpoint, front=v._front
+            )
+            if cu_route is not None and cu_route.path is not None:
+                route, how = cu_route, "cuRobo at the press"
         if route is not None and route.path is not None:
             off = float(np.max(np.abs(routes._wrapped(q_now - route.q0))))
             path = routes.blended(route.path, q_now) if off > routes.START_TOL_RAD else None
@@ -624,6 +642,10 @@ class Pipeline(Recovering):
             except st.GrabRefused as exc:
                 stop_early_drive(halt_base=True)
                 failed, err = False, exc
+                if a.moved(grec):
+                    # Creep-in or backoff moved the arm before q_start: reverse back to pre-look
+                    # so Retry never stacks another creep-in deeper into the fridge.
+                    a._grab_stopped(it, grec, exc)
                 log.warning(f"pipeline: the grab of {item.item_id} was refused: {exc}: the arm "
                             "holds at the pre-look")  # fmt: skip
             except (st.GrabFailed, EngineError, ArmError) as exc:
@@ -648,6 +670,9 @@ class Pipeline(Recovering):
             except BaseException:
                 stop_early_drive(halt_base=True)
                 raise
+            finally:
+                if hasattr(strat, "stop_watch"):
+                    strat.stop_watch()
             self._drop_carry()  # searched from a close that did not hold: not this carry
             reason = self._refuse(it, str(err), f"3 grasp (try {tries})", route=route, grec=grec,
                                   strat=strat, env=env, front=front, held=True, moved=failed,
@@ -671,7 +696,18 @@ class Pipeline(Recovering):
             ceiling_uncertain = any(
                 k in low_err for k in ("ceiling", "room over", "headroom", "fridge_peering_top", "shelf_above")
             )
-            body_hit = any(k in low_err for k in ("person/", "seat/", "forearm/", "body check"))
+            body_hit = any(
+                k in low_err
+                for k in (
+                    "person/",
+                    "seat/",
+                    "forearm/",
+                    "forearm_0",
+                    "lap_guard",
+                    "arm_left_wall",
+                    "body check",
+                )
+            )
             wall_uncertain = (
                 not body_hit
                 and any(
@@ -697,7 +733,9 @@ class Pipeline(Recovering):
                     line=f"fridge ceiling clearance uncertain ({reason.line}) — press Continue anyway if safe with low lift",
                 )
             elif wall_uncertain and not confirm_walls:
-                T_risk, risk_boxes, risk_label = self._wall_risk_overlay(it, front, cfg_try, low_err)
+                T_risk, risk_boxes, risk_label = self._wall_risk_overlay(
+                    it, front, cfg_try, low_err, strat=strat
+                )
                 if T_risk is not None:
                     a._ui("grab_risk", T_risk, risk_boxes, risk_label)
                     risk_shown = True
@@ -761,6 +799,9 @@ class Pipeline(Recovering):
                         break
                     if choice != ADJUST:
                         break
+                    if risk_shown:
+                        a._ui("grab_risk", None)
+                        risk_shown = False
                     f3, out, db = self._adjust(it, fwd, reason)
                     if f3 is None:
                         reason = failures.explain(out, it.cls, "adjust", held=True)
@@ -911,7 +952,7 @@ class Pipeline(Recovering):
         a = self.a
         return a._base is not None and bool(a.p.base_enabled)
 
-    def _wall_risk_overlay(self, item, front, cfg, low_err: str):
+    def _wall_risk_overlay(self, item, front, cfg, low_err: str, strat=None):
         """Return (T_tool_S, risk_boxes, label) for the 3D red gripper collision composite."""
         from .obstacles import fridge_boxes, front_axes
 
@@ -950,10 +991,24 @@ class Pipeline(Recovering):
                 y_ax /= max(float(np.linalg.norm(y_ax)), 1e-6)
                 T[:3, :3] = np.column_stack([x_ax, y_ax, z_ax])
             elif route == sg.TAKE_OUT:
-                # Brim grasp: jaws open vertically (tool +X up, tool +Z into fridge)
-                z_ax = n / max(float(np.linalg.norm(n)), 1e-6)
-                x_ax = up / max(float(np.linalg.norm(up)), 1e-6)
+                # Prefer detected brim edge + brim_offset & tilted orientation when available
+                last = getattr(strat, "last", None) if strat is not None else None
+                if isinstance(last, dict) and last.get("brim_edge") is not None:
+                    from .strategies import container as _cstrat
+
+                    p_g = np.asarray(last["brim_edge"], dtype=float) + _cstrat.brim_offset(
+                        front, cfg
+                    )
+                # Brim grasp: jaws open vertically (tool +X up, tool +Z into fridge, tilted down)
+                tilt = math.radians(80.0)
+                z_ax = math.cos(tilt) * n - math.sin(tilt) * up
+                z_ax /= max(float(np.linalg.norm(z_ax)), 1e-6)
+                x_ax = n - float(n @ z_ax) * z_ax
+                if float(np.linalg.norm(x_ax)) < 1e-4:
+                    x_ax = up
+                x_ax /= max(float(np.linalg.norm(x_ax)), 1e-6)
                 y_ax = np.cross(z_ax, x_ax)
+                y_ax /= max(float(np.linalg.norm(y_ax)), 1e-6)
                 T[:3, :3] = np.column_stack([x_ax, y_ax, z_ax])
             else:
                 z_ax = n / max(float(np.linalg.norm(n)), 1e-6)

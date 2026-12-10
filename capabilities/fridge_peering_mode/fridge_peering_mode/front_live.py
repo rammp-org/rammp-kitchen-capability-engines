@@ -349,7 +349,7 @@ def run_drive_confirm(
         and parked
         and dist < SETTLED_MOVE_M
         and dyaw < SETTLED_YAW_DEG
-        and (was_stat or dist < SETTLED_MOVE_M)
+        and was_stat
     )
     if already_settled:
         log.info(

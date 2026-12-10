@@ -134,3 +134,135 @@ def test_plan_curobo_route_returns_none_when_both_refuse_homotopy():
     )
     assert route is None
     assert any("HOMOTOPY_VIOLATED" in m for m in logs)
+
+
+def test_plan_curobo_route_refuses_when_world_push_fails():
+    rec, arm, logs = _harness(js_ok=True)
+    rec.a._v._world = types.SimpleNamespace(push=lambda boxes, label: False)
+    rec.a._cfg = {
+        "obstacle_body_depth_m": 0.45,
+        "obstacle_wall_m": 0.02,
+        "obstacle_cabinet_gap_m": 0.03,
+        "obstacle_cabinet_wall_m": 0.04,
+        "obstacle_cabinet_top_m": 0.06,
+        "obstacle_cabinet_front_m": 0.05,
+        "model_door": False,
+        "arm_left_wall_y_m": 0.30,
+    }
+    front = {
+        "origin": np.array([0.85, 0.0, 0.30]),
+        "normal": np.array([1.0, 0.0, 0.0]),
+        "R": np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]]),
+        "width": 0.45,
+        "height": 0.80,
+    }
+    q0 = np.asarray(demo_corridors.DEMO_TOP_CAN_FULL_Q[0], dtype=float)
+    T_pre = np.eye(4)
+    T_pre[:3, 3] = [0.45, 0.0, 0.37]
+    route = rec._plan_curobo_route(
+        types.SimpleNamespace(item_id="soda_can"),
+        q0,
+        np.eye(4),
+        T_pre,
+        np.array([1.0, 0.0, 0.0]),
+        _FakePace(),
+        lambda: None,
+        front=front,
+    )
+    assert route is None
+    assert len(arm.js_calls) == 0 and len(arm.pose_calls) == 0
+
+
+def test_chair_guard_boxes_excluded_from_fridge_boxes_and_clamped_outside_opening():
+    from fridge_peering_mode import obstacles
+
+    cfg = {
+        "obstacle_body_depth_m": 0.45,
+        "obstacle_wall_m": 0.02,
+        "obstacle_cabinet_gap_m": 0.03,
+        "obstacle_cabinet_wall_m": 0.04,
+        "obstacle_cabinet_top_m": 0.06,
+        "obstacle_cabinet_front_m": 0.05,
+        "model_door": False,
+        "arm_left_wall_y_m": 0.30,
+        "approach_forearm_box_m": [0.05, -0.30, 0.30, 0.20, 0.10, 0.08],
+        "curobo_forearm_obstacle": True,
+    }
+    # Chair parked 20 cm right of fridge -> opening left edge is at y = 0.20 + 0.225 = 0.425 m
+    front = {
+        "origin": np.array([0.85, 0.20, 0.30]),
+        "normal": np.array([1.0, 0.0, 0.0]),
+        "R": np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]]),
+        "width": 0.45,
+        "height": 0.80,
+    }
+    f_names = {b["name"] for b in obstacles.fridge_boxes(front, cfg)}
+    assert "fridge_peering_arm_left_wall" not in f_names
+    assert "fridge_peering_forearm_0" not in f_names
+    assert "fridge_peering_lap_guard" not in f_names
+
+    guards = {b["name"]: b for b in obstacles.curobo_guard_boxes(front, cfg)}
+    assert set(guards) == {
+        "fridge_peering_arm_left_wall",
+        "fridge_peering_forearm_0",
+        "fridge_peering_lap_guard",
+    }
+    wall = guards["fridge_peering_arm_left_wall"]
+    wall_inner_y = wall["position"][1] - wall["dims"][1] / 2.0
+    assert wall_inner_y >= 0.425 + 0.019  # clamped outside the fridge opening's left edge
+
+
+def test_move_guard_does_not_fast_accept_relaxed_sphere_forearm():
+    from fridge_peering_mode import body_layers
+    from fridge_peering_mode.move_guard import MoveGuard
+
+    called_pybullet = []
+
+    class _FakeSph:
+        def check_path(self, q, person_m, seat_m, forearm=(), forearm_goal_m=0.045):
+            # Inflated spheres saw d0 < 4.5 cm so forearm_need relaxed to 2.8 cm and returned ok=True
+            return types.SimpleNamespace(
+                ok=True,
+                person_m=0.20,
+                seat_m=0.20,
+                forearm_m=0.029,
+                forearm_need=0.028,
+                forearm_start_m=0.033,
+                person_where="",
+                seat_where="",
+                forearm_where="",
+                why="",
+            )
+
+    mg = MoveGuard(
+        log=types.SimpleNamespace(info=lambda _s: None, warning=lambda _s: None),
+        person_m=0.10,
+        seat_m=0.02,
+        forearm=[body_layers.Box("forearm_0", np.zeros(3), np.ones(3) * 0.1)],
+        forearm_goal_m=0.045,
+    )
+    mg._sphere_checker = _FakeSph()
+    mg._sim = object()
+    orig = body_layers.check_path
+    try:
+        def _fake_pb(q, sim, person_m, seat_m, forearm=(), forearm_goal_m=0.045, checkpoint=None):
+            called_pybullet.append(True)
+            return types.SimpleNamespace(
+                ok=False,
+                person_m=0.20,
+                seat_m=0.20,
+                forearm_m=0.040,
+                forearm_need=0.045,
+                forearm_start_m=0.048,
+                person_where="",
+                seat_where="",
+                forearm_where="forearm_0",
+                why="forearm 4.0 cm < 4.5 cm",
+            )
+
+        body_layers.check_path = _fake_pb
+        got = mg._check(np.zeros((2, 7)))
+        assert called_pybullet == [True]
+        assert not got.ok
+    finally:
+        body_layers.check_path = orig

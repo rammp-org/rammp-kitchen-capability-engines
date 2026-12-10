@@ -127,7 +127,9 @@ class MoveGuard:
                 forearm=self.forearm,
                 forearm_goal_m=self.forearm_goal_m,
             )
-            if got_sph.ok:
+            # Only accept the sphere fast-path when forearm_need was NOT relaxed by sphere
+            # inflation (a start pose with true mesh d0 >= 4.5 cm can have sphere d0 < 4.5 cm).
+            if got_sph.ok and (not self.forearm or got_sph.forearm_m >= self.forearm_goal_m):
                 return got_sph
             # If spheres clearly collide by > 3 cm (well beyond sphere inflation), fail fast
             if (

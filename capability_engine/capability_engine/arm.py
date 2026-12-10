@@ -1616,8 +1616,15 @@ class ArmInterface:
         g.hold = hold
         if preferred_joints is not None and hasattr(g, "preferred_joints"):
             g.preferred_joints = [float(x) for x in preferred_joints]
-        if seed_traj is not None and hasattr(g, "seed_traj"):
-            g.seed_traj = _seed_trajectory(seed_traj)
+        if seed_traj is not None:
+            if hasattr(g, "seed_traj"):
+                g.seed_traj = _seed_trajectory(seed_traj)
+            elif not getattr(self, "_warned_no_seed_traj", False):
+                self._warned_no_seed_traj = True
+                self._log.warning(
+                    "arm: seed_traj passed to plan_to_pose but installed rammp_curobo_interfaces "
+                    "lacks seed_traj; planning unseeded"
+                )
         return self._plan_goal("plan_to_pose", g, deadline=deadline)
 
     def plan_to_joints(self, q_goal, start_joints, *, seed_traj=None, deadline=None) -> Plan:
@@ -1627,8 +1634,15 @@ class ArmInterface:
         g = PlanToJoints.Goal()
         g.target_joints = [float(x) for x in q_goal]
         g.start_joints = [float(x) for x in start_joints]
-        if seed_traj is not None and hasattr(g, "seed_traj"):
-            g.seed_traj = _seed_trajectory(seed_traj)
+        if seed_traj is not None:
+            if hasattr(g, "seed_traj"):
+                g.seed_traj = _seed_trajectory(seed_traj)
+            elif not getattr(self, "_warned_no_seed_traj", False):
+                self._warned_no_seed_traj = True
+                self._log.warning(
+                    "arm: seed_traj passed to plan_to_joints but installed rammp_curobo_interfaces "
+                    "lacks seed_traj; planning unseeded"
+                )
         return self._plan_goal("plan_to_joints", g, deadline=deadline)
 
     def blend(

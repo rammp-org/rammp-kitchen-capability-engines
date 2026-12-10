@@ -65,7 +65,7 @@ from . import lookat_early as le
 from . import twitch as tw
 from .body_layers import densify
 from .move_guard import START_TOL_RAD as GUARD_START_TOL_RAD
-from .obstacles import fridge_boxes
+from .obstacles import curobo_guard_boxes, fridge_boxes
 from .safe_cb import safe_callback
 
 SAM3_WAIT_S = 2.0  # for the service to be there
@@ -669,7 +669,17 @@ class Scanner:
         w_m = (bx1 - bx0) * z_fg / max(float(K[0, 0]), 1.0)
         h_m = (by1 - by0) * z_fg / max(float(K[1, 1]), 1.0)
         guess_cls = "food container" if w_m >= 0.105 else ("can" if h_m <= 0.145 else "cup")
-        det = (1, guess_cls, 0.99, (float(bx0), float(by0), float(bx1), float(by1)))
+        det = (
+            1,
+            guess_cls,
+            0.99,
+            (
+                float(min(x0, x1)),
+                float(min(y0, y1)),
+                float(max(x0, x1)),
+                float(max(y0, y1)),
+            ),
+        )
         found, notes = itm.items_from_masks(
             fg_mask,
             [det],
@@ -824,10 +834,11 @@ class _ArmMoves:
         return T[:3, 3], geo.matrix_to_quat(T[:3, :3])
 
     def _push_world(self, label: str) -> None:
-        """The fridge's boxes in cuRobo's world before a plan; refused, nothing is planned (the
-        views run inside the fridge's opening)."""
+        """The fridge's boxes + cuRobo guard boxes in cuRobo's world before a plan; refused,
+        nothing is planned (the views run inside the fridge's opening)."""
         if self._world is not None and not self._world.push(
-            fridge_boxes(self._front, self._cfg), label
+            fridge_boxes(self._front, self._cfg) + curobo_guard_boxes(self._front, self._cfg),
+            label,
         ):
             raise refused(f"{label}: cuRobo did not take the fridge's collision boxes")
 
@@ -963,6 +974,7 @@ class _ArmMoves:
         self._log.info(f"scan: the model recorded to {stem}.json")
 
     def scan(self) -> list:
+        self._twitch_centre()
         return self._label_handles(self._scan())
 
     def add_object_from_box(self, x0: float, y0: float, x1: float, y1: float) -> tuple[list, str]:
@@ -1215,7 +1227,9 @@ class _ArmMoves:
             if plan is None:
                 raise refused(f"no plan to look at the fridge ({len(cands)} candidates): {why}")
         lap("plan")
-        self._lookat_start = np.asarray(start, dtype=float).copy()
+        first_lookat = self._lookat_start is None
+        if first_lookat:
+            self._lookat_start = np.asarray(start, dtype=float).copy()
         try:
             if not sent:
                 self._execute(plan, "look at the fridge", self._lookat_run_scale(plan))
@@ -1223,7 +1237,8 @@ class _ArmMoves:
             if kept:  # the driver refused it: planned afresh next time
                 self._lookat_cache.clear()
             raise
-        self._lookat_plan = plan
+        if first_lookat:
+            self._lookat_plan = plan
         if cacheable and not kept:
             self._lookat_keep(plan, target, p0, boxes, times["plan"])
         lap("move")
@@ -1630,15 +1645,15 @@ class _ArmMoves:
         )
         return got
 
-    def home(self) -> None:
+    def home(self, monitor=None) -> None:
         self._twitch_centre()
         self._push_world("home")
         if self._lookat_start is not None:
-            self._home_lookat()
+            self._home_lookat(monitor=monitor)
             return
         for attempt in (1, 2):
             self._base_ok()
-            if self._go_home():
+            if self._go_home(monitor=monitor):
                 self._at = None
                 return
             why = str(self._arm.last_error)
@@ -1648,6 +1663,9 @@ class _ArmMoves:
     def _twitch_prepare(self, items) -> None:
         """pan_twitch: each item's twitch (twitch.py), after the look-at scan, checked in the
         twitch's thread."""
+        old, self._twitch = self._twitch, None
+        if old is not None:
+            old.stop()
         if not (self.pan_twitch and self._lookat_start is not None and self._level is not None):
             return
         self._push_world("pan twitch")
@@ -1676,7 +1694,7 @@ class _ArmMoves:
         if t is not None:
             t.stop()
 
-    def _home_lookat(self) -> None:
+    def _home_lookat(self, monitor=None) -> None:
         """scan_mode "lookat": home_route() decides. "reverse": a tiny move to the look-at's exact
         end joints (planned; a slow direct joint move if that fails, it is within
         lookat_home_tol_deg), then the look-at trajectory in reverse. Otherwise, or when that
@@ -1697,8 +1715,8 @@ class _ArmMoves:
         if route == "reverse":
             try:
                 if off > 1e-3:
-                    self._to_joints(rev.q[0], q_now, speed)
-                self._execute(rev, "home (the look-at in reverse)", speed)
+                    self._to_joints(rev.q[0], q_now, speed, monitor=monitor)
+                self._execute(rev, "home (the look-at in reverse)", speed, monitor=monitor)
                 self._at = None
                 off_home = self._home_off()
                 if off_home is not None and off_home <= self.home_tol:
@@ -1715,14 +1733,14 @@ class _ArmMoves:
                 )
             except EngineError as exc:
                 self._log.warning(f"home: the look-at in reverse failed: {exc}")
-        if self._try_preset("home: attempt 1, the home preset"):
+        if self._try_preset("home: attempt 1, the home preset", monitor=monitor):
             self._home_done("the home preset")
             return
         try:
-            self._backoff(speed)
+            self._backoff(speed, monitor=monitor)
         except EngineError as exc:
             self._log.warning(f"home: the back-off failed: {exc}")
-        if self._try_preset("home: attempt 2, the home preset after the back-off"):
+        if self._try_preset("home: attempt 2, the home preset after the back-off", monitor=monitor):
             self._home_done("the home preset after the back-off")
             return
         raise refused(f"going home: every attempt failed ({self._arm.last_error})")
@@ -1744,12 +1762,12 @@ class _ArmMoves:
             )
         )
 
-    def _to_joints(self, q_goal, q_now, speed) -> None:
+    def _to_joints(self, q_goal, q_now, speed, monitor=None) -> None:
         """The tiny correction onto q_goal: planned, else a slow direct joint move."""
         plan = self._arm.plan_to_joints(q_goal, q_now)
         if plan.success:
             self._log.info("home: a planned move onto the look-at's end joints")
-            self._execute(plan, "home (onto the look-at's end)", speed)
+            self._execute(plan, "home (onto the look-at's end)", speed, monitor=monitor)
             return
         self._log.warning(
             f"home: no plan onto the look-at's end ({plan.message}): a slow direct joint move"
@@ -1759,7 +1777,7 @@ class _ArmMoves:
         if not ok:
             raise refused(f"home: onto the look-at's end: {why}")
 
-    def _go_home(self) -> bool:
+    def _go_home(self, monitor=None) -> bool:
         """The home preset; guarded (the approach), cuRobo's plan_to_joints to home_joints_rad
         instead, body-checked by the guard when it runs (go_to_preset is planned by the driver,
         unseen). False (last_error why) when it fails or is refused."""
@@ -1775,23 +1793,23 @@ class _ArmMoves:
             self._log.warning(f"home: no cuRobo plan to home_joints_rad: {plan.message}")
             return False
         try:
-            self._execute(plan, f"home ({self.home_preset}'s joints, planned)")
+            self._execute(plan, f"home ({self.home_preset}'s joints, planned)", monitor=monitor)
         except EngineError as exc:
             self._log.warning(f"home: {exc}")
             return False
         return True
 
-    def _try_preset(self, label) -> bool:
+    def _try_preset(self, label, monitor=None) -> bool:
         self._base_ok()
         self._log.info(f"{label} ({self.home_preset})")
-        if self._go_home():
+        if self._go_home(monitor=monitor):
             self._at = None
             self._log.info(f"{label}: done")
             return True
         self._log.warning(f"{label}: failed: {self._arm.last_error}")
         return False
 
-    def _backoff(self, speed) -> None:
+    def _backoff(self, speed, monitor=None) -> None:
         """The camera lookat_backoff_m straight back out of the fridge (along -normal), its
         orientation kept: planned and executed."""
         T = self._lookup(rammp_arm.FRAME, self.camera_frame)
@@ -1813,7 +1831,7 @@ class _ArmMoves:
             )
         if not plan.success:
             raise refused(f"no plan for the back-off: {plan.message}")
-        self._execute(plan, "home (the back-off)", speed)
+        self._execute(plan, "home (the back-off)", speed, monitor=monitor)
 
 
 def wrapped(dq):

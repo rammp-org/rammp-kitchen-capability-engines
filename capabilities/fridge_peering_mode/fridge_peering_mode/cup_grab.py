@@ -710,7 +710,11 @@ def _grab_from_look(item, front, cfg, arm, ctx, log, execute, above, world, lib,
         f"{np.round(p_in, 3).tolist()}, lift {lift * 100:.1f} cm"
         + ("" if execute else " -- planned only")
     )
-    if world is not None and not world.push(curobo_boxes(item, front, cfg, above) + cup, "grab"):
+    from .obstacles import curobo_guard_boxes
+
+    if world is not None and not world.push(
+        curobo_boxes(item, front, cfg, above) + curobo_guard_boxes(front, cfg) + cup, "grab"
+    ):
         raise GrabRefused("cuRobo did not take the fridge's, the shelves' and the cup's boxes")
     ctx.progress("plan", 0.0, "planning the way into the cup's handle")
     checker = place_motion.Checker(model, boxes)

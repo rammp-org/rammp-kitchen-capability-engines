@@ -56,6 +56,7 @@ from . import approach as ap
 from . import arm_views as av
 from . import body_layers, routes
 from . import chair_fence as cf
+from .move_guard import MoveRefused
 from .obstacles import fridge_boxes
 from .safe_cb import safe_callback
 
@@ -1443,9 +1444,14 @@ class ApproachViews:
         v, io, base = self._v, self._io, self._base
         err = {}
 
+        cancel_ev = threading.Event()
+
         def move():
             try:
-                v.home()
+                try:
+                    v.home(monitor=cancel_ev.is_set)
+                except TypeError:
+                    v.home()
             except BaseException as exc:  # noqa: BLE001 -- raised below, the chair stopped first
                 err["exc"] = exc
 
@@ -1485,7 +1491,10 @@ class ApproachViews:
                 )
                 time.sleep(dt)
         finally:
+            cancel_ev.set()
             base.stop()
+            if th.is_alive():
+                th.join(timeout=5.0)
         if "exc" in err:
             raise err["exc"]
 
@@ -2122,7 +2131,9 @@ class ApproachViews:
                     if cancel_ev.is_set():
                         result["ok"], result["why"] = False, "cancelled"
                         return
-                    result["ok"], result["why"] = self._carry_run(item, plan)
+                    result["ok"], result["why"] = self._carry_run(
+                        item, plan, monitor=cancel_ev.is_set
+                    )
             except Exception as exc:  # noqa: BLE001 -- reported; the chair loop goes on
                 result["ok"], result["why"] = False, repr(exc)
 
@@ -2180,7 +2191,7 @@ class ApproachViews:
             cancel_ev.set()
             base.stop()
             if th.is_alive():
-                th.join(timeout=1.0)
+                th.join(timeout=5.0)
         if result.get("ok"):
             log.info(f"carry: the arm holds the {item.cls} at home's tool point, level")
         else:
@@ -2413,11 +2424,18 @@ class ApproachViews:
             # path with >= 2.0 cm forearm, >= 8.0 cm lap, >= 0.5 cm seat is clearly safe — accept
             # it immediately instead of burning 9+ s rejecting 3.1 cm forearm clearance.
             if p_m >= 0.08 and s_m >= 0.005 and f_m >= 0.020:
-                self.guard.approve_confirmed(path.q, got, "fast level_home carry (>=2 cm clear)")
-                chip("accepted", k)
-                return found(
-                    path, f"carry: home's joints, the {item.cls} level, turned {yaw:+d} deg"
-                )
+                try:
+                    self.guard.approve_confirmed(
+                        path.q, got, "fast level_home carry (>=2 cm clear)"
+                    )
+                    chip("accepted", k)
+                    return found(
+                        path, f"carry: home's joints, the {item.cls} level, turned {yaw:+d} deg"
+                    )
+                except MoveRefused as exc:
+                    whys.append(f"home's joints, {yaw:+d} deg: {exc}")
+                    chip("rejected", k, str(exc))
+                    continue
             note_uncertain(
                 path, f"carry: home's joints, the {item.cls} level, turned {yaw:+d} deg", got
             )
@@ -2481,7 +2499,7 @@ class ApproachViews:
             ),
         )
 
-    def _carry_run(self, item, planned) -> tuple[bool, str]:
+    def _carry_run(self, item, planned, monitor=None) -> tuple[bool, str]:
         """Run _carry_plan's path (timed by its own limits, CARRY_SPEED_MPS and
         CARRY_JOINT_SPEED_RAD_S, so at speed scale 1.0: snorlax 12-09, at go_to_speed_scale 0.3 a
         15.7 s carry took 52 s). (True, '') there, (False, why) when there was none or the guard
@@ -2499,7 +2517,7 @@ class ApproachViews:
             path = blended
         try:
             with self._labelled("line", label):
-                self._v._execute(path, label, speed_scale=1.0)
+                self._v._execute(path, label, speed_scale=1.0, monitor=monitor)
         except EngineError as exc:
             if "refused:" not in str(exc):
                 raise

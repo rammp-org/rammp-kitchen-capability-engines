@@ -92,10 +92,27 @@ def fridge_boxes(front, cfg) -> list:
     ]
     if cfg.get("model_door", True):  # Alex 12-09: ignored until it is seen to matter
         out = out + door_boxes(front, cfg)
+    return out
+
+
+def curobo_guard_boxes(front, cfg) -> list:
+    """Chair/arm-fixed keep-out boxes pushed ONLY to cuRobo's collision world (never to
+    fridge-relative geometry checks like SimCorridor, start_check, path_boxes, pre_grasp, or
+    level.blocked):
+      - arm_left_wall: virtual wall at +y in arm_mount keeping cuRobo off the unmodeled open door
+        (clamped outside the fridge opening's left edge if the chair parked right of the fridge).
+      - forearm_0: MoveGuard's forearm keep-out mirrored into cuRobo (+1 cm extra pad).
+      - lap_guard: user's lap keep-out mirrored into cuRobo (+5 cm extra pad)."""
+    out = []
     wall_y = float(cfg.get("arm_left_wall_y_m", 0.0) or 0.0)
     if wall_y > 0.0:
-        # Virtual keep-out wall on the arm's outer-left (+y in arm_mount) from beside the arm
-        # up to the cabinet face so cuRobo never swings left into the unmodeled open fridge door.
+        proud = float(cfg.get("obstacle_cabinet_front_m", 0.0545))
+        o = np.asarray(front["origin"], dtype=float) if front is not None else np.zeros(3)
+        if front is not None:
+            _, a, _ = front_axes(front)
+            hw = float(front["width"]) / 2.0
+            left_edge_y = float((o + hw * a)[1])
+            wall_y = max(wall_y, left_edge_y + 0.02)
         x0, x1 = -0.35, max(0.45, float(o[0]) - proud)
         thick = 0.15
         z0, z1 = -0.30, 1.00

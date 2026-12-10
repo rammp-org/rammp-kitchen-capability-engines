@@ -393,6 +393,9 @@ class FrontTracker:
         r.x, r.y, r.z, r.w = (float(v) for v in qv)
         if self._tf_pub is not None and self._tf_msg_cls is not None:
             if not self._pub_stop.is_set():
-                self._tf_pub.publish(self._tf_msg_cls(transforms=[t]))
+                try:
+                    self._tf_pub.publish(self._tf_msg_cls(transforms=[t]))
+                except Exception:  # noqa: BLE001 -- publisher torn down concurrently on close()
+                    pass
         elif self._tfb is not None:
             self._tfb.sendTransform(t)

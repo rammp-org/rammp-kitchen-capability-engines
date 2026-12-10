@@ -299,8 +299,9 @@ class SphereBodyChecker:
         self._buf = float(buffer_m)
         self._link_pts: list[tuple[str, np.ndarray, np.ndarray]] = []
         self._links: list[str] = []
+        known_links = {"arm_mount"} | {child for _, child, *_ in self._fk.joints}
         for link, ss in SPHERES.items():
-            if link in _SPHERE_SKIP_LINKS:
+            if link in _SPHERE_SKIP_LINKS or link not in known_links:
                 continue
             pts = np.array([[x, y, z] for x, y, z, _ in ss], dtype=float)
             rs = np.array([r + self._buf for _, _, _, r in ss], dtype=float)

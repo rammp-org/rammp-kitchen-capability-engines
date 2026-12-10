@@ -89,9 +89,16 @@ class Recovering:
         world = getattr(v, "_world", None)
         if world is not None and front is not None and hasattr(world, "push"):
             try:
-                world.push(obstacles.fridge_boxes(front, a._cfg), f"move out to {item.item_id}")
-            except Exception:  # noqa: BLE001 -- keep existing cuRobo world
-                pass
+                boxes = obstacles.fridge_boxes(front, a._cfg) + obstacles.curobo_guard_boxes(
+                    front, a._cfg
+                )
+                ok_push = world.push(boxes, f"move out to {item.item_id}")
+            except Exception as exc:  # noqa: BLE001 -- refuse cuRobo if world push failed
+                log(f"route: cuRobo world push failed ({exc!r}); falling back to procedural route")
+                return None
+            if not ok_push:
+                log("route: cuRobo did not take the fridge boxes; falling back to procedural route")
+                return None
 
         # Build a height-matched demonstrated corridor seed (~3-5 ms pure NumPy) so cuRobo
         # warm-starts every trajopt slot on Alex's elbow-up trajectory class and enforces
@@ -134,8 +141,20 @@ class Recovering:
                 if q_try is not None:
                     q_goal = q0 + routes._wrapped(np.asarray(q_try, dtype=float) - q0)
                     if seed_q is not None:
-                        seed_q = np.vstack([seed_q, q_goal[None]])
+                        # Only append q_goal if it stays on the seed's IK branch; a branch jump
+                        # would create a discontinuous seed_traj and trip HOMOTOPY_VIOLATED.
+                        if float(np.max(np.abs(q_goal - seed_q[-1]))) < 0.8:
+                            seed_q = np.vstack([seed_q, q_goal[None]])
+                        else:
+                            seed_q = None
+                            seed_label = ""
                     break
+
+        # Never pass a truncated mid-corridor seed_traj that never reached T_pre to plan_to_pose:
+        # its endpoint does not match T_pre and will distort IK / trip HOMOTOPY_VIOLATED.
+        if q_goal is None:
+            seed_q = None
+            seed_label = ""
 
         def _call_retry(fn, *args, **kwargs):
             def _invoke():
@@ -143,7 +162,10 @@ class Recovering:
                     return fn(*args)
                 try:
                     return fn(*args, **kwargs)
-                except TypeError:
+                except TypeError as exc:
+                    if "unexpected keyword" not in str(exc):
+                        raise
+                    log(f"route: cuRobo stub lacks {list(kwargs)}; retrying unseeded")
                     return fn(*args)
 
             res = _invoke()
@@ -169,8 +191,7 @@ class Recovering:
         if (plan is None or not getattr(plan, "success", False)) and callable(plan_to_pose):
             checkpoint()
             pose_kw = dict(seed_kw)
-            if seed_q is not None:
-                pose_kw["preferred_joints"] = seed_q[-1]
+            pose_kw["preferred_joints"] = seed_q[-1] if seed_q is not None else q_comfort
             plan = _call_retry(
                 plan_to_pose, T_pre[:3, 3], geo.matrix_to_quat(T_pre[:3, :3]), q0, **pose_kw
             )

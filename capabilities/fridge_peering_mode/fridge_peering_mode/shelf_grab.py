@@ -650,7 +650,10 @@ def can_reach(item, front, cfg, above=None, arm_point=(0.0, 0.0, 0.0)):
                 f"the {item.cls} is {item.size[2] * 100:.0f} cm tall: no brim at "
                 f"{cfg['grab_brim_height_m'] * 100:.1f} cm to pinch"
             )
-        if room < float(cfg["grab_container_lift_m"]) + float(cfg["grab_headroom_margin_m"]):
+        if (
+            not cfg.get("_confirm_ceiling")
+            and room < float(cfg["grab_container_lift_m"]) + float(cfg["grab_headroom_margin_m"])
+        ):
             return False, f"only {room * 100:.0f} cm over the {item.cls} to lift it"
     return True, ""
 
@@ -679,7 +682,7 @@ def cup_reach(item, front, cfg, above, d) -> tuple:
         return False, why
     room = headroom(item, front, cfg, above) + float(item.size[2])  # the gap over its bottom
     need = cup_grab.headroom_need(cfg)
-    if room < need:
+    if not cfg.get("_confirm_ceiling") and room < need:
         return False, (
             f"no room over the cup on this shelf: {room * 100:.0f} cm to the shelf over it, "
             f"the cup lifted needs {need * 100:.0f} cm"
@@ -1013,8 +1016,12 @@ def grab_selected(
     cfg, moved = back_wall_fit(item, front, cfg, ahead)
     if moved:
         log(f"grab: {moved}")
+    from .obstacles import curobo_guard_boxes
+
     route = route_of(item)
-    if world is not None and not world.push(curobo_boxes(item, front, cfg, above), "grab"):
+    if world is not None and not world.push(
+        curobo_boxes(item, front, cfg, above) + curobo_guard_boxes(front, cfg), "grab"
+    ):
         raise GrabRefused("cuRobo did not take the fridge's and the shelves' boxes")
     base_ok()
     ctx.checkpoint()
@@ -1064,7 +1071,9 @@ def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve=N
         f"{item.size[2] * 100:.1f} cm (centre z {centre[2]:.3f}, its bottom "
         f"{item.center[2] - (item.height - item.bottom):.3f})"
     )
-    extra = {"STREAM_SPEED_SCALE": 2.0} if hasattr(grasp, "STREAM_SPEED_SCALE") else {}
+    # 1.66x keeps HYBRID_RAISE_SPEED_MPS (0.03) <= STREAM_MAX_MPS (0.05 m/s) so gen_1_5 does not
+    # trip the 15 mm tracking stop mid-raise while holding the can.
+    extra = {"STREAM_SPEED_SCALE": 1.66} if hasattr(grasp, "STREAM_SPEED_SCALE") else {}
     with constants(
         grasp,
         CAN_DEPTH_M=float(cfg["grab_can_depth_m"]),
@@ -1076,7 +1085,7 @@ def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve=N
         swap, checked, guard = {}, None, {}
         if execute and presolve is not None:
             q_now = np.asarray(arm.raw_joints(), dtype=float)
-            consts = {k: getattr(grasp, k) for k in PRE_CONSTANTS}
+            consts = {k: getattr(grasp, k) for k in PRE_CONSTANTS if hasattr(grasp, k)}
             scene = pre_scene(item, front, cfg, above)
             fracs = height_fracs(float(cfg["grab_can_height_frac"]))
             if getattr(presolve, "here", False):  # the arm stands at the pre-grasp: this height
@@ -1165,7 +1174,13 @@ def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve=N
 # ------------------------------------------------------------------ the pre-grasp IK, off the GIL
 
 # grasp.py's settings nearest_pre reads, sent to the child as they are set for the call
-PRE_CONSTANTS = ("PRE_SEEDS", "PRE_MAX_CHANGE_DEG", "PRE_LIMIT_DEG", "PRE_J2_MAX_DEG")
+PRE_CONSTANTS = (
+    "PRE_SEEDS",
+    "PRE_MAX_CHANGE_DEG",
+    "PRE_LIMIT_DEG",
+    "PRE_J2_MAX_DEG",
+    "STREAM_SPEED_SCALE",
+)
 # the child: pre_grasp.solve on the pickled arguments (pre_grasp.main)
 _CHILD = "from fridge_peering_mode.pre_grasp import main; main()"
 _FAST_WORKER_CMD = "from fridge_peering_mode.pre_grasp import worker_main; worker_main()"
@@ -2145,7 +2160,6 @@ def _take_out(item, front, cfg, arm, ctx, log, execute, above, take_out, place_m
 def _take_out_plan(item, front, cfg, arm, checkpoint, progress, log, execute, above, take_out,
                    place_motion, collision_world, q0) -> TakeOutPlan:  # fmt: skip
     """microwave_grab's cavity take-out planned from joints q0 (nothing moves)."""
-    from .obstacles import fridge_boxes
 
     t0 = time.monotonic()
     model = place_motion.Model()
@@ -2162,7 +2176,7 @@ def _take_out_plan(item, front, cfg, arm, checkpoint, progress, log, execute, ab
         float(cfg["grab_container_pitch_deg"]),
         n,
     )
-    boxes = fridge_boxes(front, cfg) + shelf_boxes(item, front, cfg, above)
+    boxes = path_boxes(item, front, cfg, above)
     checker = place_motion.Checker(model, boxes, within=place_motion.CHECK_WITHIN)
     # The fingers every in-fridge path is checked with, as #146's cavity take-out sets them
     # (microwave_grab_node._cavity_grasp): the knuckle at the opening they reach in with, and
