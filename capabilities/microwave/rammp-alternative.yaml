@@ -88,7 +88,8 @@ params:
   # PoC: an open from the UI first has the person line the chair up with the microwave, until they press Open the door.
   # ui_line_up_mode: floor_box_scene (a box on the floor in the scene camera, placed once from odom3d's microwave,
   # before the arm moves), floor_box_wrist (the same box, placed once from the wrist camera at the view pose) or
-  # wrist_guide (the wrist camera's ghost; ui_line_up_style: ghost_top, ghost, top, gauges or arrow)
+  # wrist_guide (the wrist camera's ghost; ui_line_up_style: ghost_top, ghost, top, gauges, arrow or ghost_top_line;
+  # top and ghost_top show the park box from above, ghost_top_line #173's door line)
   ui_line_up: false
   ui_line_up_mode: floor_box_wrist
   ui_line_up_style: ghost_top

@@ -14,14 +14,22 @@ chair is lined up, then presses Open the door (or Open anyway at any time).
   Without odom, the chair's pose is the last measurement's, and the guide waits while none is fresh.
 - The words: ramms_ui_tools' ParkModel (example 10, "Drive to a spot"), for a chair that drives and turns but can't
   move sideways: the chair's offset from the reference placement as "^ 5 cm forward", "< turn a little left", with
-  hysteresis on every change. The spot is the reference placement itself (spot_for), the tolerance a param.
+  hysteresis on every change. The goal is the reference placement itself.
+- Lined up: the whole chair inside the park box (`BoxSpot`, ParkModel's region): the chair's footprint at the
+  reference placement grown by the slack (placement.grown_box: each side by the larger of that move and the corners'
+  sweep through the turn). The slack is the line-up's tolerance params, or a placement data file's slack at the
+  reference when the reference is in that data's zone (`box_slack`). Anywhere in the box is lined up, not one point;
+  the box is fixed to the measured face, so it moves only when the face is taken again.
 - The picture: the wrist camera's image in a ramms_ui_tools frame (title band, info band with the words, a "Lined up"
   pill and "Press Open the door on the panel" once lined up), plus one of the guide styles (`STYLES`), all on the same
   measurement and words:
     ghost_top  ghost and top together (the default)
     ghost   the microwave's front where it has to be (yellow, dashed: the target) and where it is now (blue), drawn
             on the camera image: line one up with the other
-    top     the door line from above, chair-fixed and zoomed in: where it is (blue) and where it has to be (yellow)
+    top     the park box from above (ramms_ui_tools' MiniMap, as the floor box's map, example 13): the yellow box,
+            the chair's outline (white, pointing up), the microwave; get the outline inside the box
+    ghost_top_line  the ghost and #173's top card: the door line from above, where it is (blue) and where it has to
+            be (yellow)
     gauges  three bars (distance, side, angle), each with its good band and a marker
     arrow   one big arrow for the next move, its amount under it
 - Drawn by ramms_ui_tools' Feed in a worker process (ros.overlay_feed) from the camera topic, at FEED_HZ.
@@ -53,6 +61,8 @@ from ramms_ui_tools.parking import (
     TURN_RIGHT,
     Face,
     Footprint,
+    MiniMap,
+    ParkBox,
     ParkModel,
     Pose2D,
     Spot,
@@ -60,10 +70,10 @@ from ramms_ui_tools.parking import (
     Tolerance,
     turn_level,
 )
-from ramms_ui_tools.placement import GEN15_FOOTPRINT
+from ramms_ui_tools.placement import GEN15_FOOTPRINT, Slack, grown_box
 from ramms_ui_tools.render import Z_LAYER
 
-STYLES = ("ghost_top", "ghost", "top", "gauges", "arrow")
+STYLES = ("ghost_top", "ghost", "top", "gauges", "arrow", "ghost_top_line")
 TITLE = "Line up with the microwave"
 BUTTON_OPEN, BUTTON_ANYWAY = "Open the door", "Open anyway"
 # base_link <- arm_mount on gen_1_5 (TF, 2026-12-09); the node reads it from TF and falls back to this
@@ -81,6 +91,7 @@ LOCK_N = 3  # with odom: the face is fixed in odom at the median of this many lo
 STILL_S, STILL_M, STILL_DEG = 0.6, 0.005, 0.5
 REMODEL_M, REMODEL_DEG = 0.015, 1.5  # the guide's face is re-taken when the median moves this far
 CAMERA_FRESH_S = 1.5  # without odom: a measurement older than this is no pose
+BOX_OUT_M = 0.01  # lined up: the whole chair inside the box; no longer once some of it is this far outside
 FEED_HZ = 15.0
 LOOP_S = 0.05  # the UI poll between measurements
 PANEL_MIN_S = 1.5  # the panel's text re-sent at most this often
@@ -210,15 +221,21 @@ def project(T_cam_X, K, pts) -> np.ndarray | None:
     return uv @ np.asarray(K)[:2, :2].T + np.asarray(K)[:2, 2]
 
 
-def start_placement() -> dict:
-    """config/start_placement.json (installed in the package's share, or next to the source)."""
+def config_path(name: str) -> Path:
+    """`name` in the package's config/ (installed in the package's share, or next to the source); absolute: itself."""
+    if Path(name).is_absolute():
+        return Path(name)
     try:
         from ament_index_python.packages import get_package_share_directory
 
-        path = Path(get_package_share_directory("microwave")) / "config" / START_PLACEMENT
+        return Path(get_package_share_directory("microwave")) / "config" / name
     except Exception:  # noqa: BLE001 -- not installed (tests): the source tree's
-        path = Path(__file__).resolve().parents[1] / "config" / START_PLACEMENT
-    return json.loads(path.read_text())
+        return Path(__file__).resolve().parents[1] / "config" / name
+
+
+def start_placement() -> dict:
+    """config/start_placement.json (installed in the package's share, or next to the source)."""
+    return json.loads(config_path(START_PLACEMENT).read_text())
 
 
 def start_front() -> Front:
@@ -227,6 +244,78 @@ def start_front() -> Front:
     return Front.from_det(
         dict(handle=m["handle"], normal=m["door_outward_normal"], hinge=m["hinge_edge"], door_z=m["door_z"])
     )
+
+
+# ---------------------------------------------------------------------------- the park box
+
+
+def tolerance_slack(tolerance: Tolerance) -> Slack:
+    """The tolerance as a Slack: +- along, +- across, +- yaw, one move at a time (floor_box.floor_box's box)."""
+    a, s, w = tolerance.along, tolerance.across, tolerance.yaw_deg
+    return Slack(ahead=(-a, a), left=(-s, s), yaw=(-w, w))
+
+
+def box_slack(tolerance: Tolerance, data: str = "", tasks=(), log=print) -> Slack:
+    """How far the chair may be off the reference placement, one move at a time: the box's growth. The tolerance's;
+    with `data` (a ramms-placement/1 file, ramms_ui_tools.placement; relative: in the package's config/), the data's
+    slack at the reference placement for `tasks`, but only when the reference is in their zone (margin included):
+    the box stays centred on the robot-tested placement, and data that doesn't cover it can't size a box round it.
+    2026-12-10, Caelin's sim grids (example 13's data/microwave.json): mw_open's zone ends at the reference (in
+    without the 1.5 cm margin, out with it), mw_open + mw_close have no zone, open + take out + put in + press Start
+    sit 11 cm away and ~1 cm deep: the tolerance it is, for now."""
+    tol = tolerance_slack(tolerance)
+    if not data:
+        return tol
+    from ramms_ui_tools.placement import PlacementRegion, load_placement, placement_from_front
+
+    try:
+        region = PlacementRegion(load_placement(config_path(data)), list(tasks) or None)
+    except (OSError, KeyError, ValueError) as error:
+        log(f"line-up: placement data {data}: {error!r}; the box from the tolerance")
+        return tol
+    m = start_placement()["measured_in_arm_base_m"]
+    q = placement_from_front(m["handle"], m["door_outward_normal"])
+    if region.empty or not region.good(q):
+        why = region.explain().short() if region.empty else f"the reference placement {q} is outside the zone"
+        log(f"line-up: placement data {data} for {list(region.tasks)}: {why}; the box from the tolerance")
+        return tol
+    slack = region.slack(q)
+    log(f"line-up: the box from {data}'s slack at the reference for {list(region.tasks)}: {slack}")
+    return slack
+
+
+@dataclass(frozen=True)
+class BoxFix:
+    """BoxSpot's answer for one chair pose: what ParkModel(region=...) reads."""
+
+    inside: bool
+    goal: Pose2D  # base_link's goal in W: the reference placement
+    tolerance: Tolerance  # the words'
+    box: ParkBox  # in W
+
+
+class BoxSpot:
+    """The park box as ParkModel's region (ramms_ui_tools.placement.RegionSpot's interface): the box (`box`, a
+    Footprint in base_link at the goal) at the reference placement, fixed to the microwave's face; inside means the
+    whole chair (`footprint` at its pose) is in it, and stays so until some of it is BOX_OUT_M outside. The words aim
+    at the reference with `tolerance`; outside the box they always say a move. One per line-up, kept across the
+    face's re-takes, so the in/out hysteresis holds."""
+
+    def __init__(self, goal_in_face: Pose2D, box: Footprint, tolerance: Tolerance, footprint: Footprint = FOOTPRINT):
+        self.goal_in_face, self.box_footprint = goal_in_face, box
+        self.tolerance, self.footprint = tolerance, footprint
+        self.inside = False
+
+    def default_goal(self, face: Face) -> Pose2D:
+        return face.frame * self.goal_in_face
+
+    def box(self, face: Face) -> ParkBox:
+        return ParkBox(self.default_goal(face), self.box_footprint)
+
+    def fix(self, pose: Pose2D, face: Face) -> BoxFix:
+        box = self.box(face)
+        self.inside = box.contains(pose, self.footprint, slop=BOX_OUT_M if self.inside else 0.0)
+        return BoxFix(self.inside, box.goal, self.tolerance, box)
 
 
 def tf_fns(buffer):
@@ -415,9 +504,10 @@ class Outline:
 
 @dataclass(frozen=True)
 class TopView:
-    """A card (in a bottom corner) with the door line from above, chair-fixed and zoomed in, the chair's forward up:
-    where the door is (blue) and where it has to be (yellow, dashed), each with a tick out of its face; a ring of the
-    tolerance round the target's middle. Points are (x forward, y left) m in base_link."""
+    """#173's top card (style ghost_top_line): a card (in a bottom corner) with the door line from above, chair-fixed
+    and zoomed in, the chair's forward up: where the door is (blue) and where it has to be (yellow, dashed), each with
+    a tick out of its face; a ring of the tolerance round the target's middle. Points are (x forward, y left) m in
+    base_link."""
 
     target: tuple  # ((x, y), (x, y)): the door's two ends
     live: tuple | None
@@ -589,12 +679,14 @@ def overlay(view: View, guide: str = "ghost_top", panel_side: str = "right") -> 
     p = view.parking
     lined = p.state == PARKED
     layers = [OwnerChip(CHAIR, "", title=TITLE)]
-    ghost = guide in ("ghost", "ghost_top")
+    ghost = guide in ("ghost", "ghost_top", "ghost_top_line")
     if ghost or (guide == "arrow" and view.live_px is not None):
         layers.append(Outline(view.target_px, style.ACCENT_YELLOW, dashed=not lined))
         if view.live_px is not None and ghost:
             layers.append(Outline(view.live_px, style.SUCCESS if lined else style.ITEM_BLUE, width=4))
-    if guide in ("top", "ghost_top"):
+    if guide in ("top", "ghost_top") and p.goal is not None:  # the park box from above, the chair in it
+        layers.append(MiniMap(p.footprint, p.goal, p.face, p.span, "right", top=False, box=p.box))
+    if guide == "ghost_top_line":
         layers.append(TopView(view.target_top, view.live_top, view.tolerance.across, ok=lined))
     if guide == "gauges" and p.offset is not None:
         off, tol = p.offset, view.tolerance
@@ -637,15 +729,28 @@ def crop_round(target_px, src_w, src_h, aspect=720 / (720 - 2 * 78)):
 
 
 class Guide:
-    """The guide's state: the reference front, the tracker, ParkModel, and the View for any instant."""
+    """The guide's state: the reference front, the tracker, the park box, ParkModel, and the View for any instant.
+    `slack`: the box's growth (box_slack); default the tolerance's."""
 
     def __init__(
-        self, ref: Front, T_base_arm, T_arm_cam, K, src_size, tolerance: Tolerance, odom, clock=time.monotonic
+        self,
+        ref: Front,
+        T_base_arm,
+        T_arm_cam,
+        K,
+        src_size,
+        tolerance: Tolerance,
+        odom,
+        clock=time.monotonic,
+        slack: Slack | None = None,
     ):
         self.ref, self.T_base_arm, self.T_arm_cam, self.K = ref, np.asarray(T_base_arm), np.asarray(T_arm_cam), K
         self.width = ref.door_span()[1]
         self.ref_face = ref.face(self.T_base_arm, self.width)
         self.tolerance = tolerance
+        # the goal: base_link where the reference saw the face, i.e. the reference's chair moved onto any face
+        box = grown_box(FOOTPRINT, slack if slack is not None else tolerance_slack(tolerance))
+        self.spot = BoxSpot(self.ref_face.frame.inverse(), box, tolerance)
         self.tracker = Tracker(odom, clock)
         self.clock = clock
         self.model = None
@@ -682,14 +787,12 @@ class Guide:
             )
             > REMODEL_DEG
         ):
-            # the goal: base_link where the reference saw the face, i.e. the reference's chair moved onto this face
-            goal = face_W.frame * self.ref_face.frame.inverse()
-            spot = spot_for(face_W, goal, self.tolerance)
             self.model, self.model_face = (
                 ParkModel(
-                    spot,
+                    None,
                     face_W,
                     FOOTPRINT,
+                    region=self.spot,  # lined up: the whole chair in the box at the reference placement
                     task="open the door",
                     settle_s=0.6,
                     aim_deg=12.0,
@@ -736,10 +839,23 @@ class Guide:
 # ---------------------------------------------------------------------------- on the robot
 
 
-def run(engine, ctx, ui, cam, detector, ref: Front, guide_style: str, tolerance: Tolerance, timeout_s: float, log):
+def run(
+    engine,
+    ctx,
+    ui,
+    cam,
+    detector,
+    ref: Front,
+    guide_style: str,
+    tolerance: Tolerance,
+    timeout_s: float,
+    log,
+    slack: Slack | None = None,
+):
     """The line-up at the view pose, on the UI: until the person presses Open the door (or Open anyway). Returns
     whether the chair was lined up when they pressed. Raises Cancelled on Stop (ui), TimeoutError past `timeout_s`.
-    `cam`: the open's WristCamera (grab(), tf_buffer, base_frame); `detector`: the open's HandleDetector."""
+    `cam`: the open's WristCamera (grab(), tf_buffer, base_frame); `detector`: the open's HandleDetector; `slack`:
+    the park box's growth (box_slack; default the tolerance's)."""
     from door_common import common as dc
     from ramms_ui_tools import ros as uiros
 
@@ -752,7 +868,14 @@ def run(engine, ctx, ui, cam, detector, ref: Front, guide_style: str, tolerance:
     if T_base_arm is None:
         log(f"line-up: no TF base_link <- {cam.base_frame}: gen_1_5's {T_BASE_ARM_GEN15}")
         T_base_arm = _T(*T_BASE_ARM_GEN15)
-    g = Guide(ref, T_base_arm, f["base_T_cam"], f["K"], (f["rgb"].shape[1], f["rgb"].shape[0]), tolerance, odom)
+    g = Guide(
+        ref, T_base_arm, f["base_T_cam"], f["K"], (f["rgb"].shape[1], f["rgb"].shape[0]), tolerance, odom, slack=slack
+    )
+    b = g.spot.box_footprint
+    log(
+        f"line-up: the park box {b.front - b.back:.2f} x {b.left - b.right:.2f} m (the chair "
+        f"{FOOTPRINT.front - FOOTPRINT.back:.2f} x {FOOTPRINT.left - FOOTPRINT.right:.2f} m), lined up inside it"
+    )
     feed = uiros.overlay_feed(ctx, hz=FEED_HZ, logger=engine.get_logger())
     uiros.subscribe_camera(engine, feed, cam.topics[0])
     lock = threading.Lock()  # the guide is updated on the feed's thread (every frame: the chair's odometry) and fed
