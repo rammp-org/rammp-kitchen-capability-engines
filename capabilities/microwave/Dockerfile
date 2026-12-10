@@ -60,6 +60,15 @@ RUN curl -fsSL https://repo.download.nvidia.com/jetson/jetson-ota-public.asc \
 # Never pip-install or download at run time: what the image has is what runs.
 ENV YOLO_AUTOINSTALL=false YOLO_OFFLINE=true YOLO_CONFIG_DIR=/tmp/ultralytics
 
+# ramms_ui_tools (rammp-org/ramms-demo-ui-tools, pinned): the live feed of the open's planning view
+# (ui_planning_view, door_common.ui_view). Its own dependencies are already here: numpy (the base), OpenCV
+# (python3-opencv) and Pillow (Ultralytics'), so none are installed with it (pip's opencv-python-headless would shadow
+# the system cv2)
+RUN pip install --no-cache-dir --no-deps \
+    https://github.com/rammp-org/ramms-demo-ui-tools/archive/1f9e6b3b3e69b0be7b936cece005276cb75cd675.tar.gz
+# glibc's malloc keeps a frame's memory instead of faulting it in again every frame (ramms_ui_tools docs/performance.md)
+ENV MALLOC_MMAP_THRESHOLD_=33554432 MALLOC_TRIM_THRESHOLD_=268435456 MALLOC_TOP_PAD_=67108864
+
 # rammp_curobo_interfaces (the cuRobo planner's messages) is not in the base:
 # build it from the RAMMP-CuRobo v2.1.0 release (self.arm.set_obstacles needs its
 # UpdateScene) alongside the packages below.

@@ -7,6 +7,7 @@ close goal options from the fridge engine.
 
 import contextlib
 import math
+import sys
 import time
 from functools import partial
 from pathlib import Path
@@ -43,6 +44,7 @@ from . import (
     scene_look,
     start_routine,
     ui_text,
+    ui_view,
 )
 from .door_checks import DoorChecks
 from .door_sweep import SweepBlocked
@@ -181,6 +183,9 @@ PARAMS = {
     # a live view of the open's stages for Foxglove (stage_viz.py: /fridge/stage/markers, image, status, numbers), and
     # the planned joint trajectories saved into the run folder (stage_plan.npz). Off: nothing is published or saved
     "stage_viz_enabled": False,
+    # an open from the UI shows its steps on the moving panel, and its looks and the planner's routes on the UI's
+    # camera overlay until the arm starts to move (door_common.ui_view). Off: the panel says only that the arm is moving
+    "ui_planning_view": False,
     "motion_stop_details": False,
     "motion_camera_timeout_s": 0.0,
     "open_step_through": False,
@@ -836,6 +841,8 @@ class Capability(CapabilityEngine):
                 if self._ui_can_retry(leg[0], error):
                     if not self._ui_ask_retry(ui, leg[0], label, error):
                         raise
+                    if self.cfg.get("ui_planning_view"):
+                        ui.hide_overlay()  # the failed try's last picture (ui_view): not this try's
                     continue
                 self._ui_failed(ui, leg[0], error)
                 raise
@@ -1536,6 +1543,20 @@ class Capability(CapabilityEngine):
             world.on_push = stage.on_world
             stage.begin(self.arm, open_door, self.base if drive_base else None)
             stage.watch_planner(planner)
+        view = None
+        if action_id == "open" and self.cfg.get("ui_planning_view") and getattr(self, "_ui", None) is not None:
+            view = ui_view.view(  # the UI's view of the open: it listens too
+                self._ui,
+                {k: self.cfg[k] for k in constants.MEASURED},
+                1 if self.cfg["hinge_side"] == "left" else -1,
+                log=self.get_logger().warning,
+            )
+            dc.set_output(view.tee(stage.tee(self.get_logger().info) if stage else self.get_logger().info))
+            looks = [h for h in (stage and stage.on_look, view.on_look) if h]
+            shared_open.configure(LOOK_HOOK=lambda *a: [h(*a) for h in looks])
+            view.begin(self, dc.camera)
+            view.watch_legs(planner)
+            handling = sys.exc_info()[1]  # an exception this goal runs inside the handler of is not its own failure
         ctx.progress(action_id, 0.0, note or ("executing" if execute else "dry run"))
         log_args = {**params, "execute": execute}
         # a dry run gets it too, for its messages; it refuses to drive unless the goal executes
@@ -1759,9 +1780,13 @@ class Capability(CapabilityEngine):
             dc.set_output(None)
             dc.set_camera(None)
             shared_open.configure(CHECKPOINT=None)
-            if stage is not None:
+            if stage is not None or view is not None:
                 shared_open.configure(LOOK_HOOK=None)
+            if stage is not None:
                 stage.end()
+            if view is not None:  # a failure keeps its last picture up beside the failure notice; a Stop does not
+                error = sys.exc_info()[1]
+                view.end(failed=error is not None and error is not handling and not isinstance(error, Cancelled))
         if not ok:
             payload = None
             if self.cfg.get("motion_stop_details") and planner.last_motion_stop:
