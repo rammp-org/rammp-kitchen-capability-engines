@@ -255,3 +255,13 @@ def test_one_look_never_places_the_box_two_that_agree_do():
     got, want = chair.guide.tracker.face_W, right.guide.tracker.face_W
     assert (got.x, got.y, got.yaw) == pytest.approx((want.x, want.y, want.yaw), abs=1e-9)  # the wrong look left out
     assert Tracker(lambda: None).first_look_places  # the open's guide still places at its first look
+
+
+def test_the_close_line_up_is_on_by_default():
+    from pathlib import Path
+
+    import yaml
+
+    package = Path(C.__file__).resolve().parents[1]  # capabilities/fridge_hook
+    assert '"ui_close_line_up": True,' in (package / "fridge_hook/node.py").read_text()
+    assert yaml.safe_load((package / "rammp-alternative.yaml").read_text())["params"]["ui_close_line_up"] is True

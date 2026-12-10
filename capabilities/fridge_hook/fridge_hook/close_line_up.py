@@ -1,5 +1,5 @@
 """Parking the chair for the close, on the scene camera, before the UI's Close Fridge Door moves anything (node param
-`ui_close_line_up`, off by default): the microwave's floor box (rammp-kitchen-capability-engines #173,
+`ui_close_line_up`, on by default): the microwave's floor box (rammp-kitchen-capability-engines #173,
 microwave/floor_box.py) for close_base.
 
 Where the chair stands decides whether close_base plans. Its own checks refuse a chair too close to the open door

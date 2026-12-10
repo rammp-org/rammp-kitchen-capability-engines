@@ -193,7 +193,8 @@ class Flow:
         )
         self.scope = scope
         self.node = node = scope["Capability"]()
-        node.mock, node.cfg = mock, {"allow_execute": allow_execute}
+        # the close's floor box (on by default) only where a test turns it on
+        node.mock, node.cfg = mock, {"allow_execute": allow_execute, "ui_close_line_up": False}
         node.log = Mock()
         node.get_logger = lambda: node.log
         node.arm, node.world_state_snapshot = self.fake_arm(), {}
@@ -1070,7 +1071,7 @@ def test_the_line_up_is_armed_only_for_a_ui_open_someone_can_answer(button, sess
         (True, True, EMPTY, [False]),  # the floor box first, at the empty close's target
         (True, True, HOLDING, [True]),  # ... at the holding close's
         (False, True, EMPTY, []),  # no UI session: no one could press Close the door
-        (True, False, EMPTY, []),  # ui_close_line_up off (the default)
+        (True, False, EMPTY, []),  # ui_close_line_up off (on by default)
     ],
 )
 def test_the_close_line_up_runs_before_close_base_with_the_hands_target(session, on, gripper, parks):

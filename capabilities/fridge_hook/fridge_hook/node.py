@@ -213,8 +213,8 @@ PARAMS = {
     "line_up_timeout_s": 300.0,
     # The UI's Close Fridge Door first shows the scene camera with a box on the floor where close_base plans, with or
     # without the container in the hand (close_line_up.TARGETS), until the person presses Close the door (or Close
-    # anyway): the microwave's floor box (#173). Off by default; needs ramms_ui_tools in the image
-    "ui_close_line_up": False,
+    # anyway): the microwave's floor box (#173). On by default (ramms_ui_tools is in the image); off: none
+    "ui_close_line_up": True,
     # parked: the chair within [along m, across m, yaw deg] of the target (close_line_up.TARGETS), one per hand. Every
     # bench position inside these planned (12-10 sweeps: 80 of 80 empty, 42 of 42 holding); all planned out to
     # 14 cm / 20 cm / 12 deg empty and 12 cm / 13 cm / 12 deg holding
@@ -869,7 +869,7 @@ class Capability(CapabilityEngine):
             self._line_up_ui = ui if line_up else None
             if action_id == "close_base":
                 # ui_close_line_up: the chair parked where close_base plans (with the container or without) first
-                if self.cfg.get("ui_close_line_up", False) and not self.mock and ui.connected is not False:
+                if self.cfg.get("ui_close_line_up", True) and not self.mock and ui.connected is not False:
                     self._close_line_up(ctx, ui, holding, scene())
                 return self._ui_close_base(params, ctx, scene)
             return self._execute(action_id, dict(params), ctx)

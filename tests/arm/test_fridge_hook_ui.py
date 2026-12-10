@@ -141,7 +141,9 @@ def engine(*outcomes, mock=False, allow_execute=True):
     cap = object.__new__(fridge_node.Capability)
     log = Log()
     cap.get_logger = lambda: log
-    cap.log, cap.mock, cap.cfg, cap.calls = log, mock, {"allow_execute": allow_execute}, []
+    # the close's floor box (on by default) has its own tests: here the close goes straight on
+    cap.log, cap.mock, cap.calls = log, mock, []
+    cap.cfg = {"allow_execute": allow_execute, "ui_close_line_up": False}
     cap.gripper = 0.004  # what the gripper reads at a close's press: an open, empty hand (11-11)
     cap.arm = types.SimpleNamespace(
         gripper_state=lambda: types.SimpleNamespace(position=cap.gripper)

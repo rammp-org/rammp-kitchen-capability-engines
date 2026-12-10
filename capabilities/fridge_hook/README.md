@@ -342,7 +342,7 @@ and a planned straight withdrawal from the settled arm pose.
 | `detect_fork_fit`                                | `true`. Each look's handle fit in a forked child, clear of the node's other threads.                        |
 | `record_bag`                                     | `false`. `true` records a rosbag of the cameras and TF into each run's folder under `data_dir/runs`.        |
 | `ui_planning_view`                               | `false`. `true`: the open and `close_base` from the UI show their routes on the camera until the arm moves. |
-| `ui_close_line_up`                               | `false`. `true`: **Close Fridge Door** first guides the chair to where the close plans (floor box).         |
+| `ui_close_line_up`                               | `true`. **Close Fridge Door** first guides the chair to where the close plans (floor box). `false`: none.   |
 | `close_line_up_tolerance_empty` / `_holding`     | `[0.10, 0.12, 8.0]` / `[0.08, 0.10, 8.0]`. Parked within these (along m, across m, yaw deg) of the target.  |
 | `debug_files`                                    | `false`. `true` writes each run's log, console, frames and `close_base` plan. Off: only state files.        |
 | `open_execute` / `allow_execute`                 | `true` / `false`. A default goal requests motion. The deployment gate makes it a dry run until enabled.     |

@@ -160,7 +160,7 @@ params:
   line_up_timeout_s: 300.0
   # The UI's Close Fridge Door first shows the scene camera with a box on the floor where the close plans (one place
   # empty-handed, another holding the container), until the person presses Close the door (or Close anyway).
-  ui_close_line_up: false
+  ui_close_line_up: true
   # ... parked within [along m, across m, yaw deg] of that place (close_line_up.TARGETS), empty-handed and holding:
   # every bench position inside these planned
   close_line_up_tolerance_empty: [0.10, 0.12, 8.0]
