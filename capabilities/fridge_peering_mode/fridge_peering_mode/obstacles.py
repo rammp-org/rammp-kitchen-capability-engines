@@ -90,9 +90,28 @@ def fridge_boxes(front, cfg) -> list:
         slab("cabinet_top", -proud, depth, -out_a, out_a, hh + top, hh + top + cw),
         slab("cabinet_floor", -proud, depth, -out_a, out_a, -hh - cw, -hh),
     ]
-    if not cfg.get("model_door", True):  # Alex 12-09: ignored until it is seen to matter
-        return out
-    return out + door_boxes(front, cfg)
+    if cfg.get("model_door", True):  # Alex 12-09: ignored until it is seen to matter
+        out = out + door_boxes(front, cfg)
+    wall_y = float(cfg.get("arm_left_wall_y_m", 0.0) or 0.0)
+    if wall_y > 0.0:
+        # Virtual keep-out wall on the arm's outer-left (+y in arm_mount) from beside the arm
+        # up to the cabinet face so cuRobo never swings left into the unmodeled open fridge door.
+        x0, x1 = -0.35, max(0.45, float(o[0]) - proud)
+        thick = 0.15
+        z0, z1 = -0.30, 1.00
+        out.append(
+            {
+                "name": PREFIX + "arm_left_wall",
+                "position": [
+                    round((x0 + x1) / 2.0, 5),
+                    round(wall_y + thick / 2.0, 5),
+                    round((z0 + z1) / 2.0, 5),
+                ],
+                "rpy_deg": [0.0, 0.0, 0.0],
+                "dims": [round(x1 - x0, 5), thick, round(z1 - z0, 5)],
+            }
+        )
+    return out
 
 
 def door_boxes(front, cfg) -> list:

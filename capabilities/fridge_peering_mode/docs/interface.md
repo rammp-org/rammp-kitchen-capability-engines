@@ -337,6 +337,7 @@ CuRobo plans every move round the fridge (obstacles.py): boxes on the held front
 | `approach_direct`          | `true`    |
 | `model_shelves`            | `false`   |
 | `model_door`               | `false`   |
+| `arm_left_wall_y_m`        | `0.30`    |
 | `door_width_m`             | `0.4477`  |
 | `door_depth_m`             | `0.10668` |
 | `door_slab_m`              | `0.0445`  |

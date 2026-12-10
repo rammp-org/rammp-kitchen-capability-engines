@@ -361,8 +361,11 @@ PARAMS = {
     # snorlax 12-09 (Alex): no shelves in the collision model; just grab the items (the
     # measured rows refused grasps in free space)
     "model_shelves": False,
-    # Alex 12-09: the door's model ignored until collisions with it are seen to be a problem
+    # Alex 12-09: the door's model ignored until collisions with it are seen to be a problem;
+    # arm_left_wall_y_m puts a virtual keep-out wall on the arm's outer-left (+y in arm_mount) so
+    # cuRobo never swings left into the unmodeled open fridge door (0.0 disables).
     "model_door": False,
+    "arm_left_wall_y_m": 0.30,
     "door_width_m": 0.4477,
     "door_depth_m": 0.10668,
     "door_slab_m": 0.0445,
