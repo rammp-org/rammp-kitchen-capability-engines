@@ -218,11 +218,11 @@ def _node(tmp_path, monkeypatch, holding, drive):
     return engine, door_file, chair, ran, said, closed
 
 
-def _press(engine, show=True):
+def _press(engine):
     from types import SimpleNamespace
 
     ui = SimpleNamespace(hide_overlay=lambda: None, user_stopped=False)
-    engine._floor_box(SimpleNamespace(checkpoint=lambda: None), ui, close=True, params={}, show=show)
+    engine._floor_box(SimpleNamespace(checkpoint=lambda: None), ui, close=True, params={})
 
 
 @needs_ui
@@ -253,40 +253,28 @@ def _wander(pose, dx, dy, dyaw_deg):
 
 @needs_ui
 @pytest.mark.parametrize("wander", [(0.0, 0.0, 0.0), (0.02, -0.02, 4.5), (-0.03, 0.01, -4.0)])
-def test_a_first_try_shows_no_box_and_odometry_wander_moves_nothing(tmp_path, monkeypatch, wander):
-    """The close's first try (show False): no floor box; odometry wandering as it does with the chair still (12-10's
-    bags: up to ~5 deg and 4 cm) leaves the door file exactly as the open wrote it."""
-    engine, door_file, chair, ran, said, closed = _node(tmp_path, monkeypatch, False, lambda t: t.goal)
-    chair["pose"] = _wander(chair["pose"], *wander)
-    _press(engine, show=False)
-    assert not ran  # no floor box
-    assert json.loads(door_file.read_text()) == DOOR
+def test_odometry_wander_with_the_chair_still_moves_nothing(tmp_path, monkeypatch, wander):
+    """The person presses Close the door without driving; odometry wanders as it does with the chair still (12-10's
+    bags: up to ~5 deg and 4 cm): the door file stays exactly as the open wrote it."""
+    still = lambda _target: _wander(Pose2D(*DOOR["chair_in_odom"]), *wander)  # noqa: E731
+    engine, door_file, _, ran, said, closed = _node(tmp_path, monkeypatch, True, still)
+    _press(engine)
+    assert ran and json.loads(door_file.read_text()) == DOOR
     assert any("wander" in s for s in said) and closed
 
 
 @needs_ui
 @pytest.mark.parametrize("holding", [False, True])
-def test_a_first_try_after_a_real_drive_moves_the_door_file(tmp_path, monkeypatch, holding):
-    """The chair drove 12 cm and turned 8 deg since the grasp: the first try moves the door file with it (no box)."""
-    engine, door_file, chair, ran, said, _ = _node(tmp_path, monkeypatch, holding, lambda t: t.goal)
-    chair["pose"] = _wander(chair["pose"], 0.12, 0.0, 8.0)
-    _press(engine, show=False)
-    assert not ran
+def test_a_real_drive_moves_the_door_file(tmp_path, monkeypatch, holding):
+    """The chair drove 12 cm and turned 8 deg since the grasp: the door file moves with it."""
+    drove = lambda _target: _wander(Pose2D(*DOOR["chair_in_odom"]), 0.12, 0.0, 8.0)  # noqa: E731
+    engine, door_file, chair, _, said, _ = _node(tmp_path, monkeypatch, holding, drove)
+    _press(engine)
     moved = json.loads(door_file.read_text())
     want = C.after_drive(DOOR, chair["pose"].matrix(), T_BASE_ARM)[0]
     assert np.allclose(moved["closed_handle"], want["closed_handle"], atol=1e-4)
     assert moved["closed_handle"] != DOOR["closed_handle"]
     assert any("moved with it" in s for s in said)
-
-
-@needs_ui
-def test_after_the_box_a_drive_within_the_wander_keeps_the_door_file(tmp_path, monkeypatch):
-    """The box shown, the person already in it presses Close at once: odometry's wander isn't a drive."""
-    engine, door_file, chair, ran, said, _ = _node(
-        tmp_path, monkeypatch, True, lambda t: _wander(Pose2D(*DOOR["chair_in_odom"]), 0.01, 0.01, 3.0)
-    )
-    _press(engine)
-    assert ran and json.loads(door_file.read_text()) == DOOR
 
 
 def test_odometry_wander_is_not_a_drive():

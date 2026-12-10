@@ -390,49 +390,47 @@ def test_a_success_ends_without_waiting_for_done(flow):
     assert clock.t < 1.0
 
 
-def test_a_close_shows_its_floor_box_only_after_a_no_plan_refusal_then_ends_on_its_own(flow):
-    """ui_close_line_up: the first try plans from where the chair stands (no box); a "no plan" refusal says the box
-    comes next and the retry shows it; the close that then succeeds ends without waiting for Done."""
+def _close_line_up():
     import importlib.util
 
     spec = importlib.util.spec_from_file_location(
         "close_line_up", ROOT / "capabilities/microwave/microwave/close_line_up.py"
     )
-    close_line_up = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(close_line_up)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_a_close_shows_its_floor_box_each_try_says_why_then_ends_on_its_own(flow):
+    """ui_close_line_up: the floor box before each try; a "no plan" refusal's retry panel says the box comes again;
+    the close that then succeeds ends without waiting for Done."""
     node, ctx, scope, clock = flow
-    scope["close_line_up"] = close_line_up
+    scope["close_line_up"] = _close_line_up()
     node.cfg["ui_close_line_up"] = True
     shows = []
-    node._floor_box = lambda _ctx, _ui, close=False, params=None, show=True: shows.append((close, show))
+    node._floor_box = lambda _ctx, _ui, close=False, params=None: shows.append(close)
     node.execute.side_effect = [
         EngineError("refused", "no plan passes every gate -- refusing, arm untouched. Most common: x (3x)", True),
         {"executed": True},
     ]
     ctx.answers = ["retry", None]  # Close tapped on the retry panel; Done never tapped
     assert node._ui_run("close_door", ctx) == {"executed": True}
-    assert shows == [(True, False), (True, True)]
+    assert shows == [True, True]
     retry = next(m["message"] for m in ctx.sent if "try again" in m["message"])
-    assert "a box on the floor shows where to park the chair" in retry
+    assert "the box on the floor shows where to park the chair" in retry
     assert clock.t < 1.0  # no wait for Done once the close succeeded
 
 
-def test_another_close_refusal_brings_no_floor_box(flow):
+def test_another_close_refusal_does_not_mention_the_box(flow):
     node, ctx, scope, _ = flow
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location(
-        "close_line_up", ROOT / "capabilities/microwave/microwave/close_line_up.py"
-    )
-    scope["close_line_up"] = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(scope["close_line_up"])
+    scope["close_line_up"] = _close_line_up()
     node.cfg["ui_close_line_up"] = True
-    shows = []
-    node._floor_box = lambda _ctx, _ui, close=False, params=None, show=True: shows.append(show)
+    node._floor_box = lambda *a, **k: None
     node.execute.side_effect = [EngineError("refused", "need /tmp/door.json -- refusing.", True), {"executed": True}]
     ctx.answers = ["retry", None]
     node._ui_run("close_door", ctx)
-    assert shows == [False, False]
+    retry = next(m["message"] for m in ctx.sent if "try again" in m["message"])
+    assert "box on the floor" not in retry
 
 
 @pytest.fixture(autouse=True)

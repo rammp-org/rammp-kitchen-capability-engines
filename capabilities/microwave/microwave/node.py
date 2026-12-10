@@ -137,12 +137,11 @@ PARAMS = {
     # placed once from the wrist camera's looks at the view pose; wrist_guide -- the wrist camera's ghost (line_up.py).
     # The floor boxes move with the chair's odometry alone
     "ui_line_up_mode": "floor_box_wrist",
-    # the close's floor box (floor_box.close_target), before the arm moves, once a close has found no plan from where
-    # the chair stands: the chair driven to where the close plans with this hand, empty or holding the container
-    # (config/close_placement.json, close_line_up.py), placed from the open's door file and the chair's pose when the
-    # open took the handle, on the scene camera. Before every try the door file is moved by the chair's drive since
-    # the grasp, unless odometry's own wander explains it (close_line_up.drove). Without that pose in the door file
-    # (an older open, no odom) the close runs as without it
+    # the close's floor box (floor_box.close_target), before the arm moves: the chair driven to where the close plans
+    # with this hand, empty or holding the container (config/close_placement.json, close_line_up.py), placed from the
+    # open's door file and the chair's pose when the open took the handle, on the scene camera; then the door file
+    # moved by the chair's drive since, unless odometry's own wander explains it (close_line_up.drove). Without that
+    # pose in the door file (an older open, no odom) the close runs as without it
     "ui_close_line_up": False,
     # lined up: the chair within these of the placement the open was tuned at (config/start_placement.json).
     # Provisional, from 12-09's chair runs: opens worked from 2.5 and 3.2 cm further out and 8 cm further right of it;
@@ -201,9 +200,9 @@ UI_ACTIONS = {
 UI_TITLE = {"open": "Open microwave", "close": "Close microwave"}
 UI_DONE = {"open": "Microwave door opened.", "close": "Microwave door closed."}
 UI_NOT_HOME = " The arm didn't return home: it is holding where it stopped."
-# the close's floor box comes after a try that found no plan from where the chair stands (close_line_up.plan_refused)
-UI_CLOSE_BOX_NEXT = " Next, a box on the floor shows where to park the chair so the arm can close the door."
-ODOM_WAIT_S = 2.0  # the close's door-file move: odometry's first pose in a new TF buffer, at most this long
+# a close that found no plan from where the chair stands (close_line_up.plan_refused): its floor box comes again
+UI_CLOSE_BOX_NEXT = " Next, the box on the floor shows where to park the chair so the arm can close the door."
+ODOM_WAIT_S = 2.0  # the close's door-file move: odometry's pose, waited on at most this long
 
 # mock_fail_repeat cycles through these, per action_id, in the order a real run would meet them: (holding, message).
 # "open"'s own failures are all real `raise Refused(message)`s, so execute() raises dc.Refused(message) for them too
@@ -429,7 +428,6 @@ class Capability(CapabilityEngine):
             message = f"{title} is disabled: launch with allow_execute:=true for an attended run."
             ui.refuse(ui_text.disabled(title))
             raise EngineError("execution_disabled", message, recoverable=True)
-        close_needs_box = False  # the close's floor box: only once a try found no plan from where the chair stands
         while True:
             ctx.checkpoint()
             self._holding_handle = None  # unknown until execute() says (on_hold)
@@ -447,7 +445,7 @@ class Capability(CapabilityEngine):
                     if line_up and mode == "floor_box_scene":
                         self._floor_box(ctx, ui)
                     elif close_box:
-                        self._floor_box(ctx, ui, close=True, params=params, show=close_needs_box)
+                        self._floor_box(ctx, ui, close=True, params=params)
                     result = ui.motion(
                         f"{label}: the arm is moving.",
                         lambda: self.execute(action_id, dict(params), _PanelCtx(ctx, ui, label, self.get_logger())),
@@ -475,8 +473,7 @@ class Capability(CapabilityEngine):
                 if holding or not error.recoverable:
                     ui.error(ui_text.failure(action_id, str(error), holding, said, arm_error))
                     raise
-                box_next = bool(close_box and not close_needs_box and close_line_up.plan_refused(error))
-                close_needs_box = close_needs_box or box_next
+                box_next = bool(close_box and close_line_up.plan_refused(error))
                 # no UI session (standalone), no answer in time: the recoverable failure as it is
                 message = ui_text.retry(action_id, str(error), said, arm_error) + UI_CLOSE_BOX_NEXT * box_next
                 if not ui.retry(message, label, title=f"Unable to {title.lower()}"):
@@ -527,13 +524,13 @@ class Capability(CapabilityEngine):
         view.begin(self, dc.camera)
         return view
 
-    def _floor_box(self, ctx, ui, close=False, params=None, show=True):
+    def _floor_box(self, ctx, ui, close=False, params=None):
         """Before the arm moves: the chair driven to the microwave on the scene camera, the box placed from odom3d's
         (the open's floor_box_scene) or, `close`, where this hand's close plans (close_line_up.goal: empty, or holding
         the container), placed from the door file and the chair's pose when the open took the handle (without that
         pose the close goes on as it would have); once Close is pressed, the door file moved by the chair's drive since
-        the grasp. `show` False (a close's first try, _ui_run): no box, only the door file moved if the chair drove.
-        Nothing moves; a timeout is a refusal the UI offers again, Stop a cancel with its notice."""
+        the grasp, unless odometry's own wander explains it. Nothing moves; a timeout is a refusal the UI offers again,
+        Stop a cancel with its notice."""
         from . import close_line_up, floor_box, line_up  # here: ramms_ui_tools is only needed with ui_line_up on
 
         cfg, log = self.cfg, self.get_logger().info
@@ -560,9 +557,6 @@ class Capability(CapabilityEngine):
                         f"close floor box: {close_line_up.mode(holding)} ({why});"
                         f" {close_line_up.offset_words(door, holding)}"
                     )
-                    if not show:  # the close's first try: no box, the door file moved only if the chair drove
-                        self._move_door_file(door, line_up.tf_fns(tf_buffer)[0], T_base_arm, required=False)
-                        return
                     target = floor_box.close_target(door, T_base_arm, width, tolerance, goal)
                 if target is None:
                     log(
@@ -585,12 +579,11 @@ class Capability(CapabilityEngine):
             ui.hide_overlay()
             scope.close()  # the scene camera and TF off before the open or close plans
 
-    def _move_door_file(self, door, tf, T_base_arm, required=True, wait_s=ODOM_WAIT_S):
-        """Before the close plans: the door file moved by how far the chair drove since the open took the handle
+    def _move_door_file(self, door, tf, T_base_arm, wait_s=ODOM_WAIT_S):
+        """After the close's floor box: the door file moved by how far the chair drove since the open took the handle
         (close_line_up.after_drive), so the close plans on the door where it is now; a drive within odometry's own
-        wander (close_line_up.drove) leaves it as it is. No odometry within `wait_s` (the scope's TF buffer is new):
-        after the floor box (`required`) refused, nothing moved (the file would no longer match the chair); before
-        it, the close goes on with the door file as it is."""
+        wander (close_line_up.drove) leaves it as it is. No odometry within `wait_s`: refused, nothing moved (the file
+        would no longer match the chair)."""
         from . import close_line_up
 
         log = self.get_logger().info
@@ -599,9 +592,6 @@ class Capability(CapabilityEngine):
             time.sleep(0.05)
             now = tf("odom", "base_link")
         if now is None:
-            if not required:
-                log("close: no odometry -- the door file is used as the open wrote it")
-                return
             raise EngineError(
                 "close_line_up_no_odom",
                 "close floor box: no odometry to move the door file -- nothing moved.",

@@ -13,8 +13,7 @@ the person presses Close the door (or Close anyway), the door file is moved by h
 
 Odometry can't see small drives: with the chair still it wanders by degrees (`STILL_YAW_DEG`), which moved through the
 door file would put the handle centimetres off. So a drive within that noise leaves the door file as the open wrote it
-(`drove`), and the node shows the box only once the close has found no plan from where the chair stands: each drive
-the box asks for adds odometry's error to the door file.
+(`drove`). A close that still finds no plan from where the chair stands (`plan_refused`) says the box comes again.
 
 Nothing here moves the arm or the chair. Needs ramms_ui_tools (floor_box, line_up) only for `tolerance` and `goal`.
 """
