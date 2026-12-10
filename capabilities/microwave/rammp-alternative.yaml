@@ -89,14 +89,14 @@ params:
   # ui_line_up_mode: floor_box_scene (a box on the floor in the scene camera, placed once from odom3d's microwave,
   # before the arm moves), floor_box_wrist (the same box, placed once from the wrist camera at the view pose) or
   # wrist_guide (the wrist camera's ghost; ui_line_up_style: ghost_top, ghost, top, gauges or arrow)
-  ui_line_up: false
+  ui_line_up: true
   ui_line_up_mode: floor_box_wrist
   ui_line_up_style: ghost_top
   # PoC: a close from the UI first has the person drive the chair into the floor box where the close plans with
   # this hand, empty or holding the container (config/close_placement.json), placed from the open's door file and
   # the chair's pose at its grasp, until they press Close the door; the door file then moves with the chair, unless
   # the drive is within odometry's own wander (about 5 deg, 4 cm).
-  ui_close_line_up: false
+  ui_close_line_up: true
   # An open from the UI shows its steps, its looks and cuRobo's plans on the UI until the hand takes the handle.
   ui_planning_view: false
   # Each run's rosbag (in its run folder): both cameras' colour, depth and intrinsics bag_frame_hz times a

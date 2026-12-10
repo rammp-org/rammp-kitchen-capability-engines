@@ -129,8 +129,9 @@ PARAMS = {
     "plan_workers": 8,
     # PoC (12-09): an open from the UI waits at the view pose while the person lines the chair up with the microwave,
     # guided on the UI's camera overlay by the wrist camera with the open's own handle detector (line_up.py), until
-    # they press Open the door (or Open anyway). Needs ramms_ui_tools in the image
-    "ui_line_up": False,
+    # they press Open the door (or Open anyway). Needs ramms_ui_tools in the image (the Dockerfile installs it). On by
+    # default (12-10, the user): the demo always guides the chair
+    "ui_line_up": True,
     "ui_line_up_style": "ghost_top",  # line_up.STYLES: ghost_top (both), ghost, top, gauges, arrow
     # how (12-10, try both floor boxes): floor_box_scene -- before the arm moves, the scene camera with a box on the
     # floor to drive into, placed once from odom3d's microwave box (floor_box.py); floor_box_wrist -- the same box,
@@ -142,7 +143,7 @@ PARAMS = {
     # open's door file and the chair's pose when the open took the handle, on the scene camera; then the door file
     # moved by the chair's drive since, unless odometry's own wander explains it (close_line_up.drove). Without that
     # pose in the door file (an older open, no odom) the close runs as without it
-    "ui_close_line_up": False,
+    "ui_close_line_up": True,
     # lined up: the chair within these of the placement the open was tuned at (config/start_placement.json).
     # Provisional, from 12-09's chair runs: opens worked from 2.5 and 3.2 cm further out and 8 cm further right of it;
     # one 3.5 cm closer was refused (hinge fit 23 cm). The envelope itself is not measured
