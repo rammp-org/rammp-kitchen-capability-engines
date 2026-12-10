@@ -179,6 +179,7 @@ def load_node(methods, **extra):
     from test_retrieval_ui import load_class
 
     scope = dict(
+        _goal_camera=lambda node, key, make: make(),  # (a direct action: a camera per call)
         EngineError=EngineError,
         contextmanager=contextmanager,
         json=json,

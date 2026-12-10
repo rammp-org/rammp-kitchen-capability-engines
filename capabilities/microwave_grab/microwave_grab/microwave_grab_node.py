@@ -390,6 +390,20 @@ def _started(what, inside_dock=False):
         raise place_motion.Refused(f"STOPPED during the {what}: {detail}") from e
 
 
+def _goal_camera(node, key, make):
+    """The camera `make()` builds, built once per UI goal. A UI goal (_ui_goal) retries a refused attempt
+    inside one action, and a camera's subscriptions, TF buffer and SAM3 client live until that action ends:
+    a camera made per attempt left every earlier attempt's still receiving raw images. Under a UI goal each
+    attempt gets the goal's one camera for `key` (its class and arguments); a direct action, with no retries,
+    builds its own as before. A camera that could not be built is not kept."""
+    cameras = getattr(node, "_goal_cameras", None)
+    if cameras is None:
+        return make()
+    if key not in cameras:
+        cameras[key] = make()
+    return cameras[key]
+
+
 class _PhaseCtx:
     """The action's ctx, remembering the last progress phase (to say what the hand holds after a stop)."""
 
@@ -494,7 +508,7 @@ class Capability(CapabilityEngine):
 
     def execute(self, action_id, params, ctx):
         if action_id in UI_ACTIONS:
-            return self._ui_run(action_id, ctx)
+            return self._ui_goal(action_id, ctx)
         if not self.cfg["record_bag"]:
             return self._execute_behavior(action_id, params, ctx)
         # Lazy imports keep the pure planning helpers usable without ROS bag tools.
@@ -541,6 +555,14 @@ class Capability(CapabilityEngine):
         run = getattr(self, "_run", None)
         if run is not None:
             run.save(name, data)
+
+    def _ui_goal(self, ui_id, ctx):
+        """_ui_run with one set of cameras for all its attempts (_goal_camera), dropped as the goal ends."""
+        self._goal_cameras = {}
+        try:
+            return self._ui_run(ui_id, ctx)
+        finally:
+            self._goal_cameras = None
 
     def _ui_run(self, ui_id, ctx):
         """One UI press runs the whole action (UI_ACTIONS) with its fixed params, under capability_ui.RunUI: a progress
@@ -1187,15 +1209,20 @@ class Capability(CapabilityEngine):
         if scene:
             c = {**c, "collision_check": scene["check_path"]}
         ctx.progress("detect", 0.0)
-        wrist = rim_detection.WristCamera(
+        wrist = _goal_camera(
             self,
-            rammp_arm.FRAME,
-            c["wrist_topics"],
-            c["container_detector"],
-            c["brim_model_path"],
-            ctx.checkpoint,
-            c["brim_engine_dir"],
+            ("wrist", *c["wrist_topics"], c["container_detector"], c["brim_model_path"], c["brim_engine_dir"]),
+            lambda: rim_detection.WristCamera(
+                self,
+                rammp_arm.FRAME,
+                c["wrist_topics"],
+                c["container_detector"],
+                c["brim_model_path"],
+                ctx.checkpoint,
+                c["brim_engine_dir"],
+            ),
         )
+        wrist._checkpoint = ctx.checkpoint  # (a camera kept from an earlier attempt: this attempt's Stop)
         rim = rim_detection.detect_container(
             wrist,
             c["container_prompt"],
@@ -1697,7 +1724,9 @@ class Capability(CapabilityEngine):
 
         show(dock_guide.LOOKING)
         try:
-            camera = microwave_detection.SceneCamera(self, rammp_arm.FRAME, topics)
+            camera = _goal_camera(
+                self, ("scene", *topics), lambda: microwave_detection.SceneCamera(self, rammp_arm.FRAME, topics)
+            )
         except microwave_detection.NotLocated as error:
             log(f"dock camera unavailable: {error}")
             raise EngineError("refused", dock_guide.FAULT, recoverable=True) from error
@@ -2019,7 +2048,9 @@ class Capability(CapabilityEngine):
         # 2. locate
         ctx.progress("locate", 0.0)
         topics = (c["depth_topic"], c["camera_info_topic"], c["detections_topic"])
-        camera = microwave_detection.SceneCamera(self, rammp_arm.FRAME, topics)
+        camera = _goal_camera(
+            self, ("scene", *topics), lambda: microwave_detection.SceneCamera(self, rammp_arm.FRAME, topics)
+        )
         loc = microwave_detection.locate(
             self,
             rammp_arm.FRAME,
