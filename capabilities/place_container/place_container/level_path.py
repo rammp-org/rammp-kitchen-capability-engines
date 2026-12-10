@@ -395,6 +395,33 @@ def carry(model, chair, q_from, spot, table_z, heading, step=CARRY_KNOT_M):
     raise Refused("no carry height plans: " + " | ".join(why))
 
 
+def through(model, chair, q_from, route, step=CARRY_KNOT_M):
+    """The joint knots from q_from through `route`, one list per leg: a route's points are (x, y, z, turn) -- the
+    tool's position (m, arm_mount) and the hand's turn about vertical (deg) from how q_from has it -- each leg a
+    straight searched line. For a spot the straight carry doesn't reach (a joint limit on the way): the route goes
+    round it, the carry goes on from its end. Refused when a leg doesn't plan."""
+    R0, q, legs = model.fk(q_from)[:3, :3], q_from, []
+    for x, y, z, turn in route:
+        R = Rotation.from_rotvec([0.0, 0.0, np.radians(turn)]).as_matrix() @ R0
+        legs.append(search_line(model, chair, q, np.array([x, y, z]), R, step, f"by ({x:.2f}, {y:.2f}, {z:.2f})"))
+        q = legs[-1][-1]
+    return legs
+
+
+def timed_legs(q_from, legs, model, speed_scale):
+    """timed() for each of `legs` (lists of knots) after the other, one trajectory: the arm comes to rest where two
+    meet, so it turns the corner without a jerk."""
+    ts, qs, qds, q = [], [], [], np.asarray(q_from, dtype=float)
+    for knots in legs:
+        t, qq, qd = (np.asarray(a, dtype=float) for a in timed(q, knots, model, speed_scale)[0])
+        k = 1 if ts else 0  # the sample where two legs meet, once
+        ts.append(t[k:] + (ts[-1][-1] if ts else 0.0))
+        qs.append(qq[k:])
+        qds.append(qd[k:])
+        q = qq[-1]
+    return np.concatenate(ts), np.vstack(qs), np.vstack(qds)
+
+
 def descent_line(model, chair, q_top, floor_z):
     """The straight line down from q_top's tool pose to floor_z (orientation kept), searched like the carry
     (LINE_KNOT_M knots, elbow kept clear), then densified to plan.PATH_STEP by joint interpolation for the
@@ -431,8 +458,10 @@ __all__ = [
     "check_samples",
     "descent_line",
     "search_line",
+    "through",
     "tilt_from",
     "timed",
+    "timed_legs",
     "turned_to",
     "up_in_tool",
     "wrap_continuous",

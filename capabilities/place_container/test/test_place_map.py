@@ -214,3 +214,114 @@ def test_spots_off_the_maps_height_on_a_table_tilted_within_the_limit_cannot_be_
     assert v.problem == "" and v.pick.any()
     z = spots.plane_z(v.plane, pmap.x[v.pick], pmap.y[v.pick])
     assert (np.abs(z - (pmap.table_z - BIAS)) <= 0.015).all()
+
+
+def coloured(scene, cloth=None):
+    """`scene` (spots.synthetic_scene without boxes) with its picture: the table's top pale, the rest dark; `cloth`
+    ((x0, x1), (y0, y1)): something dark there, at the table's height."""
+    h, w = scene.depth_m.shape
+    v, u = np.mgrid[0:h, 0:w]
+    K, T, t = scene.K, scene.T, spots.MOCK_TABLE
+    d = np.stack([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], np.ones((h, w))], -1) @ T[:3, :3].T
+    s = (t["z"] - T[2, 3]) / d[..., 2]
+    x, y = T[0, 3] + s * d[..., 0], T[1, 3] + s * d[..., 1]
+    on = (s > 0) & (x >= t["x"][0]) & (x <= t["x"][1]) & (y >= t["y"][0]) & (y <= t["y"][1])
+    scene.rgb = np.where(on[..., None], np.array([215, 195, 175]), np.array([110, 95, 85])).astype(np.uint8)
+    if cloth is not None:
+        (x0, x1), (y0, y1) = cloth
+        c = (s > 0) & (x >= x0) & (x <= x1) & (y >= y0) & (y <= y1)
+        scene.depth_m = np.where(c, s, scene.depth_m).astype(np.float32)
+        scene.rgb[c] = (120, 90, 60)
+    return scene
+
+
+def noisy(scene, seed, sd=0.02):
+    """`scene` with its depth off by `sd` of it, patch by patch, as the scene camera's is, some pixels without any."""
+    rng = np.random.default_rng(seed)
+    out = spots.Scene(scene.depth_m, scene.K, scene.T, stamp=seed)
+    h, w = scene.depth_m.shape
+    patch = np.kron(rng.normal(0, sd, (h // 8 + 1, w // 8 + 1)), np.ones((8, 8)))[:h, :w]
+    out.depth_m = np.where(rng.random((h, w)) < 0.1, 0.0, scene.depth_m * (1 + patch)).astype(np.float32)
+    out.rgb = getattr(scene, "rgb", None)
+    return out
+
+
+def test_several_frames_together_are_steadier_than_one():
+    clean = coloured(spots.synthetic_scene(boxes=()))
+    frames = [noisy(clean, k) for k in range(5)]
+    both = place_map.fused(frames)
+    seen = (clean.depth_m > 0) & (both.depth_m > 0)
+    err = [np.abs(s.depth_m - clean.depth_m)[seen & (s.depth_m > 0)].mean() for s in (frames[0], both)]
+    assert err[1] < 0.65 * err[0]
+    assert both.stamp == 4 and both.rgb is frames[-1].rgb
+    one = [spots.Scene(np.where(k < 2, 1.0, 0.0) * np.ones((2, 2)), clean.K, clean.T) for k in range(5)]
+    assert not place_map.fused(one).depth_m.any()  # a pixel most frames have no depth at: none
+
+
+def test_the_outline_takes_no_notice_of_gaps_or_things_on_the_table(tmp_path):
+    pmap = make_map(tmp_path)
+    clean = coloured(spots.synthetic_scene(boxes=()))
+    all_of_it = look(pmap, clean, whole=True).pick
+    v = look(pmap, place_map.fused([noisy(clean, k) for k in range(5)]), whole=True, max_tilt_deg=5.0)
+    assert v.problem == "" and (v.pick & all_of_it).sum() > 0.85 * all_of_it.sum()
+
+
+def test_what_is_at_the_tables_height_but_not_its_colour_is_not_table(tmp_path):
+    pmap = make_map(tmp_path)
+    t = spots.MOCK_TABLE
+    edge = t["y"][1]
+    plain = look(pmap, coloured(spots.synthetic_scene(boxes=())), whole=True)
+    # a person's lap against the table's left edge
+    scene = coloured(spots.synthetic_scene(boxes=()), cloth=((0.6, 1.1), (edge, edge + 0.25)))
+    lap = look(pmap, scene, whole=True)
+    assert lap.pick.any() and (pmap.y[lap.pick] + R <= edge + 0.01).all()
+    assert (lap.pick & ~plain.pick).sum() <= 5
+
+
+def test_a_tables_colour_that_cannot_be_found_is_a_problem(tmp_path, monkeypatch):
+    monkeypatch.setattr(place_map, "table_by_colour", lambda view: None)
+    v = look(make_map(tmp_path), coloured(spots.synthetic_scene(boxes=())), whole=True)
+    assert "colour" in v.problem and not v.pick.any()
+
+
+def test_whether_the_table_or_the_chair_has_moved(tmp_path):
+    pmap = make_map(tmp_path)
+    rng = np.random.default_rng(0)
+    scene = coloured(spots.synthetic_scene(boxes=()))
+    room = np.kron(rng.integers(0, 60, (50, 80, 1)), np.ones((8, 8, 1))).astype(np.uint8)
+    scene.rgb = scene.rgb // 2 + room
+    held, again = look(pmap, scene), look(pmap, scene)
+    k = int(np.flatnonzero(held.pick)[held.pick.sum() // 2])
+    assert place_map.moved(pmap, held, again, k) == ""
+    again.seen = held.seen.copy()
+    again.seen[100:250, 200:330] = 20  # someone walks through the picture
+    assert place_map.moved(pmap, held, again, k) == ""
+    again.seen = np.roll(held.seen, 10, axis=1)  # the chair turned
+    assert "moved" in place_map.moved(pmap, held, again, k)
+    again.seen, again.plane = held.seen, (held.plane[0], held.plane[1], held.plane[2] + 0.05)
+    assert "moved" in place_map.moved(pmap, held, again, k)
+    again.problem = "the table looks 7 degrees tilted"
+    assert place_map.moved(pmap, held, again, k) == again.problem
+
+
+def test_the_whole_table_has_no_holes_where_things_stand():
+    seen = np.zeros((60, 80), bool)
+    seen[10:50, 10:70] = True
+    seen[25:35, 30:40] = False  # something on it
+    seen[10:14, 40:50] = False  # a notch in its edge: a shadow
+    seen[:, 52:55] = False  # ... and one across it
+    seen[55, 75] = True  # a stray cell
+    whole = place_map.whole_table(seen)
+    assert whole[25:35, 30:40].all() and whole[11:14, 40:50].all() and whole[12:48, 52:55].all()
+    assert not whole[55, 75] and not whole[:9].any() and not whole[:, 72:].any()
+
+
+def test_a_spots_route(tmp_path):
+    pmap = make_map(tmp_path)
+    assert pmap.route(0) == []  # a map without any
+    d = dict(np.load(tmp_path / "map" / "map.npz"))
+    d["route"] = np.full(len(d["x"]), "", dtype="<U200")
+    d["route"][3] = "[[0.5, 0.1, 0.43, 0.0], [0.7, 0.1, 0.43, -30.0]]"
+    np.savez(tmp_path / "map" / "map.npz", **d)
+    pmap = place_map.load(tmp_path / "map")
+    assert pmap.route(3) == [[0.5, 0.1, 0.43, 0.0], [0.7, 0.1, 0.43, -30.0]] and pmap.route(4) == []

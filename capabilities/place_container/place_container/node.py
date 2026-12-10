@@ -281,6 +281,13 @@ PARAMS = {
     "place_map_lineup_deg": 3.0,
     # the live picture's refresh rate (Hz)
     "place_map_hz": 3.0,
+    # the table is measured once, from this many frames together, when the picker opens, and held while the user picks
+    # (one frame's plane wandered 1.4-4 deg on a table that stood still, 2026-12-10: every spot blinked); measured
+    # again at Place here
+    "place_map_frames": 5,
+    # ... and a table that looks more tilted than this (deg) to the scene camera can't be picked on. Each spot's height
+    # is checked by itself too (place_map.look's z_tol)
+    "place_map_max_tilt_deg": 5.0,
     # the offered spots: this far apart (m); the table must reach this far past the container's footprint (m),
     # and nothing on it may be closer to the footprint than this (m)
     "spot_step": 0.09,
@@ -496,6 +503,7 @@ class _PanelContext:
 
 
 class Capability(CapabilityEngine):
+    ENGINE_ID = "place_container"  # a subclass that places something else is its own engine
     display_name = "Place container"
     # The UI offers this engine's actions when the user taps a table (perception's class name)
     perception_classes = ["table"]
@@ -510,7 +518,7 @@ class Capability(CapabilityEngine):
     ]
 
     def __init__(self, **node_kwargs):
-        super().__init__("place_container", **node_kwargs)
+        super().__init__(self.ENGINE_ID, **node_kwargs)
         self.cfg = {name: self.declare_parameter(name, default).value for name, default in PARAMS.items()}
         self.cfg["gains"] = {
             "kq": [float(v) for v in self.cfg["impedance_kq"]],
@@ -531,7 +539,10 @@ class Capability(CapabilityEngine):
         place_here is the UI's tap-to-place (_place_here)."""
         self._level_memo = None  # the level place's plans are kept within one action only (_place_level)
         if action_id == "place_here":
-            return self._place_here(params, ctx)
+            try:
+                return self._place_here(params, ctx)
+            finally:
+                self._map_view = None  # the map picker's last view, and the pictures in it
         ctx = _PanelContext(ctx, action_id, panel=self.orchestrated)
         first = {"place": "plan", "reset": "reset", "retreat": "retreat"}
         first = first.get(action_id, action_id)
@@ -566,7 +577,7 @@ class Capability(CapabilityEngine):
         the arm moved ("STOPPED ...") is shown and ends the action; Stop shows what was left where. Goal params
         x, y, table_z (all three) skip the picker (driving it by CLI)."""
         pctx = _PanelContext(ctx, "place_here", panel=self.orchestrated)
-        run_ui = RunUI(pctx, ui.title("place_here"), cancel=lambda: cancel_own_run(self), logger=self.get_logger())
+        run_ui = RunUI(pctx, self._panel_title(), cancel=lambda: cancel_own_run(self), logger=self.get_logger())
         pctx.ui_run = run_ui
         if not self.mock and not self.cfg["allow_execute"]:
             run_ui.refuse(ui.REFUSED_OFF_UI)
@@ -619,7 +630,7 @@ class Capability(CapabilityEngine):
         tappable boxes, Place here (after a tap), Use marked spot (if a valid one is saved). Returns the place's
         params: {x, y, table_z} of the tapped spot, or {} for the marked spot. Without a UI (standalone): the
         marked spot (mock: the first free spot), else refused."""
-        if self.cfg.get("place_map") and not self.mock:
+        if self._map_name() and not self.mock:
             return self._pick_spot_map(pctx, run_ui, note)
         if self.cfg["picker_view"]:
             return self._pick_spot_view(pctx, run_ui, note)
@@ -725,9 +736,31 @@ class Capability(CapabilityEngine):
         )
         return search, scene
 
+    def _map_name(self):
+        """The preplanned map's name ("": none)."""
+        return str(self.cfg.get("place_map") or "")
+
+    def _panel_title(self):
+        """The title of place_here's panels."""
+        return ui.title("place_here")
+
+    def _spot_for_tap(self, pmap, view, box, event):
+        """The map picker's spot for a tap: place_map.tapped's (map index, "") or (None, why for the user)."""
+        return place_map.tapped(pmap, view, box, event)
+
+    def _map_look(self):
+        """The map picker's place_map.look arguments: what is held (`footprint_r`, m) and what table will do."""
+        return dict(
+            footprint_r=plan.BOWL_RADIUS + plan.LIP_WIDTH,
+            table_bias=float(self.cfg["table_z_bias"]),
+            edge_margin=float(self.cfg["spot_edge_margin"]),
+            max_tilt_deg=float(self.cfg["place_map_max_tilt_deg"]),
+            whole=True,
+        )
+
     def _place_map(self):
-        """The preplanned map (place_map param: a file in place_container/maps/, or a path), loaded once."""
-        name = str(self.cfg["place_map"])
+        """The preplanned map (_map_name: a directory in place_container/maps/, or a path), loaded once."""
+        name = self._map_name()
         path = Path(name) if "/" in name else self.state_dir / "maps" / name
         cached = getattr(self, "_map_cache", None)
         if cached is None or cached.path != str(path):
@@ -742,15 +775,17 @@ class Capability(CapabilityEngine):
     def _pick_spot_map(self, pctx, run_ui, note=""):
         """The picker from the preplanned map (place_map.py): the scene camera's live image, refreshed place_map_hz
         times a second, with the table where the place is known to plan in full colour and the rest dimmed (what
-        stands on the table is not checked: the user picks). A tap snaps to the nearest such spot and shows the
-        container's outline there; Place here places at it (checked against the newest frame first), its stored plan
-        run as _stored_plan allows. A tap is refused, loudly, while the camera's table isn't the counter the map was
-        planned for. Returns the place's params {x, y, table_z, hand} (or {} for Use marked spot)."""
+        stands on the table is not checked: the user picks). The table is measured once, from place_map_frames frames
+        together, and those spots are held while the user picks: only the image is live. A tap snaps to the nearest
+        such spot and shows the container's outline there; Place here measures the table again and, if it hasn't moved,
+        places there, its stored plan run as _stored_plan allows. A tap is refused, loudly, while the camera's table
+        isn't the counter the map was planned for. Returns the place's params {x, y, table_z, hand} (or {} for Use
+        marked spot)."""
         log = self.get_logger()
         try:
             pmap = self._place_map()
         except place_map.UNREADABLE as e:
-            msg = f"the place map {self.cfg['place_map']!r} can't be read ({e}) -- nothing moved"
+            msg = f"the place map {self._map_name()!r} can't be read ({e}) -- nothing moved"
             run_ui.error(ui.failure_message("place_here", msg))
             raise EngineError("refused", msg, recoverable=True) from e
         off = pmap.start_off_deg(self.arm.raw_joints())
@@ -765,13 +800,8 @@ class Capability(CapabilityEngine):
             )
         )
         marked = self._marked_spot()
-        radius = plan.BOWL_RADIUS + plan.LIP_WIDTH
-        kw = dict(
-            footprint_r=radius,
-            table_bias=float(self.cfg["table_z_bias"]),
-            edge_margin=float(self.cfg["spot_edge_margin"]),
-            max_tilt_deg=float(self.cfg["max_table_tilt_deg"]),
-        )
+        kw = self._map_look()
+        radius = kw["footprint_r"]
         if getattr(pctx, "map_camera", None) is None:
             pctx.map_camera = SceneCamera(
                 self,
@@ -783,96 +813,130 @@ class Capability(CapabilityEngine):
             )
         camera = pctx.map_camera
         lock = threading.Lock()
+        # view: the held measurement of the table (a problem in it: none yet, so it is measured again)
         st = dict(view=None, box=None, k=None, bad=None, problem=None)
+        n_frames = max(1, int(self.cfg["place_map_frames"]))
         overlay = _Overlay(run_ui, log)
         quit_ = threading.Event()
+        checking = threading.Event()  # Place here is measuring: the panel is its, not the live picture's
 
         def show():  # with the lock held
             v = st["view"]
             if v is None or st["box"] is None:
                 return
-            if st["k"] is not None and not v.pick[st["k"]]:
-                st["k"] = None  # something now stands there
             ring = (pmap.x[st["k"]], pmap.y[st["k"]]) if st["k"] is not None else st["bad"]
             overlay.show(place_map.render(pmap, v, st["box"], radius, ring=ring, ring_ok=st["k"] is not None))
 
-        def take(view):
-            with lock:
-                st["view"] = view
-                if view.plane is not None and st["box"] is None:
-                    st["box"] = place_map.crop_box(pmap, view, radius)
-                elif st["box"] is None:
-                    st["box"] = (0.0, 0.0, float(view.size[0]), float(view.size[1]))
-                show()
-                problem = view.problem
-            if problem != st["problem"]:
-                st["problem"] = problem
-                if problem:
-                    log.info(f"place_here: map picker: {problem}")
-                return True
-            return False
+        def take(view):  # a new measurement, held from now on; with the lock held
+            st["view"], st["k"], st["bad"] = view, None, None
+            self._map_view = view
+            if view.plane is not None and (st["box"] is None or not view.problem):
+                st["box"] = place_map.crop_box(pmap, view, radius)
+            elif st["box"] is None:
+                st["box"] = (0.0, 0.0, float(view.size[0]), float(view.size[1]))
+            show()
 
-        def frame(last, wait, checkpoint=lambda: None):
-            t0 = time.monotonic()
-            scene = camera.grab(wait, checkpoint, newer_than=last)
-            view = place_map.look(scene, pmap, **kw)
+        def trouble(problem):  # why nothing can be picked ("": something can); with the lock held
+            changed = problem != st["problem"]
+            st["problem"] = problem
+            if changed and problem:
+                log.info(f"place_here: map picker: {problem}")
+            return changed
+
+        def measure(wait, newer_than=None, checkpoint=lambda: None):  # the table, from the next n_frames frames
+            scenes, t0 = [], time.monotonic()
+            while len(scenes) < n_frames:  # each waited for up to `wait` s
+                last = scenes[-1].stamp if scenes else newer_than
+                scenes.append(camera.grab(wait, checkpoint, newer_than=last))
+            t1 = time.monotonic()
+            view = place_map.look(place_map.fused(scenes), pmap, **kw)
             view.ms = (time.monotonic() - t0) * 1000
+            view.look_ms = (time.monotonic() - t1) * 1000
             return view
+
+        def measured(view):
+            return (
+                f"table z {view.table_z if view.table_z is None else round(view.table_z, 3)}, "
+                f"tilt {view.tilt_deg if view.tilt_deg is None else round(view.tilt_deg, 1)} deg, "
+                f"{int(view.pick.sum())} of {int(pmap.ok.sum())} planned spots on the table ({n_frames} frames, "
+                f"{view.ms:.0f} ms, {view.look_ms:.0f} ms of it finding them)"
+                + (f"; {view.problem}" if view.problem else "")
+            )
 
         def message():
             if st["problem"]:
                 return ui.no_map_spot_message(st["problem"], marked is not None)
             return ui.MAP_TAPPED if st["k"] is not None else ui.MAP_PICK
 
+        def going():  # stops the live picture's waits for frames when the picker ends
+            if quit_.is_set():
+                raise RuntimeError("the picker has ended")
+
+        def tell():  # the panel, from the live picture
+            if not quit_.is_set() and not checking.is_set():
+                run_ui.select_object(None, message=message())
+
         def refresh():  # the live picture, until the picker ends
             last, period = None, 1.0 / max(float(self.cfg["place_map_hz"]), 0.1)
             seen = time.monotonic()  # the newest frame's arrival
             while not quit_.is_set():
-                t0 = time.monotonic()
+                t0, changed = time.monotonic(), False
+                if checking.is_set():  # the camera's frames are Place here's
+                    quit_.wait(period)
+                    seen = time.monotonic()
+                    continue
                 try:
-                    view = frame(last, 1.0)
-                except RuntimeError as e:  # no newer frame in 1 s: keep showing the last
+                    with lock:
+                        unmeasured = st["view"] is None or bool(st["view"].problem)
+                    if unmeasured:  # no table to pick on yet: look again
+                        view = measure(1.0, last, going)
+                        last, seen = view.stamp, time.monotonic()
+                        with lock:
+                            if st["view"] is None or st["view"].problem:  # still: Place here measures too
+                                take(view)
+                            changed = trouble(st["view"].problem)
+                        if not view.problem:
+                            log.info(f"place_here: map picker: {measured(view)}")
+                    else:  # the held spots on the newest picture
+                        scene = camera.grab(1.0, going, newer_than=last)
+                        last, seen = scene.stamp, time.monotonic()
+                        with lock:
+                            st["view"].rgb = scene.rgb
+                            changed = trouble(st["view"].problem)
+                            show()
+                except RuntimeError as e:  # no newer frame in time: keep showing the last
+                    if quit_.is_set():
+                        return
                     log.warning(f"place_here: map picker: no new frame ({e})", throttle_duration_sec=5.0)
-                    if time.monotonic() - seen > MAP_STALE_S and not st["problem"]:
+                    if time.monotonic() - seen > MAP_STALE_S:
                         with lock:  # nothing can be picked on a picture this old, until a frame comes
-                            st["problem"] = "the scene camera isn't ready (no new picture)"
-                            if st["view"] is not None:
-                                st["view"].problem = st["problem"]
-                        run_ui.select_object(None, message=message())
+                            changed = trouble("the scene camera isn't ready (no new picture)")
                 except Exception as e:  # the picture can't be made: nothing can be picked until the next action
                     log.error(f"place_here: map picker: the live picture stopped ({type(e).__name__}: {e})")
                     with lock:
-                        if st["view"] is not None:
-                            st["view"].problem = f"the live picture stopped ({type(e).__name__}: {e})"
-                        st["problem"] = f"the live picture stopped ({type(e).__name__}: {e})"
-                    run_ui.select_object(None, message=message())
+                        trouble(f"the live picture stopped ({type(e).__name__}: {e})")
+                    tell()
                     return
-                else:
-                    last, seen = view.stamp, time.monotonic()
-                    if take(view):
-                        run_ui.select_object(None, message=message())
+                if changed:
+                    tell()
                 quit_.wait(max(0.0, period - (time.monotonic() - t0)))
 
         t0 = time.monotonic()
         run_ui.moving(ui.LOOKING_MAP)
         try:
-            first = frame(None, float(self.cfg["scene_wait_s"]), pctx.checkpoint)
+            first = measure(float(self.cfg["scene_wait_s"]), checkpoint=pctx.checkpoint)
         except RuntimeError as e:
-            first = None
-            problem = f"the scene camera isn't ready ({e})"
+            with lock:
+                trouble(f"the scene camera isn't ready ({e})")
+        else:
+            with lock:
+                take(first)
+                trouble(first.problem)
+            log.info(
+                f"place_here: map picker: first picture in {(time.monotonic() - t0) * 1000:.0f} ms: {measured(first)}"
+            )
         finally:
             run_ui.quiet()
-        if first is not None:
-            take(first)
-            log.info(
-                f"place_here: map picker: first picture in {(time.monotonic() - t0) * 1000:.0f} ms (frame "
-                f"{first.ms:.0f} ms): table z {first.table_z if first.table_z is None else round(first.table_z, 3)}, "
-                f"tilt {first.tilt_deg if first.tilt_deg is None else round(first.tilt_deg, 1)} deg, "
-                f"{int(first.pick.sum())} of {int(pmap.ok.sum())} planned spots free"
-                + (f"; {first.problem}" if first.problem else "")
-            )
-        else:
-            st["problem"] = problem
         thread = threading.Thread(target=refresh, daemon=True)
         thread.start()
 
@@ -881,9 +945,12 @@ class Capability(CapabilityEngine):
                 v, box = st["view"], st["box"]
                 if v is None or v.plane is None or box is None:
                     return
-                k, why = place_map.tapped(pmap, v, box, event)
+                k, why = self._spot_for_tap(pmap, v, box, event)
                 where = f"{event.get('stream_id')} at {event.get('tap_point')} of {event.get('image_size')}"
-                if k is None:
+                if st["problem"]:  # nothing can be picked: the panel says why, not that the tap was off the table
+                    log.info(f"place_here: tap on {where}: {st['problem']}")
+                    text = message()
+                elif k is None:
                     xy, _ = place_map.tap_xy(v, box, event)
                     st["k"], st["bad"] = None, xy
                     show()
@@ -915,16 +982,32 @@ class Capability(CapabilityEngine):
                     return {}
                 with lock:
                     k, v = st["k"], st["view"]
-                    ok = k is not None and v is not None and not v.problem and bool(v.pick[k])
                 if k is None:
                     note = ui.TAP_FIRST
                     continue
-                if not ok:
-                    note = ui.MAP_GONE
-                    continue  # the newest frame no longer shows table there (or the camera's table went wrong)
+                checking.set()
+                run_ui.moving(ui.MAP_CHECK)
+                try:
+                    # newer than the picture the user pressed on: the next frames, from now
+                    now = measure(float(self.cfg["scene_wait_s"]), camera.newest_stamp(), pctx.checkpoint)
+                except RuntimeError as e:
+                    with lock:
+                        trouble(f"the scene camera isn't ready ({e})")
+                    continue
+                finally:
+                    run_ui.quiet()
+                    checking.clear()
+                why = place_map.moved(pmap, v, now, k)
+                log.info(f"place_here: map picker: at Place here: {measured(now)}{'; ' + why if why else ''}")
+                if why:  # what the user picked isn't there any more: the new measurement, to pick on again
+                    with lock:
+                        take(now)
+                        trouble(now.problem)
+                    note = "" if now.problem else ui.MAP_GONE
+                    continue
                 log.info(
                     f"place_here: map spot x={pmap.x[k]:.3f} y={pmap.y[k]:.3f} (hand {pmap.hand[k]}), table z "
-                    f"{pmap.table_z:.3f} as planned (the camera's {v.table_z:.3f} + "
+                    f"{pmap.table_z:.3f} as planned (the camera's {now.table_z:.3f} + "
                     f"{self.cfg['table_z_bias']:.3f} bias)"
                 )
                 return dict(
@@ -933,6 +1016,7 @@ class Capability(CapabilityEngine):
                     table_z=pmap.table_z,
                     hand=str(pmap.hand[k]),
                     map_spot=int(k),
+                    map_route=pmap.route(k),
                 )
         finally:
             quit_.set()
@@ -1363,6 +1447,12 @@ class Capability(CapabilityEngine):
         self._hand_first = str(params.get("hand") or "")
         # the place map's spot (place_here's map picker): its stored plan runs as it is (_place_level)
         self._map_spot = int(params["map_spot"]) if params.get("map_spot") is not None else None
+        try:
+            self._map_route = tuple(
+                (float(x), float(y), float(z), float(t)) for x, y, z, t in params.get("map_route") or ()
+            )
+        except (TypeError, ValueError) as e:
+            raise EngineError("bad_params", f"map_route: a list of [x, y, z, turn] numbers ({e})") from e
         q_now = self._joints()
         self._check_tool_frame(model, q_now, log)
         gripper = float(self.arm.gripper_state().position)
@@ -1767,9 +1857,12 @@ class Capability(CapabilityEngine):
         # The hand directions are searched in plan_workers forked processes at once (forked.py), cuRobo's check of
         # each in this one, in the listed order: the same hand as one after another, without the ROS callbacks of
         # this process slowing the search.
+        route = getattr(self, "_map_route", ())
 
         def sim_plan(i):
-            return self._plan_level_sim(model, chair, q0, up, spot, table_z, headings[i][1], speed)
+            # the map's route to the spot goes with the map's hand, listed first (_hand_headings)
+            via = route if headings[i][0] == getattr(self, "_hand_first", "") else ()
+            return self._plan_level_sim(model, chair, q0, up, spot, table_z, headings[i][1], speed, via)
 
         tried = []
         workers = int(self.cfg["plan_workers"])
@@ -1792,8 +1885,10 @@ class Capability(CapabilityEngine):
         table_tool, floor_z, line, approach, descent = p.table_tool, p.floor_z, p.line, p.approach, p.descent
         appr, s_appr, s_line, back, s_back = p.appr, p.s_appr, p.s_line, p.back, p.s_back
         top = model.fk(knots[-1])[:3, 3]
+        via = route if name == getattr(self, "_hand_first", "") else ()
         log(
-            f"carry: straight to above the spot at {height * 100:.0f} cm (tool {np.round(top, 3).tolist()}), "
+            f"carry: {'through ' + str([list(v) for v in via]) if via else 'straight'} to above the spot at "
+            f"{height * 100:.0f} cm (tool {np.round(top, 3).tolist()}), "
             f"{len(knots)} knots, {t[-1]:.1f} s at speed x{speed}: container within {s_carry['tilt_deg']:.1f} deg of "
             f"how the start holds it, arm >= {s_carry['clear_m'] * 100:.1f} cm from the padded chair/user boxes "
             f"(closest: {s_carry['clear_link']} to {s_carry['clear_box']}), container bottom >= "
@@ -1901,7 +1996,7 @@ class Capability(CapabilityEngine):
         spot, table height, hand and speed are the map's and the arm is within place_map_plan_tol_deg of the map's
         start; else None (the place plans as usual, the map's hand first), saying why."""
         k = getattr(self, "_map_spot", None)
-        if k is None or not self.cfg["place_map"]:
+        if k is None or not self._map_name():
             return None
         try:
             pmap = self._place_map()
@@ -1985,12 +2080,16 @@ class Capability(CapabilityEngine):
         t2, q2, qd2 = (np.asarray(a, dtype=float) for a in carry)
         return np.r_[t1, t2[1:] + t1[-1]], np.vstack([q1, q2[1:]]), np.vstack([qd1, qd2[1:]])
 
-    def _plan_level_sim(self, model, chair, q0, up, spot, table_z, heading, speed):
+    def _plan_level_sim(self, model, chair, q0, up, spot, table_z, heading, speed, route=()):
         """The level place's plan with the hand pointing `heading` over the spot, on the model alone (it runs in a
-        forked worker too: no ROS): the carry, the line down, the approach, the back-out, every sample checked.
+        forked worker too: no ROS): the carry (through `route`'s points first, level_path.through), the line down, the
+        approach, the back-out, every sample checked.
         Refused with the reason if any part doesn't plan. A namespace of the pieces _place_level logs and runs."""
-        height, knots = level_path.carry(model, chair, q0, spot, table_z, heading)
-        carry = level_path.timed(q0, knots, model, speed)[0]
+        legs = level_path.through(model, chair, q0, route)
+        height, knots = level_path.carry(model, chair, legs[-1][-1] if legs else q0, spot, table_z, heading)
+        legs.append(knots)
+        knots = [q for leg in legs for q in leg]
+        carry = level_path.timed_legs(q0, legs, model, speed)
         s_carry = level_path.check_samples(model, chair, carry, up, table_z, "carry", speed)
         # The lip is at the fingertips, below the tool frame by the hand's pitch: the tool-frame heights the
         # line down and the lowering use (table_z + BOWL_DEPTH where the bottom meets the table) move up by it

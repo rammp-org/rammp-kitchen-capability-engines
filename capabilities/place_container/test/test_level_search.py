@@ -28,6 +28,7 @@ METHODS = {
     "_check_level_contact_zone",
     "_plan_back_out",
     "_stored_plan",
+    "_map_name",
     "_curobo_passed",
     "_line_up",
 }
@@ -107,15 +108,16 @@ def make(workers, sim_refuses=(), curobo_refuses=(), angles=(-30.0, -15.0, -45.0
         back_out_back_m=0.03,
         back_out_up_m=0.05,
     )
-    state = SimpleNamespace(q=np.zeros(7), sim_refuses=set(sim_refuses), curobo_refuses=set(curobo_refuses))
+    state = SimpleNamespace(routes={}, q=np.zeros(7), sim_refuses=set(sim_refuses), curobo_refuses=set(curobo_refuses))
     state.planned = []
     node.arm = SimpleNamespace(raw_joints=lambda: state.q)
     chair = Chair()
     node._chair = lambda model: chair
 
-    def plan_sim(model, chair_, q0, up, spot, table_z, heading, speed):
+    def plan_sim(model, chair_, q0, up, spot, table_z, heading, speed, route=()):
         a = angle(heading)
         state.planned.append(a)
+        state.routes[a] = route
         assert chair_.up_tool is not None  # every direction is checked with the container
         if a in state.sim_refuses:
             raise plan.Refused(f"line down at {a}: past a joint limit")
@@ -403,3 +405,34 @@ def test_a_map_spot_with_the_arm_far_off_its_start_is_planned_now(tmp_path):
     assert state.planned == [-30]  # planned from where the arm is, the map's hand first
     assert any("stored plan not used" in line and "5.00 deg" in line for line in logs)
     assert saved == {}
+
+
+def test_a_map_spots_route_goes_with_the_maps_hand_only(tmp_path):
+    node, state, run, _ = with_map(tmp_path)
+    node.pmap.speed = 0.8  # not this node's: the stored plan isn't used, the spot is planned now
+    node._hand_first, node._map_route = "-30 deg", ((0.5, 0.1, 0.43, -30.0),)
+    state.sim_refuses.add(-30)
+    result, _, p, _ = run()
+    assert state.routes[-30] == ((0.5, 0.1, 0.43, -30.0),)
+    assert all(r == () for a, r in state.routes.items() if a != -30) and len(state.routes) > 1
+
+
+def test_a_routed_carry_is_at_rest_at_each_corner():
+    q = [np.full(7, v) for v in (0.0, 0.1, 0.3)]
+
+    def timed(q_from, knots, model, speed):
+        u = np.linspace(0.0, 1.0, 11)[:, None]
+        s = 10 * u**3 - 15 * u**4 + 6 * u**5
+        qs = q_from + (knots[-1] - q_from) * s
+        qd = np.gradient(qs, 0.1, axis=0)
+        qd[0] = qd[-1] = 0.0
+        return (u[:, 0], qs, qd), [1.0]
+
+    scope = {"np": np, "timed": timed}
+    tree = ast.parse((NODE.parent / "level_path.py").read_text())
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "timed_legs")
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), "level_path.py", "exec"), scope)
+    t, qs, qd = scope["timed_legs"](q[0], [[q[1]], [q[2]]], None, 0.6)
+    assert (np.diff(t) > 0).all() and len(t) == len(qs) == len(qd) == 21
+    np.testing.assert_allclose(qs[[0, 10, 20]], q)
+    assert not qd[[0, 10, 20]].any() and qd[5].all()

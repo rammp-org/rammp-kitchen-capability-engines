@@ -193,6 +193,10 @@ params:
   place_map_lineup_deg: 3.0
   # The map picker's live picture: frames a second.
   place_map_hz: 3.0
+  # The map picker measures the table from this many frames together when it opens (and again at Place here), and
+  # holds the spots while the user picks; a table seen more tilted than this (deg) can't be picked on.
+  place_map_frames: 5
+  place_map_max_tilt_deg: 5.0
   # The offered spots: this far apart (m); the table must reach this far past the container's footprint (m);
   # nothing on the table closer to the footprint than this (m).
   spot_step: 0.09

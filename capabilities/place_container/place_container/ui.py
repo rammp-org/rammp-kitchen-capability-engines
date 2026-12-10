@@ -143,7 +143,8 @@ MAP_PICK = (
 MAP_TAPPED = (
     "The yellow circle is where the container will go. Press Place here, or tap somewhere else in the bright part."
 )
-MAP_GONE = "The camera no longer sees the table there. Tap another spot in the bright part. "
+MAP_CHECK = "Checking that the table hasn't moved."
+MAP_GONE = "The table or the chair has moved since you tapped. Tap the spot again in the bright part. "
 
 
 def map_tap_refused(why):

@@ -246,6 +246,8 @@ contact arming 2026-11-10).
 | `place_map_plan_tol_deg` | `0.1`                                        | map picker: the picked spot's stored plan runs as it is with every joint within this of the map's start (deg)                                                                                                                                                           |
 | `place_map_lineup_deg`   | `3.0`                                        | map picker: within this, a joint move to the map's start (its samples checked as the plan's) goes first; further, the spot is planned from where the arm is, the map's hand first (deg)                                                                                 |
 | `place_map_hz`           | `3.0`                                        | map picker: the live picture's frames a second                                                                                                                                                                                                                          |
+| `place_map_frames`       | `5`                                          | map picker: the table is measured from this many frames together, once, and held while the user picks; again at Place here                                                                                                                                              |
+| `place_map_max_tilt_deg` | `5.0`                                        | map picker: a table seen more tilted than this can't be picked on (deg)                                                                                                                                                                                                 |
 | `spot_step`              | `0.09`                                       | `place_here`: the offered spots this far apart (m)                                                                                                                                                                                                                      |
 | `spot_edge_margin`       | `0.03`                                       | `place_here`: table seen this far past the container's footprint (m)                                                                                                                                                                                                    |
 | `spot_clearance`         | `0.03`                                       | `place_here`: nothing on the table closer to the footprint than this (m)                                                                                                                                                                                                |
@@ -348,10 +350,17 @@ the counter.
   shapes) and `plans/<i>.pkl.xz`, each plan exactly as it was checked. `counter_gen15`:
   x 0.40-1.30 m, y -0.80-0.70 m (`arm_mount`), `table_z` 0.193, 2227 of 3496 spots plan; 164 MB, so it lives in
   the state directory, not the image. The tool's docstring has the command.
+- **More spots (`tools/preplan_routes.py`):** most spots that fail do because a joint runs into its limit on the
+  straight carry. For those, the carry may go through one to three points over the table first (`route`), each leg a
+  straight line searched and checked as the straight carry is, the arm at rest where two legs meet. A map's own
+  spots and plans are kept as they are. `counter_gen15_routes`: 2825 spots, 598 of them by a route.
 - **The picture:** the scene camera's colour image, refreshed `place_map_hz` times a second, cropped to the map's
-  area. Each frame fits a plane to the depth near the map's table height. The map's planned spots where the table
-  is seen under the container's footprint plus `spot_edge_margin` are in full colour, the rest dimmed. A tilted
-  table (`max_table_tilt_deg`) or one not at the map's height means the camera or the counter isn't the one the map
+  area. When the picker opens, `place_map_frames` frames together (each pixel's median depth) give a plane near the
+  map's table height, and the table's outline on it: where the depth is at that height and the picture has the
+  table's colour (a lap or a laptop beside the table is at its height too), made convex, so gaps and things on it
+  take nothing off it. That is held while the user picks: only the image is live. The map's planned spots where the table
+  is under the container's footprint plus `spot_edge_margin` are in full colour, the rest dimmed. A tilted
+  table (`place_map_max_tilt_deg`), one whose colour can't be found, or one not at the map's height means the camera or the counter isn't the one the map
   was planned for: no spot can be picked, and the text says why. **What stands on the table is not checked**, by
   design: the user picks the spot, and only the robot's own collisions are checked. A spot on top of a cup shows as
   pickable. Only the last `lower_from` (6 cm) over the table stops on contact: the way down to there is in position
@@ -359,7 +368,8 @@ the counter.
   be picked until one comes. The arm's
   collisions are the map's (the chair, the person) and cuRobo's at Place here.
 - **A tap** on the picture (or the scene camera's own image) meets the fitted plane and snaps to the nearest
-  pickable spot; the container's outline is drawn there. Place here checks that spot against the newest frame.
+  pickable spot; the container's outline is drawn there. Place here measures the table again; if it or the
+  chair has moved (the picture shifted, the table's height, its outline), the user is asked to tap again.
 - **The place** runs the spot's stored plan with no planning when the arm is within `place_map_plan_tol_deg` of the
   map's start and the map was made with the node's own `go_to_speed_scale`, chair and user boxes, arm model (the
   driver's URDF, compared by `urdf_id`) and `tip_past_tool`, `pitch_deg`, `lower_from`, `back_out_back_m` and

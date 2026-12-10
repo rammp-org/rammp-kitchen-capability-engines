@@ -2,17 +2,21 @@
 place's own planning (tools/preplan.py: _place_level's dry run on the arm's model, from the start pose the grab leaves
 the arm in, at the counter's height), shown live over the scene camera's image of the table.
 
-Nothing is planned while the user picks. Each frame (`look`):
+Nothing is planned while the user picks. The table is measured once, from a few frames together (`fused`: one frame's
+depth of a bare table is off by centimetres, differently each time), and held while the user picks (`look`):
 1. the table: a plane fitted to the depth points near the map's table height over the map's area; refused (`problem`)
    if it is tilted (the camera's calibration is off) or not at the height the map was planned for;
-2. the pickable spots: the map's spots that planned, with the table seen under the container's whole footprint plus
-   `edge_margin`. What stands on the table is not checked: the user picks the spot; the arm's collisions (with the
-   chair and the person in it) are the map's and, at Place here, cuRobo's.
+2. the pickable spots: the map's spots that planned, with the container's whole footprint plus `edge_margin` on the
+   table (`whole`: the table's outline, so gaps in the depth and things on it take nothing off it). What stands on the
+   table is not checked: the user picks the spot; the arm's collisions (with the chair and the person in it) are the
+   map's and, at Place here, cuRobo's.
+`moved` tells whether a newer measurement still has the table where the held one had it.
 `render` is the camera's image cropped to the map's area: the table where a pickable spot is in full colour with a
 white outline, the rest dimmed, the container's outline where the user tapped. `tapped` maps a tap on that picture
 (or on the scene camera's own image) to the nearest pickable spot. Pure numpy/scipy: tested on recorded frames.
 """
 
+import copy
 import hashlib
 import io
 import json
@@ -24,6 +28,7 @@ from types import SimpleNamespace
 
 import numpy as np
 from scipy import ndimage
+from scipy.spatial import ConvexHull, Delaunay
 
 from . import spots, table_view
 
@@ -31,6 +36,12 @@ OVERLAY_STREAM, SCENE_STREAM = table_view.OVERLAY_STREAM, table_view.SCENE_STREA
 RING_OK = np.array([255, 220, 40], np.uint8)
 RING_BAD = np.array([235, 60, 50], np.uint8)
 OUTLINE = np.array([255, 255, 255], np.uint8)
+EDGE_M = 0.02  # a table top's front edge, seen from in front, is at most this much of its thickness unlike the top
+TOP_M = 1.8  # m along the ray: the table's top is looked for by its colour this far
+NEAR_M = 0.6  # m along the ray: nearer, the scene camera's depth has holes and wrong values
+STANDS_M = 0.06  # a pixel this far (m) over the table shows something standing on it (the bare table's depth: +-3 cm)
+SHIFT_PX = 4  # ... and their pictures (of 640 across) are at most this far apart: 1.5 cm at 1 m, 4 cm at 3 m
+SAME_OVERLAP = 0.7  # two measurements of one table share at least this much of their pickable spots
 DIM = 0.35  # brightness of what can't be picked (greyscale)
 OUT_SIZE = (960, 600)  # the overlay picture (w, h)
 # what reading a missing, truncated or foreign map or plan raises
@@ -49,8 +60,9 @@ class _PlainUnpickler(pickle.Unpickler):
 class PlaceMap:
     """A preplanned map: a directory (tools/preplan.py) with map.npz -- x, y (m, arm_mount) of grid spots, ok (the place
     plans there), hand (the hand direction that planned), q0 (rad, the start it was planned from), table_z (the
-    place's table_z, the bias included), step (m) -- and plans/<i>.pkl.xz, spot i's plan exactly as it was checked
-    (node._plan_level_sim's namespace)."""
+    place's table_z, the bias included), step (m), route (the points the carry goes through, level_path.through's, as
+    JSON; "": straight there) -- and plans/<i>.pkl.xz, spot i's plan exactly as it was checked (node._plan_level_sim's
+    namespace)."""
 
     def __init__(self, path):
         path = Path(path)
@@ -78,6 +90,12 @@ class PlaceMap:
         self.grid = np.full((ii.max() + 1, jj.max() + 1), -1, int)
         self.grid[ii, jj] = np.arange(len(self.x))
         self._plans = {}  # spot index -> its decoded plan, kept once loaded
+        self._routes = np.asarray(d["route"]).astype(str) if "route" in d.files else None
+
+    def route(self, i):
+        """The points the carry to spot i goes through, as level_path.through takes them ([]: straight there)."""
+        text = "" if self._routes is None else str(self._routes[int(i)])
+        return [[float(c) for c in v] for v in json.loads(text)] if text else []
 
     def cell(self, x, y):
         """Grid cell (i, j) nearest (x, y) (arrays: element-wise)."""
@@ -206,6 +224,47 @@ def decode(obj):
     return obj
 
 
+def fused(scenes):
+    """One spots.Scene of several frames from a camera that stands still: each pixel's median depth over the frames
+    that have one (none, unless most do), the last frame's colour."""
+    last = scenes[-1]
+    d = np.sort(np.stack([np.where(s.depth_m > 0, s.depth_m, np.inf) for s in scenes]), axis=0)
+    n = np.isfinite(d).sum(axis=0)
+    mid = np.take_along_axis(d, np.maximum(n - 1, 0)[None] // 2, axis=0)[0]
+    out = copy.copy(last)
+    out.depth_m = np.where(n * 2 > len(scenes), mid, 0.0).astype(np.float32)
+    return out
+
+
+def moved(pmap, held, new, k, z_tol=0.03):
+    """Why spot k, picked on the `held` view, isn't where the user saw it any more by the `new` one ("": it is)."""
+    if new.problem:
+        return new.problem
+    z = [float(spots.plane_z(v.plane, pmap.x[k], pmap.y[k])) for v in (held, new)]
+    both, either = (held.pick & new.pick).sum(), (held.pick | new.pick).sum()
+    if held.seen is not None and new.seen is not None and shifted(held.seen, new.seen):
+        return "the table or the chair has moved"
+    by = np.hypot(pmap.x - pmap.x[k], pmap.y - pmap.y[k]) <= 1.5 * pmap.step  # a spot at the rim comes and goes
+    if not new.pick[by].any() or abs(z[1] - z[0]) > z_tol or both < SAME_OVERLAP * either:
+        return "the table or the chair has moved"
+    return ""
+
+
+def shifted(a, b, px=SHIFT_PX):
+    """Whether picture b (HxWx3) is picture a moved, by more than `px` of its pixels: the camera has moved, with the
+    chair. By phase correlation: what moves in a still picture (people, the arm) leaves its peak where it is."""
+    f = []
+    for image in (a, b):
+        grey = image[::2, ::2].astype(np.float32).mean(axis=-1)
+        h, w = grey.shape
+        f.append(np.fft.rfft2((grey - grey.mean()) * np.hanning(h)[:, None] * np.hanning(w)[None]))
+    cross = np.conj(f[0]) * f[1]
+    peak = ndimage.gaussian_filter(np.fft.irfft2(cross / np.maximum(np.abs(cross), 1e-9), (h, w)), 1.0, mode="wrap")
+    v, u = (np.minimum(np.arange(n), n - np.arange(n)) for n in (h, w))
+    here = np.hypot(v[:, None], u[None]) * 2 <= px
+    return bool(peak[~here].max() > 1.5 * max(peak[here].max(), 0.0))
+
+
 def look(
     scene,
     pmap,
@@ -220,12 +279,15 @@ def look(
     min_table_points=300,
     close_m=0.05,
     stride=1,
+    whole=False,
 ):
-    """The pickable spots in one scene-camera frame (spots.Scene, `rgb` set): the map's spots that plan with the
-    table seen under the container's whole footprint plus `edge_margin`. What stands on the table is not checked
+    """The pickable spots in one scene-camera frame (spots.Scene, `rgb` set; several, `fused`): the map's spots that
+    plan with the table seen under the container's whole footprint plus `edge_margin` (`whole`: inside the table's
+    outline, whole_table and table_by_colour's). What stands on the table is not checked
     (the user picks; the arm's collisions with the chair and its user are the map's and cuRobo's). A namespace:
     `problem` (why nothing can be picked, "" otherwise), `plane`, `tilt_deg`, `table_z` (the camera's table height,
-    median over the pickable spots), `pick` (bool per map spot), `K`, `T`, `size`, `rgb`, `depth`, `stamp`."""
+    median over the pickable spots), `pick` (bool per map spot), `clear` (... with bare table seen under it and
+    nothing on it: for a spot that isn't the user's own pick), `K`, `T`, `size`, `rgb`, `depth`, `stamp`."""
     h_img, w_img = scene.depth_m.shape
     view = SimpleNamespace(
         problem="",
@@ -233,10 +295,14 @@ def look(
         tilt_deg=None,
         table_z=None,
         pick=np.zeros(len(pmap.x), bool),
+        clear=np.zeros(len(pmap.x), bool),
         K=scene.K,
         T=scene.T,
         size=(w_img, h_img),
-        rgb=getattr(scene, "rgb", None),
+        top=None,
+        lit=None,
+        rgb=getattr(scene, "rgb", None),  # the picture shown (the node's: the newest)
+        seen=getattr(scene, "rgb", None),  # ... and the one this was measured on
         depth=scene.depth_m,
         stamp=scene.stamp,
     )
@@ -271,6 +337,15 @@ def look(
     tol = np.maximum(table_view.range_tol(np.linalg.norm(p - scene.T[:3, 3], axis=1)), inlier_tol)
     ij = np.floor((p[:, :2] - lo) / cell).astype(int)
     tbl = (ij >= 0).all(axis=1) & (ij[:, 0] < shape[0]) & (ij[:, 1] < shape[1]) & (np.abs(h) < tol)
+    if whole and view.rgb is not None:
+        view.top = table_by_colour(view)
+        if view.top is None:
+            view.problem = "the table's top can't be told by its colour in the scene camera's picture"
+            return view
+        # a lap, a sleeve, a laptop by the table's edge is at the table's height too: only what has its colour is it
+        uv, _ = spots.project(p, scene.K, scene.T)
+        u, v = np.round(uv[:, 0]).astype(int), np.round(uv[:, 1]).astype(int)
+        tbl &= view.top[np.clip(v, 0, h_img - 1), np.clip(u, 0, w_img - 1)]
     seen = np.zeros(shape, bool)
     seen[ij[tbl, 0], ij[tbl, 1]] = True
     # the gaps between depth rows at grazing view (the counter from the chair is striped with them): closed up to
@@ -278,6 +353,17 @@ def look(
     # disk closing and erosion by distance transforms (linear in the grid; a 12 cm disk's erosion was ~1800 ops a cell)
     grown = ndimage.distance_transform_edt(~seen) <= close_m / cell
     table = ndimage.distance_transform_edt(np.pad(grown, 1))[1:-1, 1:-1] > close_m / cell
+    bare = ndimage.distance_transform_edt(np.pad(table | seen, 1))[1:-1, 1:-1] > footprint_r / cell
+    if whole:
+        table |= seen
+        if view.top is not None:  # what of it the depth doesn't show: too near the camera, mostly
+            gx, gy = (lo[a] + (np.arange(shape[a]) + 0.5) * cell for a in (0, 1))
+            gx, gy = np.meshgrid(gx, gy, indexing="ij")
+            z = spots.plane_z(plane, gx, gy)
+            near = np.sqrt((gx - scene.T[0, 3]) ** 2 + (gy - scene.T[1, 3]) ** 2 + (z - scene.T[2, 3]) ** 2) < NEAR_M
+            # ... its front face may look like its top: what is EDGE_M under it must be in the colour too
+            table |= near & _in_image(view, gx, gy, z) & _in_image(view, gx, gy, z - EDGE_M)
+        table = whole_table(table)
     table = ndimage.binary_fill_holes(table | seen)  # what stands on it, and its shadow, inside the table: table
     on = ndimage.distance_transform_edt(np.pad(table, 1))[1:-1, 1:-1] > (footprint_r + edge_margin) / cell
     si = np.floor((np.stack([pmap.x, pmap.y], 1) - lo) / cell).astype(int)
@@ -285,6 +371,11 @@ def look(
     pick = np.zeros(len(pmap.x), bool)
     k = np.flatnonzero(inside)
     pick[k] = pmap.ok[k] & on[si[k, 0], si[k, 1]]
+    tall = (ij >= 0).all(axis=1) & (ij[:, 0] < shape[0]) & (ij[:, 1] < shape[1]) & (h > tol + 0.01) & (h < 0.5)
+    stands = np.zeros(shape, bool)
+    stands[ij[tall, 0], ij[tall, 1]] = True
+    empty = ndimage.distance_transform_edt(~stands) > (footprint_r + cell) / cell if stands.any() else ~stands
+    view.clear[k] = (bare & empty)[si[k, 0], si[k, 1]]
     view.n_ok, view.n_on = int(pmap.ok.sum()), int(pick.sum())
     if not pick.any():
         view.problem = "the scene camera sees no part of the table where the arm can put the container down"
@@ -300,6 +391,67 @@ def look(
     # each spot by itself too: across a table tilted within max_tilt_deg the height differs by centimetres
     view.pick = pick & (np.abs(spots.plane_z(plane, pmap.x, pmap.y) - expected) <= z_tol)
     return view
+
+
+def whole_table(seen):
+    """The whole table from the cells of it the camera saw: the convex outline of them, so what stands on it, its
+    shadow and the ragged far edge take nothing off it. A table is convex. Patches of them under a 20th of the
+    largest are strays."""
+    label, n = ndimage.label(seen)
+    if n == 0:
+        return seen
+    sizes = ndimage.sum(seen, label, np.arange(1, n + 1))
+    patch = np.isin(label, 1 + np.flatnonzero(sizes >= 0.05 * sizes.max()))
+    # without the few stray cells at its rim: they would stretch the outline
+    solid = ndimage.binary_opening(patch, iterations=2)
+    ij = np.argwhere(solid if solid.any() else patch)
+    if len(ij) < 3 or np.ptp(ij, axis=0).min() == 0:
+        return patch
+    hull = Delaunay(ij[ConvexHull(ij).vertices])
+    gi, gj = np.indices(seen.shape)
+    return patch | (hull.find_simplex(np.stack([gi.ravel(), gj.ravel()], 1)) >= 0).reshape(seen.shape)
+
+
+def table_by_colour(view, half=2):
+    """HxW bool: the table's top in the picture, where the depth has holes too: the colour of what the depth shows to
+    be table, joined to it. None without enough of it."""
+    rgb, d = view.rgb[::half, ::half].astype(np.float32), view.depth[::half, ::half]
+    v, u = np.mgrid[0 : view.depth.shape[0] : half, 0 : view.depth.shape[1] : half]
+    _, _, s = _on_plane(view, u, v)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        is_table = (d > 0) & (np.abs(d / s - 1.0) < 0.06) & (s < TOP_M)
+        close = is_table & (s < 0.75)
+    close = close if close.sum() >= 80 else is_table
+    if close.sum() < 80:
+        return None
+    c = ndimage.gaussian_filter(rgb, (0.7, 0.7, 0))
+    light, most = c.mean(-1), c.max(-1)
+    colour = (most - c.min(-1)) / np.maximum(most, 1.0)
+    with np.errstate(invalid="ignore"):
+        like = (light > 0.80 * np.median(light[close])) & (colour < np.median(colour[close]) + 0.12) & (s < TOP_M)
+    # over what stands on it, tape on it, shadows. By colour alone: a sleeve by its edge is at its height
+    near = ndimage.binary_closing(np.pad(like, 8), np.ones((8, 8)))[8:-8, 8:-8] & np.isfinite(s)
+    label, n = ndimage.label(ndimage.binary_opening(near, np.ones((2, 2))))
+    on = label[is_table & like & (label > 0)]
+    if not len(on):
+        return None
+    # every piece of it the things on it leave, where the depth shows table too
+    count = np.bincount(on, minlength=n + 1)
+    top = ndimage.binary_fill_holes(np.isin(label, np.flatnonzero(count >= max(20, 0.02 * count.max()))))
+    return np.repeat(np.repeat(top, half, 0), half, 1)[: view.depth.shape[0], : view.depth.shape[1]]
+
+
+def _in_image(view, x, y, z):
+    """Whether points (grids, arm_mount) are seen inside view.top."""
+    p = (np.stack([x, y, z], -1) - view.T[:3, 3]) @ view.T[:3, :3]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        u = np.round(view.K[0, 0] * p[..., 0] / p[..., 2] + view.K[0, 2])
+        v = np.round(view.K[1, 1] * p[..., 1] / p[..., 2] + view.K[1, 2])
+    h, w = view.top.shape
+    ok = (p[..., 2] > 0.1) & (u >= 0) & (u < w) & (v >= 0) & (v < h)
+    out = np.zeros(ok.shape, bool)
+    out[ok] = view.top[v[ok].astype(int), u[ok].astype(int)]
+    return out
 
 
 def _cloud(depth_m, K, T, stride=1, min_m=0.15, max_m=3.0):
@@ -376,20 +528,25 @@ def _nearest_pick(pmap, view, x, y):
     return k, dist
 
 
-def pickable_pixels(pmap, view, depth_tol=0.04, window=None):
+def pickable_pixels(pmap, view, window=None):
     """HxW bool (or the `window` (u0, v0, u1, v1) of it, integer pixels): the camera's pixels showing table where a
-    pickable spot is (within 0.75 grid step), not hidden behind something nearer the camera."""
+    pickable spot is (within 0.75 grid step), but for what stands on it or in front of it."""
     w, h = view.size
     u0, v0, u1, v1 = window if window is not None else (0, 0, w, h)
     v, u = np.mgrid[v0:v1, u0:u1]
     x, y, s = _on_plane(view, u, v)
     k, dist = _nearest_pick(pmap, view, x, y)
     hit = (k >= 0) & (dist <= pmap.step * 0.75)
-    # what the camera sees there is the table (or no depth), not something in front of it
-    ray, _ = _rays(view, u, v)
-    zc = s * (ray @ view.T[:3, 2])  # the plane's depth along the camera's optical axis
+    # what the camera sees there is the table (or no depth), not something over it. Its height, not its range, tells:
+    # at a grazing view 3 cm of depth noise in height is 10 cm of range, and the table came out striped
+    ray, eye = _rays(view, u, v)
     d = view.depth[v0:v1, u0:u1]
-    return hit & ((d <= 0) | (np.abs(d - zc) < depth_tol + 0.03 * np.nan_to_num(zc)))
+    p = eye + d[..., None] * ray
+    over = p[..., 2] - spots.plane_z(view.plane, p[..., 0], p[..., 1])
+    shown = (d <= 0) | (over < STANDS_M)
+    if view.top is not None:  # too near the camera its depth is wrong: the table by its colour
+        shown |= view.top[v0:v1, u0:u1] & (s < NEAR_M)
+    return hit & shown
 
 
 def crop_box(pmap, view, footprint_r, aspect=OUT_SIZE[0] / OUT_SIZE[1], pad=0.6):
@@ -467,8 +624,10 @@ def render(pmap, view, box, footprint_r, ring=None, ring_ok=True, size=OUT_SIZE)
     out = rgb[v0:v1, u0:u1].astype(np.float32)
     grey = out.mean(axis=-1, keepdims=True) * DIM
     if view.plane is not None and view.pick.any():
-        mask = pickable_pixels(pmap, view, window=(u0, v0, u1, v1))
-        mask = ndimage.binary_opening(mask, iterations=1)
+        window = (u0, v0, u1, v1)
+        if view.lit is None or view.lit[0] != window:  # the same on every picture of a held view
+            view.lit = window, ndimage.binary_opening(pickable_pixels(pmap, view, window=window), iterations=1)
+        mask = view.lit[1]
     else:
         mask = np.zeros(out.shape[:2], bool)
     out = np.where(mask[..., None], out, grey)

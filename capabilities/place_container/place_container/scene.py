@@ -201,6 +201,11 @@ class SceneCamera:
 
         return store
 
+    def newest_stamp(self):
+        """The newest depth frame's stamp (s), None before the first."""
+        with self._lock:
+            return stamp_s(self._depths[-1].header) if self._depths else None
+
     def grab(self, timeout_s, checkpoint=lambda: None, newer_than=None, sam3=None, clear=False):
         """The newest frame as a spots.Scene, waiting up to `timeout_s` for depth, camera_info, tf and (with the
         segmenter's detections) a frame with the table's mask, (with a colour topic) its colour frame as
