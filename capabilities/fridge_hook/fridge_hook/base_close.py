@@ -698,11 +698,13 @@ def run(
     arm, base = node.arm, node.base
     base_drive.check(base, arm)
     base_cfg = {k: node.cfg[k] for k in base_drive.PARAMS}
-    run_dir = dc.RUNS_DIR / f"{datetime.now():%Y%m%d_%H%M%S}_close_base"
-    if run_dir.exists():
-        run_dir = run_dir.with_name(f"{datetime.now():%Y%m%d_%H%M%S_%f}_close_base")
-    run_dir.mkdir(parents=True)
-    report = {"executed": execute, "backed_m": 0.0, "runs_dir": str(dc.RUNS_DIR), "run_dir": str(run_dir)}
+    run_dir = None  # the plan, the push trace (dc.DEBUG_FILES) and the rosbag (motion.BAG): none of them, no folder
+    if dc.DEBUG_FILES or motion.BAG is not None:
+        run_dir = dc.RUNS_DIR / f"{datetime.now():%Y%m%d_%H%M%S}_close_base"
+        if run_dir.exists():
+            run_dir = run_dir.with_name(f"{datetime.now():%Y%m%d_%H%M%S_%f}_close_base")
+        run_dir.mkdir(parents=True)
+    report = {"executed": execute, "backed_m": 0.0, "runs_dir": str(dc.RUNS_DIR), "run_dir": str(run_dir or "")}
     plan = {
         "settings": dict(
             base_speed=base_speed,
@@ -732,7 +734,7 @@ def run(
         node._drove = True  # the UI's Stopped and failure notices then say the wheelchair moved, and never retry
         return base_drive.move_chair(base, arm, ctx, distance, speed=base_speed, cfg=base_cfg, execute=execute)
 
-    bag = motion._start_bag(run_dir)
+    bag = motion._start_bag(run_dir) if run_dir is not None else None
     try:
         backed = 0.0
         back_budget = look_back_max_m
@@ -856,12 +858,15 @@ def run(
     finally:
         still.set()
         try:
-            plan.update(report)
-            (run_dir / "plan.json").write_text(json.dumps(plan, indent=2, default=lambda a: a.tolist()) + "\n")
-            with (run_dir / "close.csv").open("w") as trace:
-                trace.write(TRACE_HEADER + "\n")
-                if close is not None:
-                    csv.writer(trace).writerows(close.trace)
+            if dc.DEBUG_FILES:
+                plan.update(report)
+                (run_dir / "plan.json").write_text(json.dumps(plan, indent=2, default=lambda a: a.tolist()) + "\n")
+                with (run_dir / "close.csv").open("w") as trace:
+                    trace.write(TRACE_HEADER + "\n")
+                    if close is not None:
+                        csv.writer(trace).writerows(close.trace)
+        except Exception as e:  # noqa: BLE001 -- a debug file must not fail the close or replace its outcome
+            dc.say(f"  (close_base: could not write its plan and trace: {e!r})")
         finally:
             try:
                 world.clear()
