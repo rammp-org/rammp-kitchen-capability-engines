@@ -92,7 +92,7 @@ out. Nothing is compliant: in joint impedance the arm sagged 2.7 cm as it entere
 
 1. **Locate** the opening (above).
 1. **Dock check** (`dock_check`): the located mouth against the dock zone (`dock_zone.py`, the same as
-   `microwave_grab`). Off in the fragment: the result is only recorded (`state_dir/last_dock.json`), and the place's own
+   `microwave_grab`). Off in the fragment: the result is only logged (and, with `debug_files` on, in `state_dir/last_dock.json`), and the place's own
    checks refuse what doesn't fit. On: outside the zone the place refuses with how to move the chair, or, with
    `dock_line_up_s` > 0, lines the chair up live (`dock_guide.py`): one instruction on the panel per fit, then
    "Ready. Put the container in?" once the mouth is inside and the chair has stopped (`/base/odom`).
@@ -113,8 +113,10 @@ out. Nothing is compliant: in joint impedance the arm sagged 2.7 cm as it entere
    holding the container. From the end of the line in, `touch_n` (6 N) is the container on the glass: that ends the
    lowering, up to `touch_below_m` under where the glass was seen.
 1. **Release** (`release_and_back_out`): the gripper opens to 0.5 while cuRobo plans the way to `home_joints` from
-   where the back-out will end. Then 1 cm up, straight back out and home as one streamed motion, the force watched all the way (12 N,
-   20 N once the hand is out of the oven). The way home is held to the oven, the door's side and the chair too; refused (or no plan in 5 s),
+   where the pull-out will end. Then **out** (`pull_out`): back all the way and up 1 cm over the first 12 cm, a curve
+   that keeps the lower finger off the glass without lifting under the container's brim first, at `pull_out_speed`
+   (7.5 cm/s on average); and **home**, chained by cuRobo's blend into one streamed motion, the force watched all the way
+   (12 N, 20 N once the hand is out of the oven). The way home is held to the oven, the door's side and the chair too; refused (or no plan in 5 s),
    the hand stops in front of the opening; the log says why and the panel that it did.
 
 **What a stop leaves.** A Stop, a cancel, a force or a tracking error closes the stream: the driver holds the arm where
@@ -165,7 +167,7 @@ from the hand's own heading.
    From its endpoint, local IK plans the straight insertion and lift. cuRobo then preplans
    the exit from that nominal lifted configuration before any motion is allowed.
    A **dry run** stops here and saves the cuRobo samples, timing and velocities alongside those
-   Cartesian paths in `state_dir/plans/take_out_*.json`. A planner failure refuses without a local
+   Cartesian paths in `state_dir/plans/take_out_*.json` (with `debug_files` on). A planner failure refuses without a local
    IK fallback.
 1. **Execute**. Set the gripper to `grip_open`, execute the exact cuRobo trajectory through the
    driver's `execute_joint_trajectory` in position control, at `take_approach_speed_scale` (default
@@ -304,17 +306,18 @@ The explicit `allow_execute` and goal `execute` gates apply to this move too.
 
 ## Per-run recording
 
-`record_bag` defaults to `true` for place, take-out, dry runs and mock runs. Each
+`record_bag` defaults to `false`. When on, it records place, take-out, dry runs and mock runs. Each
 accepted action creates `state_dir/runs/<action>_<UTC timestamp>_<unique id>/bag`
 (sqlite3 ROS 2 bag) and a sibling `run.json`. The existing `state_dir` volume keeps
 these across container restarts. A successful result includes `bag_path` and
 `recording_errors`; failed runs log their bag path before behavior begins.
 
-| Parameter      | Default | Meaning                                                       |
-| -------------- | ------- | ------------------------------------------------------------- |
-| `record_bag`   | `true`  | Record each action; startup failure refuses before motion     |
-| `bag_frame_hz` | `1.0`   | Maximum synchronized camera sets per second                   |
-| `bag_state_hz` | `25.0`  | Maximum joint, tool and gripper messages per second per topic |
+| Parameter      | Default | Meaning                                                                                                                                         |
+| -------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `record_bag`   | `false` | Record each action; startup failure refuses before motion                                                                                       |
+| `debug_files`  | `false` | Write the plans (`plans/`, `last_plan.json`) and the last dock check (`last_dock.json`) to `state_dir`; a failed write is logged, never refuses |
+| `bag_frame_hz` | `1.0`   | Maximum synchronized camera sets per second                                                                                                     |
+| `bag_state_hz` | `25.0`  | Maximum joint, tool and gripper messages per second per topic                                                                                   |
 
 Take-out records its configured wrist color image, color calibration and aligned
 depth together (timestamps within 50 ms), plus the SAM3 overlay at `bag_frame_hz`.

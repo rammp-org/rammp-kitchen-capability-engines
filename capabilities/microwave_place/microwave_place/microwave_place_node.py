@@ -22,10 +22,10 @@ Actions:
                 to in front of the opening, straight in, down, let go, and back out; every leg checked on the arm
                 model against the oven, everything more than max_left_m left of the start (the open door is there:
                 left_wall), and the chair and its user. The first that passes wins. A dry run stops here and returns
-                the plan (also written to state_dir/plans);
+                the plan (also written to state_dir/plans with debug_files on);
              3. with execute (place_motion.run_place): over, in and down as one streamed motion, the lowering at
                 lowering_speed until the force says the container touched the glass; the gripper opens to
-                RELEASE_OPEN while cuRobo plans the way home; then off the glass, out and home as one streamed motion.
+                RELEASE_OPEN while cuRobo plans the way home; then out, rising 1 cm, and home: one streamed motion.
 
   take_out the container out of the open microwave, from the take-out start pose (the wrist camera looking at
              it, the gripper open; take_out.py has the steps): the container's nearest point from the wrist camera
@@ -34,7 +34,7 @@ Actions:
              `grasp_up` from that point (position control, the last `impedance_in` in joint impedance), the gripper
              closed in position control, a `take_lift` raise and the level line back out. cuRobo plans the approach
              against flatbot collision layers; the insertion onward is planned on the arm model
-             first; a dry run stops there and returns the plan (also written to state_dir/plans).
+             first; a dry run stops there and returns the plan (also written to state_dir/plans with debug_files on).
 
 SAFETY: the arm moves only if the node runs with `allow_execute:=true` AND the goal sets `execute`.
 Otherwise every goal is a dry run that locates, plans and checks, and returns the plan. Someone stands at
@@ -69,6 +69,7 @@ import numpy as np
 import rammp_arm
 from capability_engine import Action, CapabilityEngine, EngineError, run
 from capability_engine.base import ODOM_TOPIC
+from capability_engine.driver_state import ArmError
 from capability_engine.driver_state import Refused as ArmRefused
 from capability_ui import RunUI, cancel_own_run
 from microwave_common import collision_world
@@ -111,7 +112,10 @@ PARAMS = {
     # this many attempts before moving on; once every entry has had its turn (or this is 0), the mock always
     # succeeds. A per-goal override is not offered (there's no goal-level equivalent in the other engines either).
     "mock_fail_repeat": 1,
-    "record_bag": True,
+    "record_bag": False,
+    # debug files: each place's plan (plans/plan_*.json, last_plan.json), each take-out's plan (plans/take_out_*.json)
+    # and the last dock check (last_dock.json); false = none. Nothing reads them back
+    "debug_files": False,
     "bag_frame_hz": 1.0,
     "bag_state_hz": 25.0,
     # flange face to the closed fingertips (m)
@@ -122,9 +126,11 @@ PARAMS = {
     "impedance_torque_limit": list(rammp_arm.IMPEDANCE["torque_limit"]),
     # the lowering's speed (m/s), steady: the container meets the glass at it. At most LOWERING_MAX_MPS
     "lowering_speed": 0.015,
-    # the place's other streamed lines (over, in, out, and Get Ready's pull back): m/s on average
+    # the place's streamed lines over and in, and Get Ready's pull back: m/s on average
     "stream_speed": 0.15,
-    # the plans (plans/, last_plan.json), the last dock check and the run bags
+    # the open hand's way out of the oven: m/s on average (1.9 x it at its fastest)
+    "pull_out_speed": 0.075,
+    # the run bags (record_bag) and the debug files (debug_files)
     "state_dir": "/config/microwave_place",
     # the active planner's config: the chair's and its user's collision boxes, which the place's moves keep clear of
     "planner_config": "/config/robot/curobo/planner.yaml",
@@ -307,14 +313,13 @@ UI_NOT_HOME = (
 UI_TEST_DONE = "Touchscreen test passed: request reached microwave_place. No placement was performed."
 UI_RETRY = {"grab_from_microwave": "Grab", "get_ready_for_microwave": "Get Ready", "place_in_microwave": "Place"}
 # error codes a UI action offers again (when not "STOPPED ..."): checks that refused before the arm started
-UI_RETRYABLE = ("refused", "home_failed", "recording")
+UI_RETRYABLE = ("refused", "microwave_not_found", "container_not_found", "home_failed", "recording")
+RETRY_WAIT_S = 90.0  # ... for at most this long: the orchestrator cancels an action silent for 120 s
 
 # mock_fail_repeat cycles through these, per action_id, in the order a real run would meet them: (error_code,
 # message), copied verbatim/near-verbatim from place_motion.py/microwave_detection.py/rim_detection.py/take_out.py's
-# own Refused/NotLocated/NotDetected text. Unlike fridge/microwave, every real failure here is error_code "refused"
-# (or "home_failed" for take_out's own home-motion failures) -- whether it's retryable is decided purely by the
-# message starting with "STOPPED" (added by _started()/the real code once the arm has actually been commanded), so
-# that's reproduced here directly in the message text rather than as a separate flag.
+# own Refused/NotLocated/NotDetected text. As in a real run, "stopped" (its message starts with "STOPPED": the arm had
+# been commanded) is the one code here that isn't recoverable.
 #
 # Why both "place" and "take_out" stay a fully-separated canned branch here, unlike grab_container/microwave's
 # woven mock (real pipeline run with only perception/camera swapped): this engine's actions plan moves
@@ -339,21 +344,21 @@ MOCK_FAILURE_CYCLE = {
         ),
         ("refused", "the arm is 3.4 deg from where the plan starts (max 1): re-plan"),
         (
-            "refused",
+            "stopped",
             "STOPPED holding the container: approach: force 13.1 N off its start at 62% -- stopped, HOLDING HERE",
         ),
         (
-            "refused",
+            "stopped",
             "STOPPED in the oven, holding the container, not let go: route: opening clearance 0.2 cm < 0.5 "
             "(arm_robotiq_85_left_finger_tip_link vs microwave_top)",
         ),
-        ("refused", "STOPPED, hand NOT backed out: the gripper only opened to 0.80 (asked 0.50)"),
+        ("stopped", "STOPPED, hand NOT backed out: the gripper only opened to 0.80 (asked 0.50)"),
         (
-            "refused",
+            "stopped",
             "STOPPED, gripper open, hand NOT backed out: back-out: the arm can't go straight 6 cm of 8 cm",
         ),
         (
-            "refused",
+            "stopped",
             "STOPPED, gripper open, on the way out: out and home: force 14.2 N off its start at 30% -- stopped, "
             "HOLDING HERE",
         ),
@@ -366,12 +371,12 @@ MOCK_FAILURE_CYCLE = {
         ("refused", "no wrist camera_info"),
         ("refused", "pre-grasp is 2.4 cm / 3.0 deg off target -- not inserting"),
         ("refused", "take-out exit: cuRobo refused: no collision-free plan"),
-        ("refused", "STOPPED before insertion: cuRobo approach failed (driver fault)"),
-        ("refused", "STOPPED at the opening: the impedance hold ended early stop"),
-        ("refused", "STOPPED in the oven, gripper open: 2.0 cm off the grasp -- not closing"),
-        ("refused", "STOPPED in the oven: the gripper only closed to 0.400 -- not lifting"),
-        ("refused", "STOPPED in the oven: the fingers are still moving (0.400 -> 0.450) -- not lifting"),
-        ("refused", "STOPPED holding the container: local retreat endpoint tracking error"),
+        ("stopped", "STOPPED before insertion: cuRobo approach failed (driver fault)"),
+        ("stopped", "STOPPED at the opening: the impedance hold ended early stop"),
+        ("stopped", "STOPPED in the oven, gripper open: 2.0 cm off the grasp -- not closing"),
+        ("stopped", "STOPPED in the oven: the gripper only closed to 0.400 -- not lifting"),
+        ("stopped", "STOPPED in the oven: the fingers are still moving (0.400 -> 0.450) -- not lifting"),
+        ("stopped", "STOPPED holding the container: local retreat endpoint tracking error"),
     ),
 }
 
@@ -503,6 +508,9 @@ class Capability(CapabilityEngine):
         )
 
     def execute(self, action_id, params, ctx):
+        # "false" in quotes is a true string: it must not move the arm
+        if not isinstance(params, dict) or not isinstance(params.get("execute", False), bool):
+            raise EngineError("bad_params", f"'execute' must be true or false, not {params!r}")
         if self.cfg.get("ui_test_mode", False):
             if action_id in UI_ACTIONS:
                 return self._ui_run(action_id, ctx)
@@ -513,7 +521,7 @@ class Capability(CapabilityEngine):
                     recoverable=True,
                 )
             message = "UI test only: place handler reached; no robot motion commanded and no placement performed."
-            ctx.progress("ui_test", 100.0, message, pausable=False)
+            ctx.progress("ui_test", 1.0, message, pausable=False)
             return {"executed": False, "placed": False, "ui_test_only": True, "message": message}
         if action_id in UI_ACTIONS:
             return self._ui_run(action_id, ctx)
@@ -596,13 +604,18 @@ class Capability(CapabilityEngine):
                     raise  # Stop showed its own notice; an orchestrator cancel has taken the UI back
                 message = _site_words(str(error), site)
                 hand = _hand_note(action_id, run_ctx.phase, site)
+                if error.error_code == "arm_error":
+                    ui.error(ui_text.unexpected(error.__cause__, hand))
+                    raise
                 if error.recoverable and error.error_code in UI_RETRYABLE and not message.startswith("STOPPED"):
-                    if ui.retry(ui_text.retry(str(error), site), UI_RETRY[ui_id], title=f"{title}: not done"):
+                    ctx.progress("waiting", 0.0, "Waiting for your answer", pausable=False)
+                    ask, label = ui_text.retry(str(error), site), UI_RETRY[ui_id]
+                    if ui.retry(ask, label, title=f"{title}: not done", timeout_s=RETRY_WAIT_S):
                         continue
                     raise  # no UI session, no answer in time
                 ui.error(ui_text.failure(str(error), site, hand))
                 raise
-            except Exception as error:  # Cancelled, an arm error (e-stop, control taken), a bug
+            except Exception as error:  # Cancelled, a bug
                 self.get_logger().error(f"{ui_id}: {error!r}")
                 if not (ui.user_stopped or ctx.cancelled()):
                     ui.error(ui_text.unexpected(error, _hand_note(action_id, run_ctx.phase, site)))
@@ -617,8 +630,15 @@ class Capability(CapabilityEngine):
         """The UI is offered only the one-press actions (UI_ACTIONS), each on its own tapped class (a microwave:
         get_ready_for_microwave and place_in_microwave; the tupperware, food_container: grab_from_microwave). `place`,
         `take_out` and `get_ready` stay callable directly (their params need setting: from the UI they would only
-        dry-run)."""
-        return [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
+        dry-run). One that would only refuse (_ui_run: motion off, or the touchscreen test) is there, not available."""
+        offered = [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
+        for a in offered:
+            if self.cfg.get("ui_test_mode", False):
+                if a.action_id != "place_in_microwave":
+                    a.available, a.reason = False, "Touchscreen test: only Place Tupperware in Microwave runs."
+            elif not self.mock and not self.cfg["allow_execute"]:
+                a.available, a.reason = False, "Arm motion is off."
+        return offered
 
     def _mock_outcome(self, action_id):
         """mock_fail_repeat's own cycle (microwave's/fridge's convention): this action_id's next MOCK_FAILURE_CYCLE
@@ -641,13 +661,13 @@ class Capability(CapabilityEngine):
             outcome = self._mock_outcome(action_id)
             if outcome is not None:
                 error_code, message = outcome
-                raise EngineError(error_code, message, recoverable=True)
-            ctx.progress(action_id, 100.0, "mock: nothing planned or moved")
+                raise EngineError(error_code, message, recoverable=error_code != "stopped")
+            ctx.progress(action_id, 1.0, "mock: nothing planned or moved")
             return {"executed": False, "mock": True}
         log = self.get_logger().info
         site = params.get("site", "microwave") if action_id == "take_out" else "microwave"
         if site not in SITES:
-            raise EngineError("bad_params", f"'site' must be one of {', '.join(SITES)}, not {site!r}", recoverable=True)
+            raise EngineError("bad_params", f"'site' must be one of {', '.join(SITES)}, not {site!r}")
         try:
             model = place_motion.Model(self.cfg["tip_past_tool"])
             if action_id == "take_out":
@@ -655,8 +675,17 @@ class Capability(CapabilityEngine):
             if action_id == "get_ready":
                 return {**self._get_ready(model, execute, ctx, log), "note": note}
             return {**self._place(model, execute, ctx, log), "note": note}
-        except (place_motion.Refused, microwave_detection.NotLocated, rim_detection.NotDetected) as e:
-            raise EngineError("refused", _site_words(str(e), site), recoverable=True) from e
+        except place_motion.Refused as e:
+            stopped = str(e).startswith("STOPPED")  # with the arm part way: trying again can't succeed from there
+            raise EngineError(
+                "stopped" if stopped else "refused", _site_words(str(e), site), recoverable=not stopped
+            ) from e
+        except microwave_detection.NotLocated as e:
+            raise EngineError("microwave_not_found", _site_words(str(e), site), recoverable=True) from e
+        except rim_detection.NotDetected as e:
+            raise EngineError("container_not_found", _site_words(str(e), site), recoverable=True) from e
+        except ArmError as e:  # an e-stop, control taken, the driver gone
+            raise EngineError("arm_error", str(e), recoverable=False) from e
 
     def _get_ready(self, model, execute, ctx, log):
         """get_ready (ready.py): the held container to the place's start pose, planned and checked first. The gripper is
@@ -716,6 +745,11 @@ class Capability(CapabilityEngine):
                 f"lowering_speed {c['lowering_speed']:g} m/s: must be in (0, {LOWERING_MAX_MPS:g}]: the container "
                 "meets the glass at it -- nothing moved"
             )
+        if not 0.0 < c["pull_out_speed"] <= place_motion.PULL_OUT_MAX_MPS:
+            raise place_motion.Refused(
+                f"pull_out_speed {c['pull_out_speed']:g} m/s: must be in (0, {place_motion.PULL_OUT_MAX_MPS:g}] "
+                "-- nothing moved"
+            )
         q0 = np.asarray(self.arm.raw_joints(), dtype=float)
         oven, loc, boxes, world_info, stamp = self._oven_obstacles(ctx, log)
         checker, held = place_motion.Checker(model, boxes), None
@@ -739,12 +773,12 @@ class Capability(CapabilityEngine):
             cand, plan, res, attempts = place_motion.search_place(model, checker, q0, oven, c, log, held)
             summary, record = place_motion.summarize(model, q0, loc, oven, world_info, boxes, cand, plan, res, attempts)
             path = self._save_plan(record, stamp)
-            summary["plan_file"] = str(path)
+            summary["plan_file"] = "" if path is None else str(path)
             log(
                 f"plan: heading {cand['offset_deg']:+.0f} deg, clearance "
                 + ", ".join(f"{k} {v[0]:.1f} cm" for k, v in summary["clearance_cm"].items())
                 + f", tilt {summary['max_tilt_deg']:.1f} deg, over, in {cand['insert_m'] * 100:.0f} cm and down in "
-                f"{summary['duration_s']['approach']:.1f} s -> {path}"
+                f"{summary['duration_s']['approach']:.1f} s" + ("" if path is None else f" -> {path}")
             )
             if not execute:
                 log("DRY RUN -- all checks passed, nothing commanded")
@@ -846,7 +880,8 @@ class Capability(CapabilityEngine):
         ctx.progress("locate", 0.0)
         topics = (c["depth_topic"], c["camera_info_topic"], c["detections_topic"])
         if self._live_dock():
-            loc, _ = self._line_up_dock(ctx, log, topics)
+            loc, record = self._line_up_dock(ctx, log, topics)
+            self._record_dock(record, log)
             ui = getattr(ctx, "dock_ui", None)
             if ui is not None:
                 ui.moving(UI_TEST_MOVING if c.get("ui_test_mode", False) else UI_MOVING["place_in_microwave"])
@@ -882,11 +917,11 @@ class Capability(CapabilityEngine):
 
     def _check_dock(self, fit, log, *, refuse=True):
         """Refuse, with how to move the chair, when the located mouth is outside the dock zone (microwave_grab's
-        check, the same words). `refuse` False (the live line-up): only the record."""
+        check, the same words). `refuse` False (the live line-up, at every fit): only what it says."""
         record = dock_zone.assess(dock_zone.pose_from_fit(fit), [self.cfg[f"dock_{axis}"] for axis in dock_zone.AXES])
         record["check_enabled"] = bool(self.cfg["dock_check"])
-        log(f"dock: {json.dumps(record)}")
-        self._save("last_dock.json", record)
+        if refuse:
+            self._record_dock(record, log)
         if refuse and record["advice"] and record["check_enabled"]:
             raise EngineError(
                 "refused",
@@ -895,6 +930,10 @@ class Capability(CapabilityEngine):
                 payload={"suggestions": [record["advice"]], "dock": record},
             )
         return record
+
+    def _record_dock(self, record, log):
+        log(f"dock: {json.dumps(record)}")
+        self._save("last_dock.json", record)
 
     def _line_up_dock(self, ctx, log, topics):
         """Fit without touching the arm or planner. Use a new steady fit after confirmation."""
@@ -1082,21 +1121,26 @@ class Capability(CapabilityEngine):
             f"{microwave_detection.OPENING[0] * 50:.1f}); the open door is not modelled"
         )
 
-    # -- state files -----------------------------------------------------------------------------
+    # -- debug files -----------------------------------------------------------------------------
 
     def _save_plan(self, record, stamp):
-        path = self.state_dir / "plans" / f"plan_{stamp}.json"
-        self._save(f"plans/plan_{stamp}.json", record)
+        path = self._save(f"plans/plan_{stamp}.json", record)
         self._save("last_plan.json", record)
         return path
 
     def _save(self, name, record):
+        """Write a debug file (nothing reads it back): only with debug_files on. Returns its path, or None when
+        off or the write failed; a failed write is logged and the action goes on."""
+        if not self.cfg["debug_files"]:
+            return None
+        path = self.state_dir / name
         try:
-            path = self.state_dir / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(record, indent=1, default=_json_default))
         except OSError as e:
-            raise place_motion.Refused(f"can't save {name} in {self.state_dir} ({e}) -- set state_dir") from e
+            self.get_logger().warning(f"can't save {name} in {self.state_dir} ({e}); going on without it")
+            return None
+        return path
 
 
 def main():

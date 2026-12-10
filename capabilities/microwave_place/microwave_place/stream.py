@@ -85,6 +85,8 @@ def stream_joints(arm, fk, ref, label, log, *, stages):
                 worst_m, worst_deg, peak = max(worst_m, off_m), max(worst_deg, off_deg), max(peak, force)
                 limit, touch = (None, False) if stage < 0 else stages[stage][1:]
                 where = f"at {min(t / T, 1.0):.0%}"
+                if not np.isfinite([force, off_m, off_deg]).all():  # never over a limit: it would watch nothing
+                    raise Abort(f"{label}: the arm's state is not a number (a fault?) {where} -- stopped, HOLDING HERE")
                 if limit is not None and force > limit:
                     kind = Touched if touch else ForceStop
                     raise kind(f"{label}: force {force:.1f} N off its start {where} -- stopped, HOLDING HERE")

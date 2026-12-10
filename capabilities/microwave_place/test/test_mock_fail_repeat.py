@@ -140,13 +140,11 @@ def test_counted_per_action_id_independently(scope):
     assert message in str(raised.value)
 
 
-def test_every_entry_is_recoverable_and_a_retryable_error_code(scope):
-    """Unlike fridge/microwave, every real failure here is error_code "refused" or "home_failed" -- both are in
-    UI_RETRYABLE. Whether a UI run actually offers a retry is decided only by the "STOPPED" message prefix
-    (checked below), not by a distinct error_code."""
+def test_only_what_stopped_the_arm_is_not_retryable(scope):
     cycle = scope["MOCK_FAILURE_CYCLE"]["place"] + scope["MOCK_FAILURE_CYCLE"]["take_out"]
-    for code, _message in cycle:
-        assert code in scope["UI_RETRYABLE"]
+    for code, message in cycle:
+        assert (code == "stopped") == message.startswith("STOPPED")
+        assert (code in scope["UI_RETRYABLE"]) == (code != "stopped")
 
 
 def test_stopped_entries_are_not_retryable_by_message_prefix(scope):
@@ -160,8 +158,15 @@ def test_stopped_entries_are_not_retryable_by_message_prefix(scope):
     assert not_stopped, "expected at least one pre-motion (retryable) entry"
 
 
-def test_recoverable_flag_is_always_true(scope):
+def test_recoverable_only_where_a_retry_can_succeed(scope):
     n, ctx = node(scope), FakeCtx()
-    with pytest.raises(EngineError) as raised:
-        run_place(n, ctx)
-    assert raised.value.recoverable is True
+    for code, _message in scope["MOCK_FAILURE_CYCLE"]["place"]:
+        with pytest.raises(EngineError) as raised:
+            run_place(n, ctx)
+        assert raised.value.recoverable is (code != "stopped")
+
+
+def test_progress_is_a_fraction(scope):
+    n, ctx = node(scope, mock_fail_repeat=0), FakeCtx()
+    run_place(n, ctx)
+    assert [pct for pct, _, _ in ctx.progressed] == [1.0]

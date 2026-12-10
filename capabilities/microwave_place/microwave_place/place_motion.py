@@ -11,6 +11,7 @@ impedance helpers.
 import sys
 import time
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import numpy as np
 import rammp_arm
@@ -440,9 +441,9 @@ OPEN_WAIT_S = 3.0  # ... within this long of the open command (sent twice at mos
 GRIPPER_FULL_RAD = 0.8  # the finger knuckle's travel (the URDF's limit) = gripper position 1.0 (closed)
 # In the oven the gripper opens only to RELEASE_OPEN (gripper position, 0 = fully open): the fingers stand
 # vertically, and fully open they span ~15.5 cm of the ~17.5 cm between the glass and the ceiling (1.0 cm each
-# side at best); at 0.5 they leave ~2 cm free on each side of the container's wall and need a ~1.5 cm lift for
-# 1 cm to the glass and 2 cm to the ceiling (arm model, 2026-11-02).
-RELEASE_LIFT = 0.01  # m, the open hand up this much off the glass before it backs out
+# side at best); at 0.5 they leave ~2 cm free on each side of the container's wall.
+PULL_OUT_RISE = 0.01  # m: the open lower finger all but touches the glass, so the hand comes up this much ...
+PULL_OUT_RISE_OVER = 0.12  # ... over the first this far (m) back, not on the spot under the container's brim
 RELEASE_OPEN = 0.5
 RELEASE_TOL = 0.05  # the gripper must reach RELEASE_OPEN within this
 
@@ -491,10 +492,11 @@ def hold_goal(arm, q, gains, hold_s=HOLD_S):
     )
 
 
-def wait_still(arm, timeout_s, hold_s=0.2):
+def wait_still(arm, timeout_s, hold_s=0.2, checkpoint=lambda: None):
     """Wait until the flange's z velocity has been ~0 for hold_s (at most timeout_s)."""
     t0, since = time.monotonic(), None
     while time.monotonic() - t0 < timeout_s:
+        checkpoint()
         ee = arm.ee_state()
         still = abs(float(ee.linear[2])) < Z_STILL_SPEED
         since = (since or time.monotonic()) if still else None
@@ -1103,6 +1105,42 @@ def plan_place_in(model, checker, cand, Qs, floor_z, cfg, held):
     )
 
 
+def pull_out(model, q_from, pre, cfg, fingers):
+    """The open hand (`fingers`, rad) out of the oven from q_from, on the container, to over the pre-insert pose `pre`:
+    back all the way and up PULL_OUT_RISE over the first PULL_OUT_RISE_OVER, a curve that levels off, the hand never
+    turning. Its joint waypoints, checked: the glass may be near only until it is up. Refused."""
+    T = model.fk(q_from)
+    a, quat = T[:3, 3], Rotation.from_matrix(T[:3, :3]).as_quat()
+    back = np.r_[np.asarray(pre, dtype=float)[:2] - a[:2], 0.0]
+    far = float(np.linalg.norm(back))
+    over = min(PULL_OUT_RISE_OVER, far)
+
+    def curve(s):
+        return a + s / far * back + PULL_OUT_RISE * (1.0 - (1.0 - min(s / over, 1.0)) ** 2) * UP
+
+    def steps(d):
+        return max(1, int(np.ceil(d / LINE_STEP)))
+
+    rise = np.linspace(0.0, over, steps(over) + 1)
+    level = np.linspace(over, far, steps(far - over) + 1)[1:] if far > over else []
+    qs = [np.asarray(q_from, dtype=float)]
+    for s in [*rise[1:], *level]:
+        q = model.ik(curve(s), quat, qs[-1], restarts=0, stay=0.01)
+        if q is None or np.max(np.abs(wrap_deg(q - qs[-1]))) > max(3.0 * LINE_STEP / PATH_STEP, 3.0):
+            raise Refused(f"back-out: the arm can't go straight back {s * 100:.0f} cm of {far * 100:.0f}")
+        qs.append(q)
+    for q in dense(qs, LINE_STEP_DEG):  # the IK's error, and the joints between its solutions
+        p = model.fk(q)[:3, 3]
+        off = float(np.linalg.norm(p - curve(float(np.clip((p - a) @ back / far, 0.0, far)))))
+        if off > LINE_TOL:
+            raise Refused(f"back-out: the hand would go {off * 100:.1f} cm off its way")
+    up = len(rise)
+    check_actual(cfg, "back-out", qs[:up], False, fingers, True)
+    if len(qs) > up:
+        check_actual(cfg, "back-out", qs[up - 1 :], False, fingers, False)
+    return qs
+
+
 def plan_level_back_out(model, q_from, pre):
     """From q_from (gripper open) the straight level line back out to above the pre-insert pose, at q_from's height,
     the hand's orientation kept: its joint waypoints, every pose checked to be on the line (not collision-checked).
@@ -1422,11 +1460,14 @@ def run_place(arm, model, q0, oven, cand, cfg, ctx, log, res):
 # and the chair's shake read up to 13-15 N (gen_1_5 2026-12-08); the driver's own contact stop only watches on gen_1_5
 HOME_FORCE_N = 20.0
 HOME_PLAN_S = 5.0  # s, cuRobo's way home is waited for at most this long, the hand still in the oven
+HOME_BLEND_M = 0.03  # m, how far the hand may cut the corner between the pull-out and the way home
+PULL_OUT_MAX_MPS = 0.15  # pull_out_speed at most: too fast already (2026-12-10)
 
 
 def release_and_back_out(arm, model, pre, cfg, ctx, log):
-    """Open to RELEASE_OPEN in place, then straight back out and home in one motion. cuRobo plans the way home
-    while the gripper opens; without one the hand stays in front of the opening. Why it did not go home, or ""."""
+    """Open to RELEASE_OPEN in place, then out (pull_out, at pull_out_speed) and home in one motion. cuRobo plans the
+    way home while the gripper opens; without one the hand stays in front of the opening. Why it did not go home, or
+    ""."""
     from concurrent.futures import ThreadPoolExecutor
 
     from . import stream
@@ -1442,83 +1483,69 @@ def release_and_back_out(arm, model, pre, cfg, ctx, log):
         raise Refused(f"STOPPED in the oven, holding the container, not let go: {e}") from e
     ctx.checkpoint()
     fingers = RELEASE_OPEN * GRIPPER_FULL_RAD
-    with ThreadPoolExecutor(1) as pool:  # the gripper takes a second: the way out is worked out meanwhile
-        opening = pool.submit(open_to, arm, log, RELEASE_OPEN, ctx.checkpoint)
-        try:
-            # on the glass the open lower finger all but touches it: up a little (the brim is 2 cm inside the fingers)
-            up = plan_line(model, q, np.array([0.0, 0.0, RELEASE_LIFT]), "lift off")
-            check_actual(c, "lift off", up, False, fingers, on_floor=True)
-            end = np.r_[pre[:2], float(model.fk(up[-1])[2, 3])]
-            back = cavity_line(model, up[-1], end, c, "back-out", False, "out", fingers, False)
-        except Refused as e:
-            opening.result()
-            raise Refused(f"STOPPED, gripper open, hand NOT backed out: {e}") from e
-        # from where the back-out really ends: a plan from where it was expected to would run shifted, unchecked
-        home_joints, deadline = [float(v) for v in c["home_joints"]], time.monotonic() + HOME_PLAN_S
-        way_home = arm.plan_to_joints(home_joints, back[-1], deadline=deadline)
-        motion, stages, label, why = plan_home(model, up, back, way_home, fingers, c, log)
-        opening.result()
-    aperture = float(arm.gripper_state().position)
-    if not RELEASE_OPEN - RELEASE_TOL <= aperture <= RELEASE_OPEN + RELEASE_TOL:
-        raise Refused(
-            f"STOPPED in the oven: the gripper opened to {aperture:.2f}, not {RELEASE_OPEN:.2f} -- not backing out"
-        )
-    ctx.progress("back-out", 0.0, pausable=False)
+    opening = None
     try:
-        stream.stream_joints(arm, model.fk, motion, label, log, stages=stages)
-    except (stream.Abort, ArmError) as e:
-        raise Refused(f"STOPPED, gripper open, on the way out: {e}") from e
-    finally:  # let go, however the way out ends: the gripper holds nothing (a grab is refused while this says it does)
-        if not ctx.write_world_state(gripper={"holding": None}):
-            log("the world state's gripper.holding could not be cleared")
-    return why
+        with ThreadPoolExecutor(1) as pool:  # the gripper takes a second: the way out is worked out meanwhile
+            opening = pool.submit(open_to, arm, log, RELEASE_OPEN, ctx.checkpoint)
+            try:
+                back = pull_out(model, q, pre, c, fingers)
+            except Refused as e:
+                opening.result()
+                raise Refused(f"STOPPED, gripper open, hand NOT backed out: {e}") from e
+            t, qs, qd, _ = joined([timed_leg(model, back, float(c["pull_out_speed"]))], 0.0)
+            out = SimpleNamespace(t=t, q=qs, qd=qd)
+            # from where the pull-out really ends: a plan from where it was expected to would run shifted, unchecked
+            home_joints, deadline = [float(v) for v in c["home_joints"]], time.monotonic() + HOME_PLAN_S
+            way_home = arm.plan_to_joints(home_joints, out.q[-1], deadline=deadline)
+            motion, stages, label, why = plan_home(arm, out, way_home, fingers, c, deadline, log)
+            opening.result()
+        aperture = float(arm.gripper_state().position)
+        if not RELEASE_OPEN - RELEASE_TOL <= aperture <= RELEASE_OPEN + RELEASE_TOL:
+            raise Refused(
+                f"STOPPED in the oven: the gripper opened to {aperture:.2f}, not {RELEASE_OPEN:.2f} -- not backing out"
+            )
+        ctx.progress("back-out", 0.0, pausable=False)
+        try:
+            stream.stream_joints(arm, model.fk, motion, label, log, stages=stages)
+        except (stream.Abort, ArmError) as e:
+            raise Refused(f"STOPPED, gripper open, on the way out: {e}") from e
+        return why
+    finally:  # once let go, however it ends: the gripper holds nothing (a grab is refused while this says it does)
+        if opening is not None and opening.done() and opening.exception() is None:
+            if not ctx.write_world_state(gripper={"holding": None}):
+                log("the world state's gripper.holding could not be cleared")
 
 
-def home_leg(plan, scale):
-    """(duration s, joints at a time) of cuRobo's plan at `scale` x its speed."""
-    from scipy.interpolate import CubicHermiteSpline
-
-    t, q, qd = (np.asarray(a, dtype=float) for a in (plan.t, plan.q, plan.qd))
-    path = CubicHermiteSpline(t - t[0], q, qd)
-    T = float(t[-1] - t[0]) / scale
-    return T, lambda x: path(min(max(x, 0.0), T) * scale)
-
-
-def plan_home(model, up, back, home, fingers, cfg, log):
-    """Off the glass (`up`), out along `back` and on home (cuRobo's plan from its end) in one motion, or out only:
+def plan_home(arm, out, home, fingers, cfg, deadline, log):
+    """The pull-out `out` (t, q, qd) and on home (`home`: cuRobo's plan from its end), chained by cuRobo's blend, which
+    cuts the corner between them where it and the checks allow; or the pull-out alone:
     ((t, q, qd), stream_joints' stages, what it is, why not home or "")."""
     from . import stream
 
-    c = cfg
-    off, out = timed_leg(model, up, c["stream_speed"]), timed_leg(model, back, c["stream_speed"])
-    t, q, qd, starts = joined([off, out], 0.0)
-    why = ""
+    stages = [(0.0, stream.STOP_FORCE_N, False)]
     if home is None or not home.success or len(home.q) < 2:
         why = "no plan" if home is None else home.message
     else:
-        for share in JOIN:
-            whole = joined([off, out, home_leg(home, c["home_speed_scale"])], share)
+        scale = float(cfg["home_speed_scale"])
+        for radius in (HOME_BLEND_M, 0.0):
+            whole = arm.blend([out, home], [radius], speed_scale=[1.0, scale], deadline=deadline)
+            if not whole.success or len(whole.q) < 2:
+                why = f"blend: {whole.message}"
+                continue
+            t, q, qd = (np.asarray(a, dtype=float) for a in (whole.t, whole.q, whole.qd))
+            home_from = t[-1] - (home.t[-1] - home.t[0]) / scale
+            slow = max(1.0, float(np.abs(qd).max()) / JOINT_MAX_RADPS)
             try:
-                check_actual(
-                    c,
-                    "out",
-                    [x for x, at in zip(whole[1], whole[0], strict=True) if at <= whole[3][2]],
-                    False,
-                    fingers,
-                    True,
-                )
-                if "check_home" in c:
-                    c["check_home"](whole[1], fingers)
-                t, q, qd, starts, why = *whole, ""
-                break
+                check_actual(cfg, "out", q[t <= home_from], False, fingers, True)
+                if "check_home" in cfg:
+                    cfg["check_home"](q, fingers)
             except Refused as e:
                 why = str(e)
-    if why:
-        log(f"NOT going home, stopping in front of the opening: {why}")
-    stages = [(0.0, stream.STOP_FORCE_N, False)]
-    if not why:
-        stages.append((starts[2] + 0.2, HOME_FORCE_N, False))  # out of the oven
-    return (t, q, qd), stages, "out" if why else "out and home", why
+                continue
+            stages.append((home_from * slow + 0.2, HOME_FORCE_N, False))  # out of the oven
+            return (t * slow, q, qd / slow), stages, "out and home", ""
+    log(f"NOT going home, stopping in front of the opening: {why}")
+    return (out.t, out.q, out.qd), stages, "out", why
 
 
 def pull_back(arm, model, to_x, cfg, log):
@@ -1548,8 +1575,6 @@ def pull_back(arm, model, to_x, cfg, log):
 def minjerk_timed(model, qs, min_jerk, n_inverse=2001):
     """A straight line's joints timed on the min-jerk clock (0..1): each waypoint at the time where the profile has
     covered its share of the line's length, so the tool moves by min-jerk along it."""
-    from types import SimpleNamespace
-
     qs = np.asarray(qs, dtype=float)
     p = np.array([model.fk(q)[:3, 3] for q in qs])
     s = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1))]

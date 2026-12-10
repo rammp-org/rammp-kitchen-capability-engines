@@ -255,6 +255,15 @@ def test_an_arm_that_does_not_follow_stops_it(monkeypatch):
     assert not arm.open
 
 
+@pytest.mark.parametrize("stages", [STAGES, [(0.0, None, False)]])
+def test_a_force_that_is_not_a_number_stops_it(monkeypatch, stages):
+    """/ee_state is NaN while the arm reports a fault, and NaN is never over a limit: it watched nothing."""
+    arm = StreamArm(monkeypatch, START, force=lambda t: float("nan") if t > 1.0 else 0.0)
+    with pytest.raises(stream.Abort, match="not a number"):
+        run(arm, stages)
+    assert not arm.open and arm.t < 1.1
+
+
 def test_a_cancel_ends_the_stream_within_a_tick(monkeypatch):
     arm = StreamArm(monkeypatch, START, cancel_at=1.0)
     with pytest.raises(Cancelled):
@@ -343,63 +352,179 @@ def test_once_it_has_let_go_the_world_state_holds_nothing(monkeypatch, ends, rai
     arm = Mock()
     arm.raw_joints.return_value = START
     arm.gripper_state.return_value = SimpleNamespace(position=pm.RELEASE_OPEN)
-    for name in ("open_to", "plan_line", "cavity_line"):
-        monkeypatch.setattr(pm, name, lambda *args, **kwargs: [START])
+    monkeypatch.setattr(pm, "open_to", Mock())
     monkeypatch.setattr(pm, "plan_home", lambda *args: (None, [], "out and home", ""))
     monkeypatch.setattr(stream, "stream_joints", Mock(side_effect=ends))
     ctx = SimpleNamespace(progress=lambda *a, **k: None, checkpoint=lambda: None, write_world_state=Mock())
-    cfg = dict(check_actual=lambda *args, **kwargs: None, home_joints=[0.0] * 7)
+    cfg = dict(check_actual=lambda *args, **kwargs: None, home_joints=[0.0] * 7, pull_out_speed=0.05)
     with pytest.raises(raises) if raises else contextlib.nullcontext():
-        pm.release_and_back_out(arm, Gantry(), [0.6, 0, 0.4], cfg, ctx, lambda m: None)
+        pm.release_and_back_out(arm, Gantry(), [0.3, 0, 0.4], cfg, ctx, lambda m: None)
     ctx.write_world_state.assert_called_once_with(gripper={"holding": None})
+
+
+@pytest.mark.parametrize("stop", [pm.StageFailed("route", "back-out clearance 0.1 cm"), Cancelled()])
+def test_let_go_but_not_pulled_out_still_holds_nothing(monkeypatch, stop):
+    arm = Mock()
+    arm.raw_joints.return_value = START
+    monkeypatch.setattr(pm, "open_to", Mock())
+    monkeypatch.setattr(pm, "pull_out", Mock(side_effect=stop))
+    ctx = SimpleNamespace(progress=lambda *a, **k: None, checkpoint=lambda: None, write_world_state=Mock())
+    with pytest.raises(pm.Refused if isinstance(stop, pm.Refused) else Cancelled):
+        pm.release_and_back_out(arm, Gantry(), [0.3, 0, 0.4], {}, ctx, lambda m: None)
+    ctx.write_world_state.assert_called_once_with(gripper={"holding": None})
+
+
+def test_a_gripper_that_did_not_open_still_holds(monkeypatch):
+    arm = Mock()
+    arm.raw_joints.return_value = START
+    monkeypatch.setattr(pm, "open_to", Mock(side_effect=pm.Refused("STOPPED: the gripper only opened to 0.80")))
+    ctx = SimpleNamespace(progress=lambda *a, **k: None, checkpoint=lambda: None, write_world_state=Mock())
+    cfg = dict(home_joints=[0.0] * 7, pull_out_speed=0.075)
+    monkeypatch.setattr(pm, "plan_home", lambda *args: (None, [], "out", ""))
+    with pytest.raises(pm.Refused, match="only opened"):
+        pm.release_and_back_out(arm, Gantry(), [0.3, 0, 0.4], cfg, ctx, lambda m: None)
+    ctx.write_world_state.assert_not_called()
+
+
+# -- the pull-out ----------------------------------------------------------------------------------------------------
+
+PRE = [0.20, 0.0, 0.50]  # 40 cm back from START; its height is not the pull-out's
+
+
+def test_the_pull_out_goes_back_and_up_a_little_at_once():
+    at = np.array([q[:3] for q in pm.pull_out(Gantry(), START, PRE, {}, 0.4)])
+    back, up = START[0] - at[:, 0], at[:, 2] - START[2]
+    np.testing.assert_allclose(at[0], START[:3], atol=1e-9)
+    np.testing.assert_allclose(at[-1], [PRE[0], PRE[1], START[2] + 0.01], atol=1e-9)
+    assert np.all(np.diff(back) > 0)  # no lift: every step goes back ...
+    assert np.all(np.diff(up) < np.diff(back) / 2)  # ... much more than up ...
+    assert np.all(np.diff(up) > -1e-12) and up[1] > 0  # ... and never down, from the first one on
+    slope = np.diff(up) / np.diff(back)
+    assert np.all(np.diff(slope) < 1e-9)  # a curve, levelling off
+    np.testing.assert_allclose(up[back >= pm.PULL_OUT_RISE_OVER - 1e-9], 0.01, atol=1e-9)
+
+
+def test_only_the_rise_off_the_glass_may_be_near_it():
+    seen = []
+
+    def check(phase, qs, carrying, fingers, on_floor):
+        seen.append((START[0] - qs[0][0], START[0] - qs[-1][0], carrying, fingers, on_floor))
+
+    pm.pull_out(Gantry(), START, PRE, dict(check_actual=check), 0.4)
+    (a, b, *rise), (c, d, *level) = seen
+    assert rise == [False, 0.4, True] and level == [False, 0.4, False]
+    assert a == 0 and b == c == pytest.approx(pm.PULL_OUT_RISE_OVER, abs=0.005) and d == pytest.approx(0.4)
+
+
+def test_a_pull_out_the_arm_cannot_follow_is_refused():
+    class Short(Gantry):
+        def ik(self, pos, quat, seed, **kwargs):
+            return None if pos[0] < 0.5 else super().ik(pos, quat, seed)
+
+    with pytest.raises(pm.Refused, match="back-out: the arm can't go straight back 10 cm of 40"):
+        pm.pull_out(Short(), START, PRE, {}, 0.4)
+
+
+def test_ik_that_wanders_off_the_curve_is_refused():
+    class Off(Gantry):
+        def ik(self, pos, quat, seed, **kwargs):
+            return super().ik(np.add(pos, [0, 0.02 if pos[0] < 0.4 else 0, 0]), quat, seed)
+
+    with pytest.raises(pm.Refused, match="cm off its way"):
+        pm.pull_out(Off(), START, PRE, {}, 0.4)
 
 
 # -- the way home ----------------------------------------------------------------------------------------------------
 
-
-def way_out(home, check_home=lambda qs, fingers: None, check_actual=lambda *args: None):
-    up = [START + [0, 0, z, 0, 0, 0, 0] for z in (0.0, 0.005, 0.01)]
-    back = [up[-1] - [x, 0, 0, 0, 0, 0, 0] for x in np.linspace(0.0, 0.3, 31)]
-    cfg = dict(stream_speed=0.15, home_speed_scale=0.5, check_home=check_home, check_actual=check_actual)
-    log = []
-    (t, q, qd), stages, label, why = pm.plan_home(Gantry(), up, back, home, 0.4, cfg, log.append)
-    assert bool(why) == (label == "out")
-    return q, back[-1], stages, label, log
+CFG = dict(pull_out_speed=0.075, stream_speed=0.15, home_speed_scale=0.5, home_joints=[0.0] * 7)
+OUT_END = START + [-0.3, 0, 0.01, 0, 0, 0, 0]
 
 
-def home_plan():
-    start, end = START + [-0.3, 0, 0.01, 0, 0, 0, 0], START + [-0.3, 0.2, 0.2, 0, 0, 0, 0]
-    t = np.linspace(0.0, 2.0, 41)
+def out_leg():
+    t = np.linspace(0.0, 6.0, 301)
+    s = np.array([stream.min_jerk(x / 6.0) for x in t])
+    return SimpleNamespace(t=t, q=START + s[:, :1] * (OUT_END - START), qd=s[:, 1:] / 6.0 * (OUT_END - START))
+
+
+def home_plan(peak=0.2):
+    end = OUT_END + [0, 0, peak, 0, 0, 0, 0]
+    t = np.linspace(0.0, 2.0, 101)
     s = np.array([stream.min_jerk(x / 2.0) for x in t])
-    q = start + s[:, :1] * (end - start)
-    return SimpleNamespace(success=True, message="", t=t, q=q, qd=s[:, 1:] / 2.0 * (end - start))
+    q = OUT_END + s[:, :1] * (end - OUT_END)
+    return SimpleNamespace(success=True, message="", t=t, q=q, qd=s[:, 1:] / 2.0 * (end - OUT_END))
 
 
-def test_out_and_home_is_one_motion():
+def blended(overlap_s):
+    """cuRobo's blend: the legs' moves added up, the second begun `overlap_s` before the first ends."""
+
+    def blend(legs, blend_radius, speed_scale, deadline=None):
+        (out, home), (_, scale) = legs, speed_scale
+        T1, T2 = out.t[-1], home.t[-1] / scale
+        over = overlap_s if blend_radius[0] > 0 else 0.0
+        t = np.linspace(0.0, T1 + T2 - over, 601)
+
+        def at(leg, x, T):
+            return np.array([np.interp(np.clip(x, 0, T), leg.t * T / leg.t[-1], leg.q[:, j]) for j in range(7)]).T
+
+        q = at(out, t, T1) + at(home, t - (T1 - over), T2) - home.q[0]
+        return SimpleNamespace(success=True, message="", t=t, q=q, qd=np.gradient(q, t, axis=0))
+
+    return Mock(side_effect=blend)
+
+
+def way_out(home, blend=None, check_home=lambda qs, fingers: None, check_actual=lambda *args: None):
+    arm, log = SimpleNamespace(blend=blend or blended(0.5)), []
+    cfg = dict(CFG, check_home=check_home, check_actual=check_actual)
+    motion, stages, label, why = pm.plan_home(arm, out_leg(), home, 0.4, cfg, 9e9, log.append)
+    assert bool(why) == (label == "out")
+    return motion, stages, label, log, arm.blend
+
+
+def test_curobo_chains_out_and_home_into_one_motion():
     home = home_plan()
-    q, _, stages, label, log = way_out(home)
+    (t, q, qd), stages, label, log, blend = way_out(home)
     assert label == "out and home" and log == []
+    legs, radii = blend.call_args.args
+    np.testing.assert_allclose(legs[0].q, out_leg().q)
+    assert legs[1] is home and radii == [pm.HOME_BLEND_M] and pm.HOME_BLEND_M > 0  # not stopping between them
+    assert blend.call_args.kwargs == dict(speed_scale=[1.0, 0.5], deadline=9e9)  # only home is scaled
     np.testing.assert_allclose(q[-1], home.q[-1], atol=1e-6)
-    assert stages[0] == (0.0, stream.STOP_FORCE_N, False) and stages[1][1] == pm.HOME_FORCE_N  # watched all the way
+    home_from = t[-1] - 2.0 / 0.5
+    assert stages == [(0.0, stream.STOP_FORCE_N, False), (pytest.approx(home_from + 0.2), pm.HOME_FORCE_N, False)]
 
 
-def test_the_way_home_is_planned_from_where_the_back_out_really_ends(monkeypatch):
-    arm, end = Mock(), START + [-0.3, 0, -0.02, 0, 0, 0, 0]
-    arm.raw_joints.return_value = START
-    arm.gripper_state.return_value = SimpleNamespace(position=pm.RELEASE_OPEN)
-    arm.plan_to_joints.return_value = SimpleNamespace(success=False, message="IK_FAIL", q=[])
-    for name in ("open_to", "plan_line"):
-        monkeypatch.setattr(pm, name, lambda *args, **kwargs: [START, START + [0, 0, 0.01, 0, 0, 0, 0]])
-    monkeypatch.setattr(pm, "cavity_line", lambda *args, **kwargs: [START + [0, 0, 0.01, 0, 0, 0, 0], end])
-    monkeypatch.setattr(stream, "stream_joints", Mock())
-    ctx = SimpleNamespace(progress=lambda *a, **k: None, checkpoint=lambda: None, write_world_state=Mock())
-    cfg = dict(check_actual=lambda *args, **kwargs: None, home_joints=[0.0] * 7, stream_speed=0.15)
-    why = pm.release_and_back_out(arm, Gantry(), [0.3, 0, 0.4], cfg, ctx, lambda m: None)
-    np.testing.assert_allclose(arm.plan_to_joints.call_args.args[1], end)
-    assert why == "IK_FAIL"  # said in the result, for the panel
+def test_the_chained_motion_is_held_to_the_checks_where_each_applies():
+    out_checked, home_checked = [], []
+    home = home_plan()
+    (t, q, _), *_ = way_out(
+        home, check_home=lambda qs, f: home_checked.append(len(qs)), check_actual=lambda *a: out_checked.append(a)
+    )
+    ((phase, qs, *rest),) = out_checked
+    assert (phase, rest) == ("out", [False, 0.4, True])
+    np.testing.assert_allclose(qs, q[t <= t[-1] - 2.0 / 0.5])  # until the way home begins
+    assert home_checked == [len(q)]
 
 
-@pytest.mark.parametrize("why", ["no plan", "IK_FAIL", "the wall"])
+def test_a_corner_that_meets_something_is_not_cut():
+    calls = []
+
+    def check_home(qs, fingers):
+        calls.append(len(qs))
+        if len(calls) == 1:
+            raise pm.StageFailed("route", "home clearance -1.0 cm")
+
+    _, _, label, log, blend = way_out(home_plan(), check_home=check_home)
+    assert label == "out and home" and log == []
+    assert [c.args[1] for c in blend.call_args_list] == [[pm.HOME_BLEND_M], [0.0]]
+
+
+def test_no_joint_goes_faster_than_the_stream_may():
+    (t, q, qd), *_ = way_out(home_plan(peak=8.0))
+    assert np.abs(qd).max() == pytest.approx(pm.JOINT_MAX_RADPS)
+    np.testing.assert_allclose(qd[200:400], np.gradient(q, t, axis=0)[200:400], atol=0.02)
+
+
+@pytest.mark.parametrize("why", ["no plan", "IK_FAIL", "blend refused", "the wall"])
 def test_a_refused_way_home_stops_in_front_of_the_opening(why):
     def check_home(qs, fingers):
         if why == "the wall":
@@ -408,28 +533,102 @@ def test_a_refused_way_home_stops_in_front_of_the_opening(why):
     home = None if why == "no plan" else home_plan()
     if why == "IK_FAIL":
         home = SimpleNamespace(success=False, message="IK_FAIL", q=[])
-    q, end, stages, label, log = way_out(home, check_home)
-    assert label == "out" and len(stages) == 1
-    np.testing.assert_allclose(q[-1], end, atol=1e-6)
+    refused = Mock(return_value=SimpleNamespace(success=False, message="BAD_LEG", q=[]))
+    blend = refused if why == "blend refused" else None
+    (t, q, qd), stages, label, log, _ = way_out(home, blend, check_home)
+    assert label == "out" and stages == [(0.0, stream.STOP_FORCE_N, False)]
+    np.testing.assert_allclose(q, out_leg().q)
     assert len(log) == 1 and log[0].startswith("NOT going home")
+    if why == "blend refused":
+        assert "BAD_LEG" in log[0]
+
+
+# -- letting go and coming out ---------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def coming_out(monkeypatch):
+    """release_and_back_out on a Gantry whose cuRobo answers `home`: the arm, and the motion streamed."""
+
+    def go(home, cfg=CFG):
+        arm, sent = Mock(), Mock()
+        arm.raw_joints.return_value = START
+        arm.gripper_state.return_value = SimpleNamespace(position=pm.RELEASE_OPEN)
+        arm.plan_to_joints.return_value = home
+        arm.blend = blended(0.5)
+        monkeypatch.setattr(pm, "open_to", Mock())
+        monkeypatch.setattr(stream, "stream_joints", sent)
+        ctx = SimpleNamespace(progress=lambda *a, **k: None, checkpoint=lambda: None, write_world_state=Mock())
+        cfg = dict(cfg, check_actual=lambda *args, **kwargs: None)
+        why = pm.release_and_back_out(arm, Gantry(), [0.3, 0, 0.4], cfg, ctx, lambda m: None)
+        sent.assert_called_once()
+        return arm, sent.call_args.args[2], why
+
+    return go
+
+
+NO_WAY_HOME = SimpleNamespace(success=False, message="IK_FAIL", q=[])
+
+
+def test_the_hand_does_not_lift_before_it_pulls_out(coming_out):
+    _, (t, q, qd), _ = coming_out(NO_WAY_HOME)
+    back, up = START[0] - q[:, 0], q[:, 2] - START[2]
+    assert np.all(up <= back / 2 + 1e-6)
+    np.testing.assert_allclose(q[-1], OUT_END, atol=1e-6)
+
+
+def test_the_pull_out_goes_at_its_own_speed(coming_out):
+    _, (t, q, qd), _ = coming_out(NO_WAY_HOME)
+    speed = np.linalg.norm(np.diff(q[:, :3], axis=0), axis=1) / np.diff(t)
+    assert t[-1] == pytest.approx(0.30 / 0.075, rel=0.02)
+    assert speed.max() < 0.145  # min-jerk: 1.9 x its average at most; at stream_speed it was 0.28
+
+
+def test_the_way_home_is_planned_from_where_the_pull_out_really_ends(coming_out):
+    arm, (t, q, _), why = coming_out(NO_WAY_HOME)
+    np.testing.assert_array_equal(arm.plan_to_joints.call_args.args[1], q[-1])  # exactly: cuRobo's blend asks 1e-5 rad
+    assert why == "IK_FAIL"  # said in the result, for the panel
+
+
+def test_out_and_home_is_sent_as_one(coming_out):
+    arm, (t, q, qd), why = coming_out(home_plan())
+    assert why == ""
+    np.testing.assert_allclose(q[-1], home_plan().q[-1], atol=1e-6)
 
 
 # -- the node's part -------------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("speed", [0.12, 0.0, -0.01])
-def test_a_lowering_speed_the_glass_should_not_meet_is_refused_before_anything(speed):
-    """0.12 is what microwave_place's lower_speed was: a deployment's leftover must not become this one."""
+def the_place(cfg):
+    """(the node's _place, to call; the node) with `cfg`, its module not imported."""
     node_file = Path(pm.__file__).with_name("microwave_place_node.py")
     tree = ast.parse(node_file.read_text())
     capability = next(n for n in tree.body if getattr(n, "name", None) == "Capability")
     body = [n for n in capability.body if getattr(n, "name", None) == "_place"]
-    limit = next(n for n in tree.body if isinstance(n, ast.Assign) and n.targets[0].id == "LOWERING_MAX_MPS")
-    scope = dict(np=np, place_motion=pm, LOWERING_MAX_MPS=ast.literal_eval(limit.value))
+    scope = dict(np=np, place_motion=pm)
+    for n in tree.body:
+        if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "").endswith("_MAX_MPS"):
+            scope[n.targets[0].id] = ast.literal_eval(n.value)
     exec(compile(ast.Module(body=body, type_ignores=[]), str(node_file), "exec"), scope)
-    node = SimpleNamespace(cfg=dict(lowering_speed=speed), arm=Mock())
+    node = SimpleNamespace(cfg=cfg, arm=Mock())
+    return lambda: scope["_place"](node, Mock(), True, SimpleNamespace(checkpoint=lambda: None), Mock()), node
+
+
+@pytest.mark.parametrize("speed", [0.12, 0.0, -0.01])
+def test_a_lowering_speed_the_glass_should_not_meet_is_refused_before_anything(speed):
+    """0.12 is what microwave_place's lower_speed was: a deployment's leftover must not become this one."""
+    place, node = the_place(dict(lowering_speed=speed, pull_out_speed=0.05))
     with pytest.raises(pm.Refused, match="lowering_speed"):
-        scope["_place"](node, Mock(), True, SimpleNamespace(checkpoint=lambda: None), Mock())
+        place()
+    node.arm.raw_joints.assert_not_called()
+
+
+@pytest.mark.parametrize("speed", [0.16, 0.0, -0.01])
+def test_a_pull_out_speed_that_cannot_run_is_refused_before_anything(speed):
+    """Found out once the container is let go, it would leave the hand in the oven."""
+    place, node = the_place(dict(lowering_speed=0.015, pull_out_speed=speed))
+    with pytest.raises(pm.Refused, match="pull_out_speed.*nothing moved"):
+        place()
     node.arm.raw_joints.assert_not_called()
 
 

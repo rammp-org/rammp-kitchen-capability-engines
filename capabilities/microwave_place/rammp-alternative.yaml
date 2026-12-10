@@ -33,7 +33,10 @@ params:
   # in mock mode: each of its canned failures this many times before it succeeds (0: always succeeds)
   mock_fail_repeat: 1
   ui_bridge_node_name: ui_bridge_node
-  record_bag: true
+  record_bag: false
+  # Debug files in state_dir: the plans (plans/, last_plan.json) and the last dock check (last_dock.json).
+  # Nothing reads them back.
+  debug_files: false
   bag_frame_hz: 1.0
   bag_state_hz: 25.0
   # The arm moves only with this true AND `execute` in the goal; otherwise every goal is a dry run.
@@ -49,9 +52,11 @@ params:
   impedance_torque_limit: [39.0, 39.0, 39.0, 39.0, 9.0, 9.0, 9.0]
   # the lowering's speed (m/s), steady: the container meets the glass at it (over 0.03 is refused)
   lowering_speed: 0.015
-  # the place's other streamed lines (over, in, out, and Get Ready's pull back): m/s on average
+  # the place's streamed lines over and in, and Get Ready's pull back: m/s on average
   stream_speed: 0.15
-  # the plans (plans/, last_plan.json), the last dock check and the run bags
+  # the open hand's way out of the oven: m/s on average (1.9 x it at its fastest)
+  pull_out_speed: 0.075
+  # the run bags (record_bag) and the debug files (debug_files)
   state_dir: /config/microwave_place
   # locate: the scene camera's depth and intrinsics (the 3D detections are not used)
   depth_topic: /scene_camera/depth/image_rect_raw

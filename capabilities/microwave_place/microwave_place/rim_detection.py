@@ -121,7 +121,10 @@ def overlay_image(rgb, container, pixels, status):
 
 class WristCamera:
     """The wrist camera inside a running action of `engine`: buffered colour and depth, camera_info, TF, and the
-    SAM3 client. Its subscriptions, publisher and client end with the action."""
+    SAM3 client. Its subscriptions, publisher and client end with the action. `checkpoint`: called while SAM3 is
+    waited for."""
+
+    checkpoint = staticmethod(lambda: None)
 
     def __init__(self, engine, frame, topics):
         from cv_bridge import CvBridge
@@ -158,6 +161,7 @@ class WristCamera:
             self._Detect.Request(prompts=[prompt], image_topic=image_topic, score_threshold=threshold)
         )
         while not fut.done() and time.monotonic() < deadline:
+            self.checkpoint()
             time.sleep(0.01)
         if not fut.done():
             self._sam3.remove_pending_request(fut)
@@ -241,6 +245,7 @@ def detect_container(camera, whole_prompt, threshold, frames, mask_iou_min, time
     Average 50 nearest locally consistent points per frame, transformed at each frame's
     timestamp, then average those frame points. No new point-distance gate.
     """
+    camera.checkpoint = checkpoint
     deadline = time.monotonic() + timeout_s
     streak, rejected, attempts = [], {}, 0
     while time.monotonic() < deadline:

@@ -132,6 +132,8 @@ def test_place_refuses_outside_the_zone_with_the_chair_move(pose, enabled, advic
     saved = {}
     cfg = dict(zip(("dock_depth_m", "dock_lateral_m", "dock_yaw_deg"), PROVISIONAL, strict=True), dock_check=enabled)
     node = SimpleNamespace(cfg=cfg, _save=saved.__setitem__)
+    record = node_method("_record_dock", {"json": json})
+    node._record_dock = lambda *args: record(node, *args)
     if advice:
         with pytest.raises(EngineError, match=advice) as refused:
             check(node, fit_at(*pose), lambda text: None)
@@ -139,5 +141,8 @@ def test_place_refuses_outside_the_zone_with_the_chair_move(pose, enabled, advic
         assert refused.value.payload["suggestions"] == [advice]
     else:
         check(node, fit_at(*pose), lambda text: None)
+    said = []
+    check(node, fit_at(*pose), said.append, refuse=False)  # the live line-up's, at every fit
+    assert said == []
     assert saved["last_dock.json"]["check_enabled"] is enabled
     assert saved["last_dock.json"]["pose"]["depth_m"] == pytest.approx(pose[0])

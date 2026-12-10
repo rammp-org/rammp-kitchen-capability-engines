@@ -10,7 +10,7 @@ Puts the container the gripper is already holding (after `grab_container`) into 
 the microwave's opening with the scene camera (the known-size opening fitted to SAM3's cavity mask and the depth of the
 oven's front face). From where Get Ready for Microwave (`get_ready`) leaves the arm, right of the open door, it plans
 straight lines over to the opening, in and down, and runs them as one streamed motion; the container's touch on the
-turntable ends it. Then it opens the gripper part way and streams out and home. Every leg is checked on the arm model,
+turntable ends it. Then it opens the gripper part way and streams out (back and 1 cm up, a curve) and home. Every leg is checked on the arm model,
 with the held container in the hand, against the oven, the chair and its user, and everything more than 2 cm left of
 the start, where the open door is. Without it the microwave demo has no way to put the food in.
 
@@ -48,7 +48,7 @@ is preserved. No rim masks or rim query are used.
 It also calls `/perception/sam3/detect` (`rammp_perception_interfaces/srv/Detect`, prompt "inside of
 microwave" on `/scene_camera/color/image_raw`; for take_out, `container_prompt` on
 `/wrist_camera/color/image_raw`). Through `self.arm` it also uses the arm driver and
-the cuRobo planner: for place, only the way home (`plan_to_joints`); for get_ready, `plan_to_pose` with `HOLD_LEVEL` or
+the cuRobo planner: for place, only the way home (`plan_to_joints`, and `blend` to chain it to the pull-out); for get_ready, `plan_to_pose` with `HOLD_LEVEL` or
 `plan_to_joints`; no hold for take-out approach and `HOLD_FIXED` for exit. The planner keeps its robot collision scene.
 Place streams on the driver's `joint_velocity` controller.
 Take-out executes the returned approach trajectory with the driver's `execute_joint_trajectory`; insertion/lift keep local IK and insertion impedance.
@@ -81,22 +81,23 @@ for placement.
 
 Every UI action, in `execute()`:
 
-- `allow_execute` false (not mock): a "not started" notice with Done, then `execution_disabled` (recoverable).
+- `allow_execute` false (not mock): offered as not available ("Arm motion is off."); run anyway, a "not started" notice with Done, then `execution_disabled` (recoverable).
   Nothing moves.
 - While it runs: one progress panel with **Stop** (sent once; re-sent only if the bridge dropped it, so it no
   longer flashes). Stop cancels the engine's own run, as the orchestrator's cancel does: `self.arm` stops the
   motion in flight and the next `ctx.checkpoint()` raises `Cancelled`. A "Stopped" notice then says what the
   hand was left holding (from the run's last progress phase, e.g. "The hand is holding the container in the
   microwave.").
-- A recoverable refusal (`refused`, `home_failed`, `recording`) whose message does **not** start with
-  `STOPPED`: the reason, with the same action again (button `retry`, labelled Grab / Get Ready / Place) and Stop. A
+- A recoverable failure (`refused`, `microwave_not_found`, `container_not_found`, `home_failed`, `recording`): the reason, with the same action again (button `retry`, labelled Grab / Get Ready / Place) and Stop. A
   tap re-runs it from the start (fresh run bag, detection and plan). These are checks that refused before the
   arm started on the take-out or place proper (HOME may have moved).
-- A refusal starting `STOPPED` (anything once the arm has started on the place or the take-out proper: the
-  node prefixes any refusal from `run_place` / `run_take_out` that doesn't already), any other error, or an
-  exception (e-stop, control taken): a "failed" notice with the reason and what the hand holds, Done only,
+- `stopped` (its message starts `STOPPED`: anything once the arm has started on the place or the take-out proper; the
+  node prefixes any refusal from `run_place` / `run_take_out` that doesn't already), `arm_error` (an e-stop, control
+  taken), neither recoverable, or any other error: a "failed" notice with the reason and what the hand holds, Done only,
   never retried.
 - Success: a Done notice. Mock: "Mock: ... No arm motion."
+- The question whether to try again is waited on for at most 90 s (the orchestrator cancels an action that reports no
+  progress for 120 s), then the failure is returned.
 - Every final notice is waited on for at most 60 s before `execute()` returns or raises. An orchestrator
   cancel shows nothing more (the orchestrator has taken the UI back). Without a UI session nothing waits: the
   error is returned.
@@ -133,7 +134,7 @@ Served under `/microwave_place/`, types from `rammp_orchestrator_interfaces`:
 | `allow_execute`                                                     | `false`                                          | `true` lets `execute` goals move the arm (attended runs only)                                                                                                                                                                                |
 | `ui_test_mode`                                                      | `false`                                          | Only tests the `place_in_microwave` UI route; reports no placement and sends no hardware commands                                                                                                                                            |
 | `mock_fail_repeat`                                                  | `1`                                              | Mock: each canned failure this many times before it succeeds (0: always succeeds)                                                                                                                                                            |
-| `state_dir`                                                         | `/config/microwave_place`                        | The plans, the last dock check and the run bags                                                                                                                                                                                              |
+| `state_dir`                                                         | `/config/microwave_place`                        | The run bags (`record_bag`) and the debug files (`debug_files`)                                                                                                                                                                              |
 | `frames`                                                            | `3`                                              | Locate: this many consecutive detected frames must agree                                                                                                                                                                                     |
 | `agree_m`, `agree_deg`                                              | `0.02`, `3.0`                                    | ... within this of their median                                                                                                                                                                                                              |
 | `timeout_s`                                                         | `10.0`                                           | Locate: give up after this (s)                                                                                                                                                                                                               |
@@ -150,7 +151,8 @@ Served under `/microwave_place/`, types from `rammp_orchestrator_interfaces`:
 | `tilt_max_deg`                                                      | `2.0`                                            | The hand's tilt vs the start, on the place's way in                                                                                                                                                                                          |
 | `insert_speed`                                                      | `0.16`                                           | take_out: peak speed of its lines (m/s)                                                                                                                                                                                                      |
 | `lowering_speed`                                                    | `0.015`                                          | The lowering's steady speed (m/s): the container meets the glass at it. Over 0.03 is refused                                                                                                                                                 |
-| `stream_speed`                                                      | `0.15`                                           | The place's other streamed lines, and Get Ready's pull back (m/s, average)                                                                                                                                                                   |
+| `stream_speed`                                                      | `0.15`                                           | The place's streamed lines over and in, and Get Ready's pull back (m/s, average)                                                                                                                                                             |
+| `pull_out_speed`                                                    | `0.075`                                          | The open hand's way out of the oven (m/s, average; 1.9 x it at its fastest). Over 0.15 is refused                                                                                                                                            |
 | `settle_s`                                                          | `0.2`                                            | take_out: held in impedance at the start of its last stretch in (s)                                                                                                                                                                          |
 | `impedance_torque_limit`                                            | the driver's `rammp_arm.IMPEDANCE`               | take_out: its joint impedance's torque limits                                                                                                                                                                                                |
 | `tip_past_tool`                                                     | `0.05955`                                        | Closed fingertips past the tool frame (m): the 2F-85 alone, so the sensor puck (which moves the tool frame) doesn't change it. Was `flange_to_tip` 0.17955 = 0.120 + this, without the puck                                                  |
@@ -217,17 +219,18 @@ The explicit `allow_execute` and goal `execute` gates apply to this move too.
 
 ## Per-run recording
 
-`record_bag` defaults to `true` for place, take-out, dry runs and mock runs. Each
+`record_bag` defaults to `false`. When on, it records place, take-out, dry runs and mock runs. Each
 accepted action creates `state_dir/runs/<action>_<UTC timestamp>_<unique id>/bag`
 (sqlite3 ROS 2 bag) and a sibling `run.json`. The existing `state_dir` volume keeps
 these across container restarts. A successful result includes `bag_path` and
 `recording_errors`; failed runs log their bag path before behavior begins.
 
-| Parameter      | Default | Meaning                                                       |
-| -------------- | ------- | ------------------------------------------------------------- |
-| `record_bag`   | `true`  | Record each action; startup failure refuses before motion     |
-| `bag_frame_hz` | `1.0`   | Maximum synchronized camera sets per second                   |
-| `bag_state_hz` | `25.0`  | Maximum joint, tool and gripper messages per second per topic |
+| Parameter      | Default | Meaning                                                                                                                                         |
+| -------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `record_bag`   | `false` | Record each action; startup failure refuses before motion                                                                                       |
+| `debug_files`  | `false` | Write the plans (`plans/`, `last_plan.json`) and the last dock check (`last_dock.json`) to `state_dir`; a failed write is logged, never refuses |
+| `bag_frame_hz` | `1.0`   | Maximum synchronized camera sets per second                                                                                                     |
+| `bag_state_hz` | `25.0`  | Maximum joint, tool and gripper messages per second per topic                                                                                   |
 
 Take-out records its configured wrist color image, color calibration and aligned
 depth together (timestamps within 50 ms), plus the SAM3 overlay at `bag_frame_hz`.

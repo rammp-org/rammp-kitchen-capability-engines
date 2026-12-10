@@ -20,6 +20,7 @@ params:
   touch_n: 6.0
   lowering_speed: 0.015
   stream_speed: 0.15
+  pull_out_speed: 0.075
   home_joints: [0.4711, -2.0048, 3.1208, -2.1846, 0.0614, -1.1793, 1.2785]
   home_speed_scale: 0.5
   plan_deadline_s: 5.0
@@ -35,7 +36,8 @@ params:
   dock_check: false
   ui_bridge_node_name: ui_bridge_node
   "arm.service_call_s": 30.0
-  record_bag: true
+  record_bag: false
+  debug_files: false
   bag_frame_hz: 1.0
   bag_state_hz: 25.0
   mock: true

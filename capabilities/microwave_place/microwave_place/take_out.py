@@ -52,7 +52,7 @@ def prepare_home(arm, home_joints, execute, speed_scale, ctx, log):
         return q
     if not execute:
         raise pm.Refused(f"dry run: arm is {off:.1f} deg from take_home_joints; move home before detecting")
-    ctx.progress("home", 0.0)
+    ctx.progress("home", 0.0, pausable=False)
     log("-> cuRobo to configured take-out home, gripper unchanged")
     if not arm.go_to_joint_config(home, "take-out home", speed_scale=speed_scale):
         raise pm.Refused(f"take-out home failed: {arm.last_error}")
@@ -196,7 +196,7 @@ def execute_withdrawal(arm, model, pre, cfg, ctx, log):
     ctx.checkpoint()
     q = np.asarray(arm.raw_joints(), dtype=float)
     route = plan_withdrawal(arm, model, q, pre, cfg)
-    ctx.progress("retract", 0.0)
+    ctx.progress("retract", 0.0, pausable=False)
     log("-> local straight retreat to pre-grasp x/y at lifted height (no cuRobo collision check)")
     move_timed(arm, model, route["out"], "local withdrawal", cfg["insert_speed"], "holding the container")
     actual = model.fk(np.asarray(arm.raw_joints(), dtype=float))[:3, 3]
@@ -223,12 +223,13 @@ def plan_take_out(arm, model, q0, cand, cfg):
     return dict(approach=approach.q, approach_t=approach.t, approach_qd=approach.qd, **legs, **exit_plan)
 
 
-def set_gripper(arm, position, log, what):
+def set_gripper(arm, position, log, what, checkpoint=lambda: None):
     """Open the gripper to `position` (0 open .. 1 closed) and wait for it: Refused unless it ends at least as open
     as asked and at most OPEN_EXTRA more open (this 2F-85 reports ~0.21 for a 0.30 command), fingers still."""
     arm.gripper(position)  # streams until the fingers stop
     t0, pos = time.monotonic(), float(arm.gripper_state().position)
     while time.monotonic() - t0 < pm.OPEN_WAIT_S:
+        checkpoint()
         time.sleep(STILL_CHECK_S)
         nxt = float(arm.gripper_state().position)
         if abs(nxt - pos) <= STILL_TOL:
@@ -285,12 +286,12 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
     if off > pm.START_TOL_DEG:
         raise pm.Refused(f"the arm is {off:.1f} deg from where the plan starts (max {pm.START_TOL_DEG:g}): re-plan")
 
-    ctx.progress("gripper", 0.0)
-    set_gripper(arm, c["grip_open"], log, "opened for the brim")
+    ctx.progress("gripper", 0.0, pausable=False)
+    set_gripper(arm, c["grip_open"], log, "opened for the brim", ctx.checkpoint)
 
     # Execute the exact collision-checked samples, preserving cuRobo's timing and velocities.
     ctx.checkpoint()
-    ctx.progress("approach", 0.0)
+    ctx.progress("approach", 0.0, pausable=False)
     log("-> cuRobo approach to pre-grasp (position control, stops at pre-grasp)")
     result = arm.execute_joint_trajectory(
         rammp_arm.JOINTS,
@@ -309,7 +310,7 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
     plan_withdrawal(arm, model, insertion["lift"][-1], cand["pre"], c)
     line = [np.asarray(q, dtype=float) for q in insertion["line"]]
     k = max(1, len(line) - 1 - int(np.ceil(c["impedance_in"] / pm.LINE_STEP)))
-    ctx.progress("reach", 0.0)
+    ctx.progress("reach", 0.0, pausable=False)
     log(f"-> straight line in to {c['impedance_in'] * 100:.0f} cm short of the grasp (position control)")
     move_timed(arm, model, line[: k + 1], "the line in", c["insert_speed"], "at the opening, gripper open")
 
@@ -321,8 +322,8 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
         res = pm.hold_goal(arm, line[k], gains, hold_s=c["settle_s"])
         if res.error_code != pm.SUCCESSFUL:
             raise pm.Refused(f"STOPPED at the opening: the impedance hold ended {res.error_string}")
-        pm.wait_still(arm, pm.SETTLE_WAIT_S, pm.SETTLE_STILL_S)
-        ctx.progress("reach", 50.0)
+        pm.wait_still(arm, pm.SETTLE_WAIT_S, pm.SETTLE_STILL_S, ctx.checkpoint)
+        ctx.progress("reach", 0.5, pausable=False)
         log(
             f"-> line in the last {c['impedance_in'] * 100:.0f} cm "
             f"(impedance, {c['impedance_speed'] * 100:.0f} cm/s peak)"
@@ -341,10 +342,10 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
 
     # 3. close on the brim, 4. raise, 5. the level retract: position control
     ctx.checkpoint()
-    ctx.progress("close", 0.0)
+    ctx.progress("close", 0.0, pausable=False)
     pos = close_on_brim(arm, log)
     ctx.checkpoint()
-    ctx.progress("lift", 0.0)
+    ctx.progress("lift", 0.0, pausable=False)
     log(f"-> raise {c['take_lift'] * 100:.0f} cm (position control)")
     q = np.asarray(arm.raw_joints(), dtype=float)
     lift = pm.plan_line(model, q, np.r_[0.0, 0.0, c["take_lift"]], "lift", step=pm.LINE_STEP)
@@ -353,7 +354,7 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
     plan_withdrawal(arm, model, lift[-1], cand["pre"], c)
     move_timed(arm, model, lift, "the raise", LIFT_SPEED, "holding the container in the oven")
     ctx.checkpoint()
-    ctx.progress("retract", 0.0)
+    ctx.progress("retract", 0.0, pausable=False)
     exit_plan = execute_withdrawal(arm, model, cand["pre"], c, ctx, log)
     T = model.fk(np.asarray(arm.raw_joints(), dtype=float))
     log(f"Done: holding the container outside the oven, tool at {np.round(T[:3, 3], 3).tolist()}")
