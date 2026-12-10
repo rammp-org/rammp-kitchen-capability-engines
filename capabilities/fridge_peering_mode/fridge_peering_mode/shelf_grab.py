@@ -1344,11 +1344,15 @@ def _direct_can_stream(
         out["push_end"] = dict(guard)
     ctx.checkpoint()
     ctx.progress("grasp", 75.0, f"{cls}: closing on {item.cls}")
+    is_can = str(item.cls).lower() == "can"
+    close_pos = 0.35 if is_can else grasp.GRIP_CLOSE
+    close_force = float(getattr(grasp, "CAN_GRIP_FORCE", 0.0))
+    close_speed = float(getattr(grasp, "CAN_GRIP_SPEED", 0.2))
     arm.gripper(
-        grasp.GRIP_CLOSE,
+        close_pos,
         timeout_s=grasp.GRIP_SETTLE_S,
-        force=grasp.GRIP_FORCE,
-        speed=grasp.GRIP_SPEED,
+        force=close_force,
+        speed=close_speed,
     )
     if held is not None:
         held()

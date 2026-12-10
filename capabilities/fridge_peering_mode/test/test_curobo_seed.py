@@ -709,6 +709,75 @@ def test_direct_can_stream_picks_angled_yaw_to_avoid_wrist_singularity_and_wall(
     assert out["min_j6_deg"] >= 10.0
 
 
+def test_direct_can_stream_closes_can_at_35pct_and_zero_force():
+    """Aluminum cans close to 0.35 (35% closed) with force=0.0, speed=0.2 so they are not crushed."""
+    import types
+
+    from scipy.spatial.transform import Rotation
+
+    from fridge_peering_mode import shelf_grab as sg
+
+    grips = []
+    p_cur = [np.array([0.70, 0.0, 0.45])]
+    p_grasp = np.array([0.92, 0.0, 0.45])
+    R_grasp = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+
+    class _FakeArm:
+        def raw_joints(self):
+            return np.zeros(7)
+
+        def robot_description(self):
+            return ""
+
+        def gripper(self, pos, **kw):
+            grips.append((pos, kw.get("force"), kw.get("speed")))
+
+    class _FakeFillet:
+        def __init__(self, p0, _mid, p1):
+            self.p0, self.p1 = np.asarray(p0, float), np.asarray(p1, float)
+            self.length = float(np.linalg.norm(self.p1 - self.p0))
+
+    fake_grasp = types.SimpleNamespace(
+        Abort=RuntimeError,
+        CAN_GRIP_OPEN=0.0,
+        CAN_GRIP_FORCE=0.0,
+        CAN_GRIP_SPEED=0.2,
+        GRIP_CLOSE=1.0,
+        GRIP_SETTLE_S=2.0,
+        GRIP_FORCE=0.5,
+        GRIP_SPEED=1.0,
+        HYBRID_RAISE_STOP_FORCE_N=20.0,
+        can_targets=lambda c, yaw: (p_grasp - [0.08, 0, 0], p_grasp, p_grasp + [0, 0, 0.01], R_grasp),
+    )
+    fake_stream = types.SimpleNamespace(
+        Abort=RuntimeError,
+        MAX_PATH_M=0.35,
+        STOP_FORCE_N=12.0,
+        FilletPath=_FakeFillet,
+        tool_state=lambda arm: (p_cur[0].copy(), Rotation.from_matrix(R_grasp), np.zeros(3)),
+        stream_move=lambda arm, path, *_a, **_k: (
+            p_cur.__setitem__(0, path.p1.copy()) or {"length_m": path.length}
+        ),
+    )
+    ctx = types.SimpleNamespace(checkpoint=lambda: None, progress=lambda *_a, **_k: None)
+    sg._direct_can_stream(
+        types.SimpleNamespace(item_id="can_1", cls="can"),
+        sg.PARAMS,
+        _FakeArm(),
+        ctx,
+        lambda _s: None,
+        True,
+        fake_grasp,
+        fake_stream,
+        np.array([0.875, 0.0, 0.45]),
+        0.0,
+        0.01,
+        lambda: None,
+    )
+    assert grips[0][0] == 0.0
+    assert grips[1] == (0.35, 0.0, 0.2)
+
+
 def test_lookat_attempts_exits_early_on_first_roomy_5cm_candidate():
     """_lookat_attempts tries 0 cm, then +left (cand 4) in the 5 cm tier, and yields immediately
     without evaluating the other 11 candidates or wasting a cuRobo free IK call on cand 0."""
