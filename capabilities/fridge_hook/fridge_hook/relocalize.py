@@ -1,35 +1,44 @@
-"""Where the fridge is now: re-detected before the close, after the wheelchair has been moved by hand since the open.
+"""Where the fridge is now: measured with the scene camera before the close, the wheelchair moved since the open.
 
 The open's door file is true in the arm's base frame as the open ended. The arm rides on the wheelchair, so moving the
-chair moves the whole fridge in that frame: along x and y, and turned about vertical. When an executed open ends, the
-wrist camera's depth is kept as the reference (`capture_reference`): the fridge's points (the cabinet and the open door,
-cropped by the door file's model, and by SAM 3's mask of RELOC_SAM3_PROMPTS when it answers), with the door file's hinge
-it was taken with. Before the close, a new frame is aligned to it (`relocalize`): the rigid move (dx, dy, yaw) that
-carries the reference's fridge onto the points seen now. It needs no guess: a grid of moves is scored against the new
-points, the best few are refined by point-to-plane ICP, and the result is gated on how well it fits. The door file is
-then carried by that move (`moved_door`) in memory only: the file and its reference stay a pair, so every close
-re-detects against the same reference.
+chair moves the whole fridge in that frame: along x and y, and turned about vertical. When an executed open ends, one
+scene-camera frame is kept as the reference (`capture_reference`; no fit then, so the open does not wait for one).
+Before the close, the scene camera looks again and both frames get close_base's look (base_close.fit_planes and
+find_door: the open door's plane and the cabinet front): the fridge's pose in each, as the cabinet front's direction
+and the door's hinge on it. The move between them, taken in the fridge's own frame and laid onto the
+door file's, carries the door file (`moved_door`) in memory only: the file and its reference stay a pair, so every close
+measures against the same reference.
 
-11-13 close-start frames (fridge_data/runs/*_close/*_close_start.npz), offline, depth only (no SAM 3 mask): a ~35 cm
-manual move back measured 33.4 cm back, 3.6 cm sideways, 1.6 deg turned. Four views with the chair still, from
-different arm poses: within 1 cm along x and 2 deg, but 1-7 cm sideways -- the inside of the cabinet constrains
-sideways least. The one pair it got wrong (the reference taken after the move, seeing mostly the door) fit 21% of its
-points within 2 cm, against 41-80% when right: RELOC_MIN_INLIER_FRAC.
+The scene camera, not the wrist: the wrist looks past the hand, and holding the container it sees the container where
+the fridge should be (12-09 20:13: the wrist fit put the fridge 14 cm sideways and 6 deg turned, odometry and the scene
+camera ~1 cm and ~1 deg; the 20:14 wrist fits refused at 15% and 12%), and it took 14-27 s (SAM 3, a grid search and
+ICP) before the arm moved. The scene look takes ~2 s (Orin, offline), in forked children (forked.run), both at once.
+
+Taken in the fridge's frame because the scene camera's own pose on the chair (its tf) is off from the arm's by several
+degrees: on 12-09 its cabinet front was 9-11 deg turned from the door file's (from the wrist), and 6 deg from the
+wrist's own look on the same 20:14 frame. That turn is the same in both frames, so it drops out of the fridge's move
+relative to itself; laying that move onto the door file's fridge leaves an error of about the move times the door
+file's own heading error, plus the turn times the distance between find_door's hinge and the door file's (each a few
+mm for a 30 cm, 5 deg move).
+
+12-09 runs replayed offline (scene frames from the bags, the open's last frame as the reference): 20:13 close, the
+chair parked since the open: 0.8-2.8 cm and 0.5-1.9 deg over 3 frames (the wrist said 14 cm). 20:14 closes, the chair
+moved ~35 cm by hand: (+12..+13, -30..-33) cm, -3.0..-5.3 deg over 6 frames, within 3.1 cm and 2.3 deg of each other.
+The morning's closes, the chair still: 0.4-2.1 cm, 0.1-1.3 deg over 4 frames. Base odometry agrees with the parked
+chairs (its heading wanders +-2 deg parked, so it can't check the 20:14 move closer than that).
 """
 
 import json
+import threading
 import time
 
 import numpy as np
-from scipy.spatial import cKDTree
-from scipy.spatial.transform import Rotation as R
 
 from fridge_hook._door import common as dc
 from fridge_hook._door.common import Refused, say
 
+from . import base_close, forked
 from . import constants as F
-from .motion import opened
-from .world import FridgeModel
 
 REF_FILE_NAME = "door_ref.npz"  # next to the door file
 # the door file's positions and directions (arm base frame) that a move of the fridge carries; the rest are sizes,
@@ -56,50 +65,33 @@ def ref_file():
 # --- geometry: pure functions (offline-testable on saved frames) ---------------------------------------------------
 
 
-def voxel(points, size):
-    """One point per `size` m cube."""
-    if not len(points):
-        return points
-    _, keep = np.unique(np.floor(points / size).astype(np.int64), axis=0, return_index=True)
-    return points[np.sort(keep)]
+def look(frame):
+    """close_base's look on a scene frame (depth_mm, K, base_T_cam): the fridge's pose in the frame's base frame,
+    {at: its hinge as find_door places it (x, y: on the door's back skin where its face meets the cabinet front),
+    yaw: the cabinet front's outward normal (rad),
+    open_deg: the door's angle, front_m: the cabinet front's width seen}; None when it finds no door and cabinet
+    front."""
+    points, _ = base_close.cloud(frame)
+    door = base_close.find_door(base_close.fit_planes(points, np.asarray(frame["base_T_cam"], float)[:3, 3]))
+    if door is None:
+        return None
+    n = np.asarray(door["front_n"], float)
+    span = door["front_span"]
+    return {
+        "at": [float(v) for v in door["hinge"]],
+        "yaw": float(np.arctan2(n[1], n[0])),
+        "open_deg": float(abs(door["open_deg"])),
+        "front_m": float(span[1] - span[0]),
+    }
 
 
-def frame_points(frame, ee_pos, mask=None):
-    """The frame's depth as points in the arm's base frame (N, 3), RELOC_VOXEL_M apart: within RELOC_DEPTH_M of the
-    camera, inside `mask` (image-sized bool) if given, and not within RELOC_HAND_CLEAR_M of the tool point `ee_pos`
-    (the hand and what it holds)."""
-    z = np.nan_to_num(np.asarray(frame["depth_mm"], float), nan=0.0) / 1000.0
-    ok = (z > F.RELOC_DEPTH_M[0]) & (z < F.RELOC_DEPTH_M[1])
-    if mask is not None:
-        ok &= np.asarray(mask, bool)
-    v, u = np.nonzero(ok)
-    zz = z[v, u]
-    K = np.asarray(frame["K"], float)
-    cam = np.c_[(u - K[0, 2]) * zz / K[0, 0], (v - K[1, 2]) * zz / K[1, 1], zz]
-    T = np.asarray(frame["base_T_cam"], float)
-    p = cam @ T[:3, :3].T + T[:3, 3]
-    p = p[np.linalg.norm(p - np.asarray(ee_pos[:3], float), axis=1) > F.RELOC_HAND_CLEAR_M]
-    return voxel(p, F.RELOC_VOXEL_M)
+def _wrap(a):
+    return float(np.arctan2(np.sin(a), np.cos(a)))
 
 
-def _box_gap(points, box):
-    """How far each point is outside FridgeModel box `box` (0 inside)."""
-    loc = R.from_euler("z", box["rpy_deg"][2], degrees=True).inv().apply(points - np.asarray(box["position"], float))
-    return np.linalg.norm(np.maximum(np.abs(loc) - np.asarray(box["dims"], float) / 2, 0.0), axis=-1)
-
-
-def fridge_boxes(door):
-    """The fridge as the door file models it: the cabinet, the open door and its handle."""
-    deg = float(door["door_open_deg"])
-    model = FridgeModel(opened(door, deg))
-    return model.body() + model.slab(deg) + model.handle(deg)
-
-
-def crop(points, boxes, margin):
-    """The points within `margin` of any of `boxes`."""
-    if not len(points):
-        return points
-    return points[np.min([_box_gap(points, b) for b in boxes], axis=0) < margin]
+def _r2(a):
+    c, s = np.cos(a), np.sin(a)
+    return np.array([[c, -s], [s, c]])
 
 
 def _rz(yaw):
@@ -107,64 +99,17 @@ def _rz(yaw):
     return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
 
 
-def _apply(points, x):
-    return points @ _rz(x[2]).T + np.r_[x[0], x[1], 0.0]
-
-
-def _normals(points, k=12):
-    """Each point's surface normal, from its k nearest neighbours."""
-    _, nn = cKDTree(points).query(points, k)
-    q = points[nn] - points[nn].mean(axis=1, keepdims=True)
-    return np.linalg.eigh(np.einsum("nki,nkj->nij", q, q))[1][:, :, 0]
-
-
-def icp(src, dst, x0, iters=40, trim=0.7):
-    """The move x = (dx, dy, yaw: about the base's z) carrying `src` onto `dst`, point-to-plane from `x0`, the worst
-    1 - `trim` of the pairs (and any over 8 cm apart) left out each step. Returns (x, median gap m, fraction of
-    `src` within RELOC_INLIER_M of `dst`)."""
-    nd, tree, x = _normals(dst), cKDTree(dst), np.array(x0, float)
-    for _ in range(iters):
-        q = _apply(src, x)
-        d, j = tree.query(q)
-        keep = (d < np.quantile(d, trim)) & (d < 0.08)
-        if keep.sum() < 10:
-            break
-        n, qq = nd[j[keep]], q[keep]
-        r = ((qq - dst[j[keep]]) * n).sum(axis=1)
-        rel = qq - np.r_[x[0], x[1], 0.0]
-        J = np.c_[n[:, 0], n[:, 1], n[:, 1] * rel[:, 0] - n[:, 0] * rel[:, 1]]
-        step = np.linalg.lstsq(J, -r, rcond=None)[0]
-        x += step
-        if np.abs(step).max() < 1e-5:
-            break
-    d, _ = tree.query(_apply(src, x))
-    return x, float(np.median(d)), float((d < F.RELOC_INLIER_M).mean())
-
-
-def align(ref, cur):
-    """The fridge's move from the reference points `ref` to the current ones `cur`, without a guess: every move of a
-    grid (RELOC_SEARCH_M, RELOC_SEARCH_YAW_DEG) scored on coarse points, the best RELOC_STARTS distinct ones refined
-    by icp on 2 cm points, the best of those on the full points. Returns (x, median gap m, inlier fraction)."""
-    rc, cc = voxel(ref, 0.04), voxel(cur, 0.03)
-    tree = cKDTree(cc)
-    (sx, sy), sy_deg = F.RELOC_SEARCH_M, F.RELOC_SEARCH_YAW_DEG
-    scored = []
-    for yaw in np.radians(np.arange(-sy_deg, sy_deg + 1e-9, 3.0)):
-        turned = rc @ _rz(yaw).T
-        for dx in np.arange(-sx, sx + 1e-9, 0.05):
-            for dy in np.arange(-sy, sy + 1e-9, 0.05):
-                d, _ = tree.query(turned + np.r_[dx, dy, 0.0], distance_upper_bound=0.04)
-                scored.append((float(np.isfinite(d).mean()), dx, dy, yaw))
-    scored.sort(key=lambda s: -s[0])
-    starts = []
-    for _, dx, dy, yaw in scored:
-        if all(np.hypot(dx - a, dy - b) > 0.08 or abs(yaw - c) > np.radians(5) for a, b, c in starts):
-            starts.append((dx, dy, yaw))
-        if len(starts) == F.RELOC_STARTS:
-            break
-    r2, c2 = voxel(ref, 0.02), voxel(cur, 0.02)
-    best = max((icp(r2, c2, s, iters=25) for s in starts), key=lambda fit: fit[2])
-    return icp(ref, cur, best[0])
+def fridge_move(ref, cur, door):
+    """The fridge's move x = (dx, dy, yaw) in the arm's base frame from look `ref` to look `cur`: their relative pose
+    (cur in ref's fridge frame, which the scene camera's own pose error leaves alone) laid onto the door file's
+    fridge (its hinge, its closed door's outward normal)."""
+    turn = _wrap(cur["yaw"] - ref["yaw"])
+    local = _r2(-ref["yaw"]) @ (np.asarray(cur["at"], float) - np.asarray(ref["at"], float))
+    normal = np.asarray(door["closed_normal"], float)
+    origin = np.asarray(door["hinge"], float)[:2]
+    moved = origin + _r2(float(np.arctan2(normal[1], normal[0]))) @ local
+    t = moved - _r2(turn) @ origin
+    return np.array([float(t[0]), float(t[1]), turn])
 
 
 def moved_door(door, x):
@@ -182,77 +127,55 @@ def moved_door(door, x):
     return out
 
 
-def trusted(med, frac, n_ref, n_cur):
-    """Why the fit is not trusted, or ''."""
-    if min(n_ref, n_cur) < F.RELOC_MIN_POINTS:
-        return f"too few points on the fridge ({n_ref} in the reference, {n_cur} now; {F.RELOC_MIN_POINTS} needed)"
-    if frac < F.RELOC_MIN_INLIER_FRAC:
+def trusted(x, ref, cur):
+    """Why the move is not trusted, or ''."""
+    if float(np.hypot(x[0], x[1])) > F.RELOC_MAX_MOVE_M:
+        return f"a move of {np.hypot(x[0], x[1]) * 100:.0f} cm (at most {F.RELOC_MAX_MOVE_M * 100:.0f})"
+    if abs(np.degrees(x[2])) > F.RELOC_MAX_TURN_DEG:
+        return f"a turn of {np.degrees(x[2]):+.0f} deg (at most {F.RELOC_MAX_TURN_DEG:.0f})"
+    swung = cur["open_deg"] - ref["open_deg"]
+    if abs(swung) > F.RELOC_MAX_DOOR_SWING_DEG:
         return (
-            f"only {frac * 100:.0f}% of the fridge's points line up within {F.RELOC_INLIER_M * 100:.0f} cm "
-            f"({F.RELOC_MIN_INLIER_FRAC * 100:.0f}% needed)"
+            f"the door is open {cur['open_deg']:.0f} deg now, {ref['open_deg']:.0f} when the open ended (it moved, or "
+            f"the look found another surface; at most {F.RELOC_MAX_DOOR_SWING_DEG:.0f} deg apart)"
         )
-    if med > F.RELOC_MAX_MEDIAN_M:
-        return f"its points are {med * 1000:.0f} mm apart (median; at most {F.RELOC_MAX_MEDIAN_M * 1000:.0f})"
     return ""
 
 
 # --- on the robot -------------------------------------------------------------------------------------------------
 
 
-def _grab():
-    """A wrist frame and SAM 3's mask of RELOC_SAM3_PROMPTS on it (the union of its instances; None when SAM 3 isn't
-    there or finds none -- the depth alone is used then), and how the mask came out, in words."""
-    cam = dc.camera()
-    saved = cam.sam3_prompts
-    cam.sam3_prompts = list(F.RELOC_SAM3_PROMPTS)  # this one question; the handle's prompts back after it
-    try:
-        instances, frame = cam.sam3_detect()
-    finally:
-        cam.sam3_prompts = saved
-    if instances and frame is not None and frame.get("base_T_cam") is not None:
-        mask = np.zeros(instances[0][1].shape, bool)
-        for _, m, _ in instances:
-            mask |= m
-        return frame, mask, f"SAM 3 '{' / '.join(F.RELOC_SAM3_PROMPTS)}': {len(instances)} instance(s)"
-    return dc.grab_frames(1)[0], None, "depth only (no SAM 3 mask)"
+def _frame(camera):
+    """A scene frame taken after this call (depth_mm, K, base_T_cam, as WristCamera.grab gives it)."""
+    camera.require_frames_after_now()
+    frame = camera.grab(timeout_s=F.RELOC_FRAME_WAIT_S)
+    if frame.get("base_T_cam") is None:
+        raise RuntimeError("no transform from the scene camera to the arm's base")
+    return frame
 
 
-def _points(ai, margin, boxes):
-    """The fridge's points in a new wrist frame: inside SAM 3's mask when it gives enough of them, else depth only;
-    within `margin` of `boxes`. Returns (points, how)."""
-    frame, mask, how = _grab()
-    ee = ai.get_state()["ee_pos"]
-    pts = crop(frame_points(frame, ee, mask), boxes, margin) if mask is not None else None
-    if pts is None or len(pts) < F.RELOC_MIN_POINTS:
-        if pts is not None:
-            how = f"{how}, only {len(pts)} points in it: depth only"
-        pts = crop(frame_points(frame, ee), boxes, margin)
-    return pts, how
-
-
-def capture_reference(ai):
-    """Keep the wrist camera's view of the fridge as the reference the close re-detects it against, with the door file
-    as it is now (call when an executed open ends: the door file is then true). Never raises: without a reference the
-    close plans against the door file as before."""
+def capture_reference(camera):
+    """Keep a scene-camera frame as the reference the close measures the fridge's move against, with the door file as
+    it is now (call when an executed open ends: the door file is then true). No fit here: the close fits it. Never
+    raises: without a reference the close plans against the door file as before."""
     try:
         door = load_door_or_none()
-        if door is None:
-            return
-        pts, how = _points(ai, F.RELOC_REF_MARGIN_M, fridge_boxes(door))
         ref_file().unlink(missing_ok=True)
-        if len(pts) < F.RELOC_MIN_POINTS:
-            say(f"fridge reference NOT kept: {len(pts)} points on the fridge ({how}); the close won't re-detect it")
+        if door is None or camera is None:
             return
+        frame = _frame(camera)
         np.savez(
             ref_file(),
-            points=pts.astype(np.float32),
+            depth_mm=np.asarray(frame["depth_mm"], np.float32),
+            K=np.asarray(frame["K"], float),
+            base_T_cam=np.asarray(frame["base_T_cam"], float),
             hinge=np.asarray(door["hinge"], float),
             door_open_deg=float(door["door_open_deg"]),
             taken=time.time(),
         )
-        say(f"fridge reference kept for the close's re-detection: {len(pts)} points ({how})")
+        say("fridge reference kept for the close: one scene-camera frame")
     except Exception as e:  # noqa: BLE001 -- the open has finished either way
-        say(f"fridge reference NOT kept ({e!r}); the close won't re-detect the fridge")
+        say(f"fridge reference NOT kept ({e!r}); the close won't measure the wheelchair's move")
 
 
 def load_door_or_none():
@@ -260,38 +183,70 @@ def load_door_or_none():
     return json.loads(dc.DOOR_FILE.read_text()) if dc.DOOR_FILE.exists() else None
 
 
-def relocalize(ai, door):
+def _looks(frames, poll):
+    """look() on each frame, each in its own forked child, all at once (in the node they would share the interpreter
+    lock with its callbacks); a child that gives no answer is looked at here instead."""
+    out = [None] * len(frames)
+
+    def one(i):
+        try:
+            out[i] = ("ok", forked.run(lambda: look(frames[i]), poll=poll))
+        except forked.NoAnswer:
+            out[i] = ("ok", look(frames[i]))
+        except BaseException as e:  # noqa: BLE001 -- a cancel from poll: raised below, in the caller's thread
+            out[i] = ("raise", e)
+
+    threads = [threading.Thread(target=one, args=(i,), daemon=True) for i in range(len(frames))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    for kind, value in out:
+        if kind == "raise":
+            raise value
+    return [value for _, value in out]
+
+
+def relocalize(camera, door, poll=None):
     """`door` carried to where the fridge is now (the wheelchair moved since the open), and the move found (dx, dy,
-    yaw). Without a reference for this door file it says so and returns (door, None): the close then plans against
-    the door file as before. Raises Refused when the fit is not trusted (trusted)."""
+    yaw). Without a scene camera or a reference for this door file it says so and returns (door, None): the close then
+    plans against the door file as before. Raises Refused when the scene look finds no fridge or its move is not
+    trusted (trusted). `poll()`: the action's checkpoint, run while the looks work."""
     path = ref_file()
+    if camera is None:
+        say("  fridge NOT re-measured: no scene camera")
+        return door, None
     if not path.exists():
-        say("  fridge NOT re-detected: no reference from the open (an open from before this, or a dry run)")
+        say("  fridge NOT re-measured: no reference from the open (an open from before this, or a dry run)")
         return door, None
     ref = np.load(path)
+    if "depth_mm" not in ref:
+        say("  fridge NOT re-measured: the reference is the wrist camera's (an open from before this)")
+        return door, None
     if float(np.linalg.norm(np.asarray(ref["hinge"], float)[:2] - np.asarray(door["hinge"], float)[:2])) > 1e-3:
-        say("  fridge NOT re-detected: the reference is from another door file (an open since it, or a dry run's)")
+        say("  fridge NOT re-measured: the reference is from another door file (an open since it, or a dry run's)")
         return door, None
     t0 = time.monotonic()
-    ref_pts = np.asarray(ref["points"], float)
-    # where the fridge may be now: within the search's reach of where it was
-    cur, how = _points(ai, max(F.RELOC_SEARCH_M) + F.RELOC_REF_MARGIN_M, fridge_boxes(door))
-    if min(len(ref_pts), len(cur)) < F.RELOC_MIN_POINTS:
-        raise Refused(
-            f"re-detecting the fridge: {trusted(0.0, 1.0, len(ref_pts), len(cur))} -- is the wrist camera facing it? "
-            "(relocalize false plans against the door file as before)"
-        )
-    x, med, frac = align(ref_pts, cur)
+    try:
+        now = _frame(camera)
+    except RuntimeError as e:
+        raise Refused(f"measuring where the fridge is: {e} (relocalize false plans against the door file)") from e
+    then = {k: ref[k] for k in ("depth_mm", "K", "base_T_cam")}
+    ref_look, cur_look = _looks([then, now], poll)
+    for name, seen in (("when the open ended", ref_look), ("now", cur_look)):
+        if seen is None:
+            raise Refused(
+                f"measuring where the fridge is: the scene camera finds no open door and cabinet front {name} -- is "
+                "the door open, and the fridge in the scene camera's view? (relocalize false plans against the door "
+                "file)"
+            )
+    x = fridge_move(ref_look, cur_look, door)
     say(
-        f"  fridge re-detected: moved {x[0] * 100:+.1f} cm along x, {x[1] * 100:+.1f} cm along y, turned "
-        f"{np.degrees(x[2]):+.1f} deg since the open; {frac * 100:.0f}% of its points within "
-        f"{F.RELOC_INLIER_M * 100:.0f} cm, median {med * 1000:.0f} mm ({how}; {len(ref_pts)} points then, {len(cur)} "
-        f"now; {time.monotonic() - t0:.1f} s)"
+        f"  fridge re-measured (scene camera): moved {x[0] * 100:+.1f} cm along x, {x[1] * 100:+.1f} cm along y, "
+        f"turned {np.degrees(x[2]):+.1f} deg since the open; door open {ref_look['open_deg']:.0f} deg then, "
+        f"{cur_look['open_deg']:.0f} now ({time.monotonic() - t0:.1f} s)"
     )
-    why = trusted(med, frac, len(ref_pts), len(cur))
+    why = trusted(x, ref_look, cur_look)
     if why:
-        raise Refused(
-            f"re-detecting the fridge: {why} -- not trusted. Is the wrist camera facing the fridge? "
-            "(relocalize false plans against the door file as before)"
-        )
+        raise Refused(f"measuring where the fridge is: {why} -- not trusted (relocalize false: the door file as it is)")
     return moved_door(door, x), x

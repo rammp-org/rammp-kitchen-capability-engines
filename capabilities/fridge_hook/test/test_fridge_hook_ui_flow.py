@@ -45,6 +45,7 @@ UI_NAMES = {
     "UI_ACTIONS",
     "UI_TITLE",
     "UI_MOVING",
+    "UI_MOVING_HOLDING",
     "UI_DONE",
     "UI_NOT_MOVED",
     "UI_WHAT",
@@ -52,7 +53,6 @@ UI_NAMES = {
 UI_METHODS = {
     "_ui_run",
     "_ui_close_base",
-    "_ui_close_move",
     "_ui_can_retry",
     "_ui_maybe_holding",
     "_ui_stopped_note",
@@ -61,7 +61,9 @@ UI_METHODS = {
     "_ui_ask_move",
     "_ui_ask_retry",
     "_ui_driving",
+    "_ui_holding",
 }
+EMPTY, HOLDING = 0.004, 0.965  # the gripper's reading with an open empty hand and holding the container (11-11)
 
 
 def load(path, names, methods=None, **scope):
@@ -169,7 +171,10 @@ class Flow:
     def __init__(self, *outcomes, answers=("done",), mock=False, allow_execute=True, session=True):
         self.clock = Clock()
         self.push_open = types.SimpleNamespace(NEXT_MOVE=0.0)
-        self.close_door = types.SimpleNamespace(LAST_CHAIR_BACK=None)
+        self.gripper = EMPTY  # what the gripper reads at a close's press (None: it can't be read)
+        self.close_door = types.SimpleNamespace(
+            LAST_CHAIR_BACK=None, gripper_holds=lambda st: float(st["gripper_pos"]) > 0.2
+        )
         scope = load(
             NODE,
             UI_NAMES,
@@ -190,9 +195,18 @@ class Flow:
         node.mock, node.cfg = mock, {"allow_execute": allow_execute}
         node.log = Mock()
         node.get_logger = lambda: node.log
+        node.arm, node.world_state_snapshot = self.fake_arm(), {}
         self.ctx = node.ctx = FakeCtx(answers, session)
         self.calls = []
         _with_outcomes(self, *outcomes)
+
+    def fake_arm(self):
+        def gripper_state():
+            if self.gripper is None:
+                raise TimeoutError("/gripper_state is stale")
+            return types.SimpleNamespace(position=self.gripper)
+
+        return types.SimpleNamespace(gripper_state=gripper_state)
 
     def press(self, ui_id):
         return self.node._ui_run(ui_id, self.ctx)
@@ -204,16 +218,6 @@ def pulled_asking(flow, move):
     def out(action_id, params):
         flow.push_open.NEXT_MOVE = move
         return {"executed": True, "note": "Pull done ..."}
-
-    return out
-
-
-def close_asking(flow, move):
-    """An _execute outcome: the close refuses, having planned with the wheelchair moved `move` (m)."""
-
-    def out(action_id, params):
-        flow.close_door.LAST_CHAIR_BACK = move
-        return EngineError("refused", "Move the WHEELCHAIR ... chair_moved true", recoverable=True)
 
     return out
 
@@ -259,8 +263,8 @@ def test_open_goes_on_when_the_arm_is_already_at_the_start_pose():
 
 
 def test_a_done_notice_waits_at_most_its_timeout():
-    f = Flow(OK, answers=[None])
-    assert f.press("close_door") == OK
+    f = Flow(OK, OK, answers=[None])
+    assert f.press("open_door") == OK
     assert NOTICE_S <= f.clock.t < NOTICE_S + 1.0
 
 
@@ -360,7 +364,7 @@ class DriveFlow(Flow):
         scope = load(
             NODE,
             UI_NAMES,
-            UI_METHODS | {"execute", "_execute", "_execute_action", "_let_go_error"},
+            UI_METHODS | {"execute", "_execute", "_execute_action", "_let_go_error", "_scene_camera"},
             **{k: v for k, v in self.scope.items() if k != "__builtins__"},
         )
         from fridge_hook._door import timing
@@ -404,7 +408,8 @@ class DriveFlow(Flow):
         node.log = Mock()
         node.get_logger = lambda: node.log
         node.ctx = self.ctx
-        node.arm = node.base = node.sam3 = None
+        node.base = node.sam3 = None
+        node.arm, node.world_state_snapshot = self.fake_arm(), {}
         node._fk, node.detect_topics, node.instance_id = object(), (), "fridge_1"
         node.cfg.update(
             start_joints_deg=[0.0] * 7,
@@ -413,6 +418,9 @@ class DriveFlow(Flow):
             camera_frame="",
             sam3_prompts=(),
             sam3_threshold=0.5,
+            scene_color_topic="/scene_camera/color/image_raw",
+            scene_camera_info_topic="/scene_camera/color/camera_info",
+            scene_depth_topic="/scene_camera/depth/image_rect_raw",
         )
         node._go_to_start = lambda ctx, execute, speed, note, step: OK
         node._planner_world = lambda: types.SimpleNamespace(clear=lambda: None)
@@ -456,15 +464,6 @@ def test_open_asks_for_the_wheelchair_move_then_pushes_on_continue():
     assert f.ctx.messages()[-1] == "Fridge door opened."
 
 
-def test_close_asks_for_its_planned_move_then_closes():
-    f = Flow()
-    f = _with_outcomes(f, close_asking(f, -0.08), OK)
-    f.ctx.answers = ["continue", "done"]
-    assert f.press("close_door") == OK
-    assert f.calls == [("close", {"execute": True}), ("close", {"execute": True, "chair_moved": True})]
-    assert "straight forward, toward the fridge, about 8 cm" in f.ctx.sent[1]["message"]
-
-
 def test_stop_at_the_wheelchair_question_cancels_the_run():
     f = Flow()
     f = _with_outcomes(f, OK, pulled_asking(f, 0.05))
@@ -476,10 +475,10 @@ def test_stop_at_the_wheelchair_question_cancels_the_run():
 
 def test_no_answer_to_the_wheelchair_question_fails_no_answer():
     f = Flow()
-    f = _with_outcomes(f, close_asking(f, 0.1))
+    f = _with_outcomes(f, OK, pulled_asking(f, 0.1))
     f.ctx.answers = [None]
     with pytest.raises(EngineError) as raised:
-        f.press("close_door")
+        f.press("open_door")
     assert raised.value.error_code == "no_answer"
     assert PROMPT_S <= f.clock.t < PROMPT_S + 1.0
 
@@ -530,11 +529,11 @@ def test_start_stopped_shows_the_start_failure_without_a_handle_warning():
 
 
 @pytest.mark.parametrize("why", ["contact at 14 N", "line end"])
-def test_close_with_driving_reports_done_when_the_door_seats(why):
+def test_the_close_reports_done_when_the_door_seats(why):
     f = Flow()
     result = {"executed": True, "why": why}
     f.node._close_base = Mock(return_value=result)
-    assert f.press("close_door_with_driving") == result
+    assert f.press("close_door") == result
     f.node._close_base.assert_called_once_with({"execute": True}, f.ctx)
     assert f.calls == []
     moving, done = f.ctx.sent
@@ -543,12 +542,12 @@ def test_close_with_driving_reports_done_when_the_door_seats(why):
     assert done["message"] == "Fridge door closed." and done["buttons"] == [DONE]
 
 
-def test_close_with_driving_fails_without_retry_if_the_door_does_not_seat():
+def test_the_close_fails_without_retry_if_the_door_does_not_seat():
     f = Flow()
     result = {"executed": True, "why": "tracking error 5.0 cm"}
     f.node._close_base = Mock(return_value=result)
     with pytest.raises(EngineError) as raised:
-        f.press("close_door_with_driving")
+        f.press("close_door")
     assert raised.value.error_code == "stopped" and raised.value.payload == result
     assert "tracking error 5.0 cm" in str(raised.value)
     f.node._close_base.assert_called_once_with({"execute": True}, f.ctx)
@@ -559,7 +558,7 @@ def test_close_with_driving_fails_without_retry_if_the_door_does_not_seat():
 
 
 @pytest.mark.parametrize("drove", [False, True])
-def test_close_with_driving_retries_a_refusal_only_before_the_chair_moves(drove):
+def test_the_close_retries_a_refusal_only_before_the_chair_moves(drove):
     f = Flow(answers=["done"] if drove else ["retry", "done"])
     refusal = EngineError("refused", "could not find the fridge door and cabinet front", recoverable=True)
     result = {"executed": True, "why": "line end"}
@@ -573,7 +572,7 @@ def test_close_with_driving_retries_a_refusal_only_before_the_chair_moves(drove)
     if drove:
         f.node._close_base.side_effect = refuse
         with pytest.raises(EngineError) as raised:
-            f.press("close_door_with_driving")
+            f.press("close_door")
         assert raised.value is refusal
         f.node._close_base.assert_called_once_with({"execute": True}, f.ctx)
         moving, failed = f.ctx.sent
@@ -581,12 +580,12 @@ def test_close_with_driving_retries_a_refusal_only_before_the_chair_moves(drove)
         assert failed["buttons"] == [DONE]
         assert "wheelchair has already moved" in failed["message"]
     else:
-        assert f.press("close_door_with_driving") == result
+        assert f.press("close_door") == result
         assert f.node._close_base.call_args_list == [call({"execute": True}, f.ctx)] * 2
         retry = f.ctx.sent[1]
         assert retry["title"] == "Couldn't close the fridge"
         assert retry["message"].startswith("The scene camera couldn't find the open fridge door.")
-        assert retry["buttons"] == [{"button_id": "retry", "label": "Close Fridge Door (with driving)"}, STOP]
+        assert retry["buttons"] == [{"button_id": "retry", "label": "Close Fridge Door"}, STOP]
 
 
 def test_a_failure_that_may_hold_the_handle_is_not_retried():
@@ -603,7 +602,8 @@ def test_a_failure_that_may_hold_the_handle_is_not_retried():
 
 def test_a_bug_shows_the_generic_failure_and_is_reraised():
     bug = KeyError("door_deg")
-    f = Flow(bug)
+    f = Flow()
+    f.node._close_base = Mock(side_effect=bug)
     with pytest.raises(KeyError) as raised:
         f.press("close_door")
     assert raised.value is bug
@@ -627,14 +627,146 @@ def test_no_ui_session():
     f = _with_outcomes(f, OK, pulled_asking(f, 0.05))
     assert f.press("open_door")["executed"] and f.calls == [START_CALL, OPEN_CALL]  # its note says the move
     f = Flow(session=False)
-    f = _with_outcomes(f, close_asking(f, 0.1))
+    f.node._close_base = Mock(side_effect=EngineError("refused", "x", True))
     with pytest.raises(EngineError) as raised:
         f.press("close_door")
-    assert raised.value.error_code == "refused"
+    assert raised.value.error_code == "refused" and f.node._close_base.call_count == 1
     f = Flow(EngineError("refused", "x", True), session=False)
     with pytest.raises(EngineError):
         f.press("open_door")
     assert f.clock.t == 0.0 and f.calls == [START_CALL]
+
+
+# -- the closes and the container in the hand (UI_ACTIONS' note) ---------------------------------------------------
+HOLDING_MOVING = "Closing the fridge door with the container in the hand. The arm and the wheelchair are moving."
+
+
+def test_an_empty_hand_closes_with_close_base():
+    f = Flow()
+    result = {"executed": True, "why": "contact"}
+    f.node._close_base = Mock(return_value=result)
+    assert f.press("close_door") == result
+    assert f.calls == []
+    f.node._close_base.assert_called_once_with({"execute": True}, f.ctx)
+    assert f.ctx.messages()[0] == "Closing the fridge door. The arm and the wheelchair are moving."
+
+
+def test_holding_the_container_the_button_runs_close_bases_level_close():
+    f = Flow()
+    f.gripper = HOLDING
+    result = {"executed": True, "why": "contact"}
+    f.node._close_base = Mock(return_value=result)  # it reads the gripper itself: holding, its level close
+    assert f.press("close_door") == result
+    assert f.calls == []  # never the flick (`close`): that is a direct goal only
+    f.node._close_base.assert_called_once_with({"execute": True}, f.ctx)
+    assert f.ctx.messages() == [HOLDING_MOVING, "Fridge door closed."]
+
+
+def test_the_close_is_told_what_the_world_state_says_the_gripper_holds():
+    f = DriveFlow(0.0)
+    runs, run = [], f.close_door.run
+    f.close_door.run = lambda *a, **k: runs.append(k) or run(*a, **k)
+    f.node.world_state_snapshot = {"gripper": {"holding": "tupperware_1"}}
+    f.gripper = HOLDING
+    f.node.execute("close", {"execute": True, "drive_base": True}, f.ctx)
+    f.node.world_state_snapshot = {}
+    f.node.execute("close", {"execute": True, "drive_base": True}, f.ctx)
+    assert [r["world_holding"] for r in runs] == ["tupperware_1", None]
+
+
+@pytest.mark.parametrize("relocalize", [True, False])
+def test_the_close_measures_the_chairs_move_with_the_scene_camera(relocalize):
+    # holding, the wrist sees the container: the close gets the scene camera (close_base's), on the scene topics
+    f = DriveFlow(0.0)
+    scope = f.node._execute_action.__globals__
+    made, runs, run = [], [], f.close_door.run
+
+    def camera(node, *topics, **k):  # the wrist camera (its run log's frames) is made too, on detect_topics (none here)
+        if topics[0].startswith("/scene"):
+            made.append(topics)
+            return ("scene camera", topics)
+        return None
+
+    scope["WristCamera"] = camera
+    f.close_door.run = lambda *a, **k: runs.append(k) or run(*a, **k)
+    f.close_door.GOAL_SETTINGS = ("relocalize",)
+    f.gripper = HOLDING
+    f.node.execute("close", {"execute": True, "drive_base": True, "relocalize": relocalize}, f.ctx)
+    if relocalize:
+        assert made == [
+            (
+                "/scene_camera/color/image_raw",
+                "/scene_camera/color/camera_info",
+                "/scene_camera/depth/image_rect_raw",
+                "base_link",
+                "",
+            )
+        ]
+        assert runs[0]["scene"] == ("scene camera", made[0])
+    else:
+        assert made == [] and runs[0]["scene"] is None
+
+
+def test_an_executed_open_keeps_its_reference_from_the_scene_camera():
+    f = OpenFlow()
+    scope = f.node._execute_action.__globals__
+    kept = []
+    scope["WristCamera"] = (
+        lambda node, *topics, **k: ("scene camera", topics[0]) if topics[0].startswith("/scene") else None
+    )
+    scope["relocalize"] = types.SimpleNamespace(capture_reference=kept.append)
+    assert f.node.execute("open", {"execute": True}, f.ctx)["executed"] is True
+    assert kept == [("scene camera", "/scene_camera/color/image_raw")]
+
+
+def test_the_gripper_decides_when_the_world_state_disagrees():
+    f = Flow()
+    f.node._close_base = Mock(return_value={"executed": True, "why": "contact"})
+    f.node.world_state_snapshot = {"gripper": {"holding": "tupperware_1"}}  # stale: it was put down
+    f.press("close_door")
+    assert "the gripper decides" in f.node.log.warning.call_args.args[0]
+    assert f.node._close_base.called and f.calls == []  # the gripper is open: close_base, as with an empty hand
+    assert f.ctx.messages()[0] == "Closing the fridge door. The arm and the wheelchair are moving."
+
+
+def test_mock_takes_the_container_from_the_world_state():
+    f = Flow(mock=True)
+    f.gripper = None  # the mock never reads the gripper
+    f.node.world_state_snapshot = {"gripper": {"holding": "tupperware_1"}}
+    f.node._close_base = Mock(return_value={"executed": False, "mock": True})
+    f.press("close_door")
+    assert f.node._close_base.called and f.calls == []
+    assert f.ctx.messages() == [HOLDING_MOVING, "Mock: fridge door closed. No arm or wheelchair motion."]
+
+
+def test_a_gripper_that_cant_be_read_stops_the_close_before_anything_moves():
+    f = Flow()
+    f.gripper = None
+    f.node._close_base = Mock()
+    with pytest.raises(EngineError) as raised:
+        f.press("close_door")
+    assert raised.value.error_code == "gripper_state_unavailable" and raised.value.recoverable
+    assert f.calls == [] and not f.node._close_base.called
+    assert f.ctx.sent[-1]["title"] == "Couldn't close the fridge" and f.ctx.sent[-1]["buttons"] == [DONE]
+
+
+def test_a_cancel_while_the_gripper_is_read_ends_the_close_cancelled():
+    f = Flow()
+    f.node._close_base = Mock()
+
+    def cancelled_while_waiting():  # self.arm's state read raises the engine's Cancelled once the goal is cancelled
+        raise Cancelled()
+
+    f.node.arm = types.SimpleNamespace(gripper_state=cancelled_while_waiting)
+    with pytest.raises(Cancelled):
+        f.press("close_door")
+    assert f.calls == [] and not f.node._close_base.called
+
+
+def test_an_open_never_reads_the_gripper():
+    f = Flow(OK, OK)
+    f.gripper = None
+    assert f.press("open_door") == OK
 
 
 def _with_outcomes(flow, *outcomes):
@@ -679,8 +811,8 @@ def _world(opened=None):
     "opened, offered",
     [
         (False, {"open_door"}),  # closed: open, not close
-        (True, {"close_door", "close_door_with_driving"}),  # open: close, not open again
-        (None, {"open_door", "close_door", "close_door_with_driving"}),  # no record yet: everything
+        (True, {"close_door"}),  # open: close, not open again
+        (None, {"open_door", "close_door"}),  # no record yet: everything
     ],
 )
 def test_each_button_needs_the_door_its_action_starts_from(opened, offered):
@@ -718,12 +850,11 @@ def test_surveyed_mark_requires_confirmation_before_motion():
 # -- commissioning (open_step_through) and the door's recorded state ------------------------------------------------
 
 
-@pytest.mark.parametrize("button", ["close_door", "close_door_with_driving"])
-def test_commissioning_refuses_both_close_buttons(button):
+def test_commissioning_refuses_the_close_button():
     f = Flow(OK)
     f.node.cfg["open_step_through"] = True
     with pytest.raises(EngineError) as raised:
-        f.press(button)
+        f.press("close_door")
     assert raised.value.error_code == "commissioning_open_only" and raised.value.recoverable
     assert f.calls == []  # nothing planned or moved
     assert "commissioning mode" in f.ctx.sent[-1]["message"] and f.ctx.sent[-1]["buttons"] == [DONE]
@@ -799,10 +930,10 @@ def test_a_short_hook_open_that_let_go_is_not_a_stop_at_the_handle(backed_off):
 
 def test_a_finished_close_clears_the_door_record_and_never_records_it_closed():
     f = OpenFlow()
-    assert f.node.execute("close", {"execute": True}, f.ctx)["executed"] is True
-    assert f.press("close_door")["executed"] is True
+    f.gripper = HOLDING  # the flick: `close`, a direct goal only (the button runs close_base, which clears it itself:
+    assert f.node.execute("close", {"execute": True}, f.ctx)["executed"] is True  # the driving close's test below)
     # the trajectory ending is not a measured seal: not closed, and no longer known open
-    assert f.writes == [("fridge_1", {"opened": None})] * 2
+    assert f.writes == [("fridge_1", {"opened": None})]
 
 
 def test_a_dry_run_close_leaves_the_door_record():
@@ -821,7 +952,7 @@ def test_a_finished_driving_close_clears_the_door_record(allow_execute, writes):
     scope = load(
         NODE,
         set(),
-        {"_close_base"},
+        {"_close_base", "_scene_camera"},
         EngineError=EngineError,
         BaseError=RuntimeError,
         math=__import__("math"),
@@ -838,6 +969,7 @@ def test_a_finished_driving_close_clears_the_door_record(allow_execute, writes):
     node.cfg = dict.fromkeys(("scene_color_topic", "scene_camera_info_topic", "scene_depth_topic"), "")
     node.cfg.update(base_max_speed=0.2, allow_execute=allow_execute)
     node.get_logger = lambda: Mock()
+    node._ui_holding = lambda action_id: False  # the gripper reads an empty hand
     written = []
     ctx = Mock()
     ctx.update_object = lambda instance_id, **fields: written.append((instance_id, fields))
@@ -863,9 +995,54 @@ def test_a_finished_open_records_the_door_open():
     assert f.writes == [("fridge_1", {"opened": True})]
 
 
+def _record_views(scope, monkeypatch):
+    """door_common.ui_view's hooks in the node's scope, recorded: the planning view is on by default."""
+    views = []
+
+    class View:
+        def __init__(self, *a, **k):
+            views.append(self)
+            self.calls = []
+
+        def tee(self, output):
+            return output
+
+        def on_look(self, *a):
+            pass
+
+        def begin(self, *a):
+            self.calls.append("begin")
+
+        def watch_legs(self, planner):
+            self.calls.append("watch_legs")
+
+        def end(self, failed=False):
+            self.calls.append(("end", failed))
+
+    monkeypatch.setitem(scope, "ui_view", types.SimpleNamespace(view=View))
+    monkeypatch.setattr(scope["constants"], "MEASURED", {}, raising=False)  # the view's door sizes: none here
+    for module, name, value in (
+        ("dc", "camera", lambda: None),
+        ("dc", "set_output", lambda fn: None),
+        ("shared_open", "configure", lambda **k: None),
+    ):  # the rest the view's wiring touches, where the stand-ins lack it
+        if not hasattr(scope[module], name):
+            monkeypatch.setattr(scope[module], name, value, raising=False)
+    if "sys" not in scope:
+        monkeypatch.setitem(scope, "sys", sys)
+    return views
+
+
+def _record_line_ups(node, monkeypatch):
+    """The line-up guide (on by default), recorded: it waits for a press, so it is line_up.py's own tests' job."""
+    line_ups = []
+    monkeypatch.setattr(node, "_line_up", lambda ctx, ui, camera: line_ups.append(ui), raising=False)
+    return line_ups
+
+
 @pytest.mark.parametrize("allow_execute", [False, True])
 @pytest.mark.parametrize("ui", [False, True])
-def test_deployment_default_open_uses_the_stationary_hook(allow_execute, ui):
+def test_deployment_default_open_uses_the_stationary_hook(allow_execute, ui, monkeypatch):
     flow = OpenFlow()
     fragment = NODE.parents[1] / "rammp-alternative.yaml"
     defaults = yaml.safe_load(fragment.read_text())["params"]
@@ -879,6 +1056,8 @@ def test_deployment_default_open_uses_the_stationary_hook(allow_execute, ui):
 
     scope = flow.node._execute_action.__func__.__globals__
     scope["open_door"].run = open_run
+    views = _record_views(scope, monkeypatch)
+    line_ups = _record_line_ups(flow.node, monkeypatch)
     if ui and not allow_execute:
         with pytest.raises(EngineError) as failed:
             flow.press("open_door")
@@ -895,15 +1074,49 @@ def test_deployment_default_open_uses_the_stationary_hook(allow_execute, ui):
     assert not settings["hook_fallback"] and not settings["base_moves"]
     assert settings["grasp_offset"] == 0.10
     assert settings["drive_chair"] is None
+    assert [v.calls for v in views] == (
+        [["begin", "watch_legs", ("end", False)]] if ui else []
+    )  # a UI open shows plans
+    assert len(line_ups) == (1 if ui else 0)  # a UI open lines the chair up first; a goal without the UI does not
 
 
-def test_the_close_button_runs_at_the_deployments_close_speed():
+@pytest.mark.parametrize(
+    "outcome, failed",
+    [
+        ("done", False),  # opened: the view was already down from the first arm move; the feed stops
+        ("refused", True),  # a failure keeps its last picture up beside the notice until the action ends
+        ("cancelled", False),  # a Stop or cancel takes it down at once
+    ],
+)
+def test_the_planning_view_ends_whatever_way_the_open_ends(outcome, failed, monkeypatch):
+    flow = OpenFlow()
+    flow.node.cfg.update(yaml.safe_load((NODE.parents[1] / "rammp-alternative.yaml").read_text())["params"])
+    flow.node.cfg["allow_execute"] = True
+
+    def open_run(*a, **k):
+        if outcome == "refused":
+            raise EngineError("no_plan", "no hook path to the handle")
+        if outcome == "cancelled":
+            raise Cancelled()
+        return True
+
+    scope = flow.node._execute_action.__func__.__globals__
+    scope["open_door"].run = open_run
+    views = _record_views(scope, monkeypatch)
+    _record_line_ups(flow.node, monkeypatch)
+    with contextlib.suppress(EngineError, Cancelled):
+        flow.press("open_door")
+    assert [v.calls for v in views] == [["begin", "watch_legs", ("end", failed)]]
+
+
+def test_a_close_goal_with_no_speed_runs_at_the_deployments_close_speed():
     f = DriveFlow(0.0)
+    f.gripper = HOLDING  # the flick, sent directly (the button runs close_base, at its own settings)
     speeds, run = [], f.close_door.run
     f.close_door.run = lambda *a, speed, **k: speeds.append(speed) or run(*a, speed=speed, **k)
-    f.press("close_door")
+    f.node.execute("close", {"execute": True, "drive_base": True}, f.ctx)
     f.node.cfg["close_speed"] = 1.0
-    f.press("close_door")
+    f.node.execute("close", {"execute": True, "drive_base": True}, f.ctx)
     assert speeds == [0.7, 1.0]
 
 
@@ -912,7 +1125,7 @@ def test_the_close_button_runs_at_the_deployments_close_speed():
     [
         ("open_door", True, True, True),  # the line-up waits at the start pose for this press
         ("open_door", False, True, False),  # no UI session: no one could press Open the door
-        ("open_door", True, False, False),  # ui_line_up off (the default)
+        ("open_door", True, False, False),  # ui_line_up off
     ],
 )
 def test_the_line_up_is_armed_only_for_a_ui_open_someone_can_answer(button, session, on, armed):
