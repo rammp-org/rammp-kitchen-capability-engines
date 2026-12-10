@@ -83,8 +83,12 @@ class ContactThresholds:
             return
         accepted, said = self._set(None)
         self._raised = not accepted
-        log = self.node.get_logger().info if accepted else self.node.get_logger().error
-        log(f"contact stop: default profile {'back' if accepted else 'NOT restored'} ({said})")
+        # one line per severity: rclpy refuses a second severity from the same line (ValueError), which here replaced
+        # how the task ended (12-08 close_base: a refused restore under the e-stop after one that came back)
+        if accepted:
+            self.node.get_logger().info(f"contact stop: default profile back ({said})")
+        else:
+            self.node.get_logger().error(f"contact stop: default profile NOT restored ({said})")
 
     @contextlib.contextmanager
     def during(self, thresholds):

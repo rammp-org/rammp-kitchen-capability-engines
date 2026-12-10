@@ -17,6 +17,7 @@ result says so. Someone stands at the e-stop whenever allow_execute is on.
 """
 
 import math
+import sys
 import threading
 
 import numpy as np
@@ -30,7 +31,7 @@ from door_common.contact import ContactThresholds
 from door_common.contact import parameter as contact_parameter
 from rammp_orchestrator_interfaces.msg import ActionAvailability
 
-from . import close_door, handle_model, open_door, recording, ui_text
+from . import close_door, handle_model, open_door, recording, ui_text, ui_view
 from .kinematics import Chain
 from .perception import WristCamera
 from .tee_logger import TeeLogger
@@ -54,6 +55,10 @@ def _schema(default):
 PARAMS = {
     "allow_execute": False,
     "data_dir": "/microwave_data",
+    # each run's debug files in data_dir: the run log (runs/<time>_<what>/: run.json, arm.npz, camera frames,
+    # console.log, a dry run's plan.json), every detection frame (detections/) and placements.jsonl. Off by default:
+    # the demo writes only door.json, which the close reads back
+    "debug_files": False,
     # mock (mock:=true) only: force the plan/gate stage's result (the reconfiguration check and whatever the
     # capability chains after it, e.g. push-open plannability -- door_common.open_door.MOCK_AFTER_SWING) instead of
     # asking cuRobo for real against a test URDF that wasn't built to agree with it. Both outcomes land on the same
@@ -112,10 +117,10 @@ PARAMS = {
     # ... and the grasp itself (m, arm base to the grasp point): the farthest point of the open, since the handle
     # swings toward the arm as the door opens. Raise it with max_reach_m (the swing's first waypoint is the grasp)
     "grasp_max_reach_m": shared_open.MAX_REACH,
-    # every run also records a rosbag into its run folder (bag.RunBag): the wrist and scene cameras' colour, depth
-    # and intrinsics bag_frame_hz times a second, and TF. A 640x400 frame (colour + depth) is ~1.3 MB, so at 0.5 Hz
-    # the two cameras are ~75 MB a minute; past bag_max_mb no more frames (TF still). The arm's joints are in the
-    # run's arm.npz (RunLog), what the node logs (errors too) in its console.log
+    # record_bag: each run records a rosbag into its run folder (bag.RunBag): the wrist and scene cameras' colour,
+    # depth and intrinsics bag_frame_hz times a second, and TF. A 640x400 frame (colour + depth) is ~1.3 MB, so at
+    # 0.5 Hz the two cameras are ~75 MB a minute; past bag_max_mb no more frames (TF still). Off by default: the demo
+    # writes no recordings
     # the open's plan search (door_common.open_door.plan_open: grasp tilts x arm configurations x swings, PyBullet IK)
     # in this many forked processes; 1: in the node's own, as before. The plan picked is the same either way.
     # 12-03/04 and 12-07/08 on gen_1_5 with 8: the open's whole planning 14-23 s, ~55 s in one process
@@ -137,7 +142,11 @@ PARAMS = {
     "line_up_across_m": 0.08,
     "line_up_yaw_deg": 6.0,
     "line_up_timeout_s": 300.0,
-    "record_bag": True,
+    # an open from the UI shows its steps on the Stop panel, and its looks and cuRobo's plans on the UI's camera
+    # overlay until the hand takes the handle (ui_view.py, door_common.ui_view). Off: the panel says only that the
+    # arm is moving until then
+    "ui_planning_view": False,
+    "record_bag": False,
     "bag_frame_hz": 0.5,
     "bag_max_mb": 300.0,
     # ... and the wrist camera's rectified stereo pair, for a learned stereo matcher later (+~15 MB a minute at 0.5):
@@ -315,6 +324,7 @@ class Capability(CapabilityEngine):
             self.cfg[name] = contact_parameter(name, self.cfg[name])
         self._contact = ContactThresholds(self, self.arm)
         open_door.configure(self.cfg["data_dir"])
+        dc.set_debug_files(self.cfg["debug_files"])
         dc.enable_chair_collision()  # the moves PyBullet plans stay out of the chair and user, as cuRobo's do
         open_door.VIEW_DISTS = tuple(float(v) for v in self.cfg["view_dists"])
         open_door.VIEW_HEIGHTS = tuple(float(v) for v in self.cfg["view_heights"])
@@ -349,6 +359,7 @@ class Capability(CapabilityEngine):
         if mock_plan is not None:
             self.get_logger().info(f"mock_plan={self.cfg['mock_plan']}: the plan/gate stage is forced, not real")
         self._fk = None  # the arm's forward kinematics, from its model (read in the first close)
+        self._view = None  # this open's planning view (ui_view), while one runs: it hears every line said
         self._mock_attempts = {}  # mock_fail_repeat's count, per action_id, across separate goals (_mock_outcome)
         if self.cfg["record_bag"] and not self.mock:
             self._set_up_bag()
@@ -413,6 +424,8 @@ class Capability(CapabilityEngine):
             mode = self.cfg["ui_line_up_mode"]
             if line_up and mode != "floor_box_scene":
                 open_door.LINE_UP = lambda mode=mode: self._line_up(ctx, ui, label, mode)
+            # the line-up runs before the open's looks, the planning view's feed from the first look: one at a time
+            view = self._planning_view(ui) if action_id == "open" and self.cfg.get("ui_planning_view") else None
             try:
                 try:
                     if line_up and mode == "floor_box_scene":
@@ -425,6 +438,12 @@ class Capability(CapabilityEngine):
                 finally:
                     if line_up:
                         open_door.LINE_UP = None
+                    if view is not None:  # a failure keeps its last picture up beside its notice; a Stop does not
+                        self._view = None
+                        shared_open.configure(LOOK_HOOK=None)
+                        error = sys.exc_info()[1]
+                        stopped = isinstance(error, Cancelled) or ui.user_stopped or ctx.cancelled()
+                        view.end(failed=error is not None and not stopped)
             except EngineError as error:
                 # stopped on the UI: the "Stopped" notice has said so; an orchestrator cancel has taken the UI back
                 if ui.user_stopped or ctx.cancelled():
@@ -443,6 +462,8 @@ class Capability(CapabilityEngine):
                     ui_text.retry(action_id, str(error), said, arm_error), label, title=f"Unable to {title.lower()}"
                 ):
                     raise
+                if view is not None:
+                    ui.hide_overlay()  # the failed try's last picture: not this try's
                 continue
             except Cancelled:
                 raise  # Stop showed its own notice; an orchestrator cancel has taken the UI back
@@ -466,6 +487,26 @@ class Capability(CapabilityEngine):
             said.append(str(text))
             del said[:-200]
         self.get_logger().info(text)
+        view = getattr(self, "_view", None)
+        if view is not None:
+            view.say(text)
+
+    def _planning_view(self, ui):
+        """The open's view on the UI (ui_view) while it looks and plans, begun on this thread and hooked to the looks
+        and self.arm's plans. The caller ends it."""
+        view = ui_view.view(ui, log=self.get_logger().warning)
+        fk = None
+        try:
+            if self._fk is None:  # the arm's own model, as the planner plans on it (/arm/robot_description)
+                self._fk = Chain(self.arm.robot_description())
+            fk = lambda qs: self._fk.poses(qs)[0]  # noqa: E731
+        except Exception as error:  # noqa: BLE001 -- the view draws each plan's goal instead
+            self.get_logger().warning(f"UI planning view: no arm model, plans drawn by their goals: {error!r}")
+        view.watch_arm(self.arm, fk)
+        shared_open.configure(LOOK_HOOK=view.on_look)
+        self._view = view
+        view.begin(self, dc.camera)
+        return view
 
     def _floor_box(self, ctx, ui):
         """Before the arm moves (floor_box_scene): the chair driven to the microwave on the scene camera, the box placed

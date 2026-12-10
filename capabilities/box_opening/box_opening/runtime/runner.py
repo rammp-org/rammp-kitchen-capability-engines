@@ -8,6 +8,7 @@ never auto-continues past a cancel.
 
 import json
 import math
+import os
 import re
 import shutil
 import threading
@@ -35,6 +36,8 @@ from box_opening.constants import (
     SANITY_MARGIN_RAD,
     START_GATE_RAD,
     mission_frames_enabled,
+    rows_fd,
+    run_log_enabled,
     state_dir,
 )
 from box_opening.geometry import ang_diff
@@ -533,7 +536,15 @@ def line_profile(leg, params, time_scale=1.0, speed_cap=None):
     return None
 
 
+# THE DESCENTS AT SLOW MODE'S SPEED (owner 2026-12-09): run 20261209-070831 at speed_scale 1.0 stopped its press
+# 56 mm over the lid: the springs of the arm's joint impedance read 12.4 N as the stroke sped down through free
+# air, and the press took that for the button. Whatever the run's speed_scale, the moves that come down onto
+# something and stop where they meet it fly no faster than they did at CONTACT_TIME_SCALE, as flown through
+# 2026-12-09
+CONTACT_LEGS = frozenset({"depth:approach", "depth:press", "depth:touch", "grip:down", "place:down", "place:touch"})
+CONTACT_TIME_SCALE = 0.5
 RUNS_KEPT = 100  # newest run records kept in the runs folder, their side files with them (~20 KB a record)
+RECORD_NAMES = 1000  # names tried for a run's record within one second before it goes unkept
 
 
 def prune_runs(log_dir, kept=RUNS_KEPT):
@@ -555,11 +566,26 @@ class Runner:
         self.margin_rad = margin_rad
         self._log_dir = Path(log_dir if log_dir is not None else state_dir() / "runs")
         self._log_path = None
-        # REVIEW_RULES R6: the run log is always kept; the per-execution flight files and the
-        # room maps beside it (side_file) only where the run keeps its camera frames too
-        # ($BOX_OPENING_MISSION_FRAMES, the node's `mission_frames`, off by default). The
-        # folder keeps the newest RUNS_KEPT records, this one made room for now
+        # REVIEW_RULES R6: the per-execution flight files and the room maps beside the run log
+        # (side_file) only where the run keeps its camera frames too ($BOX_OPENING_MISSION_FRAMES,
+        # the node's `mission_frames`, off by default). The folder keeps the newest RUNS_KEPT
+        # records, this one made room for now
         self.side_files = mission_frames_enabled() if side_files is None else bool(side_files)
+        # The run's rows (_append). Whoever started the run reads them from a pipe (rows_fd: the
+        # node's progress and world state), never from the disk. The file of them is a debug record:
+        # kept where the node's `run_log` says so, with the side files (they are named after it),
+        # and by a run from a terminal ($BOX_OPENING_RUN_LOG not set)
+        self.keep_record = self.side_files or run_log_enabled()
+        self._rows_fd = rows_fd()
+        self._rows_lock = threading.Lock()
+        self._rows_torn = False  # part of a line went down the pipe before it filled
+        if self._rows_fd is not None:
+            try:
+                os.set_blocking(self._rows_fd, False)  # a reader that has stopped reading never holds the run
+            except OSError:
+                self._rows_fd = None
+        self._record_lost = False  # a row could not be written: said the once
+        self.last_go = None  # time.time() of the newest line-up go this run noted (reach_lid_off.RunClock)
         prune_runs(self._log_dir, RUNS_KEPT - 1)
         # an overlapped gripper command that outlives a run(): sent at fix
         # commit or on arrival at the hop, joined lazily before anything
@@ -785,6 +811,16 @@ class Runner:
         return None
 
     # -- run ----------------------------------------------------------------
+    def _descents_kept_slow(self, legs):
+        """CONTACT_LEGS' speeds lowered, once per leg, so that times the run's time_scale they fly no faster
+        than at CONTACT_TIME_SCALE. A warped leg keeps its baked timing (its speed is a do-not-dilate 1.0)."""
+        if self.time_scale <= CONTACT_TIME_SCALE:
+            return
+        for leg in legs:
+            if leg.name in CONTACT_LEGS and not leg.warp and not getattr(leg, "kept_slow", False):
+                leg.speed *= CONTACT_TIME_SCALE / self.time_scale
+                leg.kept_slow = True
+
     def run(self, legs, execute, lookahead=None):
         """Execute legs in merge groups.
 
@@ -795,6 +831,7 @@ class Runner:
         after the run as before. Never hosted on a guarded stroke."""
         self.lookahead_result = None
         self.lookahead_stood_s = None  # how long the host's arm stood at its end for the lookahead (LegResult.stood_s)
+        self._descents_kept_slow(legs)
         log.info(self.preview(legs))
         if not execute:
             log.info("dry-run complete — nothing moved (add --execute)")
@@ -1874,10 +1911,24 @@ class Runner:
         return LegResult(leg.name, outcome, ok, detail, t_wall=time.monotonic() - t0, gripper_pos=float(pos))
 
     def _record(self):
-        """This run's jsonl, named when its first row or side file is written."""
-        self._log_dir.mkdir(parents=True, exist_ok=True)
+        """This run's jsonl, named and made when its first row or side file is written. No two runs
+        share one: a name is taken by creating its file, and a run started in a second another
+        has taken is run-<stamp>-2, -3, ..."""
         if self._log_path is None:
-            self._log_path = self._log_dir / time.strftime("run-%Y%m%d-%H%M%S.jsonl")
+            self._log_dir.mkdir(parents=True, exist_ok=True)
+            stem = time.strftime("run-%Y%m%d-%H%M%S")
+            for n in range(1, RECORD_NAMES + 1):
+                path = self._log_dir / ("%s.jsonl" % stem if n == 1 else "%s-%d.jsonl" % (stem, n))
+                try:
+                    with open(path, "x"):
+                        pass
+                except FileExistsError:
+                    continue
+                self._log_path = path
+                self._send({"record": str(path)})
+                break
+            else:
+                raise OSError("no free name for the run's record in %s" % self._log_dir)
         return self._log_path
 
     def side_file(self, name):
@@ -1900,10 +1951,42 @@ class Runner:
     def log_dir(self):
         return self._log_dir
 
+    def _send(self, msg):
+        """One line down the pipe to whoever started this run (rows_fd), where there is one. Never
+        the run's to fail on or to wait on: a reader that has gone is a row unsent, and so is a row
+        for a pipe its reader has let fill (a line cut short by that is ended, so the next one reads)."""
+        if self._rows_fd is None:
+            return
+        data = (json.dumps(msg) + "\n").encode()
+        with self._rows_lock:  # whole lines: legs and notes are written from more than one thread
+            if self._rows_torn:
+                data = b"\n" + data
+            try:
+                size = len(data)
+                while data:
+                    data = data[os.write(self._rows_fd, data) :]
+                self._rows_torn = False
+            except BlockingIOError:
+                self._rows_torn = self._rows_torn or len(data) < size
+            except OSError:
+                self._rows_fd = None
+
     def _append(self, row):
-        """One row onto this run's jsonl (created on the first row)."""
-        with open(self._record(), "a") as f:
-            f.write(json.dumps(row) + "\n")
+        """One row of this run: sent to whoever started it (_send), and written onto its jsonl
+        (created on the first row) where the record is kept (keep_record). A row that cannot be
+        written is said once and costs the run nothing."""
+        if row.get("leg") == "line_up" and row.get("stage") == "go" and row.get("t") is not None:
+            self.last_go = float(row["t"])
+        self._send(row)
+        if not self.keep_record:
+            return
+        try:
+            with open(self._record(), "a") as f:
+                f.write(json.dumps(row) + "\n")
+        except OSError as e:
+            if not self._record_lost:
+                self._record_lost = True
+                log.info("[runner] the run log is not kept (%s)" % e)
 
     def note(self, kind, **fields):
         """A non-leg row in the run log (the detected fix, the touch's

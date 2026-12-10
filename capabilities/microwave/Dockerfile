@@ -61,8 +61,9 @@ RUN curl -fsSL https://repo.download.nvidia.com/jetson/jetson-ota-public.asc \
 ENV YOLO_AUTOINSTALL=false YOLO_OFFLINE=true YOLO_CONFIG_DIR=/tmp/ultralytics
 
 # ramms_ui_tools (rammp-org/ramms-demo-ui-tools, pinned): the RammpUI-styled frames of the line-up guide (ui_line_up,
-# line_up.py). Its own dependencies are already here: numpy (the base), OpenCV (python3-opencv) and Pillow
-# (Ultralytics'), so none are installed with it (pip's opencv-python-headless would shadow the system cv2)
+# line_up.py, floor_box.py) and the open's planning view (ui_planning_view, door_common.ui_view). Its own dependencies
+# are already here: numpy (the base), OpenCV (python3-opencv) and Pillow (Ultralytics'), so none are installed with it
+# (pip's opencv-python-headless would shadow the system cv2)
 RUN pip install --no-cache-dir --no-deps \
     https://github.com/rammp-org/ramms-demo-ui-tools/archive/1f9e6b3b3e69b0be7b936cece005276cb75cd675.tar.gz
 # glibc's malloc keeps a frame's memory instead of faulting it in again every frame (ramms_ui_tools docs/performance.md)

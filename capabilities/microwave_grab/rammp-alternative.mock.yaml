@@ -37,7 +37,8 @@ params:
   microwave_border_m: 0.0254  # 1 inch, above and below the cavity
   ui_bridge_node_name: ui_bridge_node
   "arm.service_call_s": 30.0
-  record_bag: true
+  record_bag: false  # the per-run bag (runs/); off for demos
+  debug_files: false  # the diagnostic files in state_dir (plans/, last_*.json, descents/)
   bag_frame_hz: 1.0
   bag_state_hz: 25.0
   # the run bag stops taking camera sets and SAM3 overlays at this size (MB; ~2.6 MB/s with both cameras at 1 Hz);

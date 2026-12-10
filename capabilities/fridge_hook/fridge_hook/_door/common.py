@@ -165,6 +165,10 @@ LAST_GRASP_FILE = DATA_DIR / "last_grasp.json"
 DOOR_FILE = DATA_DIR / "door.json"
 RUNS_DIR = DATA_DIR / "runs"
 DETECT_FRAMES_DIR = DATA_DIR / "detections"
+# The debug files: each run's RunLog folder (run.json, arm.npz, frames), its console.log, every look's detection
+# frame and close_base's plan.json and close.csv. False (the node's debug_files): none of them is written. The files a
+# later action reads back (DOOR_FILE, the relocalization reference, the proven opens) are written either way
+DEBUG_FILES = False
 
 
 def configure_paths(data_dir):
@@ -1311,9 +1315,13 @@ class RunLog:
     Read-only towards the arm: it only wraps the arm's send/gripper calls to note them."""
 
     def __init__(self, what, args, ai):
+        self.ai = ai
+        if not DEBUG_FILES:  # no folder, no sampler, nothing wrapped: every method below does nothing
+            self.dir = None
+            return
         # read the arm before starting the sampler or wrapping anything: if this raises, nothing is left running
         start = arm_snapshot(ai.get_state())
-        self.ai, self.t0 = ai, time.time()
+        self.t0 = time.time()
         self.dir = RUNS_DIR / f"{time.strftime('%Y%m%d_%H%M%S')}_{what}"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.data = {
@@ -1331,6 +1339,8 @@ class RunLog:
 
     @timing.timed("debug_log_write")
     def event(self, kind, **kw):
+        if self.dir is None:
+            return
         self.data["events"].append({"t": round(time.time() - self.t0, 3), "kind": kind, **_jsonable(kw)})
         try:
             (self.dir / "run.json").write_text(json.dumps(self.data, indent=1))
@@ -1340,6 +1350,8 @@ class RunLog:
     @timing.timed("debug_capture")
     def frame(self, tag, *, timeout_s=None):
         """One RGB-D frame from the wrist camera, saved here with the arm's state (camera read only)."""
+        if self.dir is None:
+            return
         try:
             f = grab_frames(1, timeout_s=timeout_s)[0]
             stem = save_frame(f, tag, self.dir, arm_state=self.ai.get_state())
@@ -1406,6 +1418,8 @@ class RunLog:
             self._wrapped.append("gripper")
 
     def close(self, ok):
+        if self.dir is None:
+            return
         for name in self._wrapped:
             self.ai.__dict__.pop(name, None)
         self._stop.set()

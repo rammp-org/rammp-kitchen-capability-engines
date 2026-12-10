@@ -63,6 +63,9 @@ EARLY_EMPTY_ATTEMPTS = None  # opt in per capability
 MAX_EMPTY_RETRIES = 8  # per look: retries on an empty read (viewpoint-dependent YOLO misses)
 DETECT_AGREE = 0.03
 HINGE_AGREE = 0.03  # the two agreeing looks' hinges must agree this well too (horizontal)
+# HOTFIX 2026-12-10: the wrist camera's hand/eye error on gen_1_5, added to everything the looks place (m, arm frame):
+# grab_container's grasp_offset_m (the camera reads ~2 cm high and ~1 cm far, engines #84)
+HAND_EYE_OFFSET_M = np.array([-0.008, 0.0, -0.021])
 NORMAL_AGREE_DEG = None  # ... and their door normals this well (deg). None: not compared (a detected hinge says it)
 # where the handle is expected (lo, hi) in the arm's frame: a refusal outside. None: no gate (the planner's reach, IK
 # and collision checks decide). The microwave's bench values; the fridge sets None
@@ -334,7 +337,9 @@ LOOK_HOOK = None  # (frame, tag, attempt, detection or None, detector) after eve
 def _save_frame(frame, tag, attempt, det):
     """Keep every detection's colour + depth frame (and the result) for looking at misses afterwards: real
     depth (uint16 mm), K and the camera pose (common.save_frame). Until 10-21 the depth was written
-    as a float32 PNG, which saturated to 0/255 -- those older frames have no usable depth."""
+    as a float32 PNG, which saturated to 0/255 -- those older frames have no usable depth. Only with dc.DEBUG_FILES."""
+    if not dc.DEBUG_FILES:
+        return
     try:
         arm_state = None
         if FRAME_ARM is not None:
@@ -474,6 +479,11 @@ def detect_handle():
     # either look may have no door face (the fridge's door_square_to_arm fits none when the bar has depth)
     door_z = None if zra is None or zrb is None else np.mean([zra, zrb], axis=0)
     door_mid = None if mida is None or midb is None else np.mean([mida, midb], axis=0)
+    say(f"hand/eye correction {np.round(HAND_EYE_OFFSET_M, 3)} m on the looks (handle seen at {np.round(h, 4)})")
+    h = h + HAND_EYE_OFFSET_M
+    hinge = None if hinge is None else hinge + HAND_EYE_OFFSET_M
+    door_mid = None if door_mid is None else door_mid + HAND_EYE_OFFSET_M
+    door_z = None if door_z is None else door_z + HAND_EYE_OFFSET_M[2]
     if door_z is not None and not (door_z[0] < h[2] < door_z[1] and 0.15 <= door_z[1] - door_z[0] <= 0.60):
         say(f"door z range {np.round(door_z, 3)} doesn't fit a door around the handle -- not saving it")
         door_z = None

@@ -41,6 +41,9 @@ params:
   # true only for attended runs, someone on the e-stop.
   allow_execute: false
   data_dir: /microwave_data
+  # Each run's debug files in data_dir: run logs (runs/), detection frames (detections/), console.log, a dry
+  # run's plan.json, placements.jsonl. Off: only door.json, which the close reads back, is written.
+  debug_files: false
   # Wrist camera; depth must be aligned to colour. camera_frame "" = the colour image's frame_id.
   # depth/image_rect_raw is every wrist camera's, and aligned to colour on the D405 and the OAK; the
   # D435i's is not -- with it, override this to /wrist_camera/aligned_depth_to_color/image_raw.
@@ -89,9 +92,11 @@ params:
   ui_line_up: false
   ui_line_up_mode: floor_box_wrist
   ui_line_up_style: ghost_top
-  # Every run's rosbag (in its run folder): both cameras' colour, depth and intrinsics bag_frame_hz times a
-  # second, the detections and TF (~75 MB a minute at 0.5); no more frames past bag_max_mb.
-  record_bag: true
+  # An open from the UI shows its steps, its looks and cuRobo's plans on the UI until the hand takes the handle.
+  ui_planning_view: false
+  # Each run's rosbag (in its run folder): both cameras' colour, depth and intrinsics bag_frame_hz times a
+  # second, the detections and TF (~75 MB a minute at 0.5); no more frames past bag_max_mb. Off for the demo.
+  record_bag: false
   bag_frame_hz: 0.5
   bag_max_mb: 300.0
   # The wrist camera's rectified stereo pair in the bag too (~15 MB a minute more at 0.5); "" = not recorded.

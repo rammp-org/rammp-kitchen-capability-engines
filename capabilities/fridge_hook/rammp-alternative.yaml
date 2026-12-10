@@ -104,6 +104,7 @@ params:
   base_profile: low
   open_timing_enabled: true
   stage_viz_enabled: true
+  ui_planning_view: false
   motion_stop_details: false
   motion_camera_timeout_s: 0.0
   go_to_start_stepped: false
@@ -147,8 +148,8 @@ params:
   ui_line_up_style: ghost_top
   # ... lined up within these of where the 2026-12-09 20:08 open stood (line_up.REF); provisional
   line_up_along_m: 0.05
-  line_up_across_m: 0.04
-  line_up_yaw_deg: 3.0
+  line_up_across_m: 0.08
+  line_up_yaw_deg: 6.0
   line_up_timeout_s: 300.0
   open_step_through: false
   data_dir: /fridge_data
@@ -232,8 +233,12 @@ params:
   # boxer's 3D boxes and TF (~150 MB a minute at 1). "" for any scene topic: no scene camera; for boxes_topic: no boxes.
   # wrist_infra*: the wrist camera's rectified stereo pair with its camera_infos, for running FoundationStereo on later
   # (~30 MB a minute more at 1; any "": not recorded). The wrist OAK publishes them only with
-  # depth.i_left_rect_publish_topic and depth.i_right_rect_publish_topic true.
-  record_bag: true
+  # depth.i_left_rect_publish_topic and depth.i_right_rect_publish_topic true. Off by default: no disk writes in a demo.
+  record_bag: false
+  # debug_files: each run's debug files under <data_dir>/runs (run.json, arm.npz, frames, console.log), each look's
+  # detection frame and close_base's plan.json and close.csv. false: none written. door.json, the relocalization
+  # reference and the proven opens, which later actions read back, are written either way.
+  debug_files: false
   bag_frame_hz: 1.0
   scene_color_topic: /scene_camera/color/image_raw
   scene_camera_info_topic: /scene_camera/color/camera_info
