@@ -78,10 +78,17 @@ def _world(opened=None):
     return {"objects": objects}
 
 
-def test_a_never_touched_microwave_offers_only_open(scope):
+def test_a_microwave_with_no_record_offers_both(scope):
+    """No record: never touched, an orchestrator restart, a door opened by hand or by another action, or this node's
+    own close (which clears it). Refusing the close there left an open door with no Close Door button."""
     node = _node(scope)
-    offered = {a.action_id: a.available for a in node.availability("obj", {"objects": {}})}
-    assert offered == {"open_door": True, "close_door": False}
+    for world in ({"objects": {}}, {"objects": {"obj": {"perception_class": "microwave"}}}, _world_record(None)):
+        offered = {a.action_id: (a.available, a.reason) for a in node.availability("obj", world)}
+        assert offered == {"open_door": (True, ""), "close_door": (True, "")}
+
+
+def _world_record(opened):
+    return {"objects": {"obj": {"perception_class": "microwave", "opened": opened}}}
 
 
 def test_once_opened_close_is_offered_and_open_is_refused(scope):

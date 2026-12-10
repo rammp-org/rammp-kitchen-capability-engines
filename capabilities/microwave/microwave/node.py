@@ -173,6 +173,11 @@ PARAMS = {
     # 8.6 at the stop, the others under half their thresholds. J6's motor was then at 8.5 of the stream's 9 N.m
     # torque limit (close_door.GAINS), so the seat can load J6 to about 7.8 at most
     "close_contact_thresholds": [16.0, 16.0, 12.0, 12.0, 7.0, 8.0, 4.0],
+    # a door file (the open's door.json, kept from an open with the chair at the line-up's spot) the close plans from
+    # when data_dir's has no open door in it: no open since the files were cleared, a door opened by hand, or a
+    # close already run (close_door.door_for_close). "" (off): the close then refuses, as before. Only right while
+    # the chair stands where it stood for that open: the file is in arm_mount
+    "close_default_door": "",
 }
 
 
@@ -675,17 +680,20 @@ class Capability(CapabilityEngine):
     def availability(self, instance_id, world_state):
         """The UI is offered only the one-press actions (UI_ACTIONS); `open` / `close` stay callable directly (their
         params need setting: from the UI they would only dry-run). Gated (not omitted -- still applies to this
-        object) on the door's own opened state, written by execute() below on a real success: open_door refused
-        once it's already open, close_door refused while it isn't -- unknown (never touched) counts as closed,
-        matching a microwave that starts shut (box_opening's own gate, same pattern)."""
+        object) on the door's `opened` record, only where the record says otherwise: open_door refused while it
+        says open (a finished open writes that), close_door refused while it says closed (manual_close writes that
+        when the user confirms the door shut). With no record both are offered: the record is by instance, and it
+        is missing after an orchestrator restart, for a door opened by hand or by another action, and after this
+        node's own close (execute() clears it: nothing measures the seal)."""
         offered = [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
-        opened = ((world_state.get("objects") or {}).get(instance_id) or {}).get("opened") is True
+        opened = ((world_state.get("objects") or {}).get(instance_id) or {}).get("opened")
         action_of = {"open_door": "open", "close_door": "close"}
         out = []
         for a in offered:
             wants_open = action_of[a.action_id] == "open"
-            why = "the microwave door is already open" if wants_open and opened else ""
-            why = why or ("the microwave door is already closed" if not wants_open and not opened else "")
+            why = ""
+            if isinstance(opened, bool) and opened == wants_open:
+                why = "the microwave door is already open" if opened else "the microwave door is already closed"
             out.append(ActionAvailability(action_id=a.action_id, available=not why, reason=why))
         return out
 
@@ -812,6 +820,7 @@ class Capability(CapabilityEngine):
                         # planned from the view pose either way (from home the way above the door runs into joint
                         # limits), reached from where the arm is
                         plan_from=None if at_view or open_door.VIEW_JOINTS_DEG is None else open_door.view_joints(),
+                        default_door=self.cfg.get("close_default_door", ""),
                         **settings,
                     )
         except dc.Refused as e:
@@ -836,7 +845,9 @@ class Capability(CapabilityEngine):
                 recoverable=True,
             )
         if execute:
-            ctx.update_object(self.instance_id, opened=action_id == "open")
+            # an open: the door is open. A close: its record cleared, not written closed -- the push ending on its
+            # force doesn't show the latch caught, and a door left ajar must stay closable (availability)
+            ctx.update_object(self.instance_id, opened=True if action_id == "open" else None)
         extra = {"mock": True} if self.mock else {}
         if returned_home is not None:
             extra["returned_home"] = returned_home

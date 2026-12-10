@@ -36,6 +36,7 @@ import multiprocessing
 import re
 import signal
 import time
+from pathlib import Path
 
 import numpy as np
 from capability_engine.arm import GripperTarget, JointTarget
@@ -532,8 +533,52 @@ def return_home(ai, df):
     return home
 
 
+OPEN_FROM_DEG = 30.0  # a door open less than this has nothing to push from
+
+
+def door_for_close(door_file, default_door="", door_deg=None):
+    """The door the close plans from, and where it came from: `door_file`'s (the open's) when it holds a door open
+    OPEN_FROM_DEG or more, or `door_deg` says how far it is open; else `default_door`'s (a file kept from an open with
+    the chair at the line-up's spot), where one is set and holds an open door. `door_file` has no open door when
+    no open has run since it was cleared, when the door was opened by hand, and after a close (which writes it shut).
+    Raises Refused where neither has one."""
+
+    def read(path):
+        try:
+            door = json.loads(Path(path).read_text())
+        except (OSError, ValueError):
+            return None
+        return door if isinstance(door, dict) else None
+
+    def is_open(door):
+        deg = door.get("door_open_deg") if door_deg is None else door_deg
+        return isinstance(deg, float | int) and not isinstance(deg, bool) and deg >= OPEN_FROM_DEG
+
+    live = read(door_file)
+    if live is not None and is_open(live):
+        return live, str(door_file)
+    kept = read(default_door) if default_door else None
+    if kept is not None and is_open(kept):
+        return kept, str(default_door)
+    if live is None:
+        raise Refused(f"need {door_file} -- refusing.")
+    if live.get("door_open_deg") is None and door_deg is None:
+        raise Refused("door file has no door_open_deg/open_sign (the pull and push-open write them) -- refusing.")
+    deg = live.get("door_open_deg") if door_deg is None else door_deg
+    raise Refused(f"the door file says the door is open only {float(deg):.0f} deg -- nothing to push from.")
+
+
 def run(
-    ai, fk, execute, speed=1.0, log_args=None, mock=False, pushing=contextlib.nullcontext, plan_from=None, **settings
+    ai,
+    fk,
+    execute,
+    speed=1.0,
+    log_args=None,
+    mock=False,
+    pushing=contextlib.nullcontext,
+    plan_from=None,
+    default_door="",
+    **settings,
 ):
     """The close as the node runs it (CLOSE_DEFAULTS' settings), logged to RUNS_DIR/<time>_close (RunLog). `speed`
     scales the free moves (cuRobo's). `plan_from`: the joints the way above the door is planned from (default: where
@@ -547,17 +592,13 @@ def run(
         log.frame("close_start")
         if not s["push_force_n"] > 0.0:
             raise Refused(f"need push_force_n > 0, not {s['push_force_n']}")
-        if not dc.DOOR_FILE.exists():
-            raise Refused(f"need {dc.DOOR_FILE} -- refusing.")
-        door = json.loads(dc.DOOR_FILE.read_text())
-        if door.get("door_open_deg") is None and s["door_deg"] is None:
-            raise Refused("door file has no door_open_deg/open_sign (the pull and push-open write them) -- refusing.")
+        door, source = door_for_close(dc.DOOR_FILE, default_door, s["door_deg"])
+        if source != str(dc.DOOR_FILE):
+            say(f"close: {dc.DOOR_FILE} has no open door -- planning from the kept door file {source}")
         try:
             df = door_frame(door, s["door_deg"])
         except (KeyError, TypeError, ValueError) as e:
             raise Refused(f"door file incomplete ({e!r}) -- refusing.") from e
-        if df["deg"] < 30.0:
-            raise Refused(f"the door file says the door is open only {df['deg']:.0f} deg -- nothing to push from.")
         start = np.asarray(ai.joint_states().position if plan_from is None else plan_from, float)
         p = plan_apart(fk, df, start, s["push_z"])
         say(

@@ -113,6 +113,11 @@ params:
   # The close's 8 on joint 6 needs the arm driver's contact_thresholds_ceiling at 8 or more on joint 6.
   open_contact_thresholds: [16.0, 16.0, 12.0, 12.0, 7.0, 7.0, 4.0]
   close_contact_thresholds: [16.0, 16.0, 12.0, 12.0, 7.0, 8.0, 4.0]
+  # A door file the close plans from when data_dir's door.json has no open door in it (no open since it was cleared,
+  # a door opened by hand, a close already run): a copy of the door.json an open wrote with the chair at the
+  # line-up's spot. "" (off): the close then refuses. The file is in arm_mount, so it is only right while the chair
+  # stands where it stood for that open.
+  close_default_door: ""
   # arm.*: every tunable of self.arm; see Parameters in docs/interface.md.
   "arm.dt": 0.02
   "arm.joint_speed": 0.85
