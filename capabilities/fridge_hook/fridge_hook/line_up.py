@@ -76,7 +76,17 @@ LOCK_N = 3  # with odom: the face is fixed in odom at the median of this many lo
 # ... and taken again (LOCK_N looks) once the chair has stood this still this long: odometry drifts over a drive (the
 # microwave's guide, 12-09: 2-4 cm along after a 0.5 m, 45 deg drive), the camera doesn't
 STILL_S, STILL_M, STILL_DEG = 0.6, 0.005, 0.5
-REMODEL_M, REMODEL_DEG = 0.015, 1.5  # the guide's face is re-taken when the median moves this far
+# Smoother (the first chair run, 12-10 00:48): a fix needs only 2 looks that agree (looks took 1.3-1.9 s and half
+# missed the handle at first: 3 hits made "Looking" last ~8 s) ...
+AGREE_M, AGREE_DEG = 0.02, 3.0
+# ... a re-fix within this of the last fix moves nothing (no jump for nothing) ...
+REFIX_M, REFIX_DEG = 0.015, 1.5
+# ... and one that moves the face glides the outline there over GLIDE_S instead of snapping (that run's re-fix moved
+# it 6 cm / 5 deg at once)
+GLIDE_S = 0.5
+REMODEL_M, REMODEL_DEG = 0.015, 1.5  # the guide's goal is re-taken when the face moves this far ...
+# ... and once the chair is near, only past these: a goal re-taken resets "Lined up" to "Hold still" (that run flickered)
+HELD_M, HELD_DEG = 0.03, 3.0
 CAMERA_FRESH_S = 1.5  # without odom: a measurement older than this is no pose
 FEED_HZ = 15.0
 LOOP_S = 0.05  # the UI poll between measurements
@@ -225,6 +235,18 @@ def _median_face(faces) -> Face:
     )
 
 
+def _apart(a: Face, b: Face, m: float, deg: float) -> bool:
+    """Whether two faces are more than `m` apart or `deg` turned from each other."""
+    turn = math.degrees(math.atan2(math.sin(a.yaw - b.yaw), math.cos(a.yaw - b.yaw)))
+    return math.hypot(a.x - b.x, a.y - b.y) > m or abs(turn) > deg
+
+
+def _between(a: Face, b: Face, u: float) -> Face:
+    """The face `u` (0..1) of the way from a to b."""
+    turn = math.atan2(math.sin(b.yaw - a.yaw), math.cos(b.yaw - a.yaw))
+    return replace(b, x=a.x + u * (b.x - a.x), y=a.y + u * (b.y - a.y), yaw=a.yaw + u * turn)
+
+
 class Tracker:
     """The fridge's face in W and the chair's pose there. `odom()`: base_link in odom now, or None when TF has
     none. With odom, W is odom and the face is fixed there by LOCK_N looks: while the chair drives only its
@@ -249,8 +271,15 @@ class Tracker:
             self.use_odom = P is not None
         if self.use_odom and P is not None and self.wants_looks:
             self.pending.append(face_base.moved(P))
-            if len(self.pending) >= LOCK_N:
-                self.face_W, self.pending, self.wants_looks = _median_face(self.pending), [], False
+            fix = None
+            if len(self.pending) >= 2 and not _apart(self.pending[-2], self.pending[-1], AGREE_M, AGREE_DEG):
+                fix = _median_face(self.pending[-2:])  # two looks that agree
+            elif len(self.pending) >= LOCK_N:
+                fix = _median_face(self.pending[-LOCK_N:])
+            if fix is not None:
+                if self.face_W is not None and not _apart(self.face_W, fix, REFIX_M, REFIX_DEG):
+                    fix = self.face_W  # within REFIX of the last fix: nothing moves
+                self.face_W, self.pending, self.wants_looks = fix, [], False
                 if self._still is not None:
                     self._still = (*self._still[:2], True)  # this still spell is measured
 
@@ -629,15 +658,11 @@ class Guide:
         face_W = self.tracker.face(self.ref_face)
         if face_W is None:
             return None
-        if self.model is None or (
-            math.hypot(face_W.x - self.model_face.x, face_W.y - self.model_face.y) > REMODEL_M
-            or abs(
-                math.degrees(
-                    math.atan2(math.sin(face_W.yaw - self.model_face.yaw), math.cos(face_W.yaw - self.model_face.yaw))
-                )
-            )
-            > REMODEL_DEG
-        ):
+        near = getattr(self.parking, "state", None) not in (None, NO_POSE, "far")
+        m, deg = (HELD_M, HELD_DEG) if near else (REMODEL_M, REMODEL_DEG)
+        if self.model is None or _apart(face_W, self.model_face, m, deg):
+            if self.model_face is not None:  # the outline glides from where it was drawn (draw_face) to the new face
+                self._glide = (self._draw_face(), self.clock())
             # the goal: base_link where the reference saw the face, i.e. the reference's chair moved onto this face
             goal = face_W.frame * self.ref_face.frame.inverse()
             spot = spot_for(face_W, goal, self.tolerance)
@@ -657,6 +682,17 @@ class Guide:
             )
         return self.model
 
+    def _draw_face(self) -> Face:
+        """The face the live outline is drawn from: the model's, or on its way there for GLIDE_S after a re-fix."""
+        glide = getattr(self, "_glide", None)
+        if glide is None:
+            return self.model_face
+        u = (self.clock() - glide[1]) / GLIDE_S
+        if u >= 1.0:
+            self._glide = None
+            return self.model_face
+        return _between(glide[0], self.model_face, max(0.0, u))
+
     def view(self, at: Pose2D | None = None) -> View:
         """The View now. `at`: draw the live front for the chair at this odom pose (the shown camera frame's, so the
         outline moves with the image, not ahead of it), keeping the words as the last update left them."""
@@ -675,7 +711,7 @@ class Guide:
         live_px = live_top = None
         if pose is not None and self.last_front is not None:
             # the last measured front, carried to now by the chair's motion since (odom), or as measured
-            face_now = self.model_face.moved(pose.inverse())
+            face_now = self._draw_face().moved(pose.inverse())
             front, face_then = self.last_front
             delta = planar(face_now.frame * face_then.frame.inverse())  # base_link(then) -> base_link(now)
             T = np.linalg.inv(self.T_base_arm) @ delta @ self.T_base_arm  # the same, in arm_mount

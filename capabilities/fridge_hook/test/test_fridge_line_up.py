@@ -155,8 +155,50 @@ def test_the_shown_frame_is_drawn_at_its_own_pose_and_the_words_stay():
 
 def test_with_odom_nothing_is_drawn_before_the_lock():
     chair = Chair(Pose2D(-0.10, 0.0, 0.0))
-    view = chair.look(L.LOCK_N - 1)
+    view = chair.look(1)
     assert view.parking.state == NO_POSE and view.live_px is None
+
+
+def test_two_looks_that_agree_fix_the_face():
+    chair = Chair(Pose2D(-0.10, 0.0, 0.0))
+    chair.look(2)
+    assert chair.guide.tracker.face_W is not None and not chair.guide.tracker.wants_looks
+
+
+def test_two_looks_that_disagree_wait_for_a_third():
+    chair = Chair(Pose2D(-0.10, 0.0, 0.0))
+    _look_at(chair, Pose2D(-0.10, 0.0, 0.0))
+    _look_at(chair, Pose2D(-0.10 + 0.05, 0.0, 0.0))  # 5 cm apart: no fix yet
+    assert chair.guide.tracker.face_W is None
+    _look_at(chair, Pose2D(-0.10, 0.0, 0.0))  # agrees with the one before it: fixed
+    assert chair.guide.tracker.face_W is not None
+
+
+def test_a_re_fix_within_a_centimetre_moves_nothing():
+    chair = Chair(Pose2D(-0.10, 0.0, 0.0))
+    chair.look(2)
+    before = chair.guide.tracker.face_W
+    chair.guide.tracker.wants_looks = True  # as after standing still
+    for _ in range(2):
+        _look_at(chair, Pose2D(-0.10 - 0.008, 0.0, 0.0))  # 8 mm off: under REFIX_M
+    assert chair.guide.tracker.face_W is before
+
+
+def test_a_re_fix_glides_the_outline_instead_of_snapping():
+    chair = Chair(Pose2D(-0.10, 0.0, 0.0))
+    chair.look(2)
+    chair.t += 1.0
+    start = np.asarray(chair.guide.view().live_px[0])
+    chair.guide.tracker.wants_looks = True
+    for _ in range(2):
+        _look_at(chair, Pose2D(-0.10 + 0.06, 0.0, 0.0))  # the face 6 cm off what odometry said
+    first = np.asarray(chair.guide.view().live_px[0])  # the re-fix's first frame: still where it was
+    chair.t += L.GLIDE_S / 2
+    half = np.asarray(chair.guide.view().live_px[0])
+    chair.t += L.GLIDE_S
+    end = np.asarray(chair.guide.view().live_px[0])
+    assert np.abs(first - start).max() < 1.0
+    assert 0.2 < np.abs(half - start).max() / np.abs(end - start).max() < 0.8
 
 
 @pytest.mark.parametrize("guide", ("ghost_top", "ghost", "top", "gauges", "arrow"))
