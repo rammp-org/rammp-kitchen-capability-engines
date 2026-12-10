@@ -1463,6 +1463,9 @@ def release_and_back_out(arm, model, pre, cfg, ctx, log, res):
         stream.stream_joints(arm, model.fk, motion, label, log, stages=stages)
     except stream.Abort as e:
         raise Refused(f"STOPPED, gripper open, on the way out: {e}") from e
+    finally:  # let go, however the way out ends: the gripper holds nothing (a grab is refused while this says it does)
+        if not ctx.write_world_state(gripper={"holding": None}):
+            log("the world state's gripper.holding could not be cleared")
 
 
 def home_leg(plan, scale):

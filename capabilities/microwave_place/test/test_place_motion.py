@@ -2,6 +2,7 @@
 the streamed motion's stops, the way home. No hardware. Needs capability_engine's imports (the arm test image)."""
 
 import ast
+import contextlib
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -333,6 +334,24 @@ def test_no_room_to_open_keeps_hold():
     with pytest.raises(pm.Refused, match="holding the container, not let go"):
         pm.release_and_back_out(arm, Gantry(), [0.6, 0, 0.4], dict(check_actual=check), ctx, lambda m: None, {})
     arm.gripper.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "ends, raises", [(None, None), (stream.Abort("40 mm off"), pm.Refused), (Cancelled(), Cancelled)]
+)
+def test_once_it_has_let_go_the_world_state_holds_nothing(monkeypatch, ends, raises):
+    arm = Mock()
+    arm.raw_joints.return_value = START
+    arm.gripper_state.return_value = SimpleNamespace(position=pm.RELEASE_OPEN)
+    for name in ("open_to", "plan_line", "cavity_line"):
+        monkeypatch.setattr(pm, name, lambda *args, **kwargs: [START])
+    monkeypatch.setattr(pm, "plan_home", lambda *args: (None, [], "out and home"))
+    monkeypatch.setattr(stream, "stream_joints", Mock(side_effect=ends))
+    ctx = SimpleNamespace(progress=lambda *a, **k: None, checkpoint=lambda: None, write_world_state=Mock())
+    cfg = dict(check_actual=lambda *args, **kwargs: None, home_joints=[0.0] * 7)
+    with pytest.raises(raises) if raises else contextlib.nullcontext():
+        pm.release_and_back_out(arm, Gantry(), [0.6, 0, 0.4], cfg, ctx, lambda m: None, dict(out=START))
+    ctx.write_world_state.assert_called_once_with(gripper={"holding": None})
 
 
 # -- the way home ----------------------------------------------------------------------------------------------------
