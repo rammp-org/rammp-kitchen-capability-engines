@@ -33,6 +33,7 @@ class Action:
 
 engine = types.ModuleType("capability_engine")
 engine.Action, engine.CapabilityEngine, engine.EngineError, engine.run = Action, object, EngineError, None
+engine.Cancelled = Cancelled
 driver_state = types.ModuleType("capability_engine.driver_state")
 driver_state.ArmError = ArmError
 sys.modules.setdefault("capability_engine", engine)
@@ -46,16 +47,21 @@ from manual_close import node  # noqa: E402
 class Ctx:
     def __init__(self, taps=(), drop=()):
         self.taps, self.drop = list(taps), set(drop)  # drop: buttons whose panel the bridge fails to show
-        self.panels, self.updates, self.beats = [], [], 0
+        self.panels, self.updates, self.notices, self.beats = [], [], [], 0
         self.is_cancelled = False
 
     def update_user_panel(self, panel_json, **_):
         self.panels.append(panel_json)
         return not self.drop & {b["button_id"] for b in panel_json["buttons"]}
 
-    def poll_ui_event(self):  # the user taps a button only once a panel with it is up
-        shown = self.panels and self.taps and self.taps[0] in str(self.panels[-1]["buttons"])
-        return {"type": "button", "button_id": self.taps.pop(0)} if shown else None
+    def poll_ui_event(self):  # a tap "x" (or ("y", "x"): tap x on the panel with y) once that panel is up
+        if not (self.panels and self.taps):
+            return None
+        on, tap = self.taps[0] if isinstance(self.taps[0], tuple) else (self.taps[0],) * 2
+        if on not in [b["button_id"] for b in self.panels[-1]["buttons"]]:
+            return None
+        self.taps.pop(0)
+        return {"type": "button", "button_id": tap}
 
     def progress(self, phase, *_args, **_kwargs):
         self.beats += phase == "wait"
@@ -72,8 +78,8 @@ class Ctx:
 
 
 class Arm:
-    def __init__(self, out=True, home=True, raises=None):
-        self.out, self.home, self.raises, self.goals = out, home, raises, []
+    def __init__(self, out=True, home=True, raises=None, on_home=None):
+        self.out, self.home, self.raises, self.on_home, self.goals = out, home, raises, on_home, []
         self.last_error = "no plan"
 
     def go_to_joint_config(self, q, label, speed_scale=None):
@@ -84,6 +90,8 @@ class Arm:
 
     def go_to_preset(self, name, speed_scale=None):
         self.goals.append((name, speed_scale))
+        if self.on_home:
+            self.on_home()
         return self.home
 
 
@@ -97,7 +105,7 @@ class Log:
 @pytest.fixture(autouse=True)
 def fast(monkeypatch):
     monkeypatch.setattr(panels, "POLL_S", 0.0)
-    monkeypatch.setattr(panels.RunUI, "notice", lambda *a, **k: None)
+    monkeypatch.setattr(panels.RunUI, "notice", lambda ui, message, **_: ui.ctx.notices.append(message))
     monkeypatch.setattr(node, "BEAT_S", 0.01)
 
 
@@ -136,17 +144,26 @@ def test_clear_then_closed_goes_out_marks_the_door_and_goes_home(action_id, inst
 
 
 def test_stop_on_the_path_question_moves_nothing():
-    arm, ctx = Arm(), Ctx(taps=["stop"])
+    arm, ctx = Arm(), Ctx(taps=[("clear", "stop")])
     with pytest.raises(Cancelled):
         cap(arm, ctx).execute("microwave_manual_close", {}, ctx)
     assert arm.goals == [] and ctx.updates == []
 
 
-def test_stop_while_waiting_for_closed_leaves_the_arm_out():
-    arm, ctx = Arm(), Ctx(taps=["clear", "stop"])
+def test_stop_while_waiting_for_closed_says_how_to_bring_the_arm_home():
+    arm, ctx = Arm(), Ctx(taps=["clear", ("closed", "stop")])
     with pytest.raises(Cancelled):
         cap(arm, ctx).execute("fridge_manual_close", {}, ctx)
     assert len(arm.goals) == 1 and ctx.updates == []
+    assert ctx.notices == [f"{panels.STOPPED_MESSAGE} {node.STILL_OUT}"]
+
+
+def test_a_stop_as_the_move_home_ends_is_a_cancel():
+    ctx = Ctx(taps=["clear", "closed"])
+    arm = Arm(on_home=lambda: setattr(ctx, "is_cancelled", True))
+    with pytest.raises(Cancelled):
+        cap(arm, ctx).execute("microwave_manual_close", {}, ctx)
+    assert ctx.updates == [("microwave_1", {"opened": False})]
 
 
 def test_a_dropped_closed_panel_still_waits_for_closed():

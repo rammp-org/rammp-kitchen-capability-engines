@@ -30,7 +30,10 @@ joystick throughout.
 
 - Closed, then home: success.
 - Stop on either question or during a move: cancelled. Nothing has moved if it
-  came on the path question; otherwise the arm holds where it is.
+  came on the path question; otherwise the arm holds where it is. A Stop while
+  waiting for Closed says how to bring the arm home: back away from the door,
+  run Close Door Manually again (the arm is already there) and tap Closed. A
+  Stop as a move ends is still a cancel, not a success.
 - A move that fails (no plan, a fault): `stopped`. If it is the move home, the
   door has already been reported closed.
 - No tap within 10 minutes on either question: `no_answer` (recoverable).

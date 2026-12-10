@@ -14,9 +14,9 @@ front of the chair is clear before the arm goes out, and decides when the door i
 import math
 import time
 
-from capability_engine import Action, CapabilityEngine, EngineError, run
+from capability_engine import Action, Cancelled, CapabilityEngine, EngineError, run
 from capability_engine.driver_state import ArmError
-from capability_ui import PROMPT_TIMEOUT_S, STOP, RunUI, cancel_own_run
+from capability_ui import PROMPT_TIMEOUT_S, STOP, STOPPED_MESSAGE, RunUI, cancel_own_run
 
 # microwave_place's drive_in_joints (#209, gen_1_5): the hand out in front of the chair at x 0.75, y -0.15, z 0.33 m in
 # arm_mount, level.
@@ -28,6 +28,10 @@ PARAMS = {
 }
 CLEAR = {"button_id": "clear", "label": "Path is clear"}
 CLOSED = {"button_id": "closed", "label": "Closed"}
+STILL_OUT = (
+    "The arm is out in front of the chair. To bring it home, back away from the door, run Close Door Manually again "
+    "and tap Closed."
+)
 BEAT_S = 20.0  # ctx.progress while waiting on the user: the orchestrator cancels a run silent for 120 s
 # action id: (appliance, its joints parameter)
 DOORS = {
@@ -62,22 +66,29 @@ class Capability(CapabilityEngine):
             self._ask(
                 ui, ctx, "The arm will reach out in front of the chair. Is the path clear?", CLEAR, "Nothing moved."
             )
-        self._move(ui, "Moving the arm out in front of the chair.", lambda: self._go_to_joints(joints, joints_name))
+        self._move(
+            ui, ctx, "Moving the arm out in front of the chair.", lambda: self._go_to_joints(joints, joints_name)
+        )
         if not self.orchestrated:  # no UI to tap Closed on
             self.get_logger().info("standalone: ending with the arm out in front of the chair")
             return {"closed": False, "home": False}
         door = f"{appliance} door"
-        self._ask(
-            ui,
-            ctx,
-            f"Drive the chair so the arm pushes the {door} shut. Then back away from the door and tap Closed: "
-            "the arm goes home.",
-            CLOSED,
-            "The arm is still out in front of the chair.",
-        )
+        try:
+            self._ask(
+                ui,
+                ctx,
+                f"Drive the chair so the arm pushes the {door} shut. Then back away from the door and tap Closed: "
+                "the arm goes home.",
+                CLOSED,
+                STILL_OUT,
+            )
+        except Cancelled:
+            if ui.user_stopped:  # RunUI.ask's Stop shows nothing: say where the arm is and how to bring it home
+                ui.notice(f"{STOPPED_MESSAGE} {STILL_OUT}", title=f"{ui.title}: stopped", style="warning")
+            raise
         ctx.update_object(self.instance_id, opened=False)
         self.get_logger().info(f"{door} closed by the user")
-        self._move(ui, "Door closed. The arm is going home.", self._go_home)
+        self._move(ui, ctx, "Door closed. The arm is going home.", self._go_home)
         return {"closed": True, "home": True}
 
     def _ask(self, ui, ctx, message, button, left):
@@ -94,17 +105,18 @@ class Capability(CapabilityEngine):
             "no_answer", f"no {button['label']} within {PROMPT_TIMEOUT_S:.0f} s. {left}", recoverable=True
         )
 
-    def _move(self, ui, message, go):
+    def _move(self, ui, ctx, message, go):
         """`go()` under the Stop panel; True from it or EngineError("stopped"), shown on the UI."""
         try:
-            ui.motion(message, lambda: self._reached(go))
+            ui.motion(message, lambda: self._reached(ctx, go))
         except EngineError as error:
             ui.error(f"The arm stopped: {error}.")
             raise
 
-    def _reached(self, go):
+    def _reached(self, ctx, go):
         try:
             if go():
+                ctx.checkpoint()  # a Stop as the move ended (self.arm checks only until then) is a cancel, not success
                 return
             why = self.arm.last_error or "the driver gave no reason"
         except ArmError as error:
