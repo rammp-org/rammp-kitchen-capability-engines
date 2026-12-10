@@ -60,6 +60,7 @@ from . import items as itm
 from .arm_views import VIEWS, Scanner
 from .base_shared import SharedBase
 from .fridge_front import FRONT_NORMALS, FrontTracker
+from .front_live import OdomBuffer, run_drive_confirm
 from .front_measure import FrontMeasure, MeasureError, robot_axes
 from .gestures import GestureParams
 from .safe_cb import install_thread_excepthook, safe_callback
@@ -157,6 +158,10 @@ PARAMS = {
     # (m) apart, or no check, refuses the run too. "odom3d_unsafe": odom3d's box front as
     # before (85-417 mm toward the robot on the chair: only for a fridge the arm can't reach)
     "front_source": "sam3_checked",
+    # Live drive-up fridge model tracking & confirmation (Alex 12-09): lets the user start the
+    # task while driving up to the fridge, tracks the 3D wireframe at 20+ Hz via odometry between
+    # SAM 3 ticks, and waits for "Model looks good" before entering SHARED and scanning.
+    "front_live_confirm": True,
     "scene_color_topic": "/scene_camera/color/image_raw",
     "scene_depth_topic": "/scene_camera/depth/image_raw",
     "scene_camera_info_topic": "/scene_camera/color/camera_info",
@@ -1018,15 +1023,30 @@ class Capability(UiGoalRetry, CapabilityEngine):
         if feed is not None:
             feed.say(MEASURING)
         t0 = time.monotonic()
-        self._fpm_enter_base(ctx)
-        t_base = time.monotonic() - t0
+        t_base = 0.0
         try:
             ctx.progress(LOOK, 0.0, "measuring the fridge front")
             if cfg["front_source"] == "odom3d_unsafe":
+                self._fpm_enter_base(ctx)
+                t_base = time.monotonic() - t0
                 front, iid, report = self._fpm_odom3d_front(ctx)
+            elif cfg.get("front_live_confirm", True):
+                def _enter_on_confirm():
+                    nonlocal t_base
+                    tb0 = time.monotonic()
+                    self._fpm_enter_base(ctx)
+                    t_base = time.monotonic() - tb0
+
+                front, iid, report = self._fpm_drive_and_confirm(
+                    ctx, ui, feed, tf, _enter_on_confirm
+                )
+                if front is None:
+                    return {"ended": "exit", "why": "model_cancelled"}
             else:
+                self._fpm_enter_base(ctx)
+                t_base = time.monotonic() - t0
                 front, iid, report = self._fpm_measure_front(ctx)
-            t_front = time.monotonic() - t0 - t_base
+            t_front = max(0.0, time.monotonic() - t0 - t_base)
             log.info(f"shelf view: base SHARED in {t_base:.2f} s, front held in {t_front:.2f} s")
             o, n = front["origin"], front["normal"]
             log.info(
@@ -1080,6 +1100,63 @@ class Capability(UiGoalRetry, CapabilityEngine):
                 recoverable=True,
             )
         log.info(f"shelf view: the arm is home ({cfg['home_preset']})")
+
+    def _fpm_drive_and_confirm(self, ctx, ui, feed, tf, enter_base):
+        """Drive-up fridge model tracking & user confirmation (front_live.py). Keeps the chair in
+        ENABLED while scanning and tracking the 3D fridge wireframe on screen, then calls
+        `enter_base()` once the user taps "Model looks good". Returns `(front, iid, report)` or
+        `(None, '', {})` if cancelled."""
+        from collections import deque
+
+        from std_msgs.msg import String
+
+        cfg, log = self.fpm_cfg, self.get_logger()
+        tf_buf = self.create_action_tf_buffer() if tf is None else tf
+        up = self._fpm_lookup(ctx, tf_buf, cfg["up_frame"]) @ geo.axis_vector(cfg["up_axis"])
+        fwd = self._fpm_lookup(ctx, tf_buf, cfg["base_frame"]) @ geo.axis_vector(
+            cfg["scene_forward_axis"]
+        )
+        axes = robot_axes(fwd, up)
+        measure = FrontMeasure(self, cfg, self.fpm_sam3, tf_buf, log, ctx.cancelled)
+        odom = OdomBuffer(self, cfg["approach_odom_topic"], log)
+        btns = deque()
+        btn_lock = threading.Lock()
+
+        def on_btn(msg):
+            with btn_lock:
+                btns.append(str(msg.data).strip().lower())
+
+        self.create_action_subscription(
+            String, "~/ui_button", safe_callback(on_btn, log, "front_live.ui_button"), 10
+        )
+
+        def poll_btn():
+            with btn_lock:
+                return btns.popleft() if btns else None
+
+        prior = self.fpm_front.prior()
+
+        def measure_once(moving: bool = False):
+            p = self.fpm_front.prior()
+            f, rep = measure.measure(axes, p, moving=moving)
+            return f, rep, measure.last_stamp_ns
+
+        front, report = run_drive_confirm(
+            ctx=ctx,
+            ui=ui,
+            feed=feed,
+            axes=axes,
+            odom=odom,
+            measure_once=measure_once,
+            enter_base=enter_base,
+            log=log,
+            prior_front=prior.front,
+            ui_button_poll=poll_btn,
+        )
+        if front is None:
+            return None, "", {}
+        iid = self.fpm_front.prior().instance_id or "sam3"
+        return front, iid, report or {}
 
     def _fpm_measure_front(self, ctx):
         """(front, odom3d's instance id or "sam3", report): front_measure's, or EngineError

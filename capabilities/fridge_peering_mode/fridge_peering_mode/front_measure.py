@@ -691,6 +691,7 @@ class FrontMeasure:
         self.depth = float(cfg["obstacle_body_depth_m"])
         self._lock = threading.Condition()
         self.late_ms = None  # measure()'s: SAM 3's frame after the captured ones (on_captured)
+        self.last_stamp_ns = None  # SAM 3 detection frame stamp (ns) for live odom compensation
         self._depths = deque(maxlen=90)  # (msg, received monotonic): ~3 s at 30 Hz
         self._info = None
         sub, qos = engine.create_action_subscription, qos_profile_sensor_data
@@ -777,14 +778,16 @@ class FrontMeasure:
         m = min(msgs, key=lambda m: abs(_ns(m.header.stamp) - stamp_ns))
         return m if abs(_ns(m.header.stamp) - stamp_ns) * 1e-9 <= SYNC_S else None
 
-    def measure(self, axes, prior: Odom3dPrior, on_captured=None) -> tuple:
+    def measure(self, axes, prior: Odom3dPrior, on_captured=None, moving: bool = False) -> tuple:
         """(front, report) or raises MeasureError. axes: robot_axes in S; prior: odom3d's
         fridge, for the report only (its centre is 74-195 mm toward the hinge). on_captured(ns):
         called once the depth frames are in (SAM 3's is the frame after its request), with the
         newest one's stamp, while SAM 3 still works (lookat_early.py); then `late_ms` is how far
-        after that stamp SAM 3's frame was (None: at or before it)."""
+        after that stamp SAM 3's frame was (None: at or before it). `moving` True: chair is
+        driving up, so depth cross-check disagreement warns instead of refusing."""
         t0 = time.monotonic()
         self.late_ms = None
+        self.last_stamp_ns = None
         fut, done, deadline = self._detect()
         frames, info = self._wait_frames(t0, FRAMES_WAIT_S)  # while SAM 3 works
         cut_ns = max(_ns(m.header.stamp) for m in frames)
@@ -800,9 +803,10 @@ class FrontMeasure:
         if not resp.success:
             raise MeasureError(f"SAM 3 on the scene camera: {resp.message}")
         dets = resp.detections
-        if on_captured is not None and _ns(dets.header.stamp) > cut_ns:
-            self.late_ms = (_ns(dets.header.stamp) - cut_ns) * 1e-6
-        depth_msg = self._depth_at(_ns(dets.header.stamp))
+        self.last_stamp_ns = _ns(dets.header.stamp)
+        if on_captured is not None and self.last_stamp_ns > cut_ns:
+            self.late_ms = (self.last_stamp_ns - cut_ns) * 1e-6
+        depth_msg = self._depth_at(self.last_stamp_ns)
         if depth_msg is None:
             raise MeasureError("no scene depth frame at the stamp SAM 3 detected on")
         role = {p: r for r, p in self.prompts.items()}
@@ -863,10 +867,10 @@ class FrontMeasure:
         # lateral check and a depth check with too few frames are warnings in the report; only a
         # depth check that found the face and disagrees by more than front_max_disagreement_m
         # refuses
-        warn = [w for w in (lat_why, why if med is None else "") if w]
+        warn = [w for w in (lat_why, why if (med is None or moving) else "") if w]
         if warn:
             report["warnings"] = warn
-        if why and med is not None:
+        if why and med is not None and not moving:
             raise MeasureError(why, report)
         front = front_dict(sam.offset, lateral, sam.height, axes, self.width, self.tall, self.depth)
         return front, report
