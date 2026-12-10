@@ -647,3 +647,39 @@ def test_the_release_tilt_backs_off_until_the_camera_clears():
     limit[0] = 1.0
     with pytest.raises(Refused, match="wrist camera"):
         plan()
+
+
+def test_the_release_tilt_on_the_arm_backs_off_from_the_actual_joints():
+    """At the release, actual_release_tilt re-checks the planned tilt and its back-out from the arm's actual joints and
+    falls back to the next smaller of RELEASE_TILTS_DEG (never a larger one), refusing when none clears."""
+
+    class Refused(Exception):
+        pass
+
+    calls = []
+
+    def check_actual(cfg, phase, qs, carrying, fingers, on_floor):
+        calls.append((phase, qs[0]))
+        if phase == "tilt" and qs[0] > limit[0]:
+            raise Refused(f"wrist camera at {qs[0]} deg")
+
+    scope = production(["RELEASE_TILT_DEG", "RELEASE_TILTS_DEG", "actual_release_tilt"], {"np": np})
+    scope.update(
+        Refused=Refused,
+        check_actual=check_actual,
+        plan_tilt=lambda model, q, deg: [deg],
+        plan_level_back_out=lambda model, q, pre: [q],
+    )
+    cfg = dict(release_tilt_deg=7.0, release_fingers=0.4)
+    log = []
+    limit = [6.0]
+    deg, tilt = scope["actual_release_tilt"](None, np.zeros(7), np.zeros(3), cfg, log.append)
+    assert (deg, tilt) == (5.0, [5.0])
+    assert [c for c in calls if c[0] == "tilt"] == [("tilt", 7.0), ("tilt", 5.0)]  # never 10, the unplanned larger
+    assert calls[-1] == ("back-out", 5.0)
+    limit[0] = 20.0
+    calls.clear()
+    assert scope["actual_release_tilt"](None, np.zeros(7), np.zeros(3), cfg, log.append)[0] == 7.0
+    limit[0] = 1.0
+    with pytest.raises(Refused, match="STOPPED, gripper open"):
+        scope["actual_release_tilt"](None, np.zeros(7), np.zeros(3), cfg, log.append)

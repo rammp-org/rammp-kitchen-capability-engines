@@ -1532,9 +1532,30 @@ def run_place(arm, model, q0, oven, cand, plan, cfg, ctx, log, descents_dir, res
     return {"executed": True, "recording": str(path)}
 
 
+def actual_release_tilt(model, q, pre, c, log):
+    """From the arm's actual joints q (open, at the hold): the planned release tilt, or the next smaller one of
+    RELEASE_TILTS_DEG, whose tilt and the level back-out after it pass the true-size check from q. Returns (deg with
+    pitch_up_deg, the tilt's joint waypoints); Refused if none does (the arm still at the hold, nothing moved)."""
+    planned = c.get("release_tilt_deg", RELEASE_TILT_DEG)
+    error = None
+    for deg in [t for t in RELEASE_TILTS_DEG if t <= planned + 1e-9] or [planned]:
+        deg += c.get("pitch_up_deg", 0.0)
+        try:
+            tilt = plan_tilt(model, q, deg)
+            check_actual(c, "tilt", tilt, False, c["release_fingers"], on_floor=True)
+            back = plan_level_back_out(model, tilt[-1], pre)
+            check_actual(c, "back-out", back, False, c["release_fingers"], on_floor=False)
+            return deg, tilt
+        except Refused as e:
+            log(f"release tilt {deg:g} deg refused from the actual joints: {e}")
+            error = e
+    raise Refused(f"STOPPED, gripper open, in the oven: no release tilt clears from the actual joints ({error})")
+
+
 def release_and_back_out(arm, model, pre, h, cfg, ctx, log):
     """At the hold, still in the lowering's joint impedance (gripper closed): open to RELEASE_OPEN in place, pitch
-    the hand RELEASE_TILT_DEG nose-down about the tool frame (impedance), stop, back to position control, then the
+    the hand nose-down about the tool frame (impedance) by the planned tilt, or a smaller one if that no longer clears
+    from the actual joints (actual_release_tilt), stop, back to position control, then the
     level back-out with the hand tilted (_level_back_out). The cavity mode checks these at true size."""
     c = cfg
     pre, h = np.asarray(pre, dtype=float), np.asarray(h, dtype=float)
@@ -1554,10 +1575,8 @@ def release_and_back_out(arm, model, pre, h, cfg, ctx, log):
         # 2. the tilt, in impedance
         ctx.progress("tilt", 0.0)
         q = np.asarray(arm.raw_joints(), dtype=float)
-        release_tilt = c.get("release_tilt_deg", RELEASE_TILT_DEG) + c.get("pitch_up_deg", 0.0)
-        tilt = plan_tilt(model, q, release_tilt)
+        release_tilt, tilt = actual_release_tilt(model, q, pre, c, log)
         log(f"-> release tilt: the hand {release_tilt:g} deg nose-down about the tool frame (impedance)")
-        check_actual(c, "tilt", tilt, False, c["release_fingers"], on_floor=True)
         shared_planner.execute(
             sys.modules[__name__],
             arm,
