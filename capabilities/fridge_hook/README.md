@@ -230,7 +230,7 @@ an empty hand, the 12-02 close; with the container, its level close. Until
 door's height, both with the 3 cm handle clearance and the chair not moved, the
 flick planned from 35 of 216 chair positions and 1 of 13 recorded parks;
 `close_base` planned from 50 and 3, in 4.0 s median and 9.3 s at worst against
-the flick's 6.9 s and 21.5 s. They cover different positions: 13 plan with
+the flick's 19.7 s and 35.8 s (wall time of the whole search). They cover different positions: 13 plan with
 both, and the flick reaches more of the far side, where `close_base` finds no
 push start (`data/close_speed/runs/close_robot`). The flick stays available as
 a direct goal. In mock,
