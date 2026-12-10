@@ -502,6 +502,19 @@ def test_a_second_tap_on_what_opened_the_picker_does_not_stop_it(make):
     assert shown[0][1] == [] and all(t >= 0.3 for t, labels in shown if "Stop" in labels)
 
 
+def test_a_changed_message_does_not_bring_the_stop_early_but_keeps_it(make):
+    node, ctx = make([[]], mock=False)
+    run_ui = RunUI(ctx, "Placing the container", cancel=ctx.cancel)
+    type(node)._looking.__wrapped__.__globals__["NO_STOP_S"] = 0.2
+    with node._looking(ctx, run_ui, ui.LOOKING) as say:
+        say(ui.LOOKING_HARDER)
+        assert ctx.sent[-1]["panel"]["buttons"] == []
+        time.sleep(0.4)
+        assert ctx.sent[-1]["panel"]["buttons"] == [STOP]
+        say(ui.LOOKING)
+        assert ctx.sent[-1]["panel"]["buttons"] == [STOP]
+
+
 def test_a_long_look_can_be_stopped(make):
     node, ctx = make([[]], mock=False)
     run_ui = RunUI(ctx, "Placing the container", cancel=ctx.cancel)

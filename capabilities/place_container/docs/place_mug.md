@@ -21,6 +21,7 @@ ros2 run place_container place_mug_node --ros-args -p allow_execute:=true -p mug
    the straight line runs a joint into its limit. The hand may turn about vertical. This is the map's stored plan, run
    as it is.
 1. **Lowers** it in joint impedance until it feels the table, lets go and backs out, as Place Container does.
+1. **Goes home,** by way of the map's start.
 
 If a spot won't plan, the nearest clear one that does is used, and the result's `placed_at` says where.
 

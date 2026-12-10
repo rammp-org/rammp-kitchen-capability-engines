@@ -646,14 +646,22 @@ class Capability(CapabilityEngine):
         It lasts at least that long, so what follows doesn't put its Stop under that tap either. Yields
         `say(message)`, which changes the message."""
         t0 = time.monotonic()
-        run_ui.send(message)
-        show_stop = threading.Timer(NO_STOP_S, run_ui.moving, (message,))
-        show_stop.daemon = True
-        show_stop.start()
+        lock, now = threading.Lock(), dict(text=message, stop=False)
+
+        def with_stop():
+            with lock:
+                now["stop"] = True
+                run_ui.moving(now["text"])
 
         def say(text):
-            show_stop.cancel()  # or it would put the first message back
-            run_ui.moving(text)
+            with lock:
+                now["text"] = text
+                (run_ui.moving if now["stop"] else run_ui.send)(text)
+
+        run_ui.send(message)
+        show_stop = threading.Timer(NO_STOP_S, with_stop)
+        show_stop.daemon = True
+        show_stop.start()
 
         try:
             yield say
@@ -1436,7 +1444,8 @@ class Capability(CapabilityEngine):
                         "place_container with allow_execute:=true, with someone at the e-stop"
                     )
                 result = self._place(model, params, True, ctx, log)
-                if self.cfg["return_mode"] != "blended":  # legacy: the separate reset brings it back
+                # legacy: the separate reset brings it back (the level carry has no blended return)
+                if self.cfg["return_mode"] != "blended" or self.cfg["carry_targets"] == "level":
                     ctx.progress("reset", 0.0)
                     try:
                         self._reset(model, {"execute": True, "empty": True}, True, log)
@@ -1724,11 +1733,15 @@ class Capability(CapabilityEngine):
         the start and not from over the table, which cuRobo doesn't know. No plan: the arm stays at the start, and
         the result says why ("not_home")."""
         log("-> home")
-        if self.arm.go_to_preset("home", speed_scale=self.cfg["go_to_speed_scale"]):
-            return {}
+        try:
+            if self.arm.go_to_preset("home", speed_scale=self.cfg["go_to_speed_scale"]):
+                return {}
+        except ArmError as e:  # control taken, the driver gone: the container is down, so never back to the picker
+            why = plan.explain_failure(f"{type(e).__name__}: {e}", ["home"])
+            raise plan.Refused(f"STOPPED on the way home: {why}") from e
         why = self.arm.last_error or "no reason given"
         if "PLANNING_FAILED" not in why:
-            raise plan.Refused(f"STOPPED on the way home: {why}")
+            raise plan.Refused("STOPPED on the way home: " + plan.explain_failure(why, ["home"]))
         self.get_logger().warning(f"place_here: placed, but not home: {why}")
         return {"not_home": why}
 
@@ -2077,9 +2090,15 @@ class Capability(CapabilityEngine):
             raise plan.Refused(
                 f"the arm moved {moved:.1f} deg while its way was planned -- nothing moved; run it again"
             )
-        res = self.arm.execute_joint_trajectory(
-            rammp_arm.JOINTS, list(zip(t, qs, qd, strict=True)), path_tolerance=rammp_arm.PATH_TOL_RAD
-        )
+        try:
+            res = self.arm.execute_joint_trajectory(
+                rammp_arm.JOINTS, list(zip(t, qs, qd, strict=True)), path_tolerance=rammp_arm.PATH_TOL_RAD
+            )
+        except ArmError as e:  # control taken, the driver gone: it may have moved
+            raise plan.Refused(
+                "STOPPED on the way to the place's starting position, nothing let go: "
+                + plan.explain_failure(f"{type(e).__name__}: {e}", ["to_start"])
+            ) from e
         if res.error_code != SUCCESSFUL:
             raise plan.Refused(
                 "STOPPED on the way to the place's starting position, nothing let go: "
