@@ -707,3 +707,58 @@ def test_direct_can_stream_picks_angled_yaw_to_avoid_wrist_singularity_and_wall(
     # AND clear the J6 wrist singularity (min_j6_deg >= 10 deg).
     assert out["approach_dyaw_deg"] in (20.0, 30.0)
     assert out["min_j6_deg"] >= 10.0
+
+
+def test_lookat_attempts_exits_early_on_first_roomy_5cm_candidate():
+    """_lookat_attempts tries 0 cm, then +left (cand 4) in the 5 cm tier, and yields immediately
+    without evaluating the other 11 candidates or wasting a cuRobo free IK call on cand 0."""
+    import types
+
+    from fridge_peering_mode import arm_views as av
+    from fridge_peering_mode import level as lvl
+
+    p0 = np.array([0.0, 0.0, 0.5])
+    # 1 unshifted + 6 at 5 cm + 6 at 10 cm (matching poses.lookat_candidates)
+    dirs = [
+        np.array([-1, 0, 0]),
+        np.array([0, 0, 1]),
+        np.array([0, 0, -1]),
+        np.array([0, 1, 0]),
+        np.array([0, -1, 0]),
+        np.array([1, 0, 0]),
+    ]
+    pts = [p0] + [p0 + 0.05 * d for d in dirs] + [p0 + 0.10 * d for d in dirs]
+    poses_k = [(k, p, np.eye(4)) for k, p in enumerate(pts)]
+    for k, p, T in poses_k:
+        T[:3, 3] = p
+
+    evaluated = []
+
+    def _fake_rank(arm, lv, T, start, seeds, shift):
+        k_hit = next(k for k, p, _ in poses_k if np.allclose(T[:3, 3], p))
+        evaluated.append(k_hit)
+        if k_hit == 4:
+            return [lvl.Goal("J1 held", np.zeros(7), 0.071, 0.4, shift, True)], []
+        return [], ["forearm too close"]
+
+    dummy = types.SimpleNamespace(
+        home_joints=np.zeros(7),
+        lookat_seed=np.zeros(7),
+        _ctx=types.SimpleNamespace(checkpoint=lambda: None),
+        _arm=types.SimpleNamespace(),
+        _log=types.SimpleNamespace(info=lambda _s: None),
+        lookat_ranked=[],
+    )
+    orig = lvl.rank_goals
+    lvl.rank_goals = _fake_rank
+    try:
+        gen = av._ArmMoves._lookat_attempts(dummy, None, poses_k, np.zeros(7))
+        k, _p, _T, goals, curobo_ik = next(gen)
+    finally:
+        lvl.rank_goals = orig
+
+    assert k == 4
+    assert curobo_ik is False
+    assert len(goals) == 1 and goals[0].roomy
+    # Only candidate 0 and candidate 4 were evaluated (not all 13!)
+    assert evaluated == [0, 4]
