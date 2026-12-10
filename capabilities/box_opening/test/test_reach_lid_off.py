@@ -5502,17 +5502,21 @@ def test_the_fingers_come_down_to_the_knob_opened_to_its_width_not_fully(ctx, mo
     # 2026-11-12 19:12:49: open to the knob and 10 mm either side (64 mm), a finger came down at the edge of
     # a knob the press had aimed 7.5 mm off and the box was shut again. The pads now stand midway between
     # the knob's edge and the lid's: 74.5 mm for the 44 mm knob on the 105 mm lid
-    width = 0.5 * (m.button_diameter_m + m.lid_dims[0])
-    assert width == pytest.approx(0.0745) and width > m.button_diameter_m + 2 * rlo.GRIP_SIDE_CLEAR_M
+    # the knob's edge, narrowed to GRIP_OPEN_SCALE of it (owner 2026-12-10: wide open, the pads tipped the lid): 59.6 mm
+    midway = 0.5 * (m.button_diameter_m + m.lid_dims[0])
+    assert midway == pytest.approx(0.0745) and midway > m.button_diameter_m + 2 * rlo.GRIP_SIDE_CLEAR_M
+    width = rlo.GRIP_OPEN_SCALE * midway
+    assert width == pytest.approx(0.0596) and width > m.button_diameter_m + 0.015
     assert rec.legs["grip:open"].gripper_cmd == pytest.approx(rlo.grip_open_cmd(m))
     assert GRIPPER_CMD_OPEN < rlo.grip_open_cmd(m) < GRIPPER_CMD_CLOSED
     assert rlo.grip_open_cmd(m) == pytest.approx(GRIPPER_CMD_CLOSED * (1 - width / rlo.GRIPPER_OPEN_WIDTH_M))
-    # the fingertips' place across the knob: as far inside the lid's edge as off the knob's, more than its aim was off
+    # the fingertips' place across the knob: further inside the lid's edge than off the knob's
     lid_r = 0.5 * m.lid_dims[0]
-    assert lid_r - width / 2 == pytest.approx(width / 2 - m.button_diameter_m / 2) and lid_r - width / 2 >= 0.015
-    # a lid no wider than its knob and the clearance: the knob's width and GRIP_SIDE_CLEAR_M either side, as before
+    assert lid_r - width / 2 > width / 2 - m.button_diameter_m / 2 >= 0.007
+    # a lid no wider than its knob and the clearance: the knob's width and GRIP_SIDE_CLEAR_M either side, narrowed
     small = SimpleNamespace(button_diameter_m=0.044, lid_dims=(0.050, 0.050, 0.02))
-    assert rlo.grip_open_cmd(small) == pytest.approx(GRIPPER_CMD_CLOSED * (1 - 0.064 / rlo.GRIPPER_OPEN_WIDTH_M))
+    w_small = rlo.GRIP_OPEN_SCALE * 0.064
+    assert rlo.grip_open_cmd(small) == pytest.approx(GRIPPER_CMD_CLOSED * (1 - w_small / rlo.GRIPPER_OPEN_WIDTH_M))
     assert rec.legs["place:open"].gripper_cmd == GRIPPER_CMD_OPEN  # the lid let go fully at the table
 
 
@@ -5557,6 +5561,7 @@ def test_the_grips_close_up_is_kept_with_where_the_knob_sits_and_whether_it_held
     img = cv2.imread(str(fixture_path("wrist_grip_close_flatbot_20261030_1059_air.jpg")))
     kept = []
     monkeypatch.setattr(press_demo, "_save_wrist_frame", lambda g, folder, caption, **kw: kept.append(folder) or folder)
+    monkeypatch.setenv("BOX_OPENING_MISSION_FRAMES", "1")  # the frame is kept only with the mission's frames on
     K = np.array([[398.4, 0.0, 338.0], [0.0, 398.3, 203.2], [0.0, 0.0, 1.0]])
     watcher = SimpleNamespace(grab=SimpleNamespace(color=img, k=K))
     shot = rlo._GripShot(watcher, SimpleNamespace(button_diameter_m=0.044), 2)
@@ -5571,6 +5576,13 @@ def test_the_grips_close_up_is_kept_with_where_the_knob_sits_and_whether_it_held
     assert row["knob_cam_mm"] == pytest.approx(
         [1000 * z * (u - 338.0) / 398.4, 1000 * z * (v - 203.2) / 398.3, 1000 * z], abs=0.2
     )
+    # the mission's frames off (the default): the knob measured and noted all the same, no frame kept
+    monkeypatch.delenv("BOX_OPENING_MISSION_FRAMES")
+    kept.clear()
+    notes.clear()
+    rlo._GripShot(watcher, SimpleNamespace(button_diameter_m=0.044), 3).note(runner, 3, True, "grip 0.41")
+    ((leg, off),) = notes
+    assert kept == [] and off["frame"] is None and off["knob_px"] == row["knob_px"]
     # no wrist frame: noted all the same, nothing kept
     notes.clear()
     rlo._GripShot(SimpleNamespace(), SimpleNamespace(button_diameter_m=0.044), 1).note(runner, 1, True, "grip 0.41")
@@ -5872,7 +5884,9 @@ def test_open_fingertips_stand_above_shut_ones_by_the_2f85s_linkage_and_the_touc
     model = ContainerModel.load(PINK)
     open_h = fingers.pads_above_shut(rlo.grip_open_cmd(model))
     knob_h = fingers.pads_above_shut(rlo._width_cmd(model.button_diameter_m))
-    assert 0.008 < open_h < 0.012 and 0.002 < knob_h < 0.004
+    # opened to GRIP_OPEN_SCALE of the midway width (59.6 mm on the pink box), the pads stand 5.9 mm over shut ones
+    # (9.5 at the full midway 74.5 mm)
+    assert 0.004 < open_h < 0.008 and 0.002 < knob_h < 0.004
     assert rlo.touch_rise_m(model) == pytest.approx(open_h - knob_h + rlo.GRIP_TOUCH_CLEAR_M)
 
 
@@ -7516,6 +7530,7 @@ def _descent(
     sinks=0.0,
     firm=None,
     told=None,
+    credible_m=None,
 ):
     """A set-down's last stretch flown over a table: the reference's pads from 12 cm over where the plan
     has the lid meet the table (`top`) to SETDOWN_PAST_M under it, fast (135 mm/s) to where the slow
@@ -7545,7 +7560,13 @@ def _descent(
     rng = np.random.default_rng(seed)
     client = SimpleNamespace(last_execution=None)
     det = rlo.SetdownContact(
-        chain or tpc._Chain(), client, top, arm, end, slow_q=[arm - tpc.PAD] + [0.0] * 6 if slow_q else None
+        chain or tpc._Chain(),
+        client,
+        top,
+        arm,
+        end,
+        credible_m=credible_m,
+        slow_q=[arm - tpc.PAD] + [0.0] * 6 if slow_q else None,
     )
 
     def measured(t, zr):
@@ -7823,6 +7844,21 @@ def test_something_that_yields_first_met_above_where_the_table_can_be_is_never_t
             assert "something met %.0f mm over where the plan has the lid meet the table" % began in why
             assert "still held it up, %.0f mm over it" % stands in why
         assert (1.0 - sinks) * (thing - told["free"]) < rlo.SETDOWN_HELD_M + 0.003, lag
+
+
+@pytest.mark.parametrize("table_mm", [0, 39, 60])
+def test_the_joysticks_set_down_lets_go_on_whatever_the_lid_meets_on_its_slow_stretch(table_mm):
+    """2026-12-10 11:56 (hand_carry): the knob gripped at the press's touch, 39 mm over the cameras' lid top; the
+    lid met the table 39 mm over the plan and the planned set-downs' band read it "not the table". The user
+    chose the spot and watches it: the joystick's set-down lets go wherever the lid meets something on the
+    watched slow stretch (HAND_SETDOWN_CREDIBLE_M), and nothing met still lets nothing go."""
+    table = 0.20 + table_mm / 1000.0
+    det, stopped, _z = _descent(table=table, catch_up=0.005)
+    assert stopped is not None and det.credible() == (table_mm == 0)
+    det, stopped, _z = _descent(table=table, catch_up=0.005, credible_m=rlo.HAND_SETDOWN_CREDIBLE_M)
+    assert stopped is not None and det.credible() and det.contact[1] == pytest.approx(table, abs=0.004)
+    det, stopped, _z = _descent(catch_up=0.005, credible_m=rlo.HAND_SETDOWN_CREDIBLE_M)
+    assert stopped is None and not det.credible() and det.refusal()[0] == "never"
 
 
 def test_something_that_yields_and_then_gives_no_further_inside_the_band_is_still_not_the_table():

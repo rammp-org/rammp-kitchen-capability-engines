@@ -10,9 +10,9 @@
 # arm driver's (since 73e7ed1716bf, the nightly driver's, only SetContactThresholds
 # and CONTACT_STOP were added), so self.arm speaks them exactly.
 # rammp_curobo_interfaces it does not carry.
-# rammp-cuda (CUDA 12.6, the Jetson builds of torch 2.10.0 / torchvision 0.25.0), as the
-# microwave's: for the learned handle detector (handle_model.py) on the GPU. arm64 only.
-FROM ghcr.io/rammp-org/rammp-cuda:2.4.0-jp6
+# rammp-base, not rammp-cuda: nothing here uses the GPU (the depth detector runs on
+# the CPU, SAM 3 and cuRobo in their own images). arm64 only.
+FROM ghcr.io/rammp-org/rammp-base:2.4.0-jp6
 
 WORKDIR /module_ws
 
@@ -30,34 +30,11 @@ RUN pip freeze | grep -iE '^numpy==' > /tmp/keep.txt \
     && pip install --no-cache-dir -c /tmp/keep.txt open3d==0.20.0 \
     && rm /tmp/keep.txt
 
-# The learned handle detector (handle_model.py) on the Jetson CUDA torch of the base. Keep the base's torch,
-# torchvision and numpy at their installed versions, as the microwave's image does.
-RUN pip freeze | grep -iE '^(torch|torchvision|numpy)==' > /tmp/keep.txt \
-    && pip install --no-cache-dir -c /tmp/keep.txt ultralytics==8.4.174 onnx==1.23.2 onnxslim==0.1.98 \
-    && rm /tmp/keep.txt
-
-# It runs a TensorRT engine when one was built on the robot (handle_model.py: engines are specific to the machine
-# and the TensorRT version, so none is in the image). TensorRT 10.3 runtime, builder and Python bindings, as
-# JetPack 6.2.1 ships them (L4T r36.4), as in the microwave's image; onnx and onnxslim above are what the build
-# exports through.
-ARG TRT_VERSION=10.3.0.30-1+cuda12.5
-RUN curl -fsSL https://repo.download.nvidia.com/jetson/jetson-ota-public.asc \
-        -o /etc/apt/trusted.gpg.d/jetson-ota-public.asc \
-    && echo "deb https://repo.download.nvidia.com/jetson/common r36.4 main" \
-        > /etc/apt/sources.list.d/nvidia-l4t-common.list \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends \
-        "libnvinfer10=${TRT_VERSION}" "libnvinfer-plugin10=${TRT_VERSION}" "libnvinfer-vc-plugin10=${TRT_VERSION}" \
-        "libnvonnxparsers10=${TRT_VERSION}" "python3-libnvinfer=${TRT_VERSION}" \
-    && rm -rf /var/lib/apt/lists/*
-# Never pip-install or download at run time: what the image has is what runs.
-ENV YOLO_AUTOINSTALL=false YOLO_OFFLINE=true YOLO_CONFIG_DIR=/tmp/ultralytics
-
 # ramms_ui_tools (rammp-org/ramms-demo-ui-tools, pinned, as the microwave's line-up guide): the RammpUI-styled frames
 # of the line-up guide (ui_line_up, line_up.py). Its dependencies are already here: numpy (the base), OpenCV and
-# Pillow (Ultralytics' opencv-python 4.11 and pillow, which shadow the system cv2), so none are installed with it
+# Pillow (this image's own), so none are installed with it (pip's opencv-python-headless would shadow the system cv2)
 RUN pip install --no-cache-dir --no-deps \
-    https://github.com/rammp-org/ramms-demo-ui-tools/archive/cb1b46f27f037bdc747d345b491b6af2045950fc.tar.gz
+    https://github.com/rammp-org/ramms-demo-ui-tools/archive/1f9e6b3b3e69b0be7b936cece005276cb75cd675.tar.gz
 # glibc's malloc keeps a frame's memory instead of faulting it in again every frame (ramms_ui_tools docs/performance.md)
 ENV MALLOC_MMAP_THRESHOLD_=33554432 MALLOC_TRIM_THRESHOLD_=268435456 MALLOC_TOP_PAD_=67108864
 

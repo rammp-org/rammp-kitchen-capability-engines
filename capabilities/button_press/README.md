@@ -124,8 +124,10 @@ in 2 of 46 still looks and fitted the door handle in 16. Weights, training data 
 
 The model runs on the GPU (`runtime: nvidia` in the fragment). It runs a TensorRT FP16 engine when one
 is in `button_engine_dir`, and the weights on torch when there is none (the log says which). An engine
-is specific to the machine's GPU and the TensorRT version, so it is not in the image: build it once per
-robot, into the mounted directory (about 6 minutes on an AGX Orin):
+is specific to the machine's GPU and the TensorRT version, so it is not in the image: the node builds
+it into the mounted directory when it starts without one (about 6 minutes on an AGX Orin, the GPU shared
+with everything else; presses meanwhile use the weights on torch), then switches to it. The engine is
+kept for every later start. To build it by hand instead:
 
 ```bash
 docker exec <container> bash -c 'source /module_ws/install/setup.bash && ros2 run button_press build_button_engine'

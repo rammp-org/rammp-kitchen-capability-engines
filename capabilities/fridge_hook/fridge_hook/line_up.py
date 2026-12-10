@@ -50,7 +50,8 @@ from ramms_ui_tools.parking import (
 )
 from ramms_ui_tools.render import Z_LAYER
 
-STYLES = ("ghost_top", "ghost", "top", "gauges", "arrow")
+# floor_box: the scene camera, a box on the floor and a map (floor_box.py, #173's view); the rest on the wrist camera
+STYLES = ("ghost_top", "ghost", "top", "gauges", "arrow", "floor_box")
 TITLE = "Line up with the fridge"
 BUTTON_OPEN, BUTTON_ANYWAY = "Open the door", "Open anyway"
 DOOR_PAST_HANDLE_M = 0.03  # the door's free edge this far past the handle
@@ -276,6 +277,12 @@ class Tracker:
                 fix = _median_face(self.pending[-2:])  # two looks that agree
             elif len(self.pending) >= LOCK_N:
                 fix = _median_face(self.pending[-LOCK_N:])
+            if fix is None and self.face_W is None:
+                # the first look places the face at once (12-10: a look takes ~2.3 s and with the chair off to the
+                # side most miss the handle, so waiting for LOCK_N left the screen empty ~40 s); the looks go on and
+                # fix it as above, and it moves only if they disagree with it by more than REFIX
+                self.face_W = self.pending[-1]
+                return
             if fix is not None:
                 if self.face_W is not None and not _apart(self.face_W, fix, REFIX_M, REFIX_DEG):
                     fix = self.face_W  # within REFIX of the last fix: nothing moves
@@ -294,7 +301,10 @@ class Tracker:
         ):
             self._still = (P, now, False)
             return
-        if not self._still[2] and self.face_W is not None and now - self._still[1] >= STILL_S:
+        # only after a real fix: while the first look's placement waits for its fix the looks are already going on,
+        # and restarting them would throw that look away (a look takes ~2.3 s, so the chair is nearly always still
+        # STILL_S between looks)
+        if not self._still[2] and self.face_W is not None and not self.wants_looks and now - self._still[1] >= STILL_S:
             self.wants_looks, self.pending = True, []
             self._still = (*self._still[:2], True)
 
@@ -636,6 +646,7 @@ class Guide:
         self.model = None
         self.model_face = None
         self.parking = None  # the last update's Parking
+        self.goal_W = None  # base_link's goal in odom, once the front is fixed
         self.last_front = None  # (Front in arm_mount, its face in base_link)
         T_cam_arm = np.linalg.inv(self.T_arm_cam)
         self.target_px = tuple(
@@ -665,6 +676,7 @@ class Guide:
                 self._glide = (self._draw_face(), self.clock())
             # the goal: base_link where the reference saw the face, i.e. the reference's chair moved onto this face
             goal = face_W.frame * self.ref_face.frame.inverse()
+            self.goal_W = goal  # (the floor box's view draws its box there)
             spot = spot_for(face_W, goal, self.tolerance)
             self.model, self.model_face = (
                 ParkModel(
@@ -725,6 +737,38 @@ class Guide:
         return View(parking, self.target_px, live_px, self.target_top, live_top, self.crop, self.tolerance)
 
 
+# ---------------------------------------------------------------------------- the floor box's view
+
+
+def _box_overlay(parking, goal, tolerance, scene, src, pose, tf):
+    """The floor_box style's frame for the scene image `src`: the box at `goal` (odom), its pixels by the camera's TF at
+    that image's stamp. `scene`: {"K", "box", "goal"}, the box rebuilt only when the goal moves."""
+    from . import floor_box
+
+    if goal is not None and scene["goal"] is not goal:
+        scene["box"], scene["goal"] = floor_box.floor_box(goal, tolerance, FOOTPRINT), goal
+    T_W_cam = None if src is None else tf("odom", src.header.frame_id, src.header.stamp)
+    T_cam_W = None if T_W_cam is None else np.linalg.inv(T_W_cam)
+    return floor_box.overlay(parking, scene["box"], pose, T_cam_W, scene["K"], BUTTON_OPEN)
+
+
+UNSEEN_AFTER = 3  # looks that missed the handle, none found yet: say why there is nothing to show
+UNSEEN = "The arm's camera can't see the fridge handle yet. Turn the chair toward the handle, then hold still."
+
+
+def _unseen(parking, n_meas, n_found):
+    """The panel's words while no look has found the handle yet and UNSEEN_AFTER have missed, else None."""
+    if parking.state == NO_POSE and n_found == 0 and n_meas >= UNSEEN_AFTER:
+        return UNSEEN, ("unseen",)
+    return None
+
+
+def _box_sentence(parking):
+    from . import floor_box
+
+    return floor_box.sentence(parking, BUTTON_OPEN, BUTTON_ANYWAY)
+
+
 # ---------------------------------------------------------------------------- on the robot
 
 
@@ -746,11 +790,24 @@ def look_once(cam, detector):
     return detector.detect(f["rgb"], f["K"], f["depth_mm"], f["base_T_cam"], box=None, handle_mask=mask), f
 
 
-def run(engine, ctx, ui, cam, detector, ref: Front, guide_style: str, tolerance: Tolerance, timeout_s: float, log):
+def run(
+    engine,
+    ctx,
+    ui,
+    cam,
+    detector,
+    ref: Front,
+    guide_style: str,
+    tolerance: Tolerance,
+    timeout_s: float,
+    log,
+    scene_topics=None,
+):
     """The line-up at the open's start pose, on the UI: until the person presses Open the door (or Open anyway).
     Returns whether the chair was lined up when they pressed. Raises Cancelled on Stop (ui), TimeoutError past
     `timeout_s`. `cam`: the open's WristCamera (grab(), sam3_detect(), tf_buffer, base_frame); `detector`: the open's
-    handle detector (fridge_hook._door.open_door.MAKE_DETECTOR())."""
+    handle detector (fridge_hook._door.open_door.MAKE_DETECTOR()). `scene_topics` (colour, camera_info): the scene
+    camera's, for the floor_box style, which shows it instead of the wrist camera (the measurement is the same)."""
     from ramms_ui_tools import ros as uiros
     from rclpy.time import Time
     from scipy.spatial.transform import Rotation
@@ -785,8 +842,20 @@ def run(engine, ctx, ui, cam, detector, ref: Front, guide_style: str, tolerance:
         log(f"line-up: no TF base_link <- {cam.base_frame}: gen_1_5's {T_BASE_ARM_GEN15}")
         T_base_arm = _T(*T_BASE_ARM_GEN15)
     g = Guide(ref, T_base_arm, f["base_T_cam"], f["K"], (f["rgb"].shape[1], f["rgb"].shape[0]), tolerance, odom)
+    boxed = guide_style == "floor_box"
+    if boxed and not scene_topics:
+        raise RuntimeError("line-up: the floor_box style needs the scene camera's topics")
     feed = uiros.overlay_feed(ctx, hz=FEED_HZ, logger=engine.get_logger())
-    uiros.subscribe_camera(engine, feed, cam.topics[0])
+    uiros.subscribe_camera(engine, feed, scene_topics[0] if boxed else cam.topics[0])
+    scene = {"K": None, "box": None, "goal": None}
+    if boxed:
+        from rclpy.qos import qos_profile_sensor_data
+        from sensor_msgs.msg import CameraInfo
+
+        def on_info(msg):
+            scene["K"] = np.asarray(msg.k, float).reshape(3, 3)
+
+        engine.create_action_subscription(CameraInfo, scene_topics[1], on_info, qos_profile_sensor_data)
     lock = threading.Lock()  # the guide is updated on the feed's thread (every frame: the chair's odometry) and fed
     #   measurements on this one
     state = {"view": g.view()}
@@ -796,7 +865,10 @@ def run(engine, ctx, ui, cam, detector, ref: Front, guide_style: str, tolerance:
         at = odom(src.header.stamp) if g.tracker.use_odom and src is not None else None
         with lock:
             state["view"] = g.view(at=at) if at is not None else g.view()
-            return overlay(state["view"], guide_style)
+            if not boxed:
+                return overlay(state["view"], guide_style)
+            goal = g.goal_W
+        return _box_overlay(state["view"].parking, goal, tolerance, scene, src, at or odom(), tf)
 
     feed.set_overlay(frame)
     feed.start()
@@ -828,7 +900,9 @@ def run(engine, ctx, ui, cam, detector, ref: Front, guide_style: str, tolerance:
                 g.measured(front, pose)
                 view = g.view()
                 state["view"] = view
-            text, key = sentence(view.parking)
+            text, key = _unseen(view.parking, n_meas, n_found) or (
+                sentence(view.parking) if not boxed else _box_sentence(view.parking)
+            )
             if key != said and time.monotonic() - said_at >= PANEL_MIN_S:
                 button = BUTTON_OPEN if view.parking.state == PARKED else BUTTON_ANYWAY
                 ui.send(text, [{"button_id": "open", "label": button}, {"button_id": "stop", "label": "Stop"}])

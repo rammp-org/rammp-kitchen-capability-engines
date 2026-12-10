@@ -570,7 +570,11 @@ def aim_button_at_staging(
 AIM_REJECTS_KEPT = 8  # the most frequent of an aim's reject reasons its row keeps
 
 CAPTURES_DIR = state_dir() / "captures"
-AIM_CAPTURES_KEPT = 20  # newest folders kept of each every-run capture (aim, pop); older ones are pruned
+AIM_CAPTURES_KEPT = 20  # newest folders kept of each capture (aim, pop); older ones are pruned
+# The run's wrist captures in CAPTURES_DIR (the aim's, the sight's, the survey's and the look's frames, a failed
+# look's, the grip's close-up) are written only with the mission's frames on (mission_frames_enabled, the
+# node's `mission_frames`): nothing reads them back, they are for looking at a run afterwards. Off, each of
+# save_aim_frame, dump_wrist_frame, survey.save_frame and the grip's close-up writes nothing and gives None.
 
 
 _PENDING_WRITES = []  # capture writes still in flight (background=True), joined by wait_capture_writes
@@ -690,7 +694,9 @@ def dump_wrist_frame(watcher, tag):
     reason, so "the wrist did not see the box" can be looked at afterwards
     instead of argued about (owner, 2026-09-16). Lands in
     ~/.ros/box_opening/captures/wrist-<tag>-<stamp>/ (capture_stamp). Returns
-    the folder or None."""
+    the folder or None (None, nothing written, with the mission's frames off: CAPTURES_DIR)."""
+    if not mission_frames_enabled():
+        return None
     folder = CAPTURES_DIR / ("wrist-%s-%s" % (tag, capture_stamp()))
     out = _save_wrist_frame(getattr(watcher, "grab", None), folder, watcher.last_reject or "no reject recorded")
     if out is None:
@@ -706,7 +712,10 @@ def save_aim_frame(grab, sighting, tag="aim", frame=None):
     ten-second look instead of a blind read of the run log (the 2026-09-17
     miss had no frame). Keeps the newest AIM_CAPTURES_KEPT folders.
     `frame`: the frame the aim judged (ButtonAimer.judged_frame), with the
-    fused depth it was judged on; None: the grabber's newest."""
+    fused depth it was judged on; None: the grabber's newest. None, nothing
+    written, with the mission's frames off (CAPTURES_DIR)."""
+    if not mission_frames_enabled():
+        return None
     folder = CAPTURES_DIR / ("wrist-%s-%s" % (tag, capture_stamp()))
 
     def draw(img):
@@ -1532,6 +1541,9 @@ class LineUpEar:
         import threading
 
         self.go = self.stop = False
+        # --hand-carry (tasks/hand_carry): the engine handed the joystick over ({"carry": "go"}), and its Place
+        # here ({"place": true})
+        self.carry_go = self.place = False
         self._closed = False  # the pipe ended: nothing more will ever be heard
         self._stream = sys.stdin if stream is None else stream
         threading.Thread(target=self._listen, name="line-up-ear", daemon=True).start()
@@ -1547,6 +1559,10 @@ class LineUpEar:
                     continue
                 if isinstance(msg, dict) and msg.get("go") is True:
                     self.go = True
+                elif isinstance(msg, dict) and msg.get("carry") == "go":
+                    self.carry_go = True
+                elif isinstance(msg, dict) and msg.get("place") is True:
+                    self.place = True
                 elif isinstance(msg, dict) and msg.get("stop"):
                     self.stop = True
         except (OSError, ValueError):
@@ -1558,6 +1574,7 @@ class LineUpEar:
     def again(self):
         """The next round: neither a go nor a stop heard yet, unless the engine is gone."""
         self.go, self.stop = False, self._closed
+        self.carry_go = self.place = False
 
     def heard(self):
         return self.go or self.stop
@@ -2993,6 +3010,14 @@ def main():
         "and nothing moves before the go",
     )
     ap.add_argument(
+        "--hand-carry",
+        action="store_true",
+        help="for the engine: once the lid is lifted and held, the user carries it with the chair's joystick "
+        '(the run says {"carry": ...} on stdout, and streams the hand on {"carry": "go"} on stdin) and the lid is '
+        'set down where the hand stands on {"place": true}; then back the way it came, and home (tasks/hand_carry). '
+        "Only with --guide",
+    )
+    ap.add_argument(
         "--guide",
         action="store_true",
         help="for the engine (node.Capability._follow): where no press plans from where the chair stands, the "
@@ -3189,6 +3214,8 @@ def main():
         # the engine's answers on stdin, heard for the whole run: its go or stop to the line-up before the
         # run (--line-up), and to each one in the middle of it (--guide)
         ear = LineUpEar() if (getattr(args, "line_up", False) or args.guide) else None
+        # the joystick's carry after the lift (--hand-carry, tasks/hand_carry): it is asked for on this ear too
+        ctx.ear, ctx.hand_carry = ear, bool(getattr(args, "hand_carry", False) and ear is not None)
         if getattr(args, "line_up", False):
             # THE LINE-UP (--line-up; owner 2026-11-16): the user is told which way to drive until the
             # container is where the arm opens it, and nothing of the run starts but on their Open

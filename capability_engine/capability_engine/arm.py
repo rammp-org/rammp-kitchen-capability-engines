@@ -485,6 +485,8 @@ class ArmInterface:
         self._mock_q = np.array(MOCK_JOINTS, float)  # mock mode: the last commanded joints
         self._mock_gripper = 0.0  # mock mode: the last commanded gripper position (0 = open)
         self._tool_z_read = False  # rammp_arm.TOOL_Z set from the driver's model (_read_tool_z)
+        self._robot_description = None  # cached /arm/robot_description XML (static per driver)
+        self._robot_description_lock = threading.Lock()
 
     # -- lifecycle ----------------------------------------------------------------------------
 
@@ -841,9 +843,10 @@ class ArmInterface:
         return self._driver.refusal(rammp_arm.SENDER_ID)
 
     def robot_description(self) -> str:
-        """The driver's URDF, from /arm/robot_description (latched), through a one-shot
-        subscription of its own, destroyed as the call returns (NotInAction once the action
-        ends). Opens none of the arm's other entities.
+        """The driver's URDF, from /arm/robot_description (latched), cached after the first read
+        through a one-shot subscription destroyed as the call returns (NotInAction once the action
+        ends). Caching avoids repeated mid-action destroy_subscription() calls racing
+        MultiThreadedExecutor.spin_once() on ROS 2 Humble.
         In mock mode, MOCK_URDF's text; SimModelError when it is unset (this is make_sim()'s
         model provider, and a missing model is a sim error)."""
         self._check_in_action()
@@ -851,25 +854,33 @@ class ArmInterface:
             if not MOCK_URDF:
                 raise sim.SimModelError(MOCK_NO_MODEL_MESSAGE)
             return Path(MOCK_URDF).read_text()
-        received = {}
-        done = threading.Event()
+        if self._robot_description is not None:
+            return self._robot_description
+        with self._robot_description_lock:
+            if self._robot_description is not None:
+                return self._robot_description
+            received = {}
+            done = threading.Event()
 
-        def on_description(m):
-            received["urdf"] = m.data
-            done.set()
+            def on_description(m):
+                received["urdf"] = m.data
+                done.set()
 
-        scope = ActionScope(self._node, self._group)  # its own: destroyed when the call returns
-        try:
-            with self._alive():  # never made once the action has ended
-                scope.create_subscription(String, "/arm/robot_description", on_description, LATCHED)
-            if not wait_until(lambda: self._live(done.is_set), STATE_WAIT_S, self._ctx):
-                self._fail(
-                    StateTimeout,
-                    f"no /arm/robot_description in {STATE_WAIT_S:g} s -- is the arm driver up?",
-                )
-        finally:
-            scope.close()
-        return received["urdf"]
+            scope = ActionScope(self._node, self._group)  # its own: destroyed when the call returns
+            try:
+                with self._alive():  # never made once the action has ended
+                    scope.create_subscription(
+                        String, "/arm/robot_description", on_description, LATCHED
+                    )
+                if not wait_until(lambda: self._live(done.is_set), STATE_WAIT_S, self._ctx):
+                    self._fail(
+                        StateTimeout,
+                        f"no /arm/robot_description in {STATE_WAIT_S:g} s -- is the arm driver up?",
+                    )
+            finally:
+                scope.close()
+            self._robot_description = received["urdf"]
+            return self._robot_description
 
     def _read_tool_z(self):
         """Once per process: rammp_arm.TOOL_Z (flange -> tool, what turns /ee_state into the tool

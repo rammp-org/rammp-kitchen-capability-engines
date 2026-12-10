@@ -378,12 +378,17 @@ def _check_arc(scene, rb, wps, q0):
 
 
 FRAME_ARM = None  # KEEP_ARM_IN_FRAMES: the arm, so each saved detection frame also keeps its joints + tool pose
+LOOK_HOOK = None  # (frame, tag, attempt, detection or None, detector) after every try of a look: a live view. Its
+#   errors are swallowed; None: nothing is called
 
 
 def _save_frame(frame, tag, attempt, det):
     """Keep every detection's colour + depth frame (and the result) for looking at misses afterwards: real
     depth (uint16 mm), K and the camera pose (common.save_frame). Until 10-21 the depth was written
-    as a float32 PNG, which saturated to 0/255 -- those older frames have no usable depth."""
+    as a float32 PNG, which saturated to 0/255 -- those older frames have no usable depth. Only with
+    common.DEBUG_FILES on."""
+    if not dc.DEBUG_FILES:
+        return
     try:
         arm_state = None
         if FRAME_ARM is not None:
@@ -483,6 +488,11 @@ def detect_handle(mock=False):
                     )
                 )
             _save_frame(f, tag, attempt, det)
+            if LOOK_HOOK is not None:
+                try:
+                    LOOK_HOOK(f, tag, attempt, det, detector)
+                except Exception as e:  # noqa: BLE001 -- a view must never stop a look
+                    say(f"  (look hook failed: {e!r})")
             if det is not None:
                 break
             say(f"  no detection on look {tag} (retry {attempt}/{MAX_EMPTY_RETRIES})")

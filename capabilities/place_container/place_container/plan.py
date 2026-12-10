@@ -147,7 +147,16 @@ class Model:
         self.limits = [(float(i[8]), float(i[9])) for i in info]
 
     def fk(self, q, link="tool"):
-        pos, quat = sim.tool_pose(self.scene, self.rb, q)
+        # sim.tool_pose's FK with the arm's 7 joints set in one call: the same link pose (PyBullet recomputes the
+        # whole body's kinematics on every reset, so one reset instead of seven is ~5x faster on the Orin)
+        import pybullet as p
+
+        c, body = self.rb.physics_client_id, self.rb.robot_id
+        p.resetJointStatesMultiDof(body, sim.ARM, [[float(q[j])] for j in range(len(sim.ARM))], physicsClientId=c)
+        ls = p.getLinkState(body, self.rb.end_effector_id, physicsClientId=c)
+        base = self.scene.robot_base_pose
+        inv_pos, inv_orn = p.invertTransform(base.position, base.orientation)
+        pos, quat = p.multiplyTransforms(inv_pos, inv_orn, ls[4], ls[5])
         T = np.eye(4)
         T[:3, :3] = Rotation.from_quat(quat).as_matrix()
         T[:3, 3] = pos

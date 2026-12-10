@@ -258,7 +258,7 @@ class Args:
     log_dir: str = ""  # a folder per action in this directory (run.jsonl, console.log, bag/); "" = none
     # the button model runs the TensorRT engine built into this directory, else its weights on torch; "" = torch
     button_engine_dir: str = button_model.ENGINE_DIR
-    record_bag: bool = True  # with log_dir: a rosbag of the run in its folder (bag.py)
+    record_bag: bool = False  # with log_dir: a rosbag of the run in its folder (bag.py)
     bag_frame_hz: float = 1.0  # camera frames a second in the rosbag (the cameras run at 15)
     mount_rpy_deg: tuple = (0.0, 0.0, 0.0)  # the arm base's orientation in rammp_arm.FRAME (mount.yaml)
     camera_frame: str = CAMERA_FRAME  # the wrist camera's optical frame in tf; "" = the image's own

@@ -418,6 +418,20 @@ def _started(what):
         raise place_motion.Refused(f"STOPPED during the {what}: {e}") from e
 
 
+def _goal_camera(node, key, make):
+    """The camera `make()` builds, built once per UI goal. A UI goal (_ui_goal) retries a refused attempt
+    inside one action, and a camera's subscriptions, TF buffer and SAM3 client live until that action ends:
+    a camera made per attempt left every earlier attempt's still receiving raw images. Under a UI goal each
+    attempt gets the goal's one camera for `key` (its class and arguments); a direct action, with no retries,
+    builds its own as before. A camera that could not be built is not kept."""
+    cameras = getattr(node, "_goal_cameras", None)
+    if cameras is None:
+        return make()
+    if key not in cameras:
+        cameras[key] = make()
+    return cameras[key]
+
+
 class _PhaseCtx:
     """The action's ctx, remembering the last progress phase (to say what the hand holds after a stop)."""
 
@@ -486,7 +500,7 @@ class Capability(CapabilityEngine):
     def execute(self, action_id, params, ctx):
         if self.cfg.get("ui_test_mode", False):
             if action_id in UI_ACTIONS:
-                return self._ui_run(action_id, ctx)
+                return self._ui_goal(action_id, ctx)
             if action_id != "place":
                 raise EngineError(
                     "ui_test_only",
@@ -497,7 +511,7 @@ class Capability(CapabilityEngine):
             ctx.progress("ui_test", 100.0, message, pausable=False)
             return {"executed": False, "placed": False, "ui_test_only": True, "message": message}
         if action_id in UI_ACTIONS:
-            return self._ui_run(action_id, ctx)
+            return self._ui_goal(action_id, ctx)
         if not self.cfg["record_bag"]:
             return self._execute_behavior(action_id, params, ctx)
         # Lazy imports keep the pure planning helpers usable without ROS bag tools.
@@ -529,6 +543,14 @@ class Capability(CapabilityEngine):
             result = self._execute_behavior(action_id, params, ctx)
             recorder.result = json.loads(json.dumps(result, default=_json_default))
         return {**result, "bag_path": str(recorder.path), "recording_errors": list(recorder.errors)}
+
+    def _ui_goal(self, ui_id, ctx):
+        """_ui_run with one set of cameras for all its attempts (_goal_camera), dropped as the goal ends."""
+        self._goal_cameras = {}
+        try:
+            return self._ui_run(ui_id, ctx)
+        finally:
+            self._goal_cameras = None
 
     def _ui_run(self, ui_id, ctx):
         """One UI press runs the whole action (UI_ACTIONS) with its fixed params, under capability_ui.RunUI: a progress
@@ -711,7 +733,12 @@ class Capability(CapabilityEngine):
         except (place_motion.Refused, ArmRefused) as error:
             raise EngineError("home_failed", _site_words(str(error), site), recoverable=True) from error
         ctx.progress("detect", 0.0)
-        wrist = rim_detection.WristCamera(self, rammp_arm.FRAME, list(c["wrist_topics"]))
+        wrist_topics = list(c["wrist_topics"])
+        wrist = _goal_camera(
+            self,
+            ("wrist", *wrist_topics),
+            lambda: rim_detection.WristCamera(self, rammp_arm.FRAME, wrist_topics),
+        )
         rim = rim_detection.detect_container(
             wrist,
             c["container_prompt"],
@@ -782,7 +809,9 @@ class Capability(CapabilityEngine):
         # 2. locate
         ctx.progress("locate", 0.0)
         topics = (c["depth_topic"], c["camera_info_topic"], c["detections_topic"])
-        camera = microwave_detection.SceneCamera(self, rammp_arm.FRAME, topics)
+        camera = _goal_camera(
+            self, ("scene", *topics), lambda: microwave_detection.SceneCamera(self, rammp_arm.FRAME, topics)
+        )
         loc = microwave_detection.locate(
             self,
             rammp_arm.FRAME,
