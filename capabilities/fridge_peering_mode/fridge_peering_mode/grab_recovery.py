@@ -58,7 +58,8 @@ class Recovering:
         """Fast single-shot cuRobo plan for Look-at -> Pre-look using the fridge obstacle model
         already loaded in cuRobo (~0.55 s vs ~1.5 s procedural Bezier). Returns a body-checked
         routes.Route on success, or None to fall back to routes.VARIANTS."""
-        from . import body_layers, geometry as geo, obstacles
+        from . import body_layers, obstacles
+        from . import geometry as geo
         from .base_follow import paced_path
 
         a, v = self.a, self.a._v
@@ -67,7 +68,11 @@ class Recovering:
         T_cam_G = getattr(v, "_T_cam_G", None)
         plan_to_joints = getattr(arm, "plan_to_joints", None)
         plan_to_pose = getattr(arm, "plan_to_pose", None)
-        if lv is None or T_cam_G is None or (not callable(plan_to_joints) and not callable(plan_to_pose)):
+        if (
+            lv is None
+            or T_cam_G is None
+            or (not callable(plan_to_joints) and not callable(plan_to_pose))
+        ):
             return None
 
         q0 = np.asarray(q0, dtype=float)
@@ -88,12 +93,37 @@ class Recovering:
             except Exception:  # noqa: BLE001 -- keep existing cuRobo world
                 pass
 
-        # Fast local IK (~5 ms) seeded near comfortable elbow-up pose, else cuRobo's own GPU IK
+        # Build a height-matched demonstrated corridor seed (~3-5 ms pure NumPy) so cuRobo
+        # warm-starts every trajopt slot on Alex's elbow-up trajectory class and enforces
+        # conservative homotopy conservation (HOMOTOPY_VIOLATED on obstacle crossings).
         T_G_cam = geo.invert_transform(T_cam_G)
         q_comfort = q0 + routes._wrapped(routes.PROC_COMFORT_Q - q0)
         q_goal = None
-        if hasattr(lv, "chain") and hasattr(lv, "T_ee_cam") and "goal" not in getattr(lv, "__dict__", {}):
-            for seed in (q_comfort, q0):
+        seed_q = None
+        seed_label = ""
+        try:
+            demo_out = routes.Route(q0=q0, excess_m=excess)
+            demo_out, demo_knots, _ = routes._plan_demo_ik(
+                lv, T_cam_G, T_G_cam, q0, T_pre_B, demo_out, checkpoint
+            )
+            if len(demo_knots) >= 2:
+                seed_q = np.asarray([q for _, q in demo_knots], dtype=float)
+                if not demo_out.why:
+                    q_goal = seed_q[-1].copy()
+                    seed_label = "demo-seeded"
+                else:
+                    seed_label = "demo-corridor-seeded"
+        except Exception:  # noqa: BLE001 -- fall back to local IK / unseeded cuRobo
+            seed_q = None
+
+        if (
+            q_goal is None
+            and hasattr(lv, "chain")
+            and hasattr(lv, "T_ee_cam")
+            and "goal" not in getattr(lv, "__dict__", {})
+        ):
+            ik_seeds = (seed_q[-1], q_comfort, q0) if seed_q is not None else (q_comfort, q0)
+            for seed in ik_seeds:
                 q_try, _ = lv.chain.ik(
                     T_pre_B @ T_G_cam,
                     seed,
@@ -103,28 +133,48 @@ class Recovering:
                 )
                 if q_try is not None:
                     q_goal = q0 + routes._wrapped(np.asarray(q_try, dtype=float) - q0)
+                    if seed_q is not None:
+                        seed_q = np.vstack([seed_q, q_goal[None]])
                     break
 
-        def _call_retry(fn, *args):
-            res = fn(*args)
+        def _call_retry(fn, *args, **kwargs):
+            def _invoke():
+                if not kwargs:
+                    return fn(*args)
+                try:
+                    return fn(*args, **kwargs)
+                except TypeError:
+                    return fn(*args)
+
+            res = _invoke()
             waits = 0
-            while not getattr(res, "success", False) and "busy" in str(getattr(res, "message", "")).lower() and waits < 4:
+            while (
+                not getattr(res, "success", False)
+                and "busy" in str(getattr(res, "message", "")).lower()
+                and waits < 4
+            ):
                 checkpoint()
                 waits += 1
                 time.sleep(0.30)
-                res = fn(*args)
+                res = _invoke()
             return res
 
         plan = None
         how = ""
+        seed_kw = {"seed_traj": seed_q} if seed_q is not None else {}
         if q_goal is not None and callable(plan_to_joints):
             checkpoint()
-            plan = _call_retry(plan_to_joints, q_goal, q0)
-            how = "plan_to_joints"
+            plan = _call_retry(plan_to_joints, q_goal, q0, **seed_kw)
+            how = f"plan_to_joints ({seed_label})" if seed_label else "plan_to_joints"
         if (plan is None or not getattr(plan, "success", False)) and callable(plan_to_pose):
             checkpoint()
-            plan = _call_retry(plan_to_pose, T_pre[:3, 3], geo.matrix_to_quat(T_pre[:3, :3]), q0)
-            how = "plan_to_pose"
+            pose_kw = dict(seed_kw)
+            if seed_q is not None:
+                pose_kw["preferred_joints"] = seed_q[-1]
+            plan = _call_retry(
+                plan_to_pose, T_pre[:3, 3], geo.matrix_to_quat(T_pre[:3, :3]), q0, **pose_kw
+            )
+            how = f"plan_to_pose ({seed_label})" if seed_label else "plan_to_pose"
         if plan is None or not getattr(plan, "success", False):
             why = getattr(plan, "message", "no plan") if plan is not None else "no planner"
             log(f"route: cuRobo {how or 'plan'} declined ({why}); falling back to procedural route")
@@ -155,7 +205,10 @@ class Recovering:
         checked = a.guard.measure(path.q, remember=True, checkpoint=checkpoint)
         dt = time.monotonic() - t0
         if not checked.ok:
-            log(f"route: cuRobo {how} rejected by MoveGuard ({checked.why}) in {dt:.2f} s; falling back")
+            log(
+                f"route: cuRobo {how} rejected by MoveGuard ({checked.why}) "
+                f"in {dt:.2f} s; falling back"
+            )
             return None
         log(
             f"route: cuRobo {how}: {float(a_k[-1]) * 100:.0f} cm ({len(q_k)} knots), "
