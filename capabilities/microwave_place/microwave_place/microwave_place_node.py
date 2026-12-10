@@ -570,9 +570,15 @@ class Capability(CapabilityEngine):
             ctx.progress("ui_test", 100.0, message, pausable=False)
             return {"executed": False, "placed": False, "ui_test_only": True, "message": message}
         if action_id in UI_ACTIONS:
-            return self._ui_run(action_id, ctx)
-        if not self.cfg["record_bag"]:
-            return self._execute_behavior(action_id, params, ctx)
+            # the whole press is one recorded run: the line-up and every retry too, not just the place it starts
+            return self._recorded(action_id, UI_ACTIONS[action_id][0], params, lambda: self._ui_run(action_id, ctx))
+        return self._recorded(action_id, action_id, params, lambda: self._execute_behavior(action_id, params, ctx))
+
+    def _recorded(self, name, action_id, params, run):
+        """run() inside one RunBag named `name` (state_dir/runs/), with action_id's camera; just run() when record_bag
+        is off or a run is already being recorded (a UI press's own place)."""
+        if not self.cfg["record_bag"] or getattr(self, "_run_bag", None) is not None:
+            return run()
         # Lazy imports keep the pure planning helpers usable without ROS bag tools.
         try:
             from .bag import RecordingError, RunBag
@@ -588,7 +594,7 @@ class Capability(CapabilityEngine):
             recorder = RunBag(
                 self,
                 self.state_dir,
-                action_id,
+                name,
                 params,
                 json.loads(json.dumps(c, default=_json_default)),
                 camera,
@@ -599,7 +605,11 @@ class Capability(CapabilityEngine):
             raise EngineError("recording", str(exc), recoverable=True) from exc
         with recorder:
             self.get_logger().info(f"run bag: {recorder.path}")
-            result = self._execute_behavior(action_id, params, ctx)
+            self._run_bag = recorder
+            try:
+                result = run()
+            finally:
+                self._run_bag = None
             recorder.result = json.loads(json.dumps(result, default=_json_default))
         return {**result, "bag_path": str(recorder.path), "recording_errors": list(recorder.errors)}
 

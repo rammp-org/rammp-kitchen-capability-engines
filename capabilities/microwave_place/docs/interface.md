@@ -225,6 +225,11 @@ accepted action creates `state_dir/runs/<action>_<UTC timestamp>_<unique id>/bag
 (sqlite3 ROS 2 bag) and a sibling `run.json`. The existing `state_dir` volume keeps
 these across container restarts. A successful result includes `bag_path` and
 `recording_errors`; failed runs log their bag path before behavior begins.
+A UI press (Place Tupperware in Microwave, Grab Tupperware) is one run named after
+the button (`place_in_microwave_...`, `retrieve_...`), recorded from the press on:
+the line-up, every retry and the place it starts, so a refusal before the place
+still leaves its bag and a `failed` run.json. Deployments must leave `record_bag`
+on for these to exist.
 
 | Parameter      | Default | Meaning                                                       |
 | -------------- | ------- | ------------------------------------------------------------- |

@@ -199,6 +199,7 @@ def test_capability_records_mock_run_without_arm_access(tmp_path, action):
     node.state_dir, node.mock = tmp_path, True
     node._mock_outcome = lambda action_id: module.Capability._mock_outcome(node, action_id)
     node._execute_behavior = lambda *args: module.Capability._execute_behavior(node, *args)
+    node._recorded = lambda *args: module.Capability._recorded(node, *args)
     result = module.Capability.execute(node, action, {"execute": True}, Mock())
     assert result["mock"] and not result["executed"]
     assert Path(result["bag_path"]).exists()
@@ -220,12 +221,50 @@ def test_capability_failure_finalizes_bag(tmp_path):
     )
     node.state_dir = tmp_path
     node._execute_behavior = Mock(side_effect=RuntimeError("test action failure"))
+    node._recorded = lambda *args: module.Capability._recorded(node, *args)
     with pytest.raises(RuntimeError, match="test action failure"):
         module.Capability.execute(node, "take_out", {}, Mock())
     files = list(tmp_path.glob("runs/*/run.json"))
     assert len(files) == 1
     assert json.loads(files[0].read_text())["status"] == "failed"
     assert (files[0].parent / "bag/metadata.yaml").exists()
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_ui_press_is_one_recorded_run_line_up_and_place(tmp_path, fails):
+    """A UI press records from the press on (the line-up before the place too), in one run: the place it starts
+    doesn't open a second bag; a refusal before the place (the line-up) still leaves a failed run.json."""
+    module = pytest.importorskip("microwave_place.microwave_place_node")
+    node = Node()
+    node.cfg = dict(
+        record_bag=True,
+        bag_frame_hz=1.0,
+        bag_state_hz=25.0,
+        wrist_topics=["/wrist/color", "/wrist/depth", "/wrist/info"],
+        camera_info_topic="/scene/info",
+        depth_topic="/scene/depth",
+    )
+    node.state_dir = tmp_path
+    node._recorded = lambda *args: module.Capability._recorded(node, *args)
+    node._execute_behavior = Mock(return_value={"executed": True})
+
+    def ui_run(ui_id, ctx):
+        if fails:
+            raise module.EngineError("refused", "line-up: no camera_info -- nothing moved.", recoverable=True)
+        return module.Capability.execute(node, "place", {"execute": True}, ctx)
+
+    node._ui_run = ui_run
+    if fails:
+        with pytest.raises(module.EngineError, match="line-up"):
+            module.Capability.execute(node, "place_in_microwave", {}, Mock())
+    else:
+        module.Capability.execute(node, "place_in_microwave", {}, Mock())
+        node._execute_behavior.assert_called_once()
+    files = list(tmp_path.glob("runs/*/run.json"))
+    assert len(files) == 1 and files[0].parent.name.startswith("place_in_microwave_")
+    data = json.loads(files[0].read_text())
+    assert data["status"] == ("failed" if fails else "succeeded")
+    assert data["camera"][0] == module.microwave_detection.SAM3_IMAGE_TOPIC
 
 
 def test_error_diagnostics_not_throttled_with_humble_byte_levels(tmp_path, monkeypatch):
