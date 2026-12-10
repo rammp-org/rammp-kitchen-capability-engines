@@ -272,12 +272,29 @@ def test_the_push_is_planned_with_the_gripper_level(door):
     np.testing.assert_allclose(bc.R.from_quat(pre["quat"]).as_matrix(), pre["pre"][:3, :3], atol=1e-9)
 
 
-def test_a_push_that_backed_off_itself_goes_straight_home(monkeypatch, tmp_path, door):
+def test_a_push_that_backed_off_itself_backs_clear_of_the_handle_then_goes_home(monkeypatch, tmp_path, door):
     arm = _Arm()
     report = _run(monkeypatch, tmp_path, door, arm, backed_off=True)
     door_in, no_boxes = ("world", ["fridge_hook_door"]), ("world", [])
-    assert arm.events == [door_in, "reach", no_boxes, "push", "home", no_boxes]
-    assert report["backed_off"]
+    assert arm.events == [door_in, "reach", no_boxes, "push", "back-off", "home", no_boxes]
+    assert report["backed_off"] and "home" not in report
+    # from BACK_OFF_M off the door on out to HOME_CLEAR_M, straight back along the (level) line, the hand's turn kept
+    moved = np.asarray(arm.back_off_args[0]) - [0.6, 0.2, 0.6]
+    assert np.linalg.norm(moved) == pytest.approx(bc.HOME_CLEAR_M - bc.BACK_OFF_M, abs=1e-9)
+    assert moved[2] == pytest.approx(0.0, abs=1e-9)
+    np.testing.assert_allclose(arm.back_off_args[1], [0.0, 0.0, 0.0, 1.0])
+
+
+def test_the_home_clearance_is_past_the_handles_depth():
+    from fridge_hook.world import HANDLE_PROTRUSION_M
+
+    assert bc.HOME_CLEAR_M == pytest.approx(HANDLE_PROTRUSION_M + 0.04)
+
+
+def test_a_hand_that_cant_back_clear_of_the_handle_stays_rather_than_swing_home(monkeypatch, tmp_path, door):
+    arm = _Arm(back_off_ok=False)
+    report = _run(monkeypatch, tmp_path, door, arm, backed_off=True)
+    assert "home" not in arm.events and "clear of the handle" in report["home"]
 
 
 def test_holding_the_first_touch_on_the_door_is_not_the_door_seating():
@@ -465,8 +482,8 @@ def test_stopped_with_the_base_still_the_hand_holds_still_on_the_arm():
 class _Arm:
     """Records what the planner's world held around each planned move."""
 
-    def __init__(self, reach_ok=True):
-        self.events, self.reach_ok = [], reach_ok
+    def __init__(self, reach_ok=True, back_off_ok=True):
+        self.events, self.reach_ok, self.back_off_ok = [], reach_ok, back_off_ok
 
     def joint_states(self):
         return types.SimpleNamespace(position=np.zeros(7))
@@ -481,8 +498,8 @@ class _Arm:
 
     def go_to_ee_pose(self, *args, **kwargs):
         self.events.append("back-off")
-        self.back_off_kwargs = kwargs
-        return True
+        self.back_off_args, self.back_off_kwargs = args, kwargs
+        return self.back_off_ok
 
     def execute_joint_trajectory(self, names, points, **kwargs):
         self.events.append("reach (as planned)")
@@ -550,7 +567,8 @@ def test_the_planner_holds_the_door_for_the_reach_round_only(monkeypatch, tmp_pa
     arm = _Arm()
     _run(monkeypatch, tmp_path, door, arm)
     door_in, no_boxes = ("world", ["fridge_hook_door"]), ("world", [])
-    assert arm.events == [door_in, "reach", no_boxes, "push", "back-off", "home", no_boxes]
+    # the planned back-off (the push ended without its own), on clear of the handle, home
+    assert arm.events == [door_in, "reach", no_boxes, "push", "back-off", "back-off", "home", no_boxes]
 
 
 def test_a_refused_reach_round_takes_the_door_out_of_the_planner(monkeypatch, tmp_path, door):
