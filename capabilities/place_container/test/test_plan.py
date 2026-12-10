@@ -493,3 +493,59 @@ def test_the_way_back_is_one_motion_from_the_drop_to_the_start(model):
     radii = plan.return_radii(model, moves, 0.03)
     assert len(radii) == len(moves) and radii[-1] == 0.0
     assert all(r == plan.RETURN_BLEND for r in radii[:k])  # tight by the container
+
+
+@needs_model
+def test_fk_is_the_sims_tool_pose(model):
+    """Model.fk sets the arm's joints in one call: the same pose, to the bit, as sim.tool_pose's joint by joint."""
+    scene, rb = sim.make_sim()
+    rng = np.random.default_rng(3)
+    for q in rng.uniform(-np.pi, np.pi, (50, 7)):
+        pos, quat = sim.tool_pose(scene, rb, q)
+        T = model.fk(q)
+        assert np.array_equal(T[:3, 3], pos)
+        assert np.array_equal(T[:3, :3], Rotation.from_quat(quat).as_matrix())
+
+
+@needs_model
+def test_the_chair_measures_each_box_as_a_body_of_its_own(model):
+    """level_path.Chair's boxes are links of one body: the same nearest distance, part and box as one body per box."""
+    import pybullet as p
+    import yaml
+
+    from place_container import level_path
+
+    chair = level_path.Chair(model)
+    c, robot = chair.client, model.rb.robot_id
+    bodies = []
+    for layer in level_path.CHAIR_LAYERS:
+        data = yaml.safe_load((level_path.CHAIR_DIR / f"layer_mebot_{layer}.yaml").read_text())
+        pad = float(data["meta"]["padding_assumed_m"])
+        for o in data["obstacles"]:
+            at = level_path.plan_pose_in_world(chair.base, o["position"])
+            cs = p.createCollisionShape(
+                p.GEOM_BOX, halfExtents=[float(d) / 2 + pad for d in o["dims"]], physicsClientId=c
+            )
+            body = p.createMultiBody(0, cs, basePosition=at[0], baseOrientation=at[1], physicsClientId=c)
+            bodies.append((body, f"{layer}/{o['name']}"))
+    reach = level_path.CLEAR_WANT_M + 0.05
+    q_start = holding_pose(model, SPOT)
+    rng = np.random.default_rng(5)
+    for up in (None, level_path.up_in_tool(model.fk(q_start)[:3, :3])):
+        chair.set_container(up)
+        for q in q_start + rng.normal(0.0, 0.4, (40, 7)):
+            got = chair.clearance(q)
+            want = (np.inf, "", "")
+            for body, name in bodies:
+                for pt in p.getClosestPoints(robot, body, reach, physicsClientId=c):
+                    if pt[3] not in chair.fixed and pt[8] < want[0]:
+                        link = p.getJointInfo(robot, pt[3], physicsClientId=c)[12].decode()
+                        want = (float(pt[8]), link, name)
+            if up is not None:
+                for body, name in bodies:
+                    for pt in p.getClosestPoints(chair.container, body, reach, physicsClientId=c):
+                        if pt[8] < want[0]:
+                            want = (float(pt[8]), "the container", name)
+            assert got == want
+    for body, _ in bodies:
+        p.removeBody(body, physicsClientId=c)

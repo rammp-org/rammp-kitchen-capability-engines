@@ -104,6 +104,12 @@ every panel; Stop cancels the engine's own run, as the orchestrator's cancel doe
    camera is or that its calibration is off, and offers Use marked spot; with no marked spot it says to
    press Stop and have the operator `mark` one with the arm, then tap the table again (the engine runs
    one action at a time; `ui.no_spot_message`).
+1. **Plans kept within the action.** The level place's hand search keeps, within one action, the directions it
+   has planned for a spot from the arm's joints (`_LevelMemo`). A later search of the same spot (to 1e-9 m), table
+   height, directions and speed, with the arm within `MEMO_REUSE_DEG` (0.1 deg) of those joints, takes them in
+   order and plans only the rest; cuRobo's checks run as before. With `reach_filter_greedy` the offered spot, and
+   a tap that snaps to it, is exactly the one the reach filter's dry run planned, so Place here there plans
+   nothing again.
 1. **Place.** At the tapped spot's x, y and `table_z` = a plane fitted to the table's depth within
    10 cm of it, plus `table_z_bias` (1 cm). Erring high is safe: the approach ends `lower_from` above
    that height, and the impedance descent goes on to 6 cm below where the container should meet it
@@ -141,7 +147,7 @@ it there with a refusal, to try the error panel.
 
 ## Recorded runs
 
-Every action run writes `<state_dir>/runs/<action>_<UTC time>_<id>/` (on flatbot
+With `record_bag` on (off by default), every action run writes `<state_dir>/runs/<action>_<UTC time>_<id>/` (on flatbot
 `~/.place_container/runs/`): `bag/` (sqlite3) with `/joint_states`, `/ee_state`, `/gripper_state` at
 `bag_state_hz`, `/tf`, `/tf_static`, `/arm/robot_description`, `/diagnostics`, `/rosout` (this node's
 whole log, other nodes' warnings and errors), the scene camera's colour, camera_info and depth at
@@ -178,7 +184,7 @@ contact arming 2026-11-10).
 | `allow_execute`          | `false`                                      | The arm moves only with this and `execute`; attended runs only                                                                                                                                                                                                          |
 | `tip_past_tool`          | `0.05955`                                    | Closed fingertips past the tool frame (m): the 2F-85 alone, so the sensor puck (which moves the tool frame) doesn't change it. Was `flange_to_tip` 0.17955 = 0.120 + this, without the puck                                                                             |
 | `pitch_deg`              | `5.0`                                        | The hand points this many deg down while placing                                                                                                                                                                                                                        |
-| `vz_stop`                | `-0.01`                                      | Contact: the hand's z velocity back up to this (m/s, + up)                                                                                                                                                                                                              |
+| `vz_stop`                | `-0.0125`                                    | Contact: the hand's z velocity back up to this (m/s, + up); -0.5 x `lower_speed`                                                                                                                                                                                        |
 | `hold_press`             | `0.003`                                      | The hold after contact, this far below the contact point (m)                                                                                                                                                                                                            |
 | `release_drop`           | `0.01`                                       | After the gripper opens, the hand goes this far straight down before backing out, which then doesn't lift (m); 0 = off                                                                                                                                                  |
 | `settle_s`               | `0.0`                                        | Held in impedance at the start this long before going down (s); 0 = no pause                                                                                                                                                                                            |
@@ -189,7 +195,7 @@ contact arming 2026-11-10).
 | `impedance_zeta`         | `0.5`                                        | Damping ratio of every impedance move                                                                                                                                                                                                                                   |
 | `impedance_torque_limit` | `[39.0, 39.0, 39.0, 39.0, 9.0, 9.0, 9.0]`    | Torque limit of every impedance move (Nm), J1..J7                                                                                                                                                                                                                       |
 | `lower_from`             | `0.06`                                       | The slow impedance lowering starts this far above where the container's bottom meets the table; the carry goes straight down to there (m)                                                                                                                               |
-| `lower_speed`            | `0.02`                                       | The hand's speed where the table should be (m/s): the contact test's speed. Up to `arm.cart_speed` / 1.5; the contact thresholds scale with it, `vz_stop` must stay above -0.75 x it                                                                                    |
+| `lower_speed`            | `0.025`                                      | The hand's speed where the table should be (m/s): the contact test's speed. Up to `arm.cart_speed` / 1.5; the contact thresholds scale with it, `vz_stop` must stay above -0.75 x it                                                                                    |
 | `go_to_speed_scale`      | `0.6`                                        | speed_scale of the carrying moves and the reset (3x RAMMP-table's)                                                                                                                                                                                                      |
 | `blend`                  | `true`                                       | adjust -> lift -> transit as one blended cuRobo motion; `false` = separate moves as on 2026-10-29                                                                                                                                                                       |
 | `adjust_mode`            | `"pose"`                                     | With `blend`: `pose` = the squaring turn is the motion's first target; `joints` = a joint move to our checked joints first                                                                                                                                              |
@@ -199,6 +205,7 @@ contact arming 2026-11-10).
 | `back_out_back_m`        | `0.03`                                       | The level place's back-out: this far straight back off the lip as the gripper opens (m)                                                                                                                                                                                 |
 | `back_out_up_m`          | `0.05`                                       | ... then this far straight up (m). Longer back folds the elbow: J4's limit closer than ~0.87 m                                                                                                                                                                          |
 | `hand_angles_deg`        | `[-30.0, -15.0, ...]`                        | Hand directions over the spot, tried in order (deg; 0 forward, - toward the arm's right), then straight out; first that plans                                                                                                                                           |
+| `plan_workers`           | `2`                                          | The level place searches its hand directions in this many forked processes at once (copies of the model, no ROS callbacks), cuRobo's check of each in order: the same hand as one at a time. 0 = in the node's own process                                              |
 | `reset_speed_scale`      | `1.0`                                        | speed_scale of reset's joint moves with `reset_mode` legacy (2x)                                                                                                                                                                                                        |
 | `reset_mode`             | `"curobo"`                                   | `curobo`: reset is one cuRobo motion around the chair; `legacy`: the old impedance joint moves                                                                                                                                                                          |
 | `blend_radius_near`      | `0.03`                                       | blend_radius near the table or the container, which cuRobo doesn't know (m)                                                                                                                                                                                             |
@@ -214,7 +221,7 @@ contact arming 2026-11-10).
 | `ui_error_wait_s`        | `60.0`                                       | A failure waits this long for the OK on the UI panel before the action ends with it (s); 0 = don't wait                                                                                                                                                                 |
 | `return_mode`            | `"legacy"`                                   | After letting go: `legacy` = the slow separate moves, ending by the container; `blended` = drop, back out and back to the start as one impedance cuRobo motion                                                                                                          |
 | `return_speed_scale`     | `0.3`                                        | speed_scale of that motion's legs by the container; the way up and over goes at `go_to_speed_scale`                                                                                                                                                                     |
-| `record_bag`             | `true`                                       | A rosbag + run.json for every action run in `<state_dir>/runs/`                                                                                                                                                                                                         |
+| `record_bag`             | `false`                                      | A rosbag + run.json for every action run in `<state_dir>/runs/`                                                                                                                                                                                                         |
 | `bag_state_hz`           | `25.0`                                       | Arm state messages per second in the bag                                                                                                                                                                                                                                |
 | `bag_frame_hz`           | `1.0`                                        | Scene camera frames per second in the bag                                                                                                                                                                                                                               |
 | `bag_camera`             | `true`                                       | Record the scene camera (`bag_camera_topics`: colour, camera_info, depth) for context                                                                                                                                                                                   |
@@ -235,6 +242,12 @@ contact arming 2026-11-10).
 | `sam3_service`           | `"/perception/sam3/detect"`                  | `place_here`: SAM3's `rammp_perception_interfaces/srv/Detect` for that fallback (~0.65 s a frame)                                                                                                                                                                       |
 | `sam3_score_min`         | `0.5`                                        | `place_here`: SAM3's masks below this score are left out                                                                                                                                                                                                                |
 | `scene_wait_s`           | `3.0`                                        | `place_here`: wait this long for the camera's depth, camera_info and tf (s)                                                                                                                                                                                             |
+| `place_map`              | `""`                                         | `place_here`: the picker from a preplanned map (`place_map.py`, below): a directory (`map.npz`, `plans/`) by name in `<state_dir>/maps/` or a path (`counter_gen15` on gen_1_5). Refused if it can't be read; `""` = the picture picker (`picker_view`)                 |
+| `place_map_plan_tol_deg` | `0.1`                                        | map picker: the picked spot's stored plan runs as it is with every joint within this of the map's start (deg)                                                                                                                                                           |
+| `place_map_lineup_deg`   | `3.0`                                        | map picker: within this, a joint move to the map's start (its samples checked as the plan's) goes first; further, the spot is planned from where the arm is, the map's hand first (deg)                                                                                 |
+| `place_map_hz`           | `3.0`                                        | map picker: the live picture's frames a second                                                                                                                                                                                                                          |
+| `place_map_frames`       | `5`                                          | map picker: the table is measured from this many frames together, once, and held while the user picks; again at Place here                                                                                                                                              |
+| `place_map_max_tilt_deg` | `5.0`                                        | map picker: a table seen more tilted than this can't be picked on (deg)                                                                                                                                                                                                 |
 | `spot_step`              | `0.09`                                       | `place_here`: the offered spots this far apart (m)                                                                                                                                                                                                                      |
 | `spot_edge_margin`       | `0.03`                                       | `place_here`: table seen this far past the container's footprint (m)                                                                                                                                                                                                    |
 | `spot_clearance`         | `0.03`                                       | `place_here`: nothing on the table closer to the footprint than this (m)                                                                                                                                                                                                |
@@ -320,3 +333,52 @@ runs, and calls SAM3 (`/perception/sam3/detect`) for the table's mask when neith
 - **The table and what stands on it:** a depth point is on the table within a tolerance that grows with its range from the camera, as odom3d's `table_clear` has it: 1.2 cm near, plus 0.1 × (range − 0.6 m)², at most 5 cm. A point is something standing on the table only above 1.5 times that, or 1.5 cm, whichever is more. From the chair, the scene camera's depth on a bare table bands by ±3 cm at 1 m; with a fixed 1.5 cm, those bands made most of a bare table look taken. The price: farther than about 1.1 m from the camera, an object lower than about 6 cm is seen only through its detection mask or odom3d's taken part.
 - **Unseen table inside it:** table cells the camera has no depth for, enclosed by the table (or by the table and what stands on it: the shadow behind an object, a patch where the depth drops out), count as table. What stands on it stays an obstacle; past the table's edges stays unseen.
 - **Where the arm can put it down (`reach_filter`):** after a grab on gen_1_5, most of the table the camera called free could not be placed on from where the grab leaves the arm (J4's limit in the carry, the descent's reach, the person's collision boxes). The filter runs the place's own dry run (`_place`, cuRobo off) at sample spots of the green, logging each spot and why it was refused, and marks them on the picture (green dot: plans; red cross: refused; grey: not checked in time).
+
+### The map picker (`place_map.py`, `tools/preplan.py`)
+
+With `place_map` set (off by default: a stack sets it to a map in its state directory; mock runs keep the picture
+picker), `place_here` doesn't look for
+free space and plan while the user waits. The place's planning was run offline, once, at every spot of a grid over
+the counter.
+
+- **The map:** `tools/preplan.py` runs the level place's own planning (`_plan_level_sim`: carry, approach, the line
+  down, the back-out; every timed sample checked against the padded chair and user boxes, joint limits, speeds and
+  the container's tilt) from one start pose (the joints the grab leaves the arm in) at one table height, at every
+  spot of a 2 cm grid, hand directions in `hand_angles_deg` order. It writes `map.npz` (each spot: plans or not,
+  the hand that planned, why not; and what the plans were made with: `speed`, the `go_to_speed_scale` it was run
+  with, `--speed`, required; `chair_id`, the chair and user boxes; `urdf_id`, the arm model's joints and collision
+  shapes) and `plans/<i>.pkl.xz`, each plan exactly as it was checked. `counter_gen15`:
+  x 0.40-1.30 m, y -0.80-0.70 m (`arm_mount`), `table_z` 0.193, 2227 of 3496 spots plan; 164 MB, so it lives in
+  the state directory, not the image. The tool's docstring has the command.
+- **More spots (`tools/preplan_routes.py`):** most spots that fail do because a joint runs into its limit on the
+  straight carry. For those, the carry may go through one to three points over the table first (`route`), each leg a
+  straight line searched and checked as the straight carry is, the arm at rest where two legs meet. A map's own
+  spots and plans are kept as they are. `counter_gen15_routes`: 2825 spots, 598 of them by a route.
+- **The picture:** the scene camera's colour image, refreshed `place_map_hz` times a second, cropped to the map's
+  area. When the picker opens, `place_map_frames` frames together (each pixel's median depth) give a plane near the
+  map's table height, and the table's outline on it: where the depth is at that height and the picture has the
+  table's colour (a lap or a laptop beside the table is at its height too), made convex, so gaps and things on it
+  take nothing off it. That is held while the user picks: only the image is live. The map's planned spots where the table
+  is under the container's footprint plus `spot_edge_margin` are in full colour, the rest dimmed. A tilted
+  table (`place_map_max_tilt_deg`), one whose colour can't be found, or one not at the map's height means the camera or the counter isn't the one the map
+  was planned for: no spot can be picked, and the text says why. **What stands on the table is not checked**, by
+  design: the user picks the spot, and only the robot's own collisions are checked. A spot on top of a cup shows as
+  pickable. Only the last `lower_from` (6 cm) over the table stops on contact: the way down to there is in position
+  control and does not feel what it meets, so the picker asks for a clear spot. No new picture for 2 s: no spot can
+  be picked until one comes. The arm's
+  collisions are the map's (the chair, the person) and cuRobo's at Place here.
+- **A tap** on the picture (or the scene camera's own image) meets the fitted plane and snaps to the nearest
+  pickable spot; the container's outline is drawn there. Place here measures the table again; if it or the
+  chair has moved (the picture shifted, the table's height, its outline), the user is asked to tap again.
+- **The place** runs the spot's stored plan with no planning when the arm is within `place_map_plan_tol_deg` of the
+  map's start and the map was made with the node's own `go_to_speed_scale`, chair and user boxes, arm model (the
+  driver's URDF, compared by `urdf_id`) and `tip_past_tool`, `pitch_deg`, `lower_from`, `back_out_back_m` and
+  `back_out_up_m`; anything else, or a map from before the first three were recorded, is planned live (one from
+  before the others: taken as planned with their defaults). So is a spot whose plan can't be read, one of a map
+  replaced on disk since the node loaded it, and any spot with a joint a full turn from the map's start.
+  Within `place_map_lineup_deg`, a minimum-jerk joint move to the start, checked like the plan, goes
+  in front of it as one trajectory. Further, the spot is planned live from where the arm is, the map's hand first.
+  cuRobo's end check runs as for any place; a stored plan that passed it once is not asked again for the rest of
+  the node's life (nothing is kept across restarts: the planner's volumes may have changed). The descent onto the
+  table
+  is the impedance lowering with contact detection, as before.

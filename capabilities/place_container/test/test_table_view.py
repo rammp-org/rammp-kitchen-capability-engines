@@ -299,3 +299,24 @@ def test_the_spread_reach_filter_keeps_only_the_green_near_checks_that_plan():
 def test_no_spot_that_plans_is_said():
     v = view(feasible=lambda xs, ys, zs: [(False, "past a joint limit")] * len(xs), feasible_greedy=True)
     assert v.spot is None and "can't put the container down" in v.problem
+
+
+def test_the_greedy_spot_offered_and_tapped_is_the_one_the_filter_planned_exactly():
+    """The place at the offered spot takes the reach filter's plans for it (node._place_level): the same x, y and z,
+    not rounded."""
+    planned = []
+
+    def check(xs, ys, zs):
+        out = []
+        for x, y, z in zip(xs, ys, zs, strict=True):
+            if any(a and a[0] for a in out):
+                out.append(None)
+            else:
+                planned.append((float(x), float(y), float(z)))
+                out.append((x > 0.8, "" if x > 0.8 else "past a joint limit"))
+        return out
+
+    v = view(feasible=check, feasible_greedy=True, feasible_radius=0.015)
+    assert (v.spot["x"], v.spot["y"], v.spot["z"]) == planned[-1]
+    spot, why = table_view.tapped(v, _tap(v, v.spot["x"] + 0.02, v.spot["y"] - 0.01))
+    assert not why and (spot["x"], spot["y"], spot["z"]) == planned[-1]
