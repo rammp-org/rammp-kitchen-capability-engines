@@ -79,10 +79,6 @@ def run_place(n, ctx):
     return n._execute_behavior("place", {"execute": True}, ctx)
 
 
-def run_take_out(n, ctx):
-    return n._execute_behavior("take_out", {"execute": True}, ctx)
-
-
 def test_cycles_through_every_place_failure_then_always_succeeds(scope):
     n, ctx = node(scope), FakeCtx()
     cycle = scope["MOCK_FAILURE_CYCLE"]["place"]
@@ -93,16 +89,6 @@ def test_cycles_through_every_place_failure_then_always_succeeds(scope):
         assert message in str(raised.value)
     # every entry has had its turn: the mock succeeds unconditionally
     assert run_place(n, ctx) == {"executed": False, "mock": True}
-
-
-def test_take_out_cycles_through_every_failure_then_succeeds(scope):
-    n, ctx = node(scope), FakeCtx()
-    for code, message in scope["MOCK_FAILURE_CYCLE"]["take_out"]:
-        with pytest.raises(EngineError) as raised:
-            run_take_out(n, ctx)
-        assert raised.value.error_code == code
-        assert message in str(raised.value)
-    assert run_take_out(n, ctx) == {"executed": False, "mock": True}
 
 
 def test_repeat_2_fires_each_failure_twice_before_the_next(scope):
@@ -119,32 +105,13 @@ def test_repeat_2_fires_each_failure_twice_before_the_next(scope):
 def test_repeat_0_disables_the_cycle_and_always_succeeds(scope):
     n, ctx = node(scope, mock_fail_repeat=0), FakeCtx()
     assert run_place(n, ctx) == {"executed": False, "mock": True}
-    assert run_take_out(n, ctx) == {"executed": False, "mock": True}
-
-
-def test_counted_per_action_id_independently(scope):
-    n, ctx = node(scope), FakeCtx()
-    place_cycle = scope["MOCK_FAILURE_CYCLE"]["place"]
-    take_out_cycle = scope["MOCK_FAILURE_CYCLE"]["take_out"]
-    with pytest.raises(EngineError) as raised:
-        run_place(n, ctx)
-    assert raised.value.error_code == place_cycle[0][0]
-    with pytest.raises(EngineError) as raised:
-        run_take_out(n, ctx)
-    assert raised.value.error_code == take_out_cycle[0][0]
-    # place's own count advanced to 1 (next entry), unaffected by the take_out call in between
-    with pytest.raises(EngineError) as raised:
-        run_place(n, ctx)
-    code, message = place_cycle[1]
-    assert raised.value.error_code == code
-    assert message in str(raised.value)
 
 
 def test_every_entry_is_recoverable_and_a_retryable_error_code(scope):
-    """Unlike fridge/microwave, every real failure here is error_code "refused" or "home_failed" -- both are in
-    UI_RETRYABLE. Whether a UI run actually offers a retry is decided only by the "STOPPED" message prefix
+    """Unlike fridge/microwave, every real failure here is error_code "refused", which is in UI_RETRYABLE. Whether a
+    UI run actually offers a retry is decided only by the "STOPPED" message prefix
     (checked below), not by a distinct error_code."""
-    cycle = scope["MOCK_FAILURE_CYCLE"]["place"] + scope["MOCK_FAILURE_CYCLE"]["take_out"]
+    cycle = scope["MOCK_FAILURE_CYCLE"]["place"]
     for code, _message in cycle:
         assert code in scope["UI_RETRYABLE"]
 

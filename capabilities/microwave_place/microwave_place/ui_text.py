@@ -280,10 +280,3 @@ def disabled(title):
         f"{title} is turned off: this robot's microwave_place capability was started with arm motion off. An "
         "operator has to restart it with arm motion on, for a supervised run."
     )
-
-
-def fridge_unmodeled(title):
-    return (
-        f"{title} is turned off: the arm's path into the fridge isn't checked against the fridge, its shelves or "
-        "the open door. An operator can turn it on only for a supervised run with a clear path."
-    )

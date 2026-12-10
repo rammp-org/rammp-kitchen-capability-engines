@@ -152,10 +152,6 @@ class RunBag:
             ("/diagnostics", "diagnostic_msgs/msg/DiagnosticArray", DiagnosticArray, LOG_QOS, 1.0),
             ("/rosout", "rcl_interfaces/msg/Log", Log, LOG_QOS, 0),
         ]
-        if self.metadata["action"] == "take_out":
-            streams.append(
-                ("/microwave_place/sam3_overlay", "sensor_msgs/msg/Image", Image, STATIC_QOS, self.frame_period)
-            )
         for topic, type_name, cls, qos, period in streams:
             self._topic(topic, type_name, qos)
             self.node.create_action_subscription(

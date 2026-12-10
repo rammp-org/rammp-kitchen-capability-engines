@@ -1,5 +1,5 @@
-"""Offline take-out HOME and UI bridge tests; production methods run without ROS or hardware. The one-press UI flows
-are in test_ui_flow.py."""
+"""Offline UI bridge tests; production methods run without ROS or hardware. The one-press UI flows are in
+test_microwave_place_ui_flow.py."""
 
 import ast
 import json
@@ -28,35 +28,6 @@ def load_class(path, name, methods=None, **scope):
 EngineError = load_class(ROOT / "capability_engine/capability_engine/engine.py", "EngineError")
 
 
-@pytest.mark.parametrize("driver_error", [False, True])
-def test_home_refusal_prevents_camera_detection(driver_error):
-    refused = type("Refused", (Exception,), {})
-    arm_refused = type("ArmRefused", (Exception,), {})
-    error_type = arm_refused if driver_error else refused
-    take = SimpleNamespace(prepare_home=Mock(side_effect=error_type("no home plan")))
-    camera = Mock()
-    cls = load_class(
-        ROOT / "capabilities/microwave_place/microwave_place/microwave_place_node.py",
-        "Capability",
-        {"_take_out"},
-        EngineError=EngineError,
-        ArmRefused=arm_refused,
-        take_out=take,
-        place_motion=SimpleNamespace(Refused=refused),
-        rim_detection=camera,
-        _site_words=lambda text, site: text,
-    )
-    node = cls()
-    node.cfg = {"take_home_joints": [0] * 7, "take_approach_speed_scale": 0.3}
-    node.arm = Mock()
-    with pytest.raises(EngineError) as error:
-        node._take_out(Mock(), True, Mock(), Mock())
-    assert error.value.error_code == "home_failed"
-    assert error.value.recoverable
-    node.arm.set_obstacles.assert_not_called()
-    camera.WristCamera.assert_not_called()
-
-
 @pytest.fixture
 def bridge():
     source = ROOT / "capability_engine/capability_engine/engine.py"
@@ -78,7 +49,7 @@ def bridge():
     node._ui_on_goal_response = Mock()
     node._ui_on_feedback = Mock()
     node._ui_update_client = Mock()
-    return node, run_cls("retrieve", None)
+    return node, run_cls("place_in_microwave", None)
 
 
 def test_bridge_can_reopen_after_server_temporarily_unavailable(bridge):

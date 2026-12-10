@@ -42,7 +42,7 @@ class Node:
 
 
 def recorder(tmp_path, node=None, **kwargs):
-    return bag.RunBag(node or Node(), tmp_path, "take_out", {"execute": False}, {"mock": True}, CAMERA, **kwargs)
+    return bag.RunBag(node or Node(), tmp_path, "place", {"execute": False}, {"mock": True}, CAMERA, **kwargs)
 
 
 def messages(sec=1):
@@ -182,8 +182,7 @@ def test_run_names_unique_and_info_logs_filtered(tmp_path):
     assert first.counts["/rosout"] == 2
 
 
-@pytest.mark.parametrize("action", ["place", "take_out"])
-def test_capability_records_mock_run_without_arm_access(tmp_path, action):
+def test_capability_records_mock_run_without_arm_access(tmp_path):
     module = pytest.importorskip("microwave_place.microwave_place_node")
     node = Node()
     node.cfg = dict(
@@ -191,7 +190,6 @@ def test_capability_records_mock_run_without_arm_access(tmp_path, action):
         allow_execute=False,
         bag_frame_hz=1.0,
         bag_state_hz=25.0,
-        wrist_topics=["/wrist/color", "/wrist/depth", "/wrist/info"],
         camera_info_topic="/scene/info",
         depth_topic="/scene/depth",
         mock_fail_repeat=0,  # always succeed unconditionally, as this test expects
@@ -199,14 +197,12 @@ def test_capability_records_mock_run_without_arm_access(tmp_path, action):
     node.state_dir, node.mock = tmp_path, True
     node._mock_outcome = lambda action_id: module.Capability._mock_outcome(node, action_id)
     node._execute_behavior = lambda *args: module.Capability._execute_behavior(node, *args)
-    result = module.Capability.execute(node, action, {"execute": True}, Mock())
+    result = module.Capability.execute(node, "place", {"execute": True}, Mock())
     assert result["mock"] and not result["executed"]
     assert Path(result["bag_path"]).exists()
     data = json.loads((Path(result["bag_path"]).parent / "run.json").read_text())
     assert data["status"] == "succeeded"
-    assert data["camera"][0] == (
-        "/wrist/color" if action == "take_out" else module.microwave_detection.SAM3_IMAGE_TOPIC
-    )
+    assert data["camera"][0] == module.microwave_detection.SAM3_IMAGE_TOPIC
 
 
 def test_capability_failure_finalizes_bag(tmp_path):
@@ -216,12 +212,13 @@ def test_capability_failure_finalizes_bag(tmp_path):
         record_bag=True,
         bag_frame_hz=1.0,
         bag_state_hz=25.0,
-        wrist_topics=["/wrist/color", "/wrist/depth", "/wrist/info"],
+        camera_info_topic="/scene/info",
+        depth_topic="/scene/depth",
     )
     node.state_dir = tmp_path
     node._execute_behavior = Mock(side_effect=RuntimeError("test action failure"))
     with pytest.raises(RuntimeError, match="test action failure"):
-        module.Capability.execute(node, "take_out", {}, Mock())
+        module.Capability.execute(node, "place", {}, Mock())
     files = list(tmp_path.glob("runs/*/run.json"))
     assert len(files) == 1
     assert json.loads(files[0].read_text())["status"] == "failed"

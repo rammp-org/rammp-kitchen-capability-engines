@@ -1,11 +1,9 @@
-"""The microwave_place capability: put the held container into the open microwave, and take it out again.
+"""The microwave_place capability: put the held container into the open microwave. Taking it out again (Grab
+Tupperware) is microwave_grab's.
 
   microwave_detection.py   where the microwave is, from the scene camera (SAM3 masks + depth)
   place_motion.py          planning, checking and running the arm (Walter Hsieh's place_container motion,
                            with the transit, the straight lines and the release the microwave needs)
-  rim_detection.py         take_out: where the container's rim is, from the wrist camera (grab_container's SAM3
-                           rim detection)
-  take_out.py              take_out: planning and running the arm
   microwave_place_node.py  this action server: parameters, the actions, the plan and state files
 
 Everything is in arm_mount (x forward, y left, z up).
@@ -30,29 +28,12 @@ Action:
                 (impedance) so the container slides off, a stop, then position control and the level line back
                 out, the hand kept tilted, to above the pre-insert pose.
 
-  take_out the container out of the open microwave, from the take-out start pose (the wrist camera looking at
-             it, the gripper open; take_out.py has the steps): the container's nearest point from the wrist camera
-             (rim_detection), cuRobo moves to pre-grasp with the hand turned 90 deg, then reaches straight in to
-             `grasp_depth` /
-             `grasp_up` from that point (position control, the last `impedance_in` in joint impedance), the gripper
-             closed in position control, a `take_lift` raise and the level line back out. cuRobo plans the approach
-             against flatbot collision layers; the insertion onward is planned on the arm model
-             first; a dry run stops there and returns the plan (also written to state_dir/plans with debug_files on).
-
 SAFETY: the arm moves only if the node runs with `allow_execute:=true` AND the goal sets `execute`.
 Otherwise every goal is a dry run that locates, plans and checks, and returns the plan. Someone stands at
-the e-stop whenever allow_execute is on. Take-out checks the cuRobo approach and exit against flatbot layers;
-insertion and lift remain local IK.
-For place, only the first motion (side shift, transit) is checked against the
+the e-stop whenever allow_execute is on. Only the first motion (side shift, transit) is checked against the
 microwave; from the line in on nothing is collision-checked. Any check that fails refuses with the reason.
 
-  take_out with `"site": "fridge"`: the same take-out with the fridge's settings (fridge_take_home_joints,
-             fridge_grasp_up, fridge_reach_in). The planner has no model of the fridge, shelves
-             or open door, so an executing fridge take-out is refused unless fridge_accept_unmodeled_door is true.
-             Direct goals only: the UI has no fridge grab.
-
 UI actions (one press each, fixed settings, panels with Stop on the UI bridge: capability_ui.RunUI):
-  retrieve              (tupperware tap: food_container) take_out, executing (take_home_joints' view)
   place_in_microwave    (microwave tap)                  place, executing
 A recoverable refusal before the arm started (no "STOPPED" in front of it) offers the same action again; anything
 after the arm started is shown with Done only. Stop cancels the run (the motion in flight stops) and says what the
@@ -70,38 +51,24 @@ from pathlib import Path
 import numpy as np
 import rammp_arm
 from capability_engine import Action, CapabilityEngine, EngineError, run
-from capability_engine.driver_state import Refused as ArmRefused
 from capability_ui import RunUI, cancel_own_run
 from door_common import common as door_common
 from microwave import constants as microwave_constants
 
-from . import microwave_detection, place_motion, rim_detection, take_out, ui_text
-
-# the fridge take-out's own settings: take_out's setting <- this node's parameter
-FRIDGE_TAKE = {
-    "take_home_joints": "fridge_take_home_joints",
-    "grasp_up": "fridge_grasp_up",
-    "reach_in": "fridge_reach_in",
-}
-SITES = ("microwave", "fridge")
-FRIDGE_DOOR_GAP = (
-    "the fridge take-out is not collision-checked against the fridge: cuRobo uses the robot's collision scene, "
-    "which has no cabinet, shelves or open door, and the reach in, lift and back-out are "
-    "not checked at all. Set fridge_accept_unmodeled_door:=true only for an attended run with a clear path"
-)
+from . import microwave_detection, place_motion, ui_text
 
 # ROS parameter -> default.
 PARAMS = {
     "allow_execute": False,
     # Routes the touchscreen's place action to a test-only result without planning or commanding hardware.
     "ui_test_mode": False,
-    # in mock mode: the mock cycles through MOCK_FAILURE_CYCLE[action_id] (place/take_out), holding each entry for
+    # in mock mode: the mock cycles through MOCK_FAILURE_CYCLE[action_id] (place), holding each entry for
     # this many attempts before moving on; once every entry has had its turn (or this is 0), the mock always
     # succeeds. A per-goal override is not offered (there's no goal-level equivalent in the other engines either).
     "mock_fail_repeat": 1,
     "record_bag": False,
-    # debug files: each place's plan (plans/plan_*.json, last_plan.json), each take-out's plan
-    # (plans/take_out_*.json) and the descent recording (descents/); false = none. Nothing reads them back
+    # debug files: each place's plan (plans/plan_*.json, last_plan.json) and the descent recording (descents/);
+    # false = none. Nothing reads them back
     "debug_files": False,
     "bag_frame_hz": 1.0,
     "bag_state_hz": 25.0,
@@ -160,122 +127,39 @@ PARAMS = {
     # the hand's peak speed (m/s; position control, min-jerk: about half of it on average) on the approach
     # (side shift + transit + line in, one motion) and the back-out
     "insert_speed": 0.16,
-    "take_approach_speed_scale": rammp_arm.GO_TO_SPEED_SCALE,
-    "take_exit_speed_scale": rammp_arm.GO_TO_SPEED_SCALE,
-    "take_pullback_m": 0.05,
-    # Saved viewing configuration: arm_joint_1..7 in radians, captured 2026-11-11.
-    "take_home_joints": [
-        -2.9723690063395423,
-        0.4406113803695808,
-        -0.4320526131268245,
-        -2.4519407240189826,
-        2.8028915598374065,
-        -0.9451441529603253,
-        -1.413206432450548,
-    ],
-    # take_out with site "fridge" (direct goals only; no UI button): its viewing pose, arm_joint_1..7 in radians.
-    # Default: the fridge capability's start pose (fridge/constants.py START_JOINTS_DEG, its start_joints_deg,
-    # 11-12), the only recorded fridge-facing pose; NOT yet tried as a take-out viewing pose
-    "fridge_take_home_joints": [
-        1.7983872612549572,
-        -0.5358160803622591,
-        -2.9606020101579813,
-        -2.1476276445790226,
-        1.7739526517270365,
-        1.9205603088945604,
-        0.04363323129985824,
-    ],
-    # ... its grasp height over the detected point and line-in length (m): the microwave's values, untuned here
-    "fridge_grasp_up": 0.035,
-    "fridge_reach_in": 0.30,
-    # ... an executing fridge take-out is refused unless this is true: nothing it plans or runs knows the fridge, its
-    # shelves or its open door (FRIDGE_DOOR_GAP). Attended runs only
-    "fridge_accept_unmodeled_door": False,
-    # take_out: whole-container detection on the wrist camera (colour, aligned depth, camera_info)
-    "wrist_topics": [
-        "/wrist_camera/color/image_raw",
-        "/wrist_camera/depth/image_rect_raw",
-        "/wrist_camera/color/camera_info",
-    ],
-    # SAM3 prompt: the whole container with its sleeve
-    "container_prompt": "food container together with its blue sleeve",
-    "sam3_threshold": 0.5,
-    # Historical parameter names: agreement of whole-container masks; no rim detection.
-    "rim_frames": 3,
-    "rim_mask_iou": 0.85,
-    "rim_timeout_s": 60.0,
-    # the grasp: the tool frame this far (m) past the detected container point along the hand's heading (0: on it)
-    "grasp_depth": 0.0,
-    # ... and this far (m) above it: the tool's height for the pinch over the detected rim point (2026-11-03: the hand
-    # placed by hand at the right height, tool z 0.332, over the rim the wrist camera found at z 0.302; +0.5 cm
-    # after the first runs)
-    "grasp_up": 0.035,
-    # the pre-grasp pose this far (m) back from the grasp along the hand's level heading: the line in's length
-    "reach_in": 0.30,
-    # the gripper's opening for the reach in (0 = fully open .. 1 closed)
-    "grip_open": 0.0,
-    # the last this far (m) of the line in, in joint impedance (a short stop to switch); position control before it, and
-    # from the gripper's close on
-    "impedance_in": 0.10,
-    # take_out's joint impedance: the driver's cap (kq <= 400); the place's (impedance_*, kq 80/30) let the arm sag
-    # under its own weight (2026-11-03). The torque limits are the place's (impedance_torque_limit)
-    "take_impedance_kq": [400.0, 400.0, 400.0, 400.0, 200.0, 200.0, 200.0],
-    "take_impedance_zeta": 0.7,
-    # the hand's peak speed (m/s) on that impedance part of the line in: half the approach's insert_speed
-    "impedance_speed": 0.08,
-    # after closing: straight up this far (m), then the place's level retract
-    "take_lift": 0.03,
 }
 EXECUTE = {"type": "object", "properties": {"execute": {"type": "boolean", "default": False}}}
 PLACE = EXECUTE
-TAKE_OUT = {
-    "type": "object",
-    "properties": {
-        "execute": {"type": "boolean", "default": False},
-        # where from: the microwave's settings, or the fridge's (FRIDGE_TAKE)
-        "site": {"type": "string", "enum": list(SITES), "default": "microwave"},
-    },
-}
 
-# The tupperware's perception classes: "food container" is the scene segmenter's class; "food_container" the same
-# without its space, for a selection typed by hand (as box_opening's perception_classes)
-CONTAINER_CLASSES = ["food_container", "food container"]
-
-# The UI's buttons (the orchestrator labels them with the id): what each runs, with fixed params, and on which tapped
-# class it is offered. The grab is offered on the tupperware itself and runs take_out from take_home_joints (wherever
-# that viewing pose looks); the fridge site stays a direct take_out goal, not a button.
+# The UI's button (the orchestrator labels it with the id): what it runs, with fixed params, and on which tapped
+# class it is offered. Grab Tupperware is microwave_grab's.
 UI_ACTIONS = {
-    "retrieve": ("take_out", "Grab Tupperware", {"execute": True}, CONTAINER_CLASSES),
     "place_in_microwave": ("place", "Place Tupperware in Microwave", {"execute": True}, ["microwave"]),
 }
 UI_TITLE = {
-    "retrieve": "Grab tupperware",
     "place_in_microwave": "Place in microwave",
 }
 UI_MOVING = {
-    "retrieve": "Grabbing the tupperware: the arm is moving.",
     "place_in_microwave": "Placing the tupperware in the microwave: the arm is moving.",
 }
 UI_TEST_MOVING = "Touchscreen route test running. No robot motion will be commanded."
 UI_DONE = {
-    "retrieve": "Holding the tupperware.",
     "place_in_microwave": "Tupperware placed in the microwave.",
 }
 UI_TEST_DONE = "Touchscreen test passed: request reached microwave_place. No placement was performed."
-UI_RETRY = {"retrieve": "Grab Tupperware", "place_in_microwave": "Place"}
+UI_RETRY = {"place_in_microwave": "Place"}
 # error codes a UI action offers again (when not "STOPPED ..."): checks that refused before the arm started
-UI_RETRYABLE = ("refused", "home_failed", "recording")
+UI_RETRYABLE = ("refused", "recording")
 
 # mock_fail_repeat cycles through these, per action_id, in the order a real run would meet them: (error_code,
-# message), copied verbatim/near-verbatim from place_motion.py/microwave_detection.py/rim_detection.py/take_out.py's
-# own Refused/NotLocated/NotDetected text. Unlike fridge/microwave, every real failure here is error_code "refused"
-# (or "home_failed" for take_out's own home-motion failures) -- whether it's retryable is decided purely by the
-# message starting with "STOPPED" (added by _started()/the real code once the arm has actually been commanded), so
-# that's reproduced here directly in the message text rather than as a separate flag.
+# message), copied verbatim/near-verbatim from place_motion.py/microwave_detection.py's own Refused/NotLocated
+# text. Unlike fridge/microwave, every real failure here is error_code "refused" -- whether it's retryable is decided
+# purely by the message starting with "STOPPED" (added by _started()/the real code once the arm has actually been
+# commanded), so that's reproduced here directly in the message text rather than as a separate flag.
 #
-# Why both "place" and "take_out" stay a fully-separated canned branch here, unlike grab_container/microwave's
-# woven mock (real pipeline run with only perception/camera swapped): both of this engine's actions plan transit
-# moves with cuRobo (arm.plan_to_pose/plan_to_joints, via search_place()/take_out.plan_take_out()), and
+# Why "place" stays a fully-separated canned branch here, unlike grab_container/microwave's woven mock (real
+# pipeline run with only perception/camera swapped): it plans transit moves with cuRobo (arm.plan_to_pose /
+# plan_to_joints, via search_place()), and
 # capability_engine.arm's mock stub for those planner actions (_plan_goal) always returns a "successful" Plan with
 # NO trajectory samples ("mock: not sent"). Every real caller here checks len(plan.q) >= 2 right after planning, so
 # running the real planning code under mock would deterministically hit "cuRobo returned no executable trajectory"
@@ -316,21 +200,6 @@ MOCK_FAILURE_CYCLE = {
         ),
         ("refused", "STOPPED, gripper open: the back-out ended 3.2 cm from its planned end (max 2 cm)"),
     ),
-    "take_out": (
-        ("home_failed", "take-out home failed: driver fault"),
-        ("home_failed", "take-out home ended 3.1 deg off target -- not detecting"),
-        ("refused", "SAM3 service /sam3/segment not available within 20 s"),
-        ("refused", "wrist depth (480, 640) px, SAM3's masks (480, 480) px"),
-        ("refused", "no wrist camera_info"),
-        ("refused", "pre-grasp is 2.4 cm / 3.0 deg off target -- not inserting"),
-        ("refused", "take-out exit: cuRobo refused: no collision-free plan"),
-        ("refused", "STOPPED before insertion: cuRobo approach failed (driver fault)"),
-        ("refused", "STOPPED at the opening: the impedance hold ended early stop"),
-        ("refused", "STOPPED in the oven, gripper open: 2.0 cm off the grasp -- not closing"),
-        ("refused", "STOPPED in the oven: the gripper only closed to 0.400 -- not lifting"),
-        ("refused", "STOPPED in the oven: the fingers are still moving (0.400 -> 0.450) -- not lifting"),
-        ("refused", "STOPPED holding the container: local retreat endpoint tracking error"),
-    ),
 }
 
 
@@ -364,38 +233,8 @@ def _shared_curobo_boxes(scene_boxes, door_boxes):
     ] + list(door_boxes)
 
 
-def _site_words(text, site):
-    """take_out's messages name the oven; on the fridge they name the fridge; for the UI's one grab (site "any",
-    wherever the tupperware is) they name no place."""
-    if site == "fridge":
-        return text.replace("microwave", "fridge").replace("the oven", "the fridge").replace("oven", "fridge")
-    if site == "any":
-        for place in ("in the oven", "in the microwave"):
-            text = text.replace(place, "at the tupperware")
-        for place in ("the oven", "the microwave"):
-            text = text.replace(place, "the tupperware's spot")
-    return text
-
-
-def _hand_note(action_id, phase, site="microwave"):
-    """What the hand holds after a stop or failure in `phase` (the last ctx.progress phase of the run)."""
-    where = "fridge" if site == "fridge" else "microwave"
-    if action_id == "take_out" and site == "any":  # the UI's one grab: wherever the tupperware is
-        notes = {
-            "reach": "The open hand is at the tupperware; nothing is held.",
-            "close": "The gripper was closing on the tupperware: it may be holding it.",
-            "lift": "The hand is holding the tupperware where it stood.",
-            "retract": "The hand is holding the tupperware, part way back from where it stood.",
-        }
-        return notes.get(phase, "Nothing has been grasped.")
-    if action_id == "take_out":
-        notes = {
-            "reach": f"The open hand is in the {where}; nothing is held.",
-            "close": f"The gripper was closing on the container in the {where}: it may be holding it.",
-            "lift": f"The hand is holding the container in the {where}.",
-            "retract": f"The hand is holding the container, part way out of the {where}.",
-        }
-        return notes.get(phase, "Nothing has been grasped.")
+def _hand_note(phase):
+    """What the hand holds after a stop or failure in `phase` (the last ctx.progress phase of the place)."""
     notes = {
         "approach": "The hand is holding the container, at or in the microwave's opening.",
         "lower": "The hand is holding the container in the microwave.",
@@ -457,12 +296,11 @@ def _json_default(o):
 
 class Capability(CapabilityEngine):
     display_name = "Place in microwave"
-    # a microwave tap offers place_in_microwave, a tupperware tap retrieve (each UI action's own perception_classes)
-    perception_classes = ["microwave", *CONTAINER_CLASSES]
+    # a microwave tap offers place_in_microwave
+    perception_classes = ["microwave"]
     required_resources = ["arm", "gripper"]
     actions = [
         Action("place", "Place the held container in the open microwave", params_schema=PLACE),
-        Action("take_out", "Take the container out of the open microwave (or the fridge)", params_schema=TAKE_OUT),
         *(
             Action(ui_id, label, perception_classes=list(classes))
             for ui_id, (_, label, _, classes) in UI_ACTIONS.items()
@@ -471,24 +309,12 @@ class Capability(CapabilityEngine):
 
     def __init__(self, **node_kwargs):
         super().__init__("microwave_place", **node_kwargs)
-        from rclpy.qos import DurabilityPolicy, QoSProfile
-        from sensor_msgs.msg import Image
-
-        # Advertise debug images while idle; retain the last result for Foxglove.
-        self.sam3_overlay = self.create_publisher(
-            Image, rim_detection.OVERLAY_TOPIC, QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        )
         self.cfg = {name: self.declare_parameter(name, default).value for name, default in PARAMS.items()}
         microwave_constants.configure(self.cfg["door_data_dir"])
         self._mock_attempts = {}  # mock_fail_repeat's count, per action_id, across separate goals (_mock_outcome)
         self.cfg["gains"] = {
             "kq": [float(v) for v in self.cfg["impedance_kq"]],
             "zeta": float(self.cfg["impedance_zeta"]),
-            "torque_limit": [float(v) for v in self.cfg["impedance_torque_limit"]],
-        }
-        self.cfg["take_gains"] = {
-            "kq": [float(v) for v in self.cfg["take_impedance_kq"]],
-            "zeta": float(self.cfg["take_impedance_zeta"]),
             "torque_limit": [float(v) for v in self.cfg["impedance_torque_limit"]],
         }
         self.state_dir = Path(self.cfg["state_dir"])
@@ -520,11 +346,7 @@ class Capability(CapabilityEngine):
         except ImportError as exc:
             raise EngineError("recording", f"rosbag dependencies unavailable: {exc}", recoverable=True) from exc
         c = self.cfg
-        camera = (
-            (c["wrist_topics"][0], c["wrist_topics"][2], c["wrist_topics"][1])
-            if action_id == "take_out"
-            else (microwave_detection.SAM3_IMAGE_TOPIC, c["camera_info_topic"], c["depth_topic"])
-        )
+        camera = (microwave_detection.SAM3_IMAGE_TOPIC, c["camera_info_topic"], c["depth_topic"])
         try:
             recorder = RunBag(
                 self,
@@ -560,8 +382,6 @@ class Capability(CapabilityEngine):
         arm started is shown with Done only, never retried. Every final notice is shown and waited on (bounded) before
         this returns or raises."""
         action_id, _, params, _ = UI_ACTIONS[ui_id]
-        # the UI's grab is one action wherever the tupperware is: its notes name no place ("any"); place names the oven
-        site = params.get("site", "any" if action_id == "take_out" else "microwave")
         title = UI_TITLE[ui_id]
         ui = RunUI(ctx, title, cancel=lambda: cancel_own_run(self), logger=self.get_logger())
         test_place_route = self.cfg.get("ui_test_mode", False) and ui_id == "place_in_microwave"
@@ -573,10 +393,6 @@ class Capability(CapabilityEngine):
             message = f"{title} is disabled: launch with allow_execute:=true for an attended run."
             ui.refuse(ui_text.disabled(title))
             raise EngineError("execution_disabled", message, recoverable=True)
-        if site == "fridge" and not self.mock and not self.cfg["fridge_accept_unmodeled_door"]:
-            message = f"{title} is disabled: {FRIDGE_DOOR_GAP}."
-            ui.refuse(ui_text.fridge_unmodeled(title))
-            raise EngineError("fridge_door_unmodeled", message, recoverable=True)
         while True:
             ctx.checkpoint()
             run_ctx = _PhaseCtx(ctx)
@@ -586,33 +402,32 @@ class Capability(CapabilityEngine):
                     if self.cfg.get("ui_test_mode", False) and ui_id == "place_in_microwave"
                     else UI_MOVING[ui_id],
                     lambda run_ctx=run_ctx: self.execute(action_id, dict(params), run_ctx),
-                    stopped_note=lambda run_ctx=run_ctx: _hand_note(action_id, run_ctx.phase, site),
+                    stopped_note=lambda run_ctx=run_ctx: _hand_note(run_ctx.phase),
                 )
             except EngineError as error:
                 self.get_logger().error(f"{ui_id}: {error}")
                 if ui.user_stopped or ctx.cancelled():
                     raise  # Stop showed its own notice; an orchestrator cancel has taken the UI back
-                message = _site_words(str(error), site)
-                hand = _hand_note(action_id, run_ctx.phase, site)
+                message = str(error)
+                hand = _hand_note(run_ctx.phase)
                 if error.recoverable and error.error_code in UI_RETRYABLE and not message.startswith("STOPPED"):
-                    if ui.retry(ui_text.retry(str(error), site), UI_RETRY[ui_id], title=f"{title}: not done"):
+                    if ui.retry(ui_text.retry(message, "microwave"), UI_RETRY[ui_id], title=f"{title}: not done"):
                         continue
                     raise  # no UI session, no answer in time
-                ui.error(ui_text.failure(str(error), site, hand))
+                ui.error(ui_text.failure(message, "microwave", hand))
                 raise
             except Exception as error:  # Cancelled, an arm error (e-stop, control taken), a bug
                 self.get_logger().error(f"{ui_id}: {error!r}")
                 if not (ui.user_stopped or ctx.cancelled()):
-                    ui.error(ui_text.unexpected(error, _hand_note(action_id, run_ctx.phase, site)))
+                    ui.error(ui_text.unexpected(error, _hand_note(run_ctx.phase)))
                 raise
             done_message = UI_TEST_DONE if result.get("ui_test_only") else UI_DONE[ui_id]
             ui.done(done_message, mock=bool(result.get("mock")))
             return result
 
     def availability(self, instance_id, world_state):
-        """The UI is offered only the one-press actions (UI_ACTIONS), each on its own tapped class (a microwave:
-        place_in_microwave; the tupperware, food_container: retrieve). `place` / `take_out` stay callable directly
-        (their params need setting: from the UI they would only dry-run)."""
+        """The UI is offered only the one-press action (UI_ACTIONS) on a microwave tap: place_in_microwave. `place`
+        stays callable directly (its params need setting: from the UI it would only dry-run)."""
         return [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
 
     def _mock_outcome(self, action_id):
@@ -640,16 +455,11 @@ class Capability(CapabilityEngine):
             ctx.progress(action_id, 100.0, "mock: nothing planned or moved")
             return {"executed": False, "mock": True}
         log = self.get_logger().info
-        site = params.get("site", "microwave") if action_id == "take_out" else "microwave"
-        if site not in SITES:
-            raise EngineError("bad_params", f"'site' must be one of {', '.join(SITES)}, not {site!r}", recoverable=True)
         try:
             model = place_motion.Model(self.cfg["tip_past_tool"])
-            if action_id == "take_out":
-                return {**self._take_out(model, execute, ctx, log, site), "note": note}
             return {**self._place(model, execute, ctx, log), "note": note}
-        except (place_motion.Refused, microwave_detection.NotLocated, rim_detection.NotDetected) as e:
-            raise EngineError("refused", _site_words(str(e), site), recoverable=True) from e
+        except (place_motion.Refused, microwave_detection.NotLocated) as e:
+            raise EngineError("refused", str(e), recoverable=True) from e
 
     def _place(self, model, execute, ctx, log):
         c = self.cfg
@@ -715,92 +525,6 @@ class Capability(CapabilityEngine):
                 return {**result, "plan": summary}
             finally:
                 checker.close()
-
-    def _take_out(self, model, execute, ctx, log, site="microwave"):
-        """Find the nearest container-mask point, approach, insert, close, lift and retract. `site` "fridge": with the
-        fridge's settings (FRIDGE_TAKE), and executing only if fridge_accept_unmodeled_door (FRIDGE_DOOR_GAP)."""
-        c = self.cfg
-        if site != "microwave":
-            c = {**self.cfg, **{key: self.cfg[name] for key, name in FRIDGE_TAKE.items()}}
-            if execute and not self.cfg["fridge_accept_unmodeled_door"]:
-                raise place_motion.Refused(f"refused before anything moved: {FRIDGE_DOOR_GAP}")
-            log(f"take-out from the fridge settings. WARNING: {FRIDGE_DOOR_GAP.split('. Set')[0]}")
-        ctx.checkpoint()
-        try:
-            q0 = take_out.prepare_home(
-                self.arm, c["take_home_joints"], execute, c["take_approach_speed_scale"], ctx, log
-            )
-        except (place_motion.Refused, ArmRefused) as error:
-            raise EngineError("home_failed", _site_words(str(error), site), recoverable=True) from error
-        ctx.progress("detect", 0.0)
-        wrist_topics = list(c["wrist_topics"])
-        wrist = _goal_camera(
-            self,
-            ("wrist", *wrist_topics),
-            lambda: rim_detection.WristCamera(self, rammp_arm.FRAME, wrist_topics),
-        )
-        rim = rim_detection.detect_container(
-            wrist,
-            c["container_prompt"],
-            c["sam3_threshold"],
-            int(c["rim_frames"]),
-            c["rim_mask_iou"],
-            c["rim_timeout_s"],
-            log,
-            ctx.checkpoint,
-        )
-        cand = take_out.grasp_pose(model, q0, rim["point"], c["reach_in"], c["grasp_depth"], c["grasp_up"])
-        ctx.progress("plan", 0.0)
-        ctx.checkpoint()
-        legs = take_out.plan_take_out(self.arm, model, q0, cand, c)
-        T_pre = model.fk(legs["approach"][-1])
-        summary = dict(
-            site=site,
-            home_joints=list(c["take_home_joints"]),
-            approach_collision_checked=True,
-            insertion_collision_checked=False,
-            lift_collision_checked=False,
-            exit_collision_checked=False,
-            exit_speed_scale=float(legs["out_speed_scale"]),
-            exit_duration_s=round(
-                float(legs["out_t"][-1]) / legs["out_speed_scale"]
-                + float(legs["pullback"]["out_t"][-1]) / legs["pullback"]["out_speed_scale"],
-                2,
-            ),
-            pullback_m=0.0,
-            pullback_target=legs["pullback"]["out_target"].tolist(),
-            approach_duration_s=round(float(legs["approach_t"][-1]) / c["take_approach_speed_scale"], 2),
-            container_point=np.round(rim["point"], 3).tolist(),
-            container_depths_m=rim["info"]["depths_m"],
-            container_frame_points=rim["info"]["frame_points"],
-            container_frames_spread_cm=round(rim["info"]["frames_spread_m"] * 100, 1),
-            container_mask_iou_min=round(rim["iou_min"], 3),
-            start_tool=np.round(model.fk(q0)[:3, 3], 3).tolist(),
-            pre_grasp=np.round(cand["pre"], 3).tolist(),
-            grasp=np.round(cand["target"], 3).tolist(),
-            heading=np.round(cand["heading"], 3).tolist(),
-            fingers_line_from_up_deg=round(float(np.degrees(np.arccos(np.clip(T_pre[2, 0], -1.0, 1.0)))), 1),
-            hand_pitch_deg=round(float(np.degrees(np.arcsin(-T_pre[2, 2]))), 1),
-            joint_change_deg=dict(
-                approach=np.round(
-                    np.degrees(place_motion.joint_delta(legs["approach"][0], legs["approach"][-1])), 1
-                ).tolist(),
-                line_in=np.round(np.degrees(place_motion.joint_delta(legs["line"][0], legs["line"][-1])), 1).tolist(),
-            ),
-            end_off_cm=round(legs["end"][0] * 100, 1),
-            lift_cm=round(c["take_lift"] * 100, 1),
-            out_end=np.round(model.fk(legs["out"][-1])[:3, 3], 3).tolist(),
-        )
-        stamp = time.strftime("%Y%m%d_%H%M%S")
-        name = "take_out" if site == "microwave" else f"take_out_{site}"
-        self._save(f"plans/{name}_{stamp}.json", dict(summary=summary, q0=q0, **legs))
-        log(f"take-out plan: {json.dumps(summary)}")
-        if not execute:
-            log("DRY RUN -- planned, nothing commanded")
-            return {"executed": False, "plan": summary}
-        with _started("take-out"):
-            result = take_out.run_take_out(self.arm, model, q0, cand, legs, c, ctx, log)
-        return {**result, "plan": summary}
 
     def _oven_obstacles(self, ctx, log):
         """Locate the oven and build its local and planner obstacle boxes."""
