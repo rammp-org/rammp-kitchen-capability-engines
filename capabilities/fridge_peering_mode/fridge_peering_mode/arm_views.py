@@ -1144,6 +1144,10 @@ class _ArmMoves:
             for g, k, p, T in roomy:
                 tried.add(id(g))
                 yield k, p, T, [g], False
+        # Try cuRobo's own GPU IK on the unshifted view right away (~0.55 s) before spending
+        # several seconds ranking all remaining shifted candidates.
+        for k, p, T in first:
+            yield k, p, T, [], True
         done = {c[0] for c in first}
         rest = rank([c for c in poses_k if c[0] not in done])
         ranked = sorted(ranked + rest, key=lambda r: r[0].key())
@@ -1153,7 +1157,7 @@ class _ArmMoves:
         for g, k, p, T in ranked:
             if id(g) not in tried:
                 yield k, p, T, [g], False
-        yield from ((k, p, T, [], True) for k, p, T in poses_k)
+        yield from ((k, p, T, [], True) for k, p, T in poses_k if k not in done)
 
     def _scan_lookat(self) -> list:
         """The look-at scan: turn the wrist camera where it is (at most lookat_max_shift_m from

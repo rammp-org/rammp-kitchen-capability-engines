@@ -342,7 +342,9 @@ class Pipeline(Recovering):
         T_pre = strat.pre_look(item, front, a._cfg, self.env(item, front, chair_b))
         q0 = self.start_joints(item) if q0 is None else np.asarray(q0, dtype=float)
         log = a._log.info
-        route, tried = self._plan_checked(item, q0, T_B_S, T_pre, fwd, checkpoint)
+        route, tried = self._plan_checked(
+            item, q0, T_B_S, T_pre, fwd, checkpoint, front=front, use_curobo=not in_cache
+        )
         log(
             f"route: {item.item_id}: "
             + (route.why or f"{route.length_m * 100:.0f} cm over {route.path.t[-1]:.1f} s")

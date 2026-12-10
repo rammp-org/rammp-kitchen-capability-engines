@@ -54,17 +54,147 @@ class Recovering:
     def tally() -> rc.Tally:
         return rc.Tally()
 
-    def _plan_checked(self, item, q0, T_B_S, T_pre, fwd, checkpoint):
+    def _plan_curobo_route(self, item, q0, T_B_S, T_pre, fwd, pace, checkpoint, front=None):
+        """Fast single-shot cuRobo plan for Look-at -> Pre-look using the fridge obstacle model
+        already loaded in cuRobo (~0.55 s vs ~1.5 s procedural Bezier). Returns a body-checked
+        routes.Route on success, or None to fall back to routes.VARIANTS."""
+        from . import body_layers, geometry as geo, obstacles
+        from .base_follow import paced_path
+
+        a, v = self.a, self.a._v
+        log = a._log.info
+        arm, lv = getattr(v, "_arm", None), getattr(v, "_level", None)
+        T_cam_G = getattr(v, "_T_cam_G", None)
+        plan_to_joints = getattr(arm, "plan_to_joints", None)
+        plan_to_pose = getattr(arm, "plan_to_pose", None)
+        if lv is None or T_cam_G is None or (not callable(plan_to_joints) and not callable(plan_to_pose)):
+            return None
+
+        q0 = np.asarray(q0, dtype=float)
+        T_B_S = np.asarray(T_B_S, dtype=float)
+        T_pre = np.asarray(T_pre, dtype=float)
+        T_cam_G = np.asarray(T_cam_G, dtype=float)
+        T_pre_B = T_B_S @ T_pre
+        fwd_B = T_B_S[:3, :3] @ np.asarray(fwd, dtype=float)
+        excess = (float(T_pre_B[0, 3]) - routes.COMFORT_REACH_X_M) / max(float(fwd_B[0]), 0.5)
+        if excess > routes.DIRECT_DRIVE_MIN_M:
+            return None  # out of comfort reach: let routes.plan trigger the chair drive-in
+
+        t0 = time.monotonic()
+        world = getattr(v, "_world", None)
+        if world is not None and front is not None and hasattr(world, "push"):
+            try:
+                world.push(obstacles.fridge_boxes(front, a._cfg), f"move out to {item.item_id}")
+            except Exception:  # noqa: BLE001 -- keep existing cuRobo world
+                pass
+
+        # Fast local IK (~5 ms) seeded near comfortable elbow-up pose, else cuRobo's own GPU IK
+        T_G_cam = geo.invert_transform(T_cam_G)
+        q_comfort = q0 + routes._wrapped(routes.PROC_COMFORT_Q - q0)
+        q_goal = None
+        if hasattr(lv, "chain") and hasattr(lv, "T_ee_cam") and "goal" not in getattr(lv, "__dict__", {}):
+            for seed in (q_comfort, q0):
+                q_try, _ = lv.chain.ik(
+                    T_pre_B @ T_G_cam,
+                    seed,
+                    lv.T_ee_cam,
+                    q_rest=q_comfort,
+                    rest_gain=routes.PROC_REST_GAIN,
+                )
+                if q_try is not None:
+                    q_goal = q0 + routes._wrapped(np.asarray(q_try, dtype=float) - q0)
+                    break
+
+        def _call_retry(fn, *args):
+            res = fn(*args)
+            waits = 0
+            while not getattr(res, "success", False) and "busy" in str(getattr(res, "message", "")).lower() and waits < 4:
+                checkpoint()
+                waits += 1
+                time.sleep(0.30)
+                res = fn(*args)
+            return res
+
+        plan = None
+        how = ""
+        if q_goal is not None and callable(plan_to_joints):
+            checkpoint()
+            plan = _call_retry(plan_to_joints, q_goal, q0)
+            how = "plan_to_joints"
+        if (plan is None or not getattr(plan, "success", False)) and callable(plan_to_pose):
+            checkpoint()
+            plan = _call_retry(plan_to_pose, T_pre[:3, 3], geo.matrix_to_quat(T_pre[:3, :3]), q0)
+            how = "plan_to_pose"
+        if plan is None or not getattr(plan, "success", False):
+            why = getattr(plan, "message", "no plan") if plan is not None else "no planner"
+            log(f"route: cuRobo {how or 'plan'} declined ({why}); falling back to procedural route")
+            return None
+
+        q_raw = body_layers.unwrap(np.asarray(plan.q, dtype=float))
+        if q_raw.ndim != 2 or len(q_raw) < 2:
+            return None
+        # Anchor start exactly on q0's continuous branch
+        q_raw = q_raw + (q0 - q_raw[0] - routes._wrapped(q0 - q_raw[0]))
+        pts_B = (lv.cameras(q_raw) @ T_cam_G)[:, :3, 3]
+        seg_s = np.linalg.norm(np.diff(pts_B, axis=0), axis=1)
+        seg_q = np.max(np.abs(np.diff(q_raw, axis=0)), axis=1)
+        keep = np.r_[True, (seg_s > 1e-5) | (seg_q > 1e-5)]
+        q_k = q_raw[keep]
+        pts_k = pts_B[keep]
+        if len(q_k) < 2:
+            return None
+        a_k = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(pts_k, axis=0), axis=1))]
+        v_k, w_k = pace.limits(q_k, a_k, checkpoint=checkpoint)
+        dt_k = np.maximum(
+            np.diff(a_k) / v_k,
+            np.max(np.abs(np.diff(q_k, axis=0)), axis=1) / w_k,
+        )
+        if float(np.sum(dt_k)) <= 1e-4:
+            return None
+        path = paced_path(q_k, np.r_[0.0, np.cumsum(dt_k)])
+        checked = a.guard.measure(path.q, remember=True, checkpoint=checkpoint)
+        dt = time.monotonic() - t0
+        if not checked.ok:
+            log(f"route: cuRobo {how} rejected by MoveGuard ({checked.why}) in {dt:.2f} s; falling back")
+            return None
+        log(
+            f"route: cuRobo {how}: {float(a_k[-1]) * 100:.0f} cm ({len(q_k)} knots), "
+            f"paced to {path.t[-1]:.1f} s (planned + checked in {dt:.2f} s)"
+        )
+        return routes.Route(
+            q0=q0,
+            path=path,
+            excess_m=excess,
+            at_pre_look=True,
+            T_end=lv.cameras(q_k[-1:])[0] @ T_cam_G,
+            knots=list(zip(a_k.tolist(), [q.copy() for q in q_k], strict=True)),
+            length_m=float(a_k[-1]),
+            checked=checked,
+            seconds=dt,
+            variant=f"curobo:{how}",
+        )
+
+    def _plan_checked(self, item, q0, T_B_S, T_pre, fwd, checkpoint, front=None, use_curobo=False):
         """(the move out to T_pre planned and body-checked (remembered by the guard), the variants
-        refused before it [(name, why)]): routes.VARIANTS in order until one passes (the guided
-        route first), all before Grab is pressed (the route cache); a pre-look past the guided
-        reach is the drive-in's, not another variant's. None passing: the first's reason."""
+        refused before it [(name, why)]): when `use_curobo` is True, tries single-shot cuRobo with
+        the fridge model first (~0.55 s), falling back to routes.VARIANTS if refused."""
         a, v = self.a, self.a._v
         log = a._log.info
         tried, first, spent = [], None, 0.0
         pace = routes.Pace.of(a._cfg, a.guard)
         n = len(routes.VARIANTS)
         guided = self._guided_points(q0, T_B_S, T_pre)  # what each variant follows (the feed)
+        if use_curobo:
+            checkpoint()
+            self._preview(item, guided, TRYING, "path", 0, n + 1)
+            curobo_route = self._plan_curobo_route(
+                item, q0, T_B_S, T_pre, fwd, pace, checkpoint, front=front
+            )
+            if curobo_route is not None:
+                self._preview(
+                    item, self._tool_points(curobo_route.path.q, T_B_S), ACCEPTED, "path", 0, n + 1
+                )
+                return curobo_route, []
         for k, var in enumerate(routes.VARIANTS):
             checkpoint()
             self._preview(item, guided, TRYING, "path", k, n)

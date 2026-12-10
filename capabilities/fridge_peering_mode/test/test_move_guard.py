@@ -846,3 +846,79 @@ def test_knot_clearances_uses_sphere_checker_and_pace_of():
     )
     v, w = pace.limits(np.zeros((5, 7)), np.linspace(0.0, 0.5, 5))
     assert v.shape == (4,) and w.shape == (4,) and v[0] > pace.v_slow
+
+
+def test_plan_curobo_route_retries_busy_and_paces(monkeypatch):
+    from fridge_peering_mode import grab_recovery as gr
+    from fridge_peering_mode import routes
+
+    monkeypatch.setattr(gr.time, "sleep", lambda _s: None)
+
+    class FakeLv:
+        def cameras(self, qs):
+            n = len(qs)
+            T = np.broadcast_to(np.eye(4), (n, 4, 4)).copy()
+            T[:, 0, 3] = 0.25 + 0.30 * np.linspace(0, 1, n)
+            return T
+
+    class FakeGuard:
+        def measure(self, q, remember=False, checkpoint=None):
+            return types.SimpleNamespace(ok=True, why="", person_m=0.25, forearm_m=0.25)
+
+    class FakeArm:
+        def __init__(self):
+            self.calls = 0
+
+        def plan_to_pose(self, p, quat, q0):
+            self.calls += 1
+            if self.calls == 1:
+                return types.SimpleNamespace(
+                    success=False, message="planner busy — one plan at a time", q=[]
+                )
+            q = np.linspace(q0, q0 + np.array([0.2, 0.3, 0, 0.1, 0, 0.2, 0]), 15)
+            return types.SimpleNamespace(success=True, message="ok", q=q)
+
+    class FakeWorld:
+        def __init__(self):
+            self.pushed = 0
+
+        def push(self, boxes, label):
+            self.pushed += 1
+            return True
+
+    rec = gr.Recovering()
+    arm, world = FakeArm(), FakeWorld()
+    cfg = {
+        "approach_route_fast_mps": 0.28,
+        "approach_route_fast_joint_rad_s": 1.15,
+        "obstacle_body_depth_m": 0.37,
+        "obstacle_wall_m": 0.04,
+        "obstacle_cabinet_gap_m": 0.03,
+        "obstacle_cabinet_wall_m": 0.05,
+        "obstacle_cabinet_top_m": 0.06,
+        "obstacle_cabinet_front_m": 0.05,
+        "door_hinge_side": "left",
+        "door_open_deg": 180.0,
+        "door_width_m": 0.45,
+        "door_depth_m": 0.11,
+        "door_slab_m": 0.04,
+        "door_pin_behind_face_m": 0.02,
+        "model_door": False,
+    }
+    rec.a = types.SimpleNamespace(
+        _cfg=cfg,
+        _log=Log(),
+        _io=None,
+        guard=FakeGuard(),
+        _v=types.SimpleNamespace(_arm=arm, _level=FakeLv(), _T_cam_G=np.eye(4), _world=world),
+    )
+    item = types.SimpleNamespace(item_id="food_1")
+    fr = front(origin=(0.9, 0.0, 0.4))
+    T_pre = np.eye(4)
+    T_pre[:3, 3] = [0.50, 0.0, 0.35]
+    pace = routes.Pace.of(cfg, rec.a.guard)
+    r = rec._plan_curobo_route(
+        item, np.zeros(7), np.eye(4), T_pre, np.array([1.0, 0.0, 0.0]), pace, lambda: None, front=fr
+    )
+    assert r is not None and r.variant == "curobo:plan_to_pose" and r.at_pre_look
+    assert arm.calls == 2 and world.pushed == 1 and r.path.t[-1] > 0.0
