@@ -269,7 +269,7 @@ class _Arm:
     """Records what the planner's world held around each planned move."""
 
     def __init__(self, reach_ok=True):
-        self.events, self.reach_ok = [], reach_ok
+        self.events, self.reach_ok, self.speeds = [], reach_ok, {}
 
     def joint_states(self):
         return types.SimpleNamespace(position=np.zeros(7))
@@ -280,14 +280,17 @@ class _Arm:
 
     def go_to_ee_poses(self, targets):
         self.events.append("reach")
+        self.speeds["reach"] = [t.speed_scale for t in targets]
         return self.reach_ok
 
     def go_to_ee_pose(self, *args, **kwargs):
         self.events.append("back-off")
+        self.speeds["back-off"] = kwargs.get("speed_scale")
         return True
 
     def go_to_preset(self, *args, **kwargs):
         self.events.append("home")
+        self.speeds["home"] = kwargs.get("speed_scale")
         return True
 
 
@@ -340,6 +343,13 @@ def test_the_planner_holds_the_door_for_the_reach_round_only(monkeypatch, tmp_pa
     _run(monkeypatch, tmp_path, door, arm)
     door_in, no_boxes = ("world", ["fridge_hook_door"]), ("world", [])
     assert arm.events == [door_in, "reach", no_boxes, "push", "back-off", "home", no_boxes]
+
+
+def test_the_reach_round_is_slower_than_the_back_off_and_home(monkeypatch, tmp_path, door):
+    arm = _Arm()
+    _run(monkeypatch, tmp_path, door, arm)
+    assert arm.speeds == {"reach": [bc.REACH_SPEED] * 2, "back-off": 0.7, "home": 0.7}
+    assert bc.REACH_SPEED == 0.6 < bc.SETTINGS["arm_speed"]
 
 
 def test_a_push_that_backed_off_itself_goes_straight_home(monkeypatch, tmp_path, door):
