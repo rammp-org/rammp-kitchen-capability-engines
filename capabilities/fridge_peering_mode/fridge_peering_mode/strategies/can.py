@@ -353,10 +353,12 @@ class CanStrategy:
                 sg.tool_model(urdf)
                 sg._gripper(urdf)
             self.warmed[_key(item)] = self.pre_look(item, front, cfg)
-        # Start continuous YOLOE-26m-seg watching during the final approach
+        # Start continuous YOLOE-26m-seg watching during the final approach (cans/bottles only;
+        # plain cups use stationary SAM 3 close-up directly without YOLOE creep-in).
         wrist = None if env is None else getattr(env, "wrist", None)
         if (
-            self._can_loader is not None
+            str(item.cls).lower() != "cup"
+            and self._can_loader is not None
             and wrist is not None
             and not isinstance(wrist, NoWrist)
         ):
@@ -536,9 +538,10 @@ class CanStrategy:
         wrist = None if env is None else getattr(env, "wrist", None)
         if wrist is None or isinstance(wrist, NoWrist):
             return item, False
-        got_y = self._refine_with_yoloe(item, front, cfg, arm, ctx, log, wrist, urdf)
-        if got_y is not None:
-            return got_y, True
+        if str(item.cls).lower() != "cup":
+            got_y = self._refine_with_yoloe(item, front, cfg, arm, ctx, log, wrist, urdf)
+            if got_y is not None:
+                return got_y, True
 
         if not hasattr(wrist, "segment"):
             return item, False

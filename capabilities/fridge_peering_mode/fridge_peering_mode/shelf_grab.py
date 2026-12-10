@@ -136,7 +136,7 @@ PARAMS = {
     "grab_container_reach_in_m": 0.30,
     "grab_container_lift_m": 0.02,
     "grab_container_clear_min_m": 0.005,
-    "grab_container_empty_grip": 0.97,
+    "grab_container_empty_grip": 0.995,
     "grab_pre_j2_max_deg": 20.0,
     "grab_ik_timeout_s": 30.0,  # its first solve after a restart took over 10 (12-09 run 23)
     "grab_refine_tol_m": 0.05,
@@ -1129,6 +1129,9 @@ def _direct_can_stream(item, cfg, arm, ctx, log, execute, grasp, stream, centre,
         f"{len_push * 100:.1f} cm to {np.round(p_grasp, 3).tolist()}, raise {lift * 100:.1f} cm"
         + ("" if execute else " -- planned only")
     )
+    show_target = getattr(ctx, "target", None)
+    if show_target is not None:
+        show_target(p_grasp, p_level, f"GRASP {item.cls}")
     out = {
         "executed": bool(execute),
         "route": "direct_stream",

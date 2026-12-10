@@ -103,7 +103,7 @@ LOOK_MARGIN_M = 0.02  # the sight line this far under the shelf over the contain
 
 # ROS parameter -> default (node.py's PARAMS repeats them literally)
 PARAMS = {
-    "grab_container_brim_offset_m": [0.0, 0.0, 0.0],
+    "grab_container_brim_offset_m": [0.015, 0.0, 0.0],
     "grab_container_look_back_m": 0.35,
     "grab_container_look_up_m": 0.10,
     "grab_container_direct_stream": True,
@@ -1467,6 +1467,9 @@ class ContainerStrategy:
             f"{np.round(p_grasp, 3).tolist()}, raise {lift * 100:.1f} cm"
             + ("" if execute else " -- planned only")
         )
+        show_target = getattr(ctx, "target", None)
+        if show_target is not None:
+            show_target(p_grasp, p_level, f"GRASP {item.cls}")
         out = {
             "executed": bool(execute),
             "route": "direct_stream",

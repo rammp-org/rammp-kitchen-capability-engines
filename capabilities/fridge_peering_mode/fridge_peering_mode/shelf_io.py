@@ -360,6 +360,10 @@ class RosIo:
         """Show (or clear) the 3D gripper collision-risk composite overlay on the live feed."""
         self.grab.set_risk(T_tool_S, risk_boxes=risk_boxes, label=label)
 
+    def grab_target(self, p_grasp_S, p_level_S=None, label: str = "GRASP") -> None:
+        """Show (or clear) the 3D grasp target crosshair + push line on the live feed."""
+        self.grab.set_target(p_grasp_S, p_level_S=p_level_S, label=label)
+
     def route_badge(self, item_id=None, text: str = "") -> None:
         """A badge on an item's label before Grab ("drive +12 cm"); item_id None: none left."""
         if self._feed is not None:
@@ -897,7 +901,10 @@ class ShelfFeed:
         item = None if g.current == gp.CARRY else g.item
         paths = hud.path is not None or hud.ghost is not None
         has_risk = hud.risk is not None
-        if (item is not None and self._front is not None or paths or has_risk) and image is not None:
+        has_target = hud.target is not None
+        if (
+            item is not None and self._front is not None or paths or has_risk or has_target
+        ) and image is not None:
             if T is None and info is not None:
                 T, K = self._T_at(image), _K(image, info)
                 if T is None:
@@ -920,6 +927,10 @@ class ShelfFeed:
                     rl = gp.gripper_risk_layer(hud.risk[0], hud.risk[1], T, K, hud.risk[2])
                     if rl is not None:
                         out.append(rl)
+                if has_target:
+                    tl = gp.grasp_target_layer(hud.target[0], hud.target[1], T, K, hud.target[2])
+                    if tl is not None:
+                        out.append(tl)
         self._sweep = hud.sweep
         return tuple(out)
 

@@ -76,9 +76,10 @@ class _GrabCtx:
     say so themselves; preview(pts_S, state, what, k, n, reason) shows a candidate it tries on the
     feed (grab_recovery's _preview: read-only)."""
 
-    def __init__(self, ctx, on_phase, on_closed, on_preview=None):
+    def __init__(self, ctx, on_phase, on_closed, on_preview=None, on_target=None):
         self._ctx, self._on_phase, self._on_closed = ctx, on_phase, on_closed
         self._on_preview = on_preview
+        self._on_target = on_target
 
     def __getattr__(self, name):
         return getattr(self._ctx, name)
@@ -89,6 +90,10 @@ class _GrabCtx:
     def preview(self, *args, **kw):
         if self._on_preview is not None:
             self._on_preview(*args, **kw)
+
+    def target(self, p_grasp_S, p_level_S=None, label: str = "GRASP"):
+        if self._on_target is not None:
+            self._on_target(p_grasp_S, p_level_S, label)
 
     def progress(self, phase, pct, message="", *args, **kw):
         try:
@@ -623,7 +628,13 @@ class Pipeline(Recovering):
             self._phase_doing(phase, message)
 
         ctx = v._ctx
-        gctx = _GrabCtx(ctx, on_phase, on_closed, lambda *p, **k: self._preview(it, *p, **k))
+        gctx = _GrabCtx(
+            ctx,
+            on_phase,
+            on_closed,
+            lambda *p, **k: self._preview(it, *p, **k),
+            lambda p_g, p_l=None, lbl="GRASP": a._ui("grab_target", p_g, p_l, lbl),
+        )
         anchor = f2  # the chair's first drive (the drive-in's, else Adjust's): backs out to it
         tries = 0
         tally = self.tally()  # recovery.py: each automatic recovery at most once in this grab

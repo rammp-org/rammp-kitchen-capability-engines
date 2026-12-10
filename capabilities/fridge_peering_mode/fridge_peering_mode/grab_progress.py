@@ -781,6 +781,83 @@ def mask_to_contours(mask_bool, approx_px: float = 2.0) -> tuple:
 
 
 @dataclass(frozen=True)
+class GraspTargetLayer:
+    """3D grasp aim point (and optional level -> grasp push arrow) projected onto the live wrist
+    feed so the user can visually verify the aim point before and during the push."""
+
+    target: tuple[float, float]
+    start: tuple[float, float] | None = None
+    label: str = "GRASP"
+    z: float = Z_RETICLE + 0.5
+
+    def draw(self, canvas, layout) -> None:
+        tx, ty = layout.to_frame(self.target)
+        if not layout.in_image((tx, ty)):
+            return
+        dark = canvas.c(style.DARK_TEXT)
+        ink = canvas.c((255, 50, 120))  # bright magenta-red: high contrast on white fridge & blue brim
+        c = (int(round(tx)), int(round(ty)))
+        if self.start is not None:
+            sx, sy = layout.to_frame(self.start)
+            if layout.in_image((sx, sy)):
+                s = (int(round(sx)), int(round(sy)))
+                cv2.arrowedLine(canvas.img, s, c, dark, max(3, canvas.px(5)), cv2.LINE_AA, tipLength=0.14)
+                cv2.arrowedLine(canvas.img, s, c, ink, max(2, canvas.px(2.5)), cv2.LINE_AA, tipLength=0.14)
+        r = max(10, canvas.px(16))
+        arm = max(16, canvas.px(26))
+        t_out = max(3, canvas.px(5))
+        t_in = max(2, canvas.px(2.5))
+        for p0, p1 in (
+            ((c[0] - arm, c[1]), (c[0] + arm, c[1])),
+            ((c[0], c[1] - arm), (c[0], c[1] + arm)),
+        ):
+            cv2.line(canvas.img, p0, p1, dark, t_out, cv2.LINE_AA)
+        cv2.circle(canvas.img, c, r, dark, t_out, cv2.LINE_AA)
+        for p0, p1 in (
+            ((c[0] - arm, c[1]), (c[0] + arm, c[1])),
+            ((c[0], c[1] - arm), (c[0], c[1] + arm)),
+        ):
+            cv2.line(canvas.img, p0, p1, ink, t_in, cv2.LINE_AA)
+        cv2.circle(canvas.img, c, r, ink, t_in, cv2.LINE_AA)
+        cv2.circle(canvas.img, c, max(3, canvas.px(4)), ink, -1, cv2.LINE_AA)
+        if self.label:
+            ax0, ay0, ax1, ay1 = layout.area
+            fs = canvas.px(14)
+            tw, th = canvas.text_size(self.label, fs)
+            pad_x, pad_y = canvas.px(7), canvas.px(4)
+            rx0 = max(ax0 + 4, min(ax1 - tw - 2 * pad_x - 4, c[0] + r + canvas.px(8)))
+            ry0 = max(ay0 + 4, min(ay1 - th - 2 * pad_y - 4, c[1] - (th + 2 * pad_y) // 2))
+            canvas.round_rect(
+                rx0, ry0, rx0 + tw + 2 * pad_x, ry0 + th + 2 * pad_y, canvas.px(6), style.ROLE_SURFACE
+            )
+            canvas.text(self.label, rx0 + pad_x, ry0 + pad_y, fs, (255, 80, 145))
+
+
+def grasp_target_layer(
+    p_grasp_S, p_level_S, T_cam_S, K, label: str = "GRASP", min_z: float = 0.02
+) -> GraspTargetLayer | None:
+    """Project a 3D grasp point (and optional level start) in arm_mount onto this camera frame."""
+    T = np.asarray(T_cam_S, dtype=float)
+    K = np.asarray(K, dtype=float)
+
+    def _proj(p_S):
+        if p_S is None:
+            return None
+        pc = T[:3, :3] @ np.asarray(p_S, dtype=float) + T[:3, 3]
+        if float(pc[2]) < min_z:
+            return None
+        return (
+            float(K[0, 0] * pc[0] / pc[2] + K[0, 2]),
+            float(K[1, 1] * pc[1] / pc[2] + K[1, 2]),
+        )
+
+    tgt = _proj(p_grasp_S)
+    if tgt is None:
+        return None
+    return GraspTargetLayer(target=tgt, start=_proj(p_level_S), label=str(label))
+
+
+@dataclass(frozen=True)
 class Hud:
     """One moment of the grab's progress, as GrabTracker.hud says it."""
 
@@ -798,6 +875,7 @@ class Hud:
     clear: bool = False  # "Path clear": a candidate was just taken
     mask: SegMaskLayer | None = None  # latest YOLO/YOLOE/SAM3 segmentation mask on the live feed
     risk: tuple | None = None  # (T_tool_S, risk_boxes, label) for red gripper collision overlay
+    target: tuple | None = None  # (p_grasp_S, p_level_S, label) 3D grasp crosshair on live feed
 
     @property
     def eta_text(self) -> str:
@@ -872,6 +950,7 @@ class GrabTracker:
             self._banner = None  # (text, until)
             self._paused = False
             self._risk = None
+            self._target = None
             self._quiet()
 
     def _quiet(self) -> None:
@@ -977,6 +1056,20 @@ class GrabTracker:
                     str(label),
                 )
 
+    def set_target(self, p_grasp_S, p_level_S=None, label: str = "GRASP") -> None:
+        """Show (or clear when p_grasp_S is None) the 3D grasp target crosshair on the live feed."""
+        with self._lock:
+            if p_grasp_S is None:
+                self._target = None
+            else:
+                self._target = (
+                    np.asarray(p_grasp_S, dtype=float).reshape(3).copy(),
+                    None
+                    if p_level_S is None
+                    else np.asarray(p_level_S, dtype=float).reshape(3).copy(),
+                    str(label),
+                )
+
     def preview(self, pts_S, state: str, what: str = "path", k: int = 0, n: int = 0,
                 reason: str = "", item_id: str | None = None) -> None:  # fmt: skip
         """A candidate of a search the grab runs (the module's docstring): its tool points
@@ -1060,13 +1153,14 @@ class GrabTracker:
         now = self._clock() if now is None else now
         with self._lock:
             step, since, banner, paused = self._step, self._since, self._banner, self._paused
-            doing, pv, ghost, chips, mask_rec, risk = (
+            doing, pv, ghost, chips, mask_rec, risk, target = (
                 self._doing,
                 self._preview,
                 self._ghost,
                 self._chips,
                 self._mask,
                 self._risk,
+                self._target,
             )
         if step is None:
             return None
@@ -1093,7 +1187,7 @@ class GrabTracker:
                 ch = (chips[1], chips[2], tuple(chips[3]), chips[4])
         seg_mask = mask_rec[0] if mask_rec is not None and now < mask_rec[1] else None
         return Hud(step, max(0.0, now - since), left, exact, text, paused, label, sweep, path,
-                   gpath, ch, clear, seg_mask, risk)  # fmt: skip
+                   gpath, ch, clear, seg_mask, risk, target)  # fmt: skip
 
 
 def banner_only(text: str = RESUMING) -> tuple:

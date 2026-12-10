@@ -528,7 +528,7 @@ PARAMS = {
     "grab_container_reach_in_m": 0.30,
     "grab_container_lift_m": 0.02,
     "grab_container_clear_min_m": 0.005,
-    "grab_container_empty_grip": 0.97,
+    "grab_container_empty_grip": 0.995,
     "grab_pre_j2_max_deg": 20.0,
     # the first solve after a restart loads its process: 8.8, 9.4 s, then over 10 (snorlax 12-09
     # run 23, refused); later ones 2 s
@@ -583,7 +583,7 @@ PARAMS = {
     # the wrist camera grab_container_look_back_m (m, level) out from the brim's centre and
     # grab_container_look_up_m (m) over it (less under a low shelf); the brim point nearest the
     # gripper moved grab_container_brim_offset_m (m: in, left, up of the front; a float demo's)
-    "grab_container_brim_offset_m": [0.0, 0.0, 0.0],
+    "grab_container_brim_offset_m": [0.015, 0.0, 0.0],
     "grab_container_look_back_m": 0.35,
     "grab_container_look_up_m": 0.10,
     "grab_container_direct_stream": True,
