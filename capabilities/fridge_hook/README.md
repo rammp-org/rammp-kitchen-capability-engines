@@ -46,12 +46,6 @@ The fragment's defaults are the gen_1_5 chair's: the 30° mount
 fridge with the extended handle (`handle_length_m` and the hinge and door
 dimensions). Another cell overrides those in its profile.
 
-The image also carries a learned handle detector (`handle_model.py`, weights
-and results in [`models/`](models/README.md)) and the TensorRT stack to run
-it on the GPU. The node does not use it yet. Build its engine once per robot
-with `ros2 run fridge_hook build_handle_engine`; it is kept in
-`/fridge_data/engines`.
-
 The arm looks twice, fits the bar and door in the arm mount frame, and checks
 the full sweep against the planner's collision world. It closes firmly and
 pulls through the seal to 8°. Expect a stop of about a second while the jaws

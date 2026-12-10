@@ -28,9 +28,6 @@ container:
     - /tmp/fridge_hook_data:/fridge_data
     # Same robot config and chair layer files as the planner, for door-sweep preflight.
     - ./config/robots/current:/config/robot:ro
-  # The GPU, through JetPack's NVIDIA runtime, not --gpus (as the microwave's): for the learned handle detector's
-  # TensorRT engine (handle_model.py), built into /fridge_data/engines with `ros2 run fridge_hook build_handle_engine`.
-  runtime: nvidia
 # Defaults for every value a deployment may change per robot or from the sheppy
 # TUI; a profile can override only keys listed here. Hosts, ports and file
 # paths go here too, never hard-coded in the node.
