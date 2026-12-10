@@ -73,21 +73,24 @@ the run starts with the first two steps below and finds the container itself.
      cuRobo refuses the grasp (the fingers are inside its padding).
    - `hybrid`: cuRobo to the pre-grasp, then streamed in and up, so the moves near the table are straight lines:
      - **View joints.** When cuRobo's view (`view_joints`) has the shoulder forward (J2 above -15 degrees), the
-       view is solved again in the grabbing shape, the shoulder back, nearest where the arm is.
+       view is solved again in the grabbing shape, the shoulder back, nearest where the arm is; a solution more than
+       100 degrees off on any joint is refused (the arm swung through the table on one, 2026-12-09).
      - **Pre-grasp.** 8 cm back along the approach, its joints the IK solution nearest the view's
        (`nearest_pre`: seeds round the arm's joints, inside cuRobo's limits less its 0.1 rad margin, J2 at most -40
        degrees), at most 100 degrees on any joint from the view; cuRobo plans the move to them as a joint goal. A
        pose goal let cuRobo take another IK solution, and the wrist swung J5 and J7 ~180 degrees right before the
-       push. With no such pre-grasp at 8 cm it tries 6 and 4 cm; with none at any, it refuses (the container too
-       close to reach: about 0.70 m out is needed with the gripper this level).
+       push. With no such pre-grasp at 8 cm it tries 6 and 4 cm. When the detected brim point has none, or cuRobo
+       or the floor (below) refuses its plan, the other points round the brim are tried (`brim_points`: every 15
+       degrees up to 90 either side, nearest the hand first), at most 6 plans in 3 s (`APPROACH_PLAN_BUDGET_S`),
+       planned while the gripper opens. None: it holds at the view.
      - **Push.** A streamed straight line into the grasp (`ee_twist`), no turn, the 12 N force stop on: the one leg
        that can touch what cuRobo's world lacks (the container, the counter, a fork holder).
      - **Raise.** Streamed 15 cm straight up with the tool as it gripped (the container stays as it sat; cuRobo's
-       planned raise swung 4.7 cm sideways and turned 10 degrees to level the gripper), at 3 cm/s on average (5 s,
-       twice the streamed route's raise), its force stop at 20 N (the held container's weight and the chair's shake
+       planned raise swung 4.7 cm sideways and turned 10 degrees to level the gripper), at 5 cm/s on average (3 s),
+       its force stop at 20 N (the held container's weight and the chair's shake
        read 11-13 N). A stop holds the grip where it stopped. `stream_speed_scale` scales it too: the node refuses
        to start with a scale that takes any streamed move over 5 cm/s (`STREAM_MAX_MPS`; the approach at 3x, 6 cm/s,
-       tripped the tracking stop), so at most 1.66.
+       tripped the tracking stop), so at most 1.0.
 1. **Return:** once the container is raised, back to the driver's `home` preset
    (`go_to_preset`, `orientation_hold=HOLD_LEVEL`): the gripper keeps the tilt it
    lifted the container at, so the container stays as level as it was on the
@@ -100,6 +103,23 @@ the run starts with the first two steps below and finds the container itself.
    `CARRY_POSES` it plans (`carried_to`): off the counter's edge beside the user's
    knee, ~13 cm above the lap, held level. None planned: it holds where the
    back-off ended.
+
+## The floor
+
+cuRobo's world has no table, so its paths may dip through it. The table is not modelled; instead no path may take the
+hand below a height (`grab_container/floor.py`). cuRobo's plan is replayed on the driver's arm model (a sample every 2
+degrees at most) before it runs, and exactly that plan runs. Too low: nothing moves.
+
+- **The height.** Until the wrist camera has found the brim: the middle of the container the scene camera sees, which
+  stands on the table. From then on: the lowest point the hand has at the pick-up itself.
+- **What is checked.** The hand from 0.30 m out in front of the arm's mount, with the container's base once it is held;
+  the rest of the arm only from 0.20 m before the container (nearer, an ordinary grab drops the elbow below the table's
+  height, in front of the table).
+- **Which moves.** Every route: the move to the view. After a `hybrid` grab, Get Ready for Microwave. `hybrid` also: the move to the pre-grasp, the push, the raise and
+  the carry after a refused return. The return home is planned inside the driver, so it can't be checked first: the
+  measured arm is watched, and the move is cancelled once it is under the floor and going down.
+- **Not checked:** home at the start, the streamed back-off, and the `streamed` and `planned` routes past the view.
+  The height is only as good as the detection.
 
 ![The wrist camera's frames with the old point (red X, on the inner edge) and the
 fitted brim (cyan) and its outer edge (green); a rejected partial view; and the
@@ -186,7 +206,7 @@ fragment), the approach at 0.6. The approach needs an arm driver with
 cuRobo refuses the start state; it is not collision-checked. A failed check
 stops the action with the arm holding where it is. It is activated when the
 user selects the tupperware (`food container`, the scene segmenter's class, or
-`food_container`), where the UI offers one button, "Grab Tupperware by Brim"
+`food_container`), where the UI offers one button, "Grab from Table"
 (see [UI](#ui)).
 
 Ported from the tupperware grasp in `dhyi-svg/feeding-deployment@8f5a3352`
@@ -207,7 +227,7 @@ plans the view move; `park` reports the move) and nothing moves.
 Only while `grab` runs (the scene topics for the locate step, read only when the run has no position from
 the orchestrator); `self.arm` also subscribes to the arm driver's state then.
 The orchestrator's position needs tf for `arm.frame` \<- its `pose_frame_id` (the scene camera's frame).
-Under `grab_by_brim` they are made by its first try and kept for its retries, until the action ends.
+Under `grab_from_table` they are made by its first try and kept for its retries, until the action ends.
 
 | Topic                                | Type                                           | Required | Meaning                               |
 | ------------------------------------ | ---------------------------------------------- | -------- | ------------------------------------- |
@@ -237,7 +257,7 @@ Served under `/grab_container/`, types from `rammp_orchestrator_interfaces`:
 | `grab` | `execute`, `impedance` (bools, default `false`); `route` (`"streamed"`, `"planned"` or `"hybrid"`, default the node's `default_route`); `approach_radius_m` (default `0.1`); `grasp_source` (`"gpd"` or `"ring"`, default the node's) | `{"executed", "route", "container", "container_point", "view_pose", "grasp_point", "approach", "grasp_source", "gpd", "ring", "raised", "returned", "note"}`, in m; `streamed` adds `approach_path`, `approach_stream`, `raise_stream`; `hybrid` those too, and `backed_off`, `carried_to` after a refused return |
 | `park` | `execute` (bool, default `false`)                                                                                                                                                                                                     | `{"executed", "note"}`                                                                                                                                                                                                                                                                                            |
 
-`grab_by_brim` (the UI's button, no params) runs `grab` with `{"execute": true}`
+`grab_from_table` (the UI's button, no params) runs `grab` with `{"execute": true}`
 and returns its result; see [UI](#ui).
 
 `grasp_source` is what gave the grasp point: `gpd`, `ring` or `mock`. `gpd` is GPD's evidence:
@@ -261,9 +281,9 @@ elsewhere (`place_container`, `microwave_place`). It runs `grab` with fixed
 params under `capability_ui.RunUI` (`shared/capability_ui`); the panels'
 words are in `grab_container/ui_text.py`.
 
-| Action id      | Button                    | Offered on a tap of                                 | Runs                       |
-| -------------- | ------------------------- | --------------------------------------------------- | -------------------------- |
-| `grab_by_brim` | "Grab Tupperware by Brim" | the tupperware: `food_container` / `food container` | `grab` `{"execute": true}` |
+| Action id         | Button            | Offered on a tap of                                 | Runs                       |
+| ----------------- | ----------------- | --------------------------------------------------- | -------------------------- |
+| `grab_from_table` | "Grab from Table" | the tupperware: `food_container` / `food container` | `grab` `{"execute": true}` |
 
 `grab` and `park` stay callable directly (dry runs, `impedance`, CLI) but are
 not offered to the UI. On the demo the tupperware's "Grab Tupperware" button is
@@ -293,6 +313,13 @@ In `execute()`:
   it and brought it back to the start position. Check by eye ..."; `grab`
   doesn't check the grip, and the notice says so when the lift or the return
   didn't run). Mock: "Mock: ... No arm motion."
+  A run that lifted it and brought it home also offers **Get Ready for Microwave** (90 s; Done or no answer: nothing
+  more moves): the arm, the gripper shut, goes to `microwave_place`'s start (`grab_container/ready.py`). The hand held
+  as a grab leaves it: cuRobo to the start's tool position with the container kept level (refused when it would tip more
+  than 2 degrees), then every joint the last few degrees. A hand held more than 12 degrees
+  otherwise is refused: the way there would tip it. Refused when
+  the hand is more than 0.80 m out in front (it may be inside the microwave). Not there: a "failed" notice, and the
+  action ends `get_ready_failed` with the arm holding where it is. `START_JOINTS` are gen_1_5's.
 
 While the brim is in the fingers the world state's gripper says so: `holding`
 is the selected `instance_id` from the grip that closed on it (mock and real
@@ -319,43 +346,43 @@ ROS parameters, declared with defaults under `params:` in the real fragment. A
 deployment sets one per robot with an `overrides:` entry in its profile; sheppy
 passes them as a params file.
 
-| Name                           | Default                                | Meaning                                                                                                                                               |
-| ------------------------------ | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `use_orchestrator`             | `true`                                 | `false` runs standalone: no registration, drive it by CLI                                                                                             |
-| `mock`                         | `false`                                | `true` skips hardware (the mock alternative sets it)                                                                                                  |
-| `ui_bridge_node_name`          | `"ui_bridge_node"`                     | The UI bridge node the panels talk to (declared by the engine)                                                                                        |
-| `allow_execute`                | `false`                                | `false`: every goal is a dry run, whatever it asks; the UI's grab is refused                                                                          |
-| `model_path`                   | the image's weights (`models/`)        | YOLO segmentation weights with the `grabber` class                                                                                                    |
-| `color_topic`                  | `"/wrist_camera/color/image_raw"`      | Colour image                                                                                                                                          |
-| `camera_info_topic`            | `"/wrist_camera/color/camera_info"`    | Its intrinsics                                                                                                                                        |
-| `depth_topic`                  | `"/wrist_camera/depth/image_rect_raw"` | Depth aligned to colour (mm)                                                                                                                          |
-| `camera_frame`                 | `""`                                   | The camera's tf frame; `""` = the colour image's frame_id                                                                                             |
-| `detections_topic`             | `"/perception/object_detections_raw"`  | The scene segmenter's detections, with masks (odom3d's tracked `/perception/object_detections` has none)                                              |
-| `scene_color_topic`            | `"/scene_camera/color/image_raw"`      | Scene camera colour                                                                                                                                   |
-| `scene_camera_info_topic`      | `"/scene_camera/color/camera_info"`    | Its intrinsics                                                                                                                                        |
-| `scene_depth_topic`            | `"/scene_camera/depth/image_rect_raw"` | Scene depth aligned to colour (mm)                                                                                                                    |
-| `grasp_depth_m`                | `-0.005`                               | Grasp point along the approach from the brim's outer edge (m; negative: short of it)                                                                  |
-| `grasp_offset_m`               | `[-0.008, 0.0, -0.021]`                | The grasp target's nudge off the detected edge (m, arm frame): the wrist camera's calibration error at the view                                       |
-| `grasp_around_deg`             | `-45.0`                                | Where round the brim to grasp: degrees from the point nearest the arm's base, counter-clockwise from above; the gripper reaches radially              |
-| `check_streamed_route`         | `true`                                 | Set false to opt out of whole-route preflight for executing streamed grabs                                                                            |
-| `default_route`                | `"streamed"`                           | The route a goal without `route` takes (the UI's tap sends none): `streamed`, `planned` or `hybrid`                                                   |
-| `approach_free_space`          | `false`                                | The route check's candidate angles from the table's free space ([Approach angle](#approach-angle)); `false`: its own order from `grasp_around_deg`    |
-| `approach_sweep_deg`           | `[0.0, 90.0]`                          | The angles round the brim tried (negative: clockwise, toward the arm's side), the farthest from 0 first                                               |
-| `approach_step_deg`            | `15.0`                                 | Their step                                                                                                                                            |
-| `table_clear_topic`            | `"/perception/table_clear"`            | odom3d's table free space                                                                                                                             |
-| `free_space_from_home`         | `true`                                 | An executing grab goes home before reading the free space, and uses a `table_clear` from after it got there; `false`: read where the arm is           |
-| `free_space_corridor_length_m` | `0.25`                                 | The corridor each angle needs free, back from the brim's edge along the approach (m)                                                                  |
-| `free_space_corridor_width_m`  | `0.12`                                 | Its width across the approach (m)                                                                                                                     |
-| `free_space_free_fraction`     | `1.0`                                  | Its share that must be free: all of it                                                                                                                |
-| `free_space_blind_spot_m`      | `0.1643`                               | Unseen table this close to the container's centre is free: the scene camera's blind spot (m)                                                          |
-| `free_space_own_red_m`         | `0.1443`                               | Not-clear table this close to it is the container's own footprint (m)                                                                                 |
-| `free_space_edge_band_m`       | `0.06`                                 | Unseen table this far inside the table box's near side counts as over the edge (m)                                                                    |
-| `free_space_edge_end_m`        | `0.12`                                 | ... except this close to that side's ends: a cabinet or a post beside the table (m)                                                                   |
-| `stream_speed_scale`           | `1.0`                                  | The streamed approach's and raise's speeds (2 and 1.5 cm/s on average; hybrid 3) and the approach's turning rate (0.15 rad/s) x this, in (0, 1.66\]   |
-| `detect_frames`                | `5`                                    | New frames whose brim edges must agree                                                                                                                |
-| `grasp_source`                 | `"ring"`                               | `ring`: the ring detector; `gpd` (opt-in): GPD in the gripper's plane, the ring detector when it finds no grasp. A goal's `grasp_source` overrides it |
-| `gpd_threads`                  | `4`                                    | GPD's CPU threads, for the 1-3 s it runs at the view                                                                                                  |
-| `impedance_gains`              | `"default"`                            | The driver's impedance profile for `impedance` goals: default, soft, medium, stiff                                                                    |
+| Name                           | Default                                | Meaning                                                                                                                                                  |
+| ------------------------------ | -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `use_orchestrator`             | `true`                                 | `false` runs standalone: no registration, drive it by CLI                                                                                                |
+| `mock`                         | `false`                                | `true` skips hardware (the mock alternative sets it)                                                                                                     |
+| `ui_bridge_node_name`          | `"ui_bridge_node"`                     | The UI bridge node the panels talk to (declared by the engine)                                                                                           |
+| `allow_execute`                | `false`                                | `false`: every goal is a dry run, whatever it asks; the UI's grab is refused                                                                             |
+| `model_path`                   | the image's weights (`models/`)        | YOLO segmentation weights with the `grabber` class                                                                                                       |
+| `color_topic`                  | `"/wrist_camera/color/image_raw"`      | Colour image                                                                                                                                             |
+| `camera_info_topic`            | `"/wrist_camera/color/camera_info"`    | Its intrinsics                                                                                                                                           |
+| `depth_topic`                  | `"/wrist_camera/depth/image_rect_raw"` | Depth aligned to colour (mm)                                                                                                                             |
+| `camera_frame`                 | `""`                                   | The camera's tf frame; `""` = the colour image's frame_id                                                                                                |
+| `detections_topic`             | `"/perception/object_detections_raw"`  | The scene segmenter's detections, with masks (odom3d's tracked `/perception/object_detections` has none)                                                 |
+| `scene_color_topic`            | `"/scene_camera/color/image_raw"`      | Scene camera colour                                                                                                                                      |
+| `scene_camera_info_topic`      | `"/scene_camera/color/camera_info"`    | Its intrinsics                                                                                                                                           |
+| `scene_depth_topic`            | `"/scene_camera/depth/image_rect_raw"` | Scene depth aligned to colour (mm)                                                                                                                       |
+| `grasp_depth_m`                | `-0.005`                               | Grasp point along the approach from the brim's outer edge (m; negative: short of it)                                                                     |
+| `grasp_offset_m`               | `[-0.008, 0.0, -0.021]`                | The grasp target's nudge off the detected edge (m, arm frame): the wrist camera's calibration error at the view                                          |
+| `grasp_around_deg`             | `-45.0`                                | Where round the brim to grasp: degrees from the point nearest the arm's base, counter-clockwise from above; the gripper reaches radially                 |
+| `check_streamed_route`         | `true`                                 | Set false to opt out of whole-route preflight for executing streamed grabs                                                                               |
+| `default_route`                | `"streamed"`                           | The route a goal without `route` takes (the UI's tap sends none): `streamed`, `planned` or `hybrid`                                                      |
+| `approach_free_space`          | `false`                                | The route check's candidate angles from the table's free space ([Approach angle](#approach-angle)); `false`: its own order from `grasp_around_deg`       |
+| `approach_sweep_deg`           | `[0.0, 90.0]`                          | The angles round the brim tried (negative: clockwise, toward the arm's side), the farthest from 0 first                                                  |
+| `approach_step_deg`            | `15.0`                                 | Their step                                                                                                                                               |
+| `table_clear_topic`            | `"/perception/table_clear"`            | odom3d's table free space                                                                                                                                |
+| `free_space_from_home`         | `true`                                 | An executing grab goes home before reading the free space, and uses a `table_clear` from after it got there; `false`: read where the arm is              |
+| `free_space_corridor_length_m` | `0.25`                                 | The corridor each angle needs free, back from the brim's edge along the approach (m)                                                                     |
+| `free_space_corridor_width_m`  | `0.12`                                 | Its width across the approach (m)                                                                                                                        |
+| `free_space_free_fraction`     | `1.0`                                  | Its share that must be free: all of it                                                                                                                   |
+| `free_space_blind_spot_m`      | `0.1643`                               | Unseen table this close to the container's centre is free: the scene camera's blind spot (m)                                                             |
+| `free_space_own_red_m`         | `0.1443`                               | Not-clear table this close to it is the container's own footprint (m)                                                                                    |
+| `free_space_edge_band_m`       | `0.06`                                 | Unseen table this far inside the table box's near side counts as over the edge (m)                                                                       |
+| `free_space_edge_end_m`        | `0.12`                                 | ... except this close to that side's ends: a cabinet or a post beside the table (m)                                                                      |
+| `stream_speed_scale`           | `1.0`                                  | The streamed approach's and raise's speeds (3 and 1.5 cm/s on average; hybrid 3 and 5) and the approach's turning rate (0.15 rad/s) x this, in (0, 1.0\] |
+| `detect_frames`                | `5`                                    | New frames whose brim edges must agree                                                                                                                   |
+| `grasp_source`                 | `"ring"`                               | `ring`: the ring detector; `gpd` (opt-in): GPD in the gripper's plane, the ring detector when it finds no grasp. A goal's `grasp_source` overrides it    |
+| `gpd_threads`                  | `4`                                    | GPD's CPU threads, for the 1-3 s it runs at the view                                                                                                     |
+| `impedance_gains`              | `"default"`                            | The driver's impedance profile for `impedance` goals: default, soft, medium, stiff                                                                       |
 
 `self.arm` reads these `arm.*` parameters once at startup and refuses changes
 afterwards. They are set per robot like any other; `arm.mock_urdf` names the

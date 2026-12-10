@@ -1,4 +1,4 @@
-"""Offline tests of grab_container's one-press UI action (grab_by_brim) on capability_ui.RunUI: the node's own
+"""Offline tests of grab_container's one-press UI action (grab_from_table) on capability_ui.RunUI: the node's own
 methods, loaded with `ast` (no ROS, no hardware), against a fake ctx that behaves as the engine's (one held UI event,
 cancel sets a flag checkpoint() raises on, update_user_panel False without a UI). As microwave_place's
 test_microwave_place_ui_flow.py.
@@ -48,7 +48,7 @@ GLOBALS = {
     "FREE_SPACE_SETTLE_S",
 }
 FUNCTIONS = {"_PhaseCtx", "MockOutcome"}
-METHODS = {"_ui_run", "availability", "execute", "_direct", "_grab", "_mock_outcome", "_mock_pace"}
+METHODS = {"_ui_run", "_offer_microwave", "availability", "execute", "_direct", "_grab", "_mock_outcome", "_mock_pace"}
 STOP = [{"button_id": "stop", "label": "Stop"}]
 DONE = [{"button_id": "done", "label": "Done"}]
 
@@ -178,6 +178,8 @@ def load():
         "np": np,
         "SimpleNamespace": SimpleNamespace,
         "IMPEDANCE": "impedance",
+        "Cancelled": Cancelled,
+        "DONE_BUTTON": panels.DONE,
         "HOLD_LEVEL": 1,  # GoToPreset.Goal.HOLD_LEVEL
         "time": time,
     }
@@ -351,7 +353,7 @@ GRAB_STEPS += [("grasp", 70.0), ("raise", 85.0)]
 def test_one_press_runs_grab_executing_with_each_step_on_the_stop_panel_then_done(scope):
     ctx = FakeCtx()
     node = make(scope, ctx, steps=GRAB_STEPS)
-    assert run(scope, node, ctx) == {"executed": True, "raised": True, "note": ""}
+    assert run(scope, node, ctx) == {"executed": True, "raised": True, "note": "", "microwave_ready": "declined"}
     assert node.calls == [("grab", {"execute": True})]
     assert ctx.phases == [p for p, _ in GRAB_STEPS] + ["ui"]  # "ui": before the Done notice's wait
     *moving, final = ctx.sent
@@ -359,7 +361,12 @@ def test_one_press_runs_grab_executing_with_each_step_on_the_stop_panel_then_don
     assert [p["message"] for p in moving] == [UI_TEXT.MOVING] + [UI_TEXT.progress(p, pct)[0] for p, pct in GRAB_STEPS]
     assert moving[-1]["progress"] == {"phase": "raise", "pct": 85.0, "pausable": False}
     assert "Opening the gripper." in moving[5]["message"] and "Closing" in moving[7]["message"]
-    assert final == {"title": UI_TEXT.TITLE, "message": UI_TEXT.DONE, "buttons": DONE}
+    # Done, with Get Ready for Microwave beside it (RunUI.ask's Stop last)
+    assert final == {
+        "title": UI_TEXT.TITLE,
+        "message": f"{UI_TEXT.DONE} {UI_TEXT.READY_OFFER}",
+        "buttons": [UI_TEXT.READY, *DONE, *STOP],
+    }
 
 
 def test_a_skipped_lift_is_said_on_done(scope):
@@ -373,7 +380,7 @@ def test_a_failed_return_home_is_said_on_done(scope):
     ctx = FakeCtx()
     node = make(scope, ctx, steps=GRAB_STEPS, result={"executed": True, "raised": True, "returned": False})
     run(scope, node, ctx)
-    assert ctx.sent[-1]["message"] == UI_TEXT.DONE_NOT_RETURNED
+    assert ctx.sent[-1]["message"] == UI_TEXT.DONE_NOT_RETURNED  # still over the table: Get Ready is not offered
 
 
 def stop_now(run_ctx):
@@ -445,7 +452,7 @@ def test_refusal_before_the_reach_offers_the_grab_again(scope, steps, raw, says)
     for code in ("HOLDING HERE", "IK_FAIL", "PLANNING_FAILED", "food container'", "-- "):
         assert code not in retry["message"]
     assert retry["buttons"] == [{"button_id": "retry", "label": UI_TEXT.RETRY_LABEL}, *STOP]
-    assert ctx.sent[-1]["message"] == UI_TEXT.DONE
+    assert ctx.sent[-1]["message"] == f"{UI_TEXT.DONE} {UI_TEXT.READY_OFFER}"
 
 
 def test_retries_reuse_the_first_tries_subscriptions(scope):
@@ -595,7 +602,7 @@ def test_mock_says_nothing_moved(scope):
     node.mock = True
     node.cfg["allow_execute"] = False  # a mock never moves: not refused
     run(scope, node, ctx)
-    assert ctx.sent[-1]["message"] == f"Mock: {UI_TEXT.DONE} No arm motion."
+    assert ctx.sent[-1]["message"] == f"Mock: {UI_TEXT.DONE} No arm motion. {UI_TEXT.READY_OFFER}"
 
 
 # -- mock_fail_repeat: the mock's own cycled failures, at the same steps/order the real grab would meet them ------
@@ -698,11 +705,11 @@ def test_mock_phase_s_pacing_is_cancellable_mid_wait(scope):
 @pytest.mark.parametrize(
     "tapped, offered",
     [
-        ("food_container", {"grab_by_brim"}),
-        ("food container", {"grab_by_brim"}),  # the scene segmenter's class, with its space
+        ("food_container", {"grab_from_table"}),
+        ("food container", {"grab_from_table"}),  # the scene segmenter's class, with its space
         ("microwave", set()),
         ("table", set()),
-        (None, {"grab_by_brim"}),  # class unknown: every UI action
+        (None, {"grab_from_table"}),  # class unknown: every UI action
     ],
 )
 def test_availability_offers_only_the_ui_grab_on_the_tupperware(scope, tapped, offered):
@@ -717,7 +724,7 @@ def test_availability_refuses_grab_while_the_gripper_already_holds_something(sco
     node = scope["Capability"]()
     world_state = {"objects": {"obj": {"perception_class": "food_container"}}, "gripper": {"holding": "fd1"}}
     offered = node.availability("obj", world_state)
-    assert [a.action_id for a in offered] == ["grab_by_brim"]
+    assert [a.action_id for a in offered] == ["grab_from_table"]
     assert offered[0].available is False
     assert "fd1" in offered[0].reason
 
@@ -780,6 +787,7 @@ def make_real(scope, ctx, selected):
     wrist = Mock(name="wrist", set_upright=lambda: 1)
     node._sensors = lambda: (wrist, Mock(name="scene_cam"), Mock(name="detections"))
     node._model = lambda: node.model
+    node._view = lambda q_view, pos, quat, c, log, motion: True  # cuRobo's plan, the floor, the move: test_floor
     node.records = []
     scope["scene"].selected_container = lambda record, camera: node.records.append(record) or selected
     scope["scene"].tool_T_cam = lambda arm, camera: (np.eye(3), np.zeros(3))
@@ -923,9 +931,9 @@ def test_a_ui_retry_finds_the_container_itself(scope):
 
 def test_direct_actions_stay_declared_and_the_tupperware_activates_the_engine(scope):
     cap = scope["Capability"]
-    assert {a.action_id for a in cap.actions} == {"grab", "park", "grab_by_brim"}
+    assert {a.action_id for a in cap.actions} == {"grab", "park", "grab_from_table"}
     assert set(cap.perception_classes) == {"food_container", "food container"}
-    assert {a.action_id: a.label for a in cap.actions}["grab_by_brim"] == "Grab Tupperware by Brim"
+    assert {a.action_id: a.label for a in cap.actions}["grab_from_table"] == "Grab from Table"
 
 
 # -- the words -----------------------------------------------------------------------------------------------------

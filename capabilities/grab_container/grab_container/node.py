@@ -33,7 +33,7 @@ SAFETY: the arm moves only if the node runs with `allow_execute:=true` AND the g
 `execute`. Otherwise the goal is a dry run (grab: locate and plan the view move; park: report the
 move). Someone stands at the e-stop whenever allow_execute is on.
 
-UI action `grab_by_brim` (a tupperware tap, one press): `grab` executing, under capability_ui.RunUI: a
+UI action `grab_from_table` (a tupperware tap, one press): `grab` executing, under capability_ui.RunUI: a
 progress panel with Stop that names each step, then Done, failed or Stopped (what the hand holds).
 `grab` and `park` stay direct goals (their params need setting) and are not offered to the UI.
 
@@ -51,10 +51,11 @@ import rammp_arm
 from capability_engine import Action, CapabilityEngine, EngineError, run
 from capability_engine.arm import HOLD_LEVEL, IMPEDANCE, Refused
 from capability_ui import RunUI, cancel_own_run
+from capability_ui.panels import DONE as DONE_BUTTON
 from rammp_orchestrator_interfaces.msg import ActionAvailability
 from scipy.spatial.transform import Rotation
 
-from . import free_space, grasp, route_check, scene, ui_text
+from . import floor, free_space, grasp, ready, route_check, scene, ui_text
 
 # ROS parameter -> default. Topics, frames and paths are per robot (the fragment's params:).
 # after going home, a table_clear received this much later counts: its frame was taken with the arm out of view
@@ -152,7 +153,7 @@ GRAB = {
 # "food_container" the same without its space, for a selection typed by hand (as microwave_place's)
 CONTAINER_CLASSES = ["food_container", "food container"]
 # The UI's one press: grab, executing, its other params at their defaults (stiff position control)
-UI_GRAB = "grab_by_brim"
+UI_GRAB = "grab_from_table"  # the touchscreen shows the id (underscores as spaces)
 UI_GRAB_PARAMS = {"execute": True}
 # Steps (ui_text.step) whose failure comes before the hand reaches for the brim: the UI offers the grab again
 UI_RETRY_STEPS = ("", "home", "locate", "view", "detect")
@@ -476,13 +477,40 @@ class Capability(CapabilityEngine):
                     ui.error(ui_text.unexpected(error, ui_text.hand(run_ctx.step)))
                 raise
             waiting("Done")
-            if result.get("mock"):
-                ui.done(ui_text.DONE, mock=True)
-            elif not result.get("raised", True):
+            if not result.get("raised", True):
                 ui.done(ui_text.DONE_NOT_RAISED)
+            elif not result.get("returned", True):  # still over the table: nothing more is offered
+                ui.done(ui_text.DONE_NOT_RETURNED)
             else:
-                ui.done(ui_text.DONE if result.get("returned", True) else ui_text.DONE_NOT_RETURNED)
+                message = f"Mock: {ui_text.DONE} No arm motion." if result.get("mock") else ui_text.DONE
+                result = {**result, **self._offer_microwave(ui, ctx, message, waiting, result)}
             return result
+
+    def _offer_microwave(self, ui, ctx, message, waiting, grabbed):
+        """The grab's final panel with Get Ready for Microwave next to Done: pressed, the arm takes the held container
+        to microwave_place's start (_get_ready_for_microwave) under a Stop panel, then a notice says it is there. Done,
+        no answer in time or no UI: nothing more moves. Stop, and a move that doesn't get there, end the action as any
+        other step's (the grip stays shut, gripper.holding stays written). The outcome for the action's result."""
+        answer = ui.ask(f"{message} {ui_text.READY_OFFER}", [ui_text.READY, DONE_BUTTON], UI_PROMPT_TIMEOUT_S)
+        if answer != ui_text.READY["button_id"]:
+            return {"microwave_ready": "declined"}
+        ctx.progress("get_ready", 100.0, "Getting ready for the microwave", pausable=False)
+        try:
+            out = ui.motion(
+                ui_text.READY_MOVING,
+                lambda: self._get_ready_for_microwave(self.get_logger().info, ctx.checkpoint, grabbed),
+            )
+            if not out["microwave_start"]:
+                raise EngineError("get_ready_failed", out["why"], recoverable=True)
+        except Exception as error:  # Cancelled (Stop: motion() showed Stopped), an arm error, get_ready_failed
+            self.get_logger().error(f"{UI_GRAB}: get ready for microwave: {error!r}")
+            if not (ui.user_stopped or ctx.cancelled()):
+                waiting("Done")
+                ui.error(ui_text.ready_failed(str(error)))
+            raise
+        waiting("Done")
+        ui.done(ui_text.READY_DONE, mock=bool(grabbed.get("mock")))
+        return {"microwave_ready": "there", **out}
 
     def _grab(
         self,
@@ -577,6 +605,7 @@ class Capability(CapabilityEngine):
         def execute_checked(plan, pos):
             """The checked home -> view joint trajectory on the driver. Abort ("view: ...") when the driver refuses
             it (Refused, which sets no last_error), ends it with an error, or the tool ends off the checked pose."""
+            self._check_floor(plan, c[2], c, "the way to the view", "view")
             try:
                 result = self.arm.execute_joint_trajectory(
                     rammp_arm.JOINTS,
@@ -690,13 +719,22 @@ class Capability(CapabilityEngine):
                 was = "none" if q_view is None else f"J2 {np.degrees(q_view[1]):.0f}"
                 if found is None:
                     raise grasp.Abort(f"view: no view in the grabbing shape (cuRobo's: {was}) -- move the container")
+                if found[1] > np.radians(grasp.PRE_MAX_CHANGE_DEG):  # it swung through the table (2026-12-09)
+                    log(f"view re-solved in the grabbing shape turns {np.degrees(found[1]):.0f} deg: refused")
+                    raise grasp.Abort(
+                        "view: the tupperware is too far for the arm to look at safely: move closer to it"
+                    )
                 q_view = found[0]
                 joints = np.round(np.degrees(q_view)).astype(int).tolist()
                 log(f"view re-solved in the grabbing shape (cuRobo's: {was}): {joints}")
-            if q_view is not None:
-                ok = self.arm.go_to_joint_config(q_view, "view", **motion)
+            if self.mock:
+                ok = (
+                    self.arm.go_to_joint_config(q_view, "view", **motion)
+                    if q_view is not None
+                    else self.arm.go_to_ee_pose(pos, quat, "view", **motion)
+                )
             else:
-                ok = self.arm.go_to_ee_pose(pos, quat, "view", **motion)
+                ok = self._view(q_view, pos, quat, c, log, motion)
         if not ok:
             raise grasp.Abort(f"view: {self.arm.last_error} -- HOLDING HERE")
         if self.mock:
@@ -725,6 +763,7 @@ class Capability(CapabilityEngine):
             # on only when the ring detector runs
             get_model=None if self.mock else self._model,
             gpd_threads=int(self.cfg.get("gpd_threads", 4)),
+            free_yaws=None if free is None else [grasp.approach_yaw(c, a) for a in free],
             checkpoint=ctx.checkpoint,  # polled while GPD runs at the view: a cancel stops it
             check_route=check_route,
             **motion,
@@ -732,8 +771,20 @@ class Capability(CapabilityEngine):
         if grabbed.get("raised"):  # home with the container: the tool keeps the tilt it lifted it at
             pace()
             ctx.progress("return", 95.0)
-            grabbed["returned"] = self.arm.go_to_preset("home", orientation_hold=HOLD_LEVEL, **motion)
-            if grabbed["returned"]:
+            stopped = ""
+            if "floor" in grabbed and not self.mock:  # the driver plans this one unseen: watched instead
+                held_container = floor.held_points(grabbed["grasp_rotation"])
+                shut = float(self.arm.gripper_state().position)
+                with floor.Floor(**grabbed["floor"]) as lowest:
+                    with floor.Watch(self.arm, lowest, shut, held_container) as watch:
+                        grabbed["returned"] = self.arm.go_to_preset("home", orientation_hold=HOLD_LEVEL, **motion)
+                stopped = watch.why
+            else:
+                grabbed["returned"] = self.arm.go_to_preset("home", orientation_hold=HOLD_LEVEL, **motion)
+            if stopped:
+                grabbed["returned"] = False
+                log(f"return stopped: {stopped} -- holding in place")
+            elif grabbed["returned"]:
                 log("home, holding")
             elif not self.mock and "PLANNING_FAILED" in (self.arm.last_error or ""):
                 # home refused at planning (PRESET_SHAPE: carried level, the arm cannot take home's shape):
@@ -742,6 +793,104 @@ class Capability(CapabilityEngine):
             else:
                 log(f"return skipped ({self.arm.last_error}) -- holding in place")
         return {**located, **grabbed}
+
+    def _check_floor(self, plan, z, container, what, step_, held=None):
+        """The planned joint path stays over the floor at height `z` (floor.py), or grasp.Abort: nothing moved."""
+        shut = 1.0 if held is not None else float(self.arm.gripper_state().position)
+        try:
+            with floor.Floor(z, container) as lowest:
+                return lowest.check(plan.q, shut, what, held)
+        except floor.TooLow as e:
+            self.get_logger().info(f"floor: {e}")
+            raise grasp.Abort(
+                f"{step_}: the hand would go too low, into the table: move closer to the tupperware"
+            ) from e
+
+    def _view(self, q_view, pos, quat, c, log, motion):
+        """To the view: cuRobo's plan (to the joints `q_view`, or the pose), its path over the floor (the container's
+        middle `c`, which stands on the table), then exactly that path. True, or grasp.Abort."""
+        q_now = np.asarray(self.arm.raw_joints(), dtype=float)
+        if q_view is not None:
+            q_view = np.asarray(q_view, dtype=float)
+            if np.degrees(np.max(np.abs(grasp._wrap(q_view - q_now)))) < 0.5:
+                return True  # already there
+            plan = self.arm.plan_to_joints(q_view, q_now)
+        else:
+            plan = self.arm.plan_to_pose(pos, quat, q_now)
+        if not plan.success or len(plan.q) < 2:
+            raise grasp.Abort(f"view: PLANNING_FAILED {plan.message} -- HOLDING HERE")
+        lowest = self._check_floor(plan, c[2], c, "the way to the view", "view")
+        log(
+            f"view: cuRobo's path checked, {plan.t[-1]:.1f} s at full speed, its lowest point {lowest * 100:.0f} cm "
+            f"(the floor {c[2] * 100:.0f} cm)"
+        )
+        why = self._run_plan(plan, motion)
+        if why:
+            raise grasp.Abort(f"view: {why} -- HOLDING HERE")
+        off = np.degrees(np.max(np.abs(grasp._wrap(np.asarray(plan.q[-1]) - np.asarray(self.arm.raw_joints())))))
+        if off > rammp_arm.GO_TO_TRACK_DEG:
+            raise grasp.Abort(f"view: the arm stopped {off:.1f} deg from the checked path's end -- HOLDING HERE")
+        return True
+
+    def _run_plan(self, plan, motion):
+        """Exactly the planned samples on the driver, at the go_to speed: why it failed, or ""."""
+        try:
+            result = self.arm.execute_joint_trajectory(
+                rammp_arm.JOINTS,
+                zip(plan.t, plan.q, plan.qd, strict=True),
+                speed_scale=float(self.get_parameter("arm.go_to_speed_scale").value),
+                **motion,
+            )
+        except Refused as e:
+            return str(e)
+        if result.error_code != 0:
+            return result.error_string or f"driver error {result.error_code}"
+        time.sleep(0.3)  # /joint_states and /ee_state catch up with the move's end
+        return ""
+
+    def _get_ready_for_microwave(self, log, checkpoint, grabbed):
+        """From wherever the arm holds the container (home, after a grab) to microwave_place's start pose (ready.py):
+        planned and checked first, over the grab's floor too (`grabbed`, grasp.grab's result). The gripper is not
+        touched. Refused, or a move that fails: holds where the arm is,
+        `why` in the outcome."""
+        out = {"microwave_start": False, "why": ""}
+
+        def failed(why):
+            log(f"microwave start: {why}")
+            return {**out, "why": why}
+
+        if self.mock:
+            return {**out, "microwave_start": self.arm.go_to_joint_config(list(ready.START_JOINTS), "microwave start")}
+        model = route_check.ToolModel(self.arm.robot_description())
+
+        def fk(q):
+            return model.fk(np.asarray(q, dtype=float))[:2]
+
+        try:
+            legs = ready.plan(self.arm, fk, HOLD_LEVEL, log, holding=True)
+            if "floor" in grabbed:
+                with floor.Floor(**grabbed["floor"]) as lowest:
+                    for name, leg, _ in legs:
+                        lowest.check(leg.q, 1.0, f"the {name}", floor.held_points(grabbed["grasp_rotation"]))
+        except (ready.NotReady, floor.TooLow) as e:
+            return failed(f"{e} -- holding where it is")
+        for name, leg, scale in legs:
+            checkpoint()
+            try:
+                result = self.arm.execute_joint_trajectory(
+                    rammp_arm.JOINTS, zip(leg.t, leg.q, leg.qd, strict=True), speed_scale=scale
+                )
+            except Refused as e:
+                return failed(f"the driver refused the {name} ({e}) -- holding where the arm is")
+            if result.error_code != 0:
+                return failed(f"{name}: {result.error_string or result.error_code} -- holding where the arm is")
+        q = np.asarray(self.arm.raw_joints(), dtype=float)
+        off = ready.off_deg(q)
+        out["microwave_start_joints_deg"] = np.degrees(q).round(1).tolist()
+        log(f"microwave start: joints {out['microwave_start_joints_deg']} deg, {off:.1f} deg off at most, holding")
+        if off > ready.END_TOL_DEG:
+            return failed(f"the arm stopped {off:.1f} deg short of the microwave start -- holding where the arm is")
+        return {**out, "microwave_start": True}
 
     def _carry(self, grabbed, log, motion):
         """After a refused return home: BACK_OFF_M straight back along the approach on the ee_twist stream (the
@@ -767,14 +916,24 @@ class Capability(CapabilityEngine):
             log(f"back off stopped ({e}) -- holding in place")
             return out
         for target in CARRY_POSES:
-            if self.arm.go_to_ee_pose(np.asarray(target), quat, "carry", orientation_hold=HOLD_LEVEL, **motion):
-                out["carried_to"] = list(target)
-                log(f"carried to {list(target)}, holding level")
+            plan = self.arm.plan_to_pose(np.asarray(target), quat, self.arm.raw_joints(), HOLD_LEVEL)
+            if not plan.success or len(plan.q) < 2:
+                log(f"carry to {list(target)} refused at planning ({plan.message}) -- the next")
+                continue
+            if "floor" in grabbed:
+                try:
+                    with floor.Floor(**grabbed["floor"]) as lowest:
+                        lowest.check(plan.q, 1.0, "the carry", floor.held_points(grabbed["grasp_rotation"]))
+                except floor.TooLow as e:
+                    log(f"carry to {list(target)} refused: {e} -- the next")
+                    continue
+            why = self._run_plan(plan, motion)
+            if why:  # it moved and then failed: stay put
+                log(f"carry to {list(target)} failed ({why}) -- holding in place")
                 return out
-            if "PLANNING_FAILED" not in (self.arm.last_error or ""):  # it moved and then failed: stay put
-                log(f"carry to {list(target)} failed ({self.arm.last_error}) -- holding in place")
-                return out
-            log(f"carry to {list(target)} refused at planning -- the next")
+            out["carried_to"] = list(target)
+            log(f"carried to {list(target)}, holding level")
+            return out
         log("no carry pose planned -- holding where the back-off ended")
         return out
 
