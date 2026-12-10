@@ -15,10 +15,12 @@ The push (Close): a joint-velocity impedance stream at 100 Hz. The line is fixed
 taken from a smooth estimate (BaseEstimate: the commanded base profile, delayed by the base's measured start-up lag, run
 forward and pulled slowly onto odometry), not from raw odometry: the 12-02 runs, on raw odometry, swung the hand's room
 speed between -5 and +15 cm/s and lurched it when the base stopped. The base drives a trapezoid (BASE_ACCEL) to its
-distance and is not corrected after. The hand's room speed along the line never goes negative (the correction may only
-slow it), so it never backs off the door. Once the force passes hold_force_n (the door seating) or the line ends, the
-hand stops advancing and holds its room position while the base finishes its ramp, then the push ends. Stops: force over
-force_stop_n for 50 ms,
+distance and is not corrected after. Until contact the hand's room speed along the line never goes negative (the
+correction may only slow it), so it never backs off the door early. Once the force passes hold_force_n (the door
+seating) or the line ends, the hand stops advancing and backs BACK_OFF_M straight off the door along its line, in the
+room, while the base stops; then the push ends and the arm goes home (a planned back-off only where the push ended
+without its own). The gripper is level for the push. Stops: force over force_stop_n for 50 ms (after the hold it still
+stops, reported as the hold's: the door seated),
 no progress, a tracking error, stale state, the MIB leaving AUTONOMOUS (BaseError). The base alone stops (the hand goes
 on) where the chair, the base CLEAR_STOP_S further on, would come within CHAIR_MARGIN_M of the door as the hand has it
 now. The controller steps by the time each tick took: the loop does not hold 100 Hz (12-06 ~80, 12-08 ~48).
@@ -80,7 +82,8 @@ GAINS = {"kq": KQ, "zeta": 1.0, "torque_limit": [39.0, 39.0, 39.0, 39.0, 9.0, 9.
 LEAD_M = 0.014
 SEAT_M, V_SEAT, V_CAP = 0.05, 0.02, 0.15  # the last SEAT_M before the seat at V_SEAT; the hand never over V_CAP
 EXT_M = 0.12  # the line goes on past the fridge front: it ends on the force stop
-BACK_OFF_M = 0.06
+BACK_OFF_M = 0.06  # on contact (or the line's end) the hand backs this far off the door, in the push's stream
+V_BACK = 0.08  # m/s, that back-off
 HOLD_MAX_S = 8.0  # the hand holds its room position after contact at most this long (the base finishing its ramp)
 SETTLE_S = 0.5  # zero joint velocities on the impedance before the line is anchored
 
@@ -261,11 +264,26 @@ def ik(fk, T, q_seed, n_seeds=16, margin_deg=8.0):
     return None if best is None else best[1]
 
 
+def level(rot):
+    """`rot` (3x3) turned the least that makes its approach axis (z) horizontal: the same heading, no pitch."""
+    rot = R.from_matrix(rot).as_matrix()  # the nearest rotation (CONTACT_IN_DOOR is recorded to 5 decimals)
+    z = rot[:, 2]
+    flat = np.array([z[0], z[1], 0.0]) / math.hypot(z[0], z[1])
+    axis = np.cross(z, flat)
+    sin = np.linalg.norm(axis)
+    if sin < 1e-9:
+        return rot
+    return R.from_rotvec(axis / sin * math.asin(min(sin, 1.0))).as_matrix() @ rot
+
+
 def plan_prepush(door, fk, q0, z=CONTACT_Z_M):
-    """The pre-push (the touch re-applied to this door, PRE_M off its back skin) and the reach-round waypoint past the
-    free edge. Returns {pre (4x4), pre_q, waypoint (3,), quat} or None if the pre-push has no IK."""
+    """The pre-push (the touch re-applied to this door, PRE_M off its back skin, the gripper level) and the
+    reach-round waypoint past the free edge. Returns {pre (4x4), pre_q, waypoint (3,), quat} or None if the pre-push
+    has no IK."""
     contact = door["F"] @ CONTACT_IN_DOOR
     contact[2, 3] = z
+    # level: the recorded touch had the tool 12.8 deg nose-down; level, the finger face meets the door square (12-10)
+    contact[:3, :3] = level(contact[:3, :3])
     pre = contact.copy()
     pre[:3, 3] += door["F"][:3, 1] * PRE_M
     q = ik(fk, pre, np.asarray(q0, float))
@@ -475,6 +493,7 @@ class Close:
         self.moving = self.base is None
         self.s_cmd = self.v = 0.0
         self.f0, self.over, self.prog, self.why = None, 0, None, None
+        self.backed_off = False  # the hand backed BACK_OFF_M off the door after contact, in the stream
         self.trace = []
 
     def anchor(self, start, quat):
@@ -536,14 +555,17 @@ class Close:
             self.over = self.over + 1 if fmag > self.force_stop else 0
             self.touch = self.touch + 1 if fmag > self.hold_force else 0
             if self.over >= 5:
-                self.why = f"force {fmag:.1f} N"
+                # after the hold (the door seated) a force stop still stops, and says the door seated first
+                self.why = f"force {fmag:.1f} N" if self.hold is None else f"{self.hold}, then force {fmag:.1f} N"
             elif self.hold is None and self.moving and (self.touch >= 3 or s >= self.L - 0.005):
                 # contact: stop pushing at once and hold where the hand is, in the room, while the base finishes
                 self.hold = f"contact {fmag:.1f} N" if self.touch >= 3 else "line end"
                 self.s_cmd, self.t_hold = min(self.s_cmd, s), now
+                self.s_back = self.s_cmd - BACK_OFF_M
             elif self.hold is not None:
                 ended = self.base is None or self.base_done
-                if (ended and abs(self.est.v) < 0.003) or now - self.t_hold > HOLD_MAX_S:
+                self.backed_off = self.backed_off or (self.s_cmd <= self.s_back and s <= self.s_back + 0.01)
+                if (ended and abs(self.est.v) < 0.003 and self.backed_off) or now - self.t_hold > HOLD_MAX_S:
                     self.why = self.hold
             elif s > self.prog[1] + 0.005:
                 self.prog = (now, s)
@@ -557,6 +579,10 @@ class Close:
             v_to = self.v_hand if s < self.L_seat else min(self.v_hand, V_SEAT)
             self.v = min(v_to, self.v + HAND_ACCEL * dt)
             self.s_cmd = min(self.s_cmd + self.v * dt, s + LEAD_M, self.L)
+        elif self.hold is not None and not self.why and self.s_cmd > self.s_back:
+            # off the door: straight back along the line, in the room, while the base stops
+            self.v = -V_BACK
+            self.s_cmd = max(self.s_cmd - V_BACK * dt, self.s_back)
         else:
             self.v = 0.0
         target = Rm.T @ (self.start_o + self.u_o * self.s_cmd - pm)
@@ -568,7 +594,7 @@ class Close:
         base_v = np.array([vb, 0.0, 0.0])  # the room's speed past the mount is -base_v
         lin = self.v * u_m * (self.s_cmd < self.L) - base_v + KP * err
         room = float((lin + base_v) @ u_m)  # the hand's commanded room speed along the line: never back
-        if room < 0:
+        if room < 0 and (self.hold is None or self.why):  # never back off the door, but in the back-off after contact
             lin -= room * u_m
         lin = np.clip(lin, -0.25, 0.25)
         ang = np.clip(KR * ((R.from_matrix(Rm.T) * self.rot_o) * R.from_quat(quat).inv()).as_rotvec(), -0.3, 0.3)
@@ -809,8 +835,9 @@ def run(
             report["why"] = why
             report["base_travel_m"] = close.trace[-1][4]
             report["base_stop"] = close.base_stop
+            report["backed_off"] = close.backed_off
             go_home = home and why.startswith(("contact", "force", "line end", "no progress"))
-            if go_home:
+            if go_home and not close.backed_off:  # a push that ended without its own back-off off the door
                 ctx.checkpoint()
                 pos, quat = fk.pose(np.asarray(arm.joint_states().position, float))
                 mount_rot, _ = close.mount_pose()
