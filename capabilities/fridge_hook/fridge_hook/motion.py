@@ -83,10 +83,32 @@ def _stop_bag(rec):
         say(f"  (the rosbag did not close cleanly: {e!r})")
 
 
+def new_run_dir(what):
+    """A new RUNS_DIR/<time>_<what> folder (created), or None (says why): a rosbag's folder must not stop the run."""
+    path = dc.RUNS_DIR / f"{time.strftime('%Y%m%d_%H%M%S')}_{what}"
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        say(f"  (no rosbag this run: {e!r})")
+        return None
+    return path
+
+
+def _cleanup(*steps):
+    """Run every step, each even if one before it raised; a step's error is said, never raised, so a cleanup that
+    fails (a full disk under the arm trace) neither skips the steps after it nor replaces the run's own outcome."""
+    for name, step in steps:
+        try:
+            step()
+        except Exception as e:  # noqa: BLE001 -- see the docstring
+            say(f"  ({name} failed: {e!r})")
+
+
 def logged_run(what, ai, log_args, speed, task, *, fast=False):
     """`task()` -> ok, logged to RUNS_DIR/<time>_<what> (RunLog) with a camera frame before and after, everything the
     node logs meanwhile in its console.log, and a rosbag (BAG) in its bag/. `speed` (0..1] scales every arm
-    motion for this run only. Returns ok; a refusal passes through."""
+    motion for this run only. Returns ok; a refusal passes through. Without dc.DEBUG_FILES no run log or console.log
+    is written; the folder is made only for a rosbag."""
     saved = (rammp_arm.CART_SPEED, rammp_arm.JOINT_SPEED, rammp_arm.GO_TO_SPEED_SCALE)
     rammp_arm.CART_SPEED *= speed
     rammp_arm.JOINT_SPEED *= speed
@@ -99,10 +121,13 @@ def logged_run(what, ai, log_args, speed, task, *, fast=False):
     try:
         with timing.span("debug_log_setup"):
             log = RunLog(what, log_args, ai)
-        _set_console(log.dir / "console.log")
-        to_console("INFO", f"run log: {log.dir}")
-        bag = timing.timed("debug_bag_start")(_start_bag)(log.dir)
-        if FRESH_START_FRAME:
+        if log.dir is not None:
+            _set_console(log.dir / "console.log")
+            to_console("INFO", f"run log: {log.dir}")
+        bag_dir = (log.dir or new_run_dir(what)) if BAG is not None else None
+        if bag_dir is not None:
+            bag = timing.timed("debug_bag_start")(_start_bag)(bag_dir)
+        if FRESH_START_FRAME and log.dir is not None:  # the start frame is saved only with the run log
             try:
                 dc.camera().require_frames_after_now()
             except Refused:  # no camera (mock): log.frame says so
@@ -120,10 +145,11 @@ def logged_run(what, ai, log_args, speed, task, *, fast=False):
     finally:
         rammp_arm.CART_SPEED, rammp_arm.JOINT_SPEED, rammp_arm.GO_TO_SPEED_SCALE = saved
         rammp_arm.CONTACT_CART_SPEED, rammp_arm.CONTACT_JOINT_SPEED = saved_contact
-        if log is not None:
-            timing.timed("debug_log_close")(log.close)(ok)
-        timing.timed("debug_bag_stop")(_stop_bag)(bag)
-        _set_console(None)
+        _cleanup(
+            ("the run log's close", lambda: log is not None and timing.timed("debug_log_close")(log.close)(ok)),
+            ("the rosbag's stop", lambda: timing.timed("debug_bag_stop")(_stop_bag)(bag)),
+            ("the console log's end", lambda: _set_console(None)),
+        )
 
 
 def opened(door, deg):

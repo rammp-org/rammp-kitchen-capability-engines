@@ -63,6 +63,11 @@ from rcl_interfaces.msg import ParameterDescriptor, SetParametersResult
 from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
+
+try:
+    from rclpy._rclpy_pybind11 import InvalidHandle
+except ImportError:  # unit tests without rclpy C extension
+    InvalidHandle = ()  # type: ignore[assignment]
 from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
 from std_msgs.msg import String
@@ -1171,7 +1176,16 @@ def run(engine_class: type[CapabilityEngine], args=None):
 
     try:
         while rclpy.ok() and not node._stopped():
-            executor.spin_once(timeout_sec=SPIN_STEP_S)
+            try:
+                executor.spin_once(timeout_sec=SPIN_STEP_S)
+            except InvalidHandle as exc:
+                # ROS 2 Humble rclpy race (qos_event.add_to_wait_set): an action thread
+                # closing a transient subscription/ActionScope while MultiThreadedExecutor
+                # builds its wait set raises InvalidHandle. Keep spinning rather than
+                # killing the capability node mid-action.
+                node.get_logger().warning(
+                    f"executor.spin_once hit transient InvalidHandle ({exc}); continuing"
+                )
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:

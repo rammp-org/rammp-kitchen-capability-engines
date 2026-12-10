@@ -536,6 +536,13 @@ def line_profile(leg, params, time_scale=1.0, speed_cap=None):
     return None
 
 
+# THE DESCENTS AT SLOW MODE'S SPEED (owner 2026-12-09): run 20261209-070831 at speed_scale 1.0 stopped its press
+# 56 mm over the lid: the springs of the arm's joint impedance read 12.4 N as the stroke sped down through free
+# air, and the press took that for the button. Whatever the run's speed_scale, the moves that come down onto
+# something and stop where they meet it fly no faster than they did at CONTACT_TIME_SCALE, as flown through
+# 2026-12-09
+CONTACT_LEGS = frozenset({"depth:approach", "depth:press", "depth:touch", "grip:down", "place:down", "place:touch"})
+CONTACT_TIME_SCALE = 0.5
 RUNS_KEPT = 100  # newest run records kept in the runs folder, their side files with them (~20 KB a record)
 RECORD_NAMES = 1000  # names tried for a run's record within one second before it goes unkept
 
@@ -804,6 +811,16 @@ class Runner:
         return None
 
     # -- run ----------------------------------------------------------------
+    def _descents_kept_slow(self, legs):
+        """CONTACT_LEGS' speeds lowered, once per leg, so that times the run's time_scale they fly no faster
+        than at CONTACT_TIME_SCALE. A warped leg keeps its baked timing (its speed is a do-not-dilate 1.0)."""
+        if self.time_scale <= CONTACT_TIME_SCALE:
+            return
+        for leg in legs:
+            if leg.name in CONTACT_LEGS and not leg.warp and not getattr(leg, "kept_slow", False):
+                leg.speed *= CONTACT_TIME_SCALE / self.time_scale
+                leg.kept_slow = True
+
     def run(self, legs, execute, lookahead=None):
         """Execute legs in merge groups.
 
@@ -814,6 +831,7 @@ class Runner:
         after the run as before. Never hosted on a guarded stroke."""
         self.lookahead_result = None
         self.lookahead_stood_s = None  # how long the host's arm stood at its end for the lookahead (LegResult.stood_s)
+        self._descents_kept_slow(legs)
         log.info(self.preview(legs))
         if not execute:
             log.info("dry-run complete — nothing moved (add --execute)")

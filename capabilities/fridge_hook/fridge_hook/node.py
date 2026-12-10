@@ -153,8 +153,12 @@ PARAMS = {
     "look_standoff_m": scene_look.LOOK_STANDOFF_M,
     "look_height_m": scene_look.LOOK_HEIGHT_M,
     # every run also records a rosbag into its run folder (bag.RunBag): the wrist camera this many times a second
-    # (~75 MB a minute at 1) and TF
-    "record_bag": True,
+    # (~75 MB a minute at 1) and TF. Off by default: no disk writes during a demo
+    "record_bag": False,
+    # every run's debug files (dc.DEBUG_FILES): its run log (run.json, arm.npz, start and end frames), console.log,
+    # each look's detection frame, close_base's plan.json and close.csv. Off: none written. door.json, the
+    # relocalization reference and the proven opens, which later actions read back, are written either way
+    "debug_files": False,
     "bag_frame_hz": 1.0,
     # ... and the scene camera's frames too (any of its topics "": not recorded), and boxer's 3D boxes ("": not)
     "scene_color_topic": "/scene_camera/color/image_raw",
@@ -611,6 +615,7 @@ class Capability(CapabilityEngine):
             full = _base_topics()
             motion.BAG = lambda run_dir: RunBag(self, run_dir, cams, self.cfg["bag_frame_hz"], extra, stereo, full)
         motion.FRESH_START_FRAME = bool(self.cfg["open_fresh_start_frame"])
+        dc.DEBUG_FILES = bool(self.cfg["debug_files"])
         if not 0.0 <= self.cfg["planner_poll_s"] <= 0.05:
             raise ValueError("planner_poll_s must be from 0 (arm.poll_s) to 0.05 s")
         arm_module.PLANNER_POLL_S = float(self.cfg["planner_poll_s"]) or None
