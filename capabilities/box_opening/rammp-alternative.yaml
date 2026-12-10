@@ -49,6 +49,9 @@ params:
   # debug: each executed run also keeps what its cameras saw (~10 MB a run,
   # the newest 20 kept), and its record's flight files and room maps
   mission_frames: false
+  # debug: each run also keeps its rows as a file, runs/run-<stamp>.jsonl of the state folder (the newest
+  # 100 kept). Off, the node reads a run's progress from a pipe and no file of it is written
+  run_log: false
   # every motion slowed to this fraction of its speed (0 < x <= 1)
   speed_scale: 1.0
   # the cuRobo planner config whose layers (the chair and its user) and robot spheres every

@@ -4,6 +4,7 @@ script (FAKE_RUN) that writes a run log and exits as the command line would."""
 
 import json
 import logging
+import os
 import signal
 import sys
 import textwrap
@@ -188,10 +189,7 @@ for n in range(int(os.environ.get("GUIDE", "0"))):
     sys.stdout.flush()
     if os.environ.get("GUIDE_ROWS"):
         def row(**fields):
-            runs = Path(os.environ["BOX_OPENING_STATE"]) / "runs"
-            runs.mkdir(parents=True, exist_ok=True)
-            with open(runs / "run-20261030-140000.jsonl", "a") as f:
-                f.write(json.dumps(fields) + "\\n")
+            os.write(int(os.environ["BOX_OPENING_ROWS_FD"]), (json.dumps(fields) + "\\n").encode())
         if unseen:
             row(leg="reach_refused", kind="note", why=NOT_SEEN, guided=True, what="unseen")
         else:
@@ -216,11 +214,14 @@ for n in range(int(os.environ.get("GUIDE", "0"))):
         time.sleep(float(os.environ.get("AGAIN_S", "0")))
     except KeyboardInterrupt:
         sys.exit(130)
-runs = Path(os.environ["BOX_OPENING_STATE"]) / "runs"
-runs.mkdir(parents=True, exist_ok=True)
-with open(runs / "run-20261030-140000.jsonl", "a") as f:
-    for row in json.loads(os.environ["ROWS"]):
-        f.write(json.dumps(row) + "\\n")
+# its rows go up the pipe the engine gave it (runtime/runner.Runner._send), and it names the file a run
+# with the node's run_log on would keep them in
+rows_fd = int(os.environ["BOX_OPENING_ROWS_FD"])
+if os.environ.get("BOX_OPENING_RUN_LOG") == "1":
+    record = str(Path(os.environ["BOX_OPENING_STATE"]) / "runs" / "run-20261030-140000.jsonl")
+    os.write(rows_fd, (json.dumps({"record": record}) + "\\n").encode())
+for row in json.loads(os.environ["ROWS"]):
+    os.write(rows_fd, (json.dumps(row) + "\\n").encode())
 for line in json.loads(os.environ["SAY"]):
     sys.stdout.write(line + "\\n")
 if os.environ.get("WRITER_UNTIL"):
@@ -367,7 +368,7 @@ def test_a_full_run_reports_its_phases_in_order_and_the_lid_off(engine, monkeypa
     assert not any(":" in m or "_" in m for m in messages)
     assert out["executed"] and out["lid_off"] and out["lid_xyz"] == [0.597, -0.071, 0.209]
     assert (out["presses"], out["grips"], out["video"]) == (1, 1, video)
-    assert out["run_log"].endswith("run-20261030-140000.jsonl")
+    assert out["run_log"] is None  # read from the run's pipe: no file of its rows is kept (run_log off)
     # the object record's own field: the orchestrator refuses any other (REVIEW_RULES O6)
     assert ctx.objects == {"food_container_1": {"opened": True}} and out["world_state"] == "opened"
     # REVIEW_RULES C7: never left holding (the grip and the release came in one read here)
@@ -2777,7 +2778,6 @@ def test_the_run_is_told_the_time_it_has_as_it_is_started(engine, monkeypatch, t
     monkeypatch.setattr(node, "Run", Kept)
 
     def run_once():
-        _forget_run_logs(tmp_path)
         given(monkeypatch, FULL_RUN)
         t0 = time.monotonic()
         assert engine.execute("open_box", {}, FakeCtx())["lid_off"]
@@ -2820,13 +2820,6 @@ REASON = (
     "no press plans from here (0.79 m out): the slide in swings the arm wide (30 deg); the press stroke would "
     "pass too close to the user (40 deg)"
 )
-
-
-def _forget_run_logs(tmp_path):
-    """FAKE_RUN writes every run's rows to one file name, and the engine follows the log a run CREATES: a
-    test of a second goal on one engine starts it with no log there."""
-    for f in (tmp_path / "runs").glob("run-*.jsonl"):
-        f.unlink()
 
 
 def _guided(engine, monkeypatch, proven=True):
@@ -3186,7 +3179,6 @@ def test_under_the_orchestrators_120_s_a_guidance_that_does_not_fit_ends_recover
     # built with none, and could ask "Ready?" on the very spot (review of 2026-11-17)
     assert made == [{"watch": runs[1], "refused": [[0.712, -0.331, 0.2945]]}]
     # ... once: the goal after it starts its run at once, and holds nothing against any place
-    _forget_run_logs(tmp_path)
     ctx = FakeCtx()
     out = engine.execute("open_box", {}, ctx)
     assert out["lid_off"] and "--line-up" not in runs[2].argv and "line_up" not in [p for p, *_ in ctx.said]
@@ -3289,7 +3281,6 @@ def test_a_goal_sent_by_hand_waits_for_its_person_and_the_wait_is_no_part_of_the
     monkeypatch.setenv("WAIT_S", "1.0")  # a second of "flight" after the go
 
     def check(expect_line_up, **env):
-        _forget_run_logs(tmp_path)
         given(monkeypatch, FULL_RUN, wait=True)
         for k, v in env.items():
             monkeypatch.setenv(k, v)
@@ -3309,7 +3300,6 @@ def test_a_goal_sent_by_hand_waits_for_its_person_and_the_wait_is_no_part_of_the
     monkeypatch.setattr(engine, "_box_source", lambda env, instance_id, watch=None, refused=(): InPlace())
     check(True)  # ... and with the scene camera's watch, the run started after
     # under the orchestrator's 120 s the budget is the goal's, the line-up inside it, as it was
-    _forget_run_logs(tmp_path)
     monkeypatch.setattr(engine, "_ui_live", lambda: True)
     given(monkeypatch, FULL_RUN[:3], wait=True)
     monkeypatch.setenv("WAIT_S", "30")
@@ -4108,12 +4098,10 @@ def test_under_the_120_s_rule_an_unseen_containers_guidance_cut_short_carries_as
     assert told == [{"stop": True}] and engine._line_up_first is not None  # the next one lines up first
     assert engine._line_up_first[1] == []  # (holding no place against it)
     # the goal after it: lined up first, sees nothing either, and carries nothing on
-    _forget_run_logs(tmp_path)
     with pytest.raises(EngineError) as e:
         engine.execute("open_box", {}, FakeCtx())
     assert e.value.error_code == "not_lined_up" and "--line-up" in runs[1].argv and engine._line_up_first is None
     # a goal sent by hand: the wait was the person's, and nothing was cut short
-    _forget_run_logs(tmp_path)
     monkeypatch.setattr(engine, "_ui_live", lambda: False)
     monkeypatch.setattr(node, "CONSOLE_LINE_UP_S", 1.5)
     with pytest.raises(EngineError) as e:
@@ -4148,18 +4136,122 @@ def test_the_answer_is_heard_on_the_nodes_own_topic_only_while_an_action_runs(en
     assert scope._entities == []
 
 
-def test_the_run_log_is_read_as_it_grows_a_row_at_a_time(tmp_path):
-    runs = tmp_path / "runs"
-    runs.mkdir()
-    (runs / "run-20261030-130000.jsonl").write_text(json.dumps({"leg": "old"}) + "\n")
-    log = node.RunLog(runs, node.RunLog.existing(runs))
-    assert log.rows() == []  # the run before it is not this one's
-    path = runs / "run-20261030-140000.jsonl"
-    path.write_text(json.dumps({"leg": "a"}) + "\n" + '{"leg": "b"')  # b not yet finished
-    assert [r["leg"] for r in log.rows()] == ["a"]
-    with open(path, "a") as f:
-        f.write(', "ok": true}\n')
-    assert log.rows() == [{"leg": "b", "ok": True}]
+SENDS_ROWS = """
+import json, os, sys
+fd = int(os.environ["BOX_OPENING_ROWS_FD"])
+for part in json.loads(os.environ["PARTS"]):
+    os.write(fd, part.encode())
+    sys.stdout.write("sent\\n")
+    sys.stdout.flush()
+    sys.stdin.readline()
+"""
+
+
+def test_a_runs_rows_are_read_from_its_pipe_as_it_sends_them(tmp_path, monkeypatch):
+    """The engine reads a run's rows from the pipe it gave the run (REVIEW_RULES R6: no file of them is
+    written for it to read): a row at a time, a row not yet finished kept for the next read, the file the
+    run says it keeps them in told apart from its rows, and the last rows still there once it has ended."""
+    script = tmp_path / "sends_rows.py"
+    script.write_text(SENDS_ROWS)
+    parts = [
+        json.dumps({"record": "/state/runs/run-x.jsonl"}) + "\n" + json.dumps({"leg": "a"}) + "\n" + '{"leg": "b"',
+        ', "ok": true}\nnot a row\n',
+        json.dumps({"leg": "c"}) + "\n",
+    ]
+    monkeypatch.setenv("PARTS", json.dumps(parts))
+    said = []
+    run_ = node.Run([sys.executable, str(script)], dict(os.environ), lambda level, text: said.append(text), talk=True)
+    log = node.RunLog(run_)
+
+    def sent(n):
+        deadline = time.monotonic() + 10.0
+        while len(said) < n and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(said) >= n
+
+    try:
+        assert not log.started and log.path is None
+        sent(1)
+        assert [r["leg"] for r in log.rows()] == ["a"] and log.started  # b not yet finished
+        assert log.path == Path("/state/runs/run-x.jsonl")
+        run_.send({})
+        sent(2)
+        assert log.rows() == [{"leg": "b", "ok": True}]  # ... and what is no row is passed over
+        run_.send({})
+        sent(3)
+        run_.send({})
+        run_.proc.wait(10.0)
+        assert log.rows() == [{"leg": "c"}]  # written before it ended: read after
+        assert log.rows() == []
+    finally:
+        run_.stop(1.0)
+        run_.finish()
+
+
+def test_a_run_log_that_is_kept_is_named_in_the_result(engine, monkeypatch):
+    engine.set_parameters([Parameter("run_log", value=True)])
+    given(monkeypatch, FULL_RUN)
+    engine.instance_id = "food_container_1"
+    out = engine.execute("open_box", {}, FakeCtx())
+    assert out["lid_off"] and out["run_log"].endswith("run-20261030-140000.jsonl")
+
+
+def test_a_run_given_no_pipe_keeps_its_record_and_sends_nothing(tmp_path, monkeypatch):
+    """A run from a terminal (no engine: neither variable set) keeps its record as it always did."""
+    from box_opening.runtime.runner import Runner
+
+    monkeypatch.delenv("BOX_OPENING_ROWS_FD", raising=False)
+    monkeypatch.delenv("BOX_OPENING_RUN_LOG", raising=False)
+    monkeypatch.delenv("BOX_OPENING_MISSION_FRAMES", raising=False)
+    r = Runner(None, log_dir=tmp_path)
+    r.note("scene_fix", origin_xyz=[0.7, -0.3, 0.2])
+    (record,) = tmp_path.glob("run-*.jsonl")
+    assert json.loads(record.read_text())["leg"] == "scene_fix"
+
+
+def test_a_run_of_the_engine_sends_its_rows_and_writes_none(tmp_path, monkeypatch):
+    """The engine's run (the node's run_log off): every row goes up the pipe and nothing is written; the
+    go of a line-up is remembered for the run's clock (reach_lid_off.RunClock) with no record to read it from."""
+    from box_opening.runtime.runner import Runner
+    from box_opening.tasks import reach_lid_off
+
+    r_fd, w_fd = os.pipe()
+    try:
+        monkeypatch.setenv("BOX_OPENING_ROWS_FD", str(w_fd))
+        monkeypatch.setenv("BOX_OPENING_RUN_LOG", "0")
+        monkeypatch.setenv("BOX_OPENING_MISSION_FRAMES", "0")
+        r = Runner(None, log_dir=tmp_path / "runs")
+        assert not r.keep_record
+        r.note("scene_fix", origin_xyz=[0.7, -0.3, 0.2])
+        r.note("line_up", stage="go")
+        rows = [json.loads(line) for line in os.read(r_fd, 65536).decode().splitlines()]
+        assert [row["leg"] for row in rows] == ["scene_fix", "line_up"]
+        assert not (tmp_path / "runs").exists()
+        assert r.last_go == rows[1]["t"] and reach_lid_off._last_go(r) == rows[1]["t"]
+        # the same run with run_log on: the record too, its name sent as it is made, and no two runs share one
+        monkeypatch.setenv("BOX_OPENING_RUN_LOG", "1")
+        monkeypatch.setattr(time, "strftime", lambda fmt, *a: fmt.replace("%Y%m%d-%H%M%S", "20261209-120000"))
+        a, b = Runner(None, log_dir=tmp_path / "runs"), Runner(None, log_dir=tmp_path / "runs")
+        a.note("x")
+        b.note("y")
+        sent = [json.loads(line) for line in os.read(r_fd, 65536).decode().splitlines()]
+        assert [m.get("record") or m["leg"] for m in sent] == [
+            "x",
+            str(tmp_path / "runs" / "run-20261209-120000.jsonl"),
+            "y",
+            str(tmp_path / "runs" / "run-20261209-120000-2.jsonl"),
+        ]
+        assert json.loads((tmp_path / "runs" / "run-20261209-120000-2.jsonl").read_text())["leg"] == "y"
+        # a reader that has gone, or a record that cannot be written, costs the run nothing
+        os.close(r_fd)
+        r_fd = None
+        a._log_path = tmp_path / "runs" / "gone" / "run.jsonl"
+        a.note("z")
+        assert a._record_lost
+    finally:
+        for fd in (r_fd, w_fd):
+            if fd is not None:
+                os.close(fd)
 
 
 def test_the_engine_says_its_lines_through_the_nodes_log(ros):
@@ -4567,7 +4659,6 @@ def test_a_real_runs_budget_starts_at_the_persons_yes_under_such_an_orchestrator
     monkeypatch.setenv("WAIT_S", "1.0")
 
     def check(**env):
-        _forget_run_logs(tmp_path)
         given(monkeypatch, FULL_RUN, wait=True)
         for k, v in env.items():
             monkeypatch.setenv(k, v)
@@ -4601,7 +4692,6 @@ def test_the_orchestrator_is_told_while_a_real_run_flies_in_silence_and_while_it
     last = ctx.said[-1]
     assert sum(1 for said in ctx.said if said == last) >= 5
     # ... and while the wrist turns back after a line-up the person did not get in place for
-    _forget_run_logs(tmp_path)
     given(monkeypatch, FULL_RUN)
     monkeypatch.setenv("LINE_UP", "far")
     monkeypatch.setenv("TURN_BACK_S", "2.0")
