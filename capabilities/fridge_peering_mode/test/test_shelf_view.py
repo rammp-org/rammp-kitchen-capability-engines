@@ -190,7 +190,11 @@ def test_the_choosing_screen():
     io = FakeIo(buttons=[(0.5, sv.GRAB)])
     run(io=io)
     s = next(s for _, s in io.screens if s.phase == sv.CHOOSING)
-    assert s.title == "Row 2 of 2" and s.selected == "cup_1" and s.buttons == (sv.GRAB, sv.EXIT)
+    assert (
+        s.title == "Row 2 of 2"
+        and s.selected == "cup_1"
+        and s.buttons == (sv.GRAB, sv.ADD_OBJ, sv.RESCAN, sv.EXIT)
+    )
     assert "^ v row" in s.hints and "< > item" not in s.hints  # one item in that row
     assert [i.item_id for i in s.items] == ["cup_1"]
     assert io.screens[0][1].phase == sv.SCANNING
@@ -202,7 +206,7 @@ def test_a_wide_plain_cup_shows_no_grab_button_and_a_grab_press_is_ignored():
     io = FakeIo(buttons=[(0.5, sv.GRAB), (1.0, sv.EXIT)])
     run(views=views, io=io)
     s = next(s for _, s in io.screens if s.phase == sv.CHOOSING)
-    assert s.selected == "cup_1" and s.buttons == (sv.EXIT,)
+    assert s.selected == "cup_1" and s.buttons == (sv.ADD_OBJ, sv.RESCAN, sv.EXIT)
     assert not [c for c in views.calls if c[0] == "grab"]
     assert sv.grabbable(CUP) and sv.grabbable(CAN) and not sv.grabbable(plain)
     assert sv.grabbable(replace(CUP, handle=False))  # 6 cm across: grabbed as a can
@@ -572,3 +576,49 @@ def test_a_tap_on_nothing_known_changes_nothing():
     io = TapIo(taps=[(1.0, "gone_9"), (1.2, "cup_1")], buttons=[(2.0, sv.GRAB)])
     out, views, _ = run(io=io)
     assert out["selected_item"]["item_id"] == "cup_1" and views.rows_shown() == [1]
+
+
+class AddBoxViews(FakeViews):
+    def __init__(self, added, **kw):
+        super().__init__(**kw)
+        self.added = added
+
+    def add_object_from_box(self, x0, y0, x1, y1):
+        self.calls.append(("add_box", (x0, y0, x1, y1)))
+        return [self.added], "box"
+
+
+class BoxTapIo(TapIo):
+    def __init__(self, tap_pts=(), **kw):
+        super().__init__(**kw)
+        self.tap_pts = sorted(tap_pts)
+
+    def clear_tap_points(self):
+        pass
+
+    def tap_point(self):
+        if self.tap_pts and self.tap_pts[0][0] <= self.t:
+            return self.tap_pts.pop(0)[1]
+        return None
+
+
+def test_rescan_button_rescans_and_updates_items():
+    views = FakeViews(items=[CUP])
+    scans = [[CUP], [CUP, FOOD1]]
+    views.scan = lambda: (views.calls.append(("scan",)) or scans.pop(0))
+    io = FakeIo(buttons=[(0.5, sv.RESCAN), (2.0, sv.GRAB)])
+    out, views, _ = run(views=views, io=io)
+    assert len([c for c in views.calls if c[0] == "scan"]) == 2
+    assert out["ended"] == "grab" and out["items"] == 2
+
+
+def test_add_object_two_tap_box_adds_and_selects_item():
+    added = replace(item("food_9", 0.0, 0.90), cls="food container")
+    views = AddBoxViews(added=added, items=[CUP])
+    io = BoxTapIo(
+        buttons=[(0.5, sv.ADD_OBJ), (3.0, sv.GRAB)],
+        tap_pts=[(1.0, (100.0, 120.0)), (1.5, (220.0, 260.0))],
+    )
+    out, views, _ = run(views=views, io=io)
+    assert ("add_box", (100.0, 120.0, 220.0, 260.0)) in views.calls
+    assert out["ended"] == "grab" and out["selected_item"]["item_id"] == "food_container_1"

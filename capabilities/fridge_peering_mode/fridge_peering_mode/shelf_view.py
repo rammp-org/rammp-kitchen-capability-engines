@@ -54,7 +54,7 @@ SCANNING, MOVING, CHOOSING, GRABBING, EXITING, LET_GO = (
     "exiting",
     "let_go",
 )
-GRAB, EXIT = "grab", "exit"  # the panel's buttons (with Stop, which cancels)
+GRAB, EXIT, RESCAN, ADD_OBJ = "grab", "exit", "rescan", "add_obj"  # panel buttons (+ Stop)
 # after a grab refused or failed at the item's pre-look, the arm holding there (pipeline.py); PICK:
 # several of the item's class where it should be, numbered on the live feed (recovery.py)
 RETRY, ADJUST, BACK_OUT, PICK = "retry", "adjust", "back_out", "pick"
@@ -156,6 +156,17 @@ class ShelfView:
             found = self._nothing()
             if not found:
                 return self._exit("nothing_found", NOTHING)
+        if not self._build_shelf(found):
+            return self._exit("unreachable", "Can't reach any item in the fridge")
+        self.metrics["first_row_s"] = round(io.now() - self._t0, 2)
+        self._show(CHOOSING)
+        self._progress(CHOOSING, 100.0, self._where(), force=True)
+        io.info(f"shelf view: first row shown {self.metrics['first_row_s']} s after the start")
+        return self._navigate()
+
+    def _build_shelf(self, found: list) -> bool:
+        """Group `found` into rows, plan row views, and select the nearest row. False if none reachable."""
+        io = self.io
         rows = rw.group_rows(found, self.s.row_gap_m)
         order = sorted(range(len(rows)), key=lambda k: _dist(rows[k].centroid(), self.s.arm_point))
         self._progress(SCANNING, 50.0, f"{len(found)} item(s) found: planning the views")
@@ -168,17 +179,13 @@ class ShelfView:
                 self.metrics["dropped"].append(name)
                 self._set_note(f"Can't reach the {name} row")
         if not reachable:
-            return self._exit("unreachable", "Can't reach any item in the fridge")
+            return False
         first = min(
             range(len(reachable)), key=lambda k: _dist(reachable[k].centroid(), self.s.arm_point)
         )
         self.shelf = rw.Shelf(reachable, first)
         self._go_row(None)
-        self.metrics["first_row_s"] = round(io.now() - self._t0, 2)
-        self._show(CHOOSING)
-        self._progress(CHOOSING, 100.0, self._where(), force=True)
-        io.info(f"shelf view: first row shown {self.metrics['first_row_s']} s after the start")
-        return self._navigate()
+        return True
 
     def _nothing(self) -> list:
         """Nothing found: the arm holds at the look, the live feed on; Retry scans again, Tilt
@@ -245,6 +252,24 @@ class ShelfView:
                 and (out := self._grab()) is not None
             ):
                 return out
+            if button == ADD_OBJ:
+                self._add_object()
+                self.stick.disarm()
+                self._show(CHOOSING)
+                continue
+            if button == RESCAN:
+                io.info("shelf view: rescan requested")
+                self._show(SCANNING, panel="Rescanning the fridge contents…")
+                self._progress(SCANNING, 0.0, "rescanning the fridge", force=True)
+                found = list(self.views.scan())
+                io.info(f"shelf view: rescan found {len(found)} item(s)")
+                if found and self._build_shelf(found):
+                    self._set_note(f"Rescanned: {len(found)} item(s) found")
+                else:
+                    self._set_note("Rescan found no new items — keeping previous scan")
+                self.stick.disarm()
+                self._show(CHOOSING)
+                continue
             if button == EXIT:
                 return self._exit("exit_button")
             tapped = io.tapped() if hasattr(io, "tapped") else None
@@ -302,6 +327,83 @@ class ShelfView:
         if changed:
             self._go_row(None)
         return False
+
+    def _add_object(self) -> None:
+        """Two-tap bounding box on the current scan image: tap corner 1, tap corner 2, run the
+        detector on that box, merge into the shelf, and auto-select the newly added object."""
+        io = self.io
+        if not hasattr(io, "tap_point") or not hasattr(self.views, "add_object_from_box"):
+            self._set_note("Add object unavailable on this view")
+            return
+        if hasattr(io, "clear_tap_points"):
+            io.clear_tap_points()
+        sh = self.shelf
+        still, crop = (
+            self.views.view(sh.current, sh.selected) if sh is not None and not sh.empty else (None, None)
+        )
+        corners = []
+        prompts = (
+            ("Add object (1/2)", "Tap FIRST corner of the missing object"),
+            ("Add object (2/2)", "Corner 1 set — tap OPPOSITE corner"),
+        )
+        while len(corners) < 2:
+            io.checkpoint()
+            self._check_base()
+            title, msg = prompts[len(corners)]
+            io.show(
+                Screen(
+                    CHOOSING,
+                    items=tuple(sh.current.items) if sh is not None and not sh.empty else (),
+                    selected=sh.selected.item_id if sh is not None and not sh.empty else None,
+                    title=title,
+                    message=msg,
+                    still=still,
+                    crop=crop,
+                    buttons=(EXIT,),
+                    panel=f"{msg} on the camera image (or Exit to cancel).",
+                )
+            )
+            b = io.button()
+            if b == EXIT:
+                self._set_note("Add object cancelled")
+                return
+            pt = io.tap_point()
+            if pt is not None:
+                corners.append(pt)
+                io.info(f"shelf view: add_object corner {len(corners)} at ({pt[0]:.0f}, {pt[1]:.0f})")
+            io.sleep(self.s.loop_s)
+
+        (x0, y0), (x1, y1) = corners[0], corners[1]
+        if abs(x1 - x0) < 15.0 and abs(y1 - y0) < 15.0:
+            cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+            x0, x1, y0, y1 = cx - 45.0, cx + 45.0, cy - 45.0, cy + 45.0
+        self._show(SCANNING, panel="Identifying selected object…")
+        self._progress(SCANNING, 0.0, "identifying selected object", force=True)
+        added, note = self.views.add_object_from_box(x0, y0, x1, y1)
+        io.info(f"shelf view: add_object -> {len(added)} item(s) ({note})")
+        if not added:
+            self._set_note(f"Could not add object: {note}")
+            return
+        from dataclasses import replace as _replace
+
+        existing = list(sh.items()) if sh is not None and not sh.empty else []
+        used_ids = {i.item_id for i in existing}
+        new_items = []
+        for it in added:
+            base = it.cls.replace(" ", "_")
+            k = 1
+            while f"{base}_{k}" in used_ids:
+                k += 1
+            nid = f"{base}_{k}"
+            used_ids.add(nid)
+            new_items.append(_replace(it, item_id=nid))
+        all_items = existing + new_items
+        if self._build_shelf(all_items):
+            self.shelf.select(new_items[0].item_id)
+            self._go_row(None)
+            self._set_note(f"Added {new_items[0].cls} ({note})")
+        else:
+            self._set_note("Added object not reachable")
 
     def _grab(self) -> dict:
         item = self.shelf.selected
@@ -441,7 +543,7 @@ class ShelfView:
                 still=still,
                 crop=crop,
                 buttons=(
-                    ((GRAB, EXIT) if grabbable(sh.selected) else (EXIT,))
+                    ((GRAB, ADD_OBJ, RESCAN, EXIT) if grabbable(sh.selected) else (ADD_OBJ, RESCAN, EXIT))
                     if phase == CHOOSING
                     else ()
                 ),

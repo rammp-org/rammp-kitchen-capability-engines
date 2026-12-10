@@ -599,6 +599,8 @@ def worker_main():
         try:
             args = pickle.loads(raw)
             res = solve_fast_local(*args)
+            if res is None:
+                res = solve(*args)
             reply = pickle.dumps(("ok", res))
         except Exception as exc:  # noqa: BLE001
             reply = pickle.dumps(("err", repr(exc)))

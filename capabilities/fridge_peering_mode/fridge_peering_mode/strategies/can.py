@@ -237,7 +237,7 @@ def _yoloe_find_can(
     T_S_cam[:3, 3] = t_cam
     erode_px = int(cfg.get("item_mask_erode_px", cfg.get("scan_mask_erode_px", 2)))
     z_range = tuple(
-        float(v) for v in cfg.get("item_depth_range_m", cfg.get("scan_depth_range_m", (0.1, 1.2)))
+        float(v) for v in cfg.get("item_depth_range_m", cfg.get("scan_depth_range_m", (0.1, 2.2)))
     )
     found, _notes = itm.items_from_masks(
         labels_img,
@@ -549,7 +549,7 @@ class CanStrategy:
         erode_px = int(cfg.get("item_mask_erode_px", cfg.get("scan_mask_erode_px", 2)))
         z_range = tuple(
             float(v)
-            for v in cfg.get("item_depth_range_m", cfg.get("scan_depth_range_m", (0.1, 1.2)))
+            for v in cfg.get("item_depth_range_m", cfg.get("scan_depth_range_m", (0.1, 2.2)))
         )
         debug_dir = str(cfg.get("grab_refine_debug_dir", "") or "")
 

@@ -536,6 +536,7 @@ class Scanner:
                 "scan: covered by a higher-scored detection: "
                 + ", ".join(f"{c[1]} {c[2]:.2f} (mask {c[0]})" for c in covered)
             )
+        self.last_capture = (depth, K, T_S_cam, labels, dets_all, t, still)
         out = []
         for cut in (False, True):  # boxes are on the source (colour) image
             group = [
@@ -567,6 +568,112 @@ class Scanner:
             out.append(itm.merge(kept, self.merge_m))
         self.times["items"] = time.monotonic() - t0
         return out[0], out[1], "", still
+
+    def add_object_from_box(self, x0: float, y0: float, x1: float, y1: float) -> tuple[list, str]:
+        """Identify and 3D-locate a missed object inside user-tapped box [x0, y0, x1, y1] (source
+        px) by checking existing SAM 3 masks, re-running SAM 3 at low threshold (0.15), and falling
+        back to foreground depth clustering inside the box."""
+        cap = getattr(self, "last_capture", None)
+        if cap is None:
+            return [], "no scan frame available"
+        depth, K, T_S_cam, labels, dets_all, stamp_ns, _still = cap
+        h, w = depth.shape[:2]
+        bx0 = max(0, min(w - 2, int(round(min(x0, x1)))))
+        bx1 = max(bx0 + 2, min(w, int(round(max(x0, x1)))))
+        by0 = max(0, min(h - 2, int(round(min(y0, y1)))))
+        by1 = max(by0 + 2, min(h, int(round(max(y0, y1)))))
+        box_area = float((bx1 - bx0) * (by1 - by0))
+        box_mask = np.zeros((h, w), dtype=bool)
+        box_mask[by0:by1, bx0:bx1] = True
+
+        def best_overlap(lbl_img, dets):
+            best, best_score = None, 0.0
+            for d in dets or ():
+                mid = int(d[0])
+                m = lbl_img == mid
+                m_area = float(np.sum(m))
+                if m_area < 25:
+                    continue
+                inter = float(np.sum(m & box_mask))
+                if inter <= 0:
+                    continue
+                overlap = inter / min(m_area, box_area)
+                if overlap > best_score and overlap >= 0.20:
+                    best_score, best = overlap, (lbl_img, d, m)
+            return best
+
+        hit = best_overlap(labels, dets_all)
+        src_note = "cached SAM 3 mask"
+        if hit is None:
+            try:
+                seg, _why = self.segment(list(self.prompts), 0.15)
+            except Exception:  # noqa: BLE001
+                seg = None
+            if seg is not None:
+                seg_dets = [
+                    (
+                        d[0],
+                        self.classes.get(d[1], d[1]),
+                        float(d[2]),
+                        tuple(float(v) for v in d[3]),
+                    )
+                    for d in (seg.dets or ())
+                ]
+                hit = best_overlap(np.asarray(seg.labels), seg_dets)
+                if hit is not None:
+                    depth = np.asarray(seg.depth_m, dtype=float)
+                    K = np.asarray(seg.K_depth, dtype=float)
+                    T_S_cam = np.asarray(seg.T_S_cam, dtype=float)
+                    src_note = "low-threshold SAM 3"
+
+        z_wide = (min(0.1, float(self.z_range[0])), max(2.2, float(self.z_range[1])))
+        if hit is not None:
+            use_lbl, det, _m = hit
+            found, notes = itm.items_from_masks(
+                use_lbl,
+                [det],
+                depth,
+                K,
+                T_S_cam,
+                self._front,
+                erode_px=1,
+                z_range=z_wide,
+                stamp_ns=stamp_ns,
+                nominal=self.nominal,
+            )
+            if found:
+                return found, f"identified {found[0].cls} via {src_note}"
+            self._log.info(f"add_object: {src_note} mask had no 3D fit ({notes}); trying depth box")
+
+        # Fallback: foreground depth cluster inside the user's box
+        roi_d = depth[by0:by1, bx0:bx1]
+        valid = np.isfinite(roi_d) & (roi_d >= z_wide[0]) & (roi_d <= z_wide[1])
+        if int(np.sum(valid)) < 15:
+            return [], "no valid depth points inside the selected box"
+        z_fg = float(np.percentile(roi_d[valid], 35))
+        fg_mask = np.zeros((h, w), dtype=np.uint8)
+        roi_fg = valid & (np.abs(roi_d - z_fg) <= 0.08)
+        fg_mask[by0:by1, bx0:bx1] = roi_fg.astype(np.uint8)
+        # Estimate 3D width to classify container vs can/cup
+        w_m = (bx1 - bx0) * z_fg / max(float(K[0, 0]), 1.0)
+        h_m = (by1 - by0) * z_fg / max(float(K[1, 1]), 1.0)
+        guess_cls = "food container" if w_m >= 0.105 else ("can" if h_m <= 0.145 else "cup")
+        det = (1, guess_cls, 0.99, (float(bx0), float(by0), float(bx1), float(by1)))
+        found, notes = itm.items_from_masks(
+            fg_mask,
+            [det],
+            depth,
+            K,
+            T_S_cam,
+            self._front,
+            erode_px=0,
+            z_range=z_wide,
+            stamp_ns=stamp_ns,
+            nominal=self.nominal,
+        )
+        if not found:
+            return [], f"could not locate 3D object in box ({'; '.join(notes)})"
+        return found, f"added {found[0].cls} from box depth ({w_m * 100:.0f}x{h_m * 100:.0f} cm)"
 
 
 MODEL_DIR = "/tmp/fpm_model"  # the scan's model, for debugging (_dump_model)
@@ -846,6 +953,13 @@ class _ArmMoves:
 
     def scan(self) -> list:
         return self._label_handles(self._scan())
+
+    def add_object_from_box(self, x0: float, y0: float, x1: float, y1: float) -> tuple[list, str]:
+        """Identify and 3D-locate a user-boxed object from the last scan frame."""
+        found, note = self._scanner.add_object_from_box(x0, y0, x1, y1)
+        if found:
+            found = self._label_handles(found)
+        return found, note
 
     def _label_handles(self, found: list) -> list:
         """The cups with a blue handle beside them in the scan image: the drinking cup

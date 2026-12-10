@@ -277,26 +277,39 @@ class Pace:
     clearance: object = None
     w_slow: float = JOINT_SPEED_RAD_S
     w_fast: float = JOINT_SPEED_RAD_S
+    batch_clearance: object = None
 
     @classmethod
     def of(cls, cfg, guard):
-        """From the node's config and the move guard (its measure's person_m and forearm_m)."""
+        """From the node's config and the move guard (batched SphereBodyChecker when available)."""
 
         def clearance(q):
             got = guard.measure([q])
             person = float(got.person_m)
-            # The upper shoulder (arm_half_arm_1_link) stays ~10.5 cm from person/lap along the
-            # whole route, which pinned min(person_m, forearm_m) below CLEAR_FROM_M (0.15 m) so
-            # fast speeds never engaged. Once person_m meets the 10 cm floor (body check's own
-            # margin), use forearm_m (when present) to ramp up as the arm extends clear of the user.
             if hasattr(got, "forearm_m") and person >= 0.10:
                 return float(got.forearm_m)
             return min(person, float(getattr(got, "forearm_m", math.inf)))
 
+        def batch_clearance(q_k):
+            fn = getattr(guard, "knot_clearances", None)
+            if fn is None:
+                return None
+            got = fn(q_k)
+            if got is None:
+                return None
+            person, forearm = got
+            return np.where(person >= 0.10, forearm, np.minimum(person, forearm))
+
         v_fast = float(cfg.get("approach_route_fast_mps", DIRECT_SPEED_MPS))
         w_fast = float(cfg.get("approach_route_fast_joint_rad_s", JOINT_SPEED_RAD_S))
-        return cls(DIRECT_SPEED_MPS, max(DIRECT_SPEED_MPS, v_fast), clearance,
-                   JOINT_SPEED_RAD_S, max(JOINT_SPEED_RAD_S, w_fast))  # fmt: skip
+        return cls(
+            DIRECT_SPEED_MPS,
+            max(DIRECT_SPEED_MPS, v_fast),
+            clearance,
+            JOINT_SPEED_RAD_S,
+            max(JOINT_SPEED_RAD_S, w_fast),
+            batch_clearance,
+        )
 
     def speeds(self, q_k, a_k) -> np.ndarray:
         """Each stretch's tool speed (m/s) between knots q_k at path lengths a_k."""
@@ -308,15 +321,21 @@ class Pace:
         n = len(a_k) - 1
         v, w = np.full(n, float(self.v_slow)), np.full(n, float(self.w_slow))
         fast = self.v_fast > self.v_slow or self.w_fast > self.w_slow
-        if fast and self.clearance is not None:
-            d = []
-            for q in q_k:
+        if fast and (self.batch_clearance is not None or self.clearance is not None):
+            d = None
+            if self.batch_clearance is not None:
                 checkpoint()
-                d.append(self.clearance(q))
-            d = np.array(d)
-            f = np.clip((np.minimum(d[:-1], d[1:]) - CLEAR_FROM_M) / CLEAR_RAMP_M, 0.0, 1.0)
-            v = self.v_slow + (self.v_fast - self.v_slow) * f
-            w = self.w_slow + (self.w_fast - self.w_slow) * f
+                d = self.batch_clearance(q_k)
+            if d is None and self.clearance is not None:
+                ds = []
+                for q in q_k:
+                    checkpoint()
+                    ds.append(self.clearance(q))
+                d = np.array(ds)
+            if d is not None:
+                f = np.clip((np.minimum(d[:-1], d[1:]) - CLEAR_FROM_M) / CLEAR_RAMP_M, 0.0, 1.0)
+                v = self.v_slow + (self.v_fast - self.v_slow) * f
+                w = self.w_slow + (self.w_fast - self.w_slow) * f
         near = np.asarray(a_k[1:]) > float(a_k[-1]) - NEAR_ITEM_M
         v[near] = np.minimum(v[near], NEAR_ITEM_MPS)
         w[near] = np.minimum(w[near], self.w_slow)

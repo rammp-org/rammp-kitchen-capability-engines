@@ -1064,12 +1064,14 @@ def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve=N
         f"{item.size[2] * 100:.1f} cm (centre z {centre[2]:.3f}, its bottom "
         f"{item.center[2] - (item.height - item.bottom):.3f})"
     )
+    extra = {"STREAM_SPEED_SCALE": 2.0} if hasattr(grasp, "STREAM_SPEED_SCALE") else {}
     with constants(
         grasp,
         CAN_DEPTH_M=float(cfg["grab_can_depth_m"]),
         CAN_LATERAL_M=float(cfg["grab_can_lateral_m"]),
         HYBRID_RAISE_M=float(lift),
         PRE_J2_MAX_DEG=float(cfg["grab_pre_j2_max_deg"]),
+        **extra,
     ):
         swap, checked, guard = {}, None, {}
         if execute and presolve is not None:

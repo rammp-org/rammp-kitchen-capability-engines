@@ -62,6 +62,7 @@ from . import items as itm
 from .safe_cb import safe_callback
 from .shelf_grab import route_of, shown_name
 from .shelf_view import (
+    ADD_OBJ,
     ADJUST,
     BACK_OUT,
     CARRY,
@@ -73,6 +74,7 @@ from .shelf_view import (
     GRABBING,
     LET_GO,
     PICK,
+    RESCAN,
     RETRY,
     SCANNING,
     TILT,
@@ -82,6 +84,8 @@ from .shelf_view import (
 STOP_ID = "stop"
 BUTTONS = {
     GRAB: {"button_id": GRAB, "label": "Grab"},
+    ADD_OBJ: {"button_id": ADD_OBJ, "label": "Add object"},
+    RESCAN: {"button_id": RESCAN, "label": "Rescan"},
     EXIT: {"button_id": EXIT, "label": "Exit"},
     RETRY: {"button_id": RETRY, "label": "Retry"},
     CONTINUE: {"button_id": CONTINUE, "label": "Continue anyway"},
@@ -166,6 +170,7 @@ class RosIo:
         self._joy = None  # (x, y, monotonic)
         self._buttons = deque()
         self._taps = deque()  # item ids picked by taps on the feed
+        self._tap_pts = deque(maxlen=8)  # raw (u, v) source-image px taps for 2-tap Add Object
         self._panel = None
         self._guides = dg.Guides(fridge_width_m=float(cfg.get("fridge_width_m", dg.FRIDGE_WIDTH_M)))
         self._guide_said = None
@@ -239,13 +244,16 @@ class RosIo:
             point, size = event.get("tap_point"), event.get("image_size")
             if stream != OVERLAY_STREAM_ID or point is None:
                 return
+            src_pt = self._feed.tap_source(point, size)
             item_id = self._feed.tap(point, size)
             self._log.info(
                 f"shelf view: tap at ({float(point[0]):.0f}, {float(point[1]):.0f}) of {size}: "
                 + (item_id or "no item there")
             )
-            if item_id:
-                with self._lock:
+            with self._lock:
+                if src_pt is not None:
+                    self._tap_pts.append(src_pt)
+                if item_id:
                     self._taps.append(item_id)
 
     def close(self) -> None:
@@ -283,6 +291,17 @@ class RosIo:
             got = self._taps[-1] if self._taps else None
             self._taps.clear()
         return got
+
+    def tap_point(self):
+        """The (u, v) source-image pixel the user last tapped (None if none since last call)."""
+        with self._lock:
+            got = self._tap_pts.popleft() if self._tap_pts else None
+        return got
+
+    def clear_tap_points(self) -> None:
+        with self._lock:
+            self._tap_pts.clear()
+            self._taps.clear()
 
     # ------------------------------------------------------------------ the grab's chair guides
 
@@ -582,6 +601,17 @@ class ShelfFeed:
     def set_grab(self, tracker) -> None:
         """The grab's progress (grab_progress.GrabTracker) drawn over every screen while active."""
         self._grab = tracker
+
+    def tap_source(self, tap_point, image_size=None):
+        """Map a UI tap_point onto the last rendered source image's (u, v) pixel coordinates."""
+        shown = self._shown
+        if shown is None:
+            return None
+        layout, _boxes = shown
+        p = layout.to_source(tap_point, image_size)
+        if p is None:
+            return None
+        return (float(p[0]), float(p[1]))
 
     def tap(self, tap_point, image_size=None):
         """The item id under a tap on the feed (RammpUI's tap_point in pixels of the frame it

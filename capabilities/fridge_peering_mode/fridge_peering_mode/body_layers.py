@@ -352,6 +352,24 @@ class SphereBodyChecker:
         idx = np.unravel_index(int(np.argmin(dist)), dist.shape)
         return float(dist[idx]), self._links[idx[1]], boxes[idx[2]].name
 
+    def _per_knot_min(self, C: np.ndarray, R_s: np.ndarray, boxes) -> np.ndarray:
+        if not boxes:
+            return np.full(C.shape[0], math.inf, dtype=float)
+        bc = np.array([b.centre for b in boxes], dtype=float)
+        bh = np.array([b.half for b in boxes], dtype=float)
+        d = np.abs(C[:, :, None, :] - bc[None, None, :, :]) - bh[None, None, :, :]
+        out = np.linalg.norm(np.maximum(d, 0.0), axis=-1)
+        ins = np.minimum(np.max(d, axis=-1), 0.0)
+        dist = out + ins - R_s[None, :, None]
+        return np.min(dist, axis=(1, 2))
+
+    def knot_clearances(self, q_knots, boxes=None, forearm=()) -> tuple[np.ndarray, np.ndarray]:
+        """Vectorized (person_m, forearm_m) arrays of length N for all knots in one ~1.5 ms pass."""
+        q = np.atleast_2d(np.asarray(q_knots, dtype=float))
+        _, person = seat_and_person() if boxes is None else boxes
+        C, R_s = self._spheres_world(q)
+        return self._per_knot_min(C, R_s, person), self._per_knot_min(C, R_s, forearm)
+
     def check_path(
         self,
         joint_path,

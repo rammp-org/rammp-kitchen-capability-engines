@@ -1184,11 +1184,13 @@ class ContainerStrategy:
                 centre, lift, located, held) -> dict:  # fmt: skip
         """grasp.grab's hybrid route from `point` (the detection, through `located`), the pre-grasp
         solved and the push and raise body-checked first as the can's are."""
+        extra = {"STREAM_SPEED_SCALE": 2.0} if hasattr(grasp, "STREAM_SPEED_SCALE") else {}
         with sg.constants(
             grasp,
             locate_edge=located,
             HYBRID_RAISE_M=float(lift),
             PRE_J2_MAX_DEG=float(cfg["grab_pre_j2_max_deg"]),
+            **extra,
         ):
             swap, checked = {}, None
             if execute and self.presolve is not None:

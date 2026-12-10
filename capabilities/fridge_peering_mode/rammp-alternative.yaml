@@ -130,7 +130,7 @@ params:
   scan_depth_frames: 3
   item_sam3_threshold: 0.4
   item_mask_erode_px: 2
-  item_depth_range_m: [0.1, 1.2]
+  item_depth_range_m: [0.1, 2.2]
   item_min_depth_m: 0.0
   item_outside_margin_m: 0.05
   item_merge_m: 0.05
