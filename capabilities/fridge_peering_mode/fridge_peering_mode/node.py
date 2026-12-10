@@ -75,6 +75,7 @@ from .shelf_io import (
     ShelfFeed,
 )
 from .shelf_view import SessionError, Settings, ShelfView
+from .strategies import can as can_strategy
 from .strategies import container as container_strategy
 
 ENGINE_ID = "fridge_peering_mode"  # = the package, its image and /<id>/... (make action CAP=)
@@ -844,6 +845,11 @@ class Capability(UiGoalRetry, CapabilityEngine):
         # background at startup so container grabs find it ready with no cross-container call.
         self.fpm_brim_loader = (
             None if self.mock else container_strategy.start_brim_preload(self.get_logger().info)
+        )
+        # Local YOLOE-26m-seg can detector (strategies/can.py): preloaded at startup using 8 KB
+        # precomputed text embeddings (no CLIP download) for continuous approach refinement.
+        self.fpm_can_loader = (
+            None if self.mock else can_strategy.start_can_yoloe_preload(self.get_logger().info)
         )
         from rammp_perception_interfaces.msg import ObjectDetections
         from rammp_perception_interfaces.srv import Detect

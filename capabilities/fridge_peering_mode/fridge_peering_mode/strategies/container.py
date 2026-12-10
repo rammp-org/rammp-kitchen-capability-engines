@@ -1134,11 +1134,15 @@ def scan_miss(brim: Brim, c_scan, yaw_deg: float) -> float:
 
 
 def make(
-    *, engine=None, execute=True, world=None, base_ok=None, log=lambda s: None, **_
+    *, engine=None, execute=True, world=None, base_ok=None, robot_description=None, log=lambda s: None, **_
 ) -> ContainerStrategy:
     """The registry's (strategies.strategy_for): local GPU YOLO brim detector (preloaded on
     `engine.fpm_brim_loader` at startup); falls back to microwave_grab's take-out if unavailable."""
     loader = getattr(engine, "fpm_brim_loader", None)
     return ContainerStrategy(
-        LocalBrim(loader=loader, log=log), execute=execute, world=world, base_ok=base_ok
+        LocalBrim(loader=loader, log=log),
+        execute=execute,
+        world=world,
+        base_ok=base_ok,
+        robot_description=robot_description,
     )
