@@ -487,10 +487,12 @@ HOLD_HANDLE_CLEAR_M = 0.03
 HOLD_HANDLE_RAISE_M = 0.01  # the raise goes this far past the clearance: the push starts at the IK's pose, mm off
 
 
-def shut_door_box(door):
+def shut_door_box(door, close=None):
     """The shut door with its handle as a box of cuRobo's world (arm_mount): along the cabinet front from the hinge to
     the free edge, from SHUT_BOX_IN_M behind the front plane to HANDLE_OUT_M in front of it, over the height the look
-    saw. Wherever the handle is on the door, it is inside."""
+    saw. Wherever the handle is on the door, it is inside. `door` is the look's, in the mount where the push started;
+    with the push's `close`, the box is moved into the mount where the base is now (it drove during the push: 13 cm at
+    the twin's park 039, which left a box built in the look's frame 13 cm behind the handle)."""
     shut = np.asarray(door["shut"], float)[:2]
     shut = shut / np.linalg.norm(shut)
     out = np.asarray(door["front_n"], float)[:2]
@@ -499,10 +501,16 @@ def shut_door_box(door):
     on_front = hinge - out * float((hinge - np.asarray(door["front_c"], float)[:2]) @ out)  # the hinge on the plane
     centre = on_front + shut * DOOR_WIDTH_M / 2 + out * (HANDLE_OUT_M - SHUT_BOX_IN_M) / 2
     z0, z1 = door["z"]
+    c = np.array([centre[0], centre[1], (z0 + z1) / 2])
+    yaw = math.atan2(shut[1], shut[0])
+    if close is not None:  # the look's mount -> the room -> the mount now
+        Rm, pm = close.mount_pose()
+        c = Rm.T @ (close.R0 @ c + close.p0 - pm)
+        yaw += math.atan2(close.R0[1, 0], close.R0[0, 0]) - math.atan2(Rm[1, 0], Rm[0, 0])
     return {
         "name": "door_shut",
-        "position": [float(centre[0]), float(centre[1]), float(z0 + z1) / 2],
-        "rpy_deg": [0.0, 0.0, math.degrees(math.atan2(shut[1], shut[0]))],
+        "position": [float(c[0]), float(c[1]), float(c[2])],
+        "rpy_deg": [0.0, 0.0, math.degrees(yaw)],
         "dims": [DOOR_WIDTH_M, HANDLE_OUT_M + SHUT_BOX_IN_M, float(z1 - z0)],
     }
 
@@ -886,7 +894,7 @@ class Close:
         """The line from `start` (arm_mount, the base where odom0 has it) to the goal, the tool's orientation `quat`
         held, both fixed in the room. stream_close calls it again once the impedance has settled the arm."""
         x0, y0, h0 = self.odom0
-        R0 = _rot_z(h0)
+        R0 = self.R0 = _rot_z(h0)  # the mount at the start (the look's frame) in the room: R0, p0
         self.quat_o = R.from_quat(quat)
         self.p0 = np.array([x0, y0, 0.0]) + R0 @ M_IN_BASE
         self.start_o, self.u_o = R0 @ start + self.p0, R0 @ ((self.goal - start) / np.linalg.norm(self.goal - start))
@@ -1372,7 +1380,7 @@ def run(
                 # not swung home from beside the handle: the door is shut, the arm stays where it is
                 report["home"] = "not taken: the hand couldn't back clear of the handle; the arm stays"
             else:
-                world.push([shut_door_box(door)], "close_base: home, round the shut door and its handle")
+                world.push([shut_door_box(door, close)], "close_base: home, round the shut door and its handle")
                 if not arm.go_to_preset("home", speed_scale=arm_speed):
                     raise dc.Refused("the arm stopped on the way home")
         ctx.progress("close_base", 100.0, why)

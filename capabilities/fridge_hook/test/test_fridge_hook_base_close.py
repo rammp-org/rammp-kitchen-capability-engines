@@ -1,6 +1,7 @@
 """CPU tests for the plane geometry and coordinated close controller."""
 
 import contextlib
+import math
 import types
 from pathlib import Path
 from unittest.mock import Mock
@@ -302,6 +303,22 @@ def test_the_shut_door_box_holds_the_handle_and_the_hand_backs_clear_of_it(door)
     assert float((c - front) @ out) + box["dims"][1] / 2 == pytest.approx(bc.HANDLE_OUT_M, abs=1e-6)
     assert float((c - front) @ out) - box["dims"][1] / 2 == pytest.approx(-bc.SHUT_BOX_IN_M, abs=1e-6)
     assert box["dims"][2] == pytest.approx(door["z"][1] - door["z"][0])
+
+
+def test_the_shut_door_box_moves_with_the_base_during_the_push(door):
+    """The look is in the mount where the push started; the box is placed in the mount where the base stopped."""
+    still = bc.shut_door_box(door)
+    start = np.array([1.0, 2.0, 0.502])
+    turned = bc._rot_z(math.radians(10.0))
+    for Rm, pm in ((np.eye(3), start + [0.13, 0.0, 0.0]), (turned, start + [0.10, 0.02, 0.0])):
+        close = types.SimpleNamespace(R0=np.eye(3), p0=start, mount_pose=lambda Rm=Rm, pm=pm: (Rm, pm))
+        moved = bc.shut_door_box(door, close)
+        want = Rm.T @ (np.asarray(still["position"]) + start - pm)
+        np.testing.assert_allclose(moved["position"], want, atol=1e-9)
+        assert moved["rpy_deg"][2] == pytest.approx(still["rpy_deg"][2] - math.degrees(math.atan2(Rm[1, 0], Rm[0, 0])))
+    # a base that drove 13 cm straight ahead: the door 13 cm nearer the arm
+    close = types.SimpleNamespace(R0=np.eye(3), p0=start, mount_pose=lambda: (np.eye(3), start + [0.13, 0.0, 0.0]))
+    assert bc.shut_door_box(door, close)["position"][0] == pytest.approx(still["position"][0] - 0.13)
 
 
 def test_a_hand_that_cant_back_clear_of_the_handle_stays_rather_than_swing_home(monkeypatch, tmp_path, door):
