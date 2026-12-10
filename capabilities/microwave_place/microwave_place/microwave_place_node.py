@@ -14,8 +14,9 @@ Action:
   place    the tupperware, gripped by its side (after grab_container), into the open microwave:
              1. locate (microwave_detection.locate): the opening's known size fitted to SAM3's cavity mask,
                 frame after frame until `frames` consecutive detected frames agree (agree_m / agree_deg);
-             2. obstacles: the microwave box from SAM3's "microwave" mask and the shared open-door/body model
-                from the microwave's door.json; only the side shift and transit are collision-checked;
+             2. obstacles (cavity_model, default): the hollow cavity and the open door from the cavity fit (the
+                door's size: collision_world.DOOR; no door.json). cavity_model false: the microwave box from SAM3's
+                "microwave" mask and door.json's door; only the side shift and transit are collision-checked;
              3. plan (place_motion.search_place): for each of side_shifts_cm (the hand moved level to its
                 left first) and each of heading_offsets_deg: the side shift, the target and pre-insert pose
                 reachable, the straight line in, cuRobo's level transit to the pre-insert pose;
@@ -146,13 +147,14 @@ PARAMS = {
     "lower_speed": 0.12,
     # the plans (plans/, last_plan.json) and the descent recordings (descents/)
     "state_dir": "/config/microwave_place",
-    # microwave/open_door's shared door.json; must use the same persistent directory.
+    # microwave/open_door's shared door.json (only cavity_model false reads it); the same persistent directory.
     "door_data_dir": "/microwave_data",
     # false: plan the side shift and transit against the scene's microwave box only, without door.json's door model
     "use_door_model": True,
     # place: the whole microwave from the cavity fit (collision_world): the hollow cavity and the open door at true
     # size on the arm model, every leg from the side shift to the back-out checked against them with the container in
-    # the hand; cuRobo gets the compensated hollow cavity and the door. door.json supplies its size only.
+    # the hand; cuRobo gets the compensated hollow cavity and the door. The door's size is collision_world.DOOR (this
+    # microwave's); no door.json is read.
     # false: the scene's microwave box and door.json's door model (use_door_model), the first motion only
     "cavity_model": True,
     "planner_config": "/config/robot/curobo/planner.yaml",
@@ -195,7 +197,9 @@ PARAMS = {
     "release_above_m": 0.01,
     "pitch_up_deg": 0.0,
     # the container's spot this far (m) back from the turntable's middle toward the opening, along the oven's axis
-    "closer": 0.02,
+    # (0.035: the reach-in then stops with the wrist camera, above the opening, 1 cm off the microwave's front face;
+    # at 0.02 it was 0.6 cm, twin 2026-12-10)
+    "closer": 0.035,
     # the hand's heading off the oven's axis (deg, + = left), tried in this order; the first that passes wins
     "heading_offsets_deg": [0.0],
     # before the transit, the hand moved this far (cm) level to its left (- = right), tried in this order
@@ -568,9 +572,15 @@ class Capability(CapabilityEngine):
             ctx.progress("ui_test", 100.0, message, pausable=False)
             return {"executed": False, "placed": False, "ui_test_only": True, "message": message}
         if action_id in UI_ACTIONS:
-            return self._ui_run(action_id, ctx)
-        if not self.cfg["record_bag"]:
-            return self._execute_behavior(action_id, params, ctx)
+            # the whole press is one recorded run: the line-up and every retry too, not just the place it starts
+            return self._recorded(action_id, UI_ACTIONS[action_id][0], params, lambda: self._ui_run(action_id, ctx))
+        return self._recorded(action_id, action_id, params, lambda: self._execute_behavior(action_id, params, ctx))
+
+    def _recorded(self, name, action_id, params, run):
+        """run() inside one RunBag named `name` (state_dir/runs/), with action_id's camera; just run() when record_bag
+        is off or a run is already being recorded (a UI press's own place)."""
+        if not self.cfg["record_bag"] or getattr(self, "_run_bag", None) is not None:
+            return run()
         # Lazy imports keep the pure planning helpers usable without ROS bag tools.
         try:
             from .bag import RecordingError, RunBag
@@ -586,7 +596,7 @@ class Capability(CapabilityEngine):
             recorder = RunBag(
                 self,
                 self.state_dir,
-                action_id,
+                name,
                 params,
                 json.loads(json.dumps(c, default=_json_default)),
                 camera,
@@ -597,7 +607,11 @@ class Capability(CapabilityEngine):
             raise EngineError("recording", str(exc), recoverable=True) from exc
         with recorder:
             self.get_logger().info(f"run bag: {recorder.path}")
-            result = self._execute_behavior(action_id, params, ctx)
+            self._run_bag = recorder
+            try:
+                result = run()
+            finally:
+                self._run_bag = None
             recorder.result = json.loads(json.dumps(result, default=_json_default))
         return {**result, "bag_path": str(recorder.path), "recording_errors": list(recorder.errors)}
 
@@ -1133,30 +1147,21 @@ class Capability(CapabilityEngine):
 
     def _cavity_obstacles(self, oven):
         """The cavity model's boxes for the located oven: (the hollow cavity and the open door at true size, for
-        the arm model; the hollow cavity and the door, for cuRobo; info). The door's width and height come from
-        door.json (the microwave capability's record of the closed door), its place from the fit."""
+        the arm model; the hollow cavity and the door, for cuRobo; info). The door's size is this microwave's
+        (collision_world.DOOR), its place from the fit: no door.json is read."""
         c = self.cfg
         det = microwave_detection
         try:
             outer = collision_world.fixed_outer_bounds(
                 det.OPENING, c["microwave_panel_width_m"], c["microwave_border_m"], c["microwave_wall_m"]
             )
-            door = collision_world.door_box(
-                oven,
-                collision_world.read_door(door_common.DOOR_FILE),
-                c["door_open_deg"],
-                det.OPENING,
-                outer,
-                det.RECESS,
-            )
+            door = collision_world.door_box(oven, c["door_open_deg"], det.OPENING, outer, det.RECESS)
             cavity = collision_world.cavity_boxes(
                 oven, det.OPENING, det.DEPTH, det.RECESS, det.FLOOR, outer, c["microwave_wall_m"]
             )
 
         except (OSError, KeyError, TypeError, ValueError) as error:
-            raise place_motion.Refused(
-                f"can't build the microwave's collision model from the fit and {door_common.DOOR_FILE}: {error}"
-            ) from error
+            raise place_motion.Refused(f"can't build the microwave's collision model from the fit: {error}") from error
         info = dict(
             cavity_model=True,
             door_open_deg=float(c["door_open_deg"]),
@@ -1178,9 +1183,7 @@ class Capability(CapabilityEngine):
         outer = collision_world.fixed_outer_bounds(
             det.OPENING, cfg["microwave_panel_width_m"], cfg["microwave_border_m"], cfg["microwave_wall_m"]
         )
-        door = collision_world.door_box(
-            oven, collision_world.read_door(door_common.DOOR_FILE), cfg["door_open_deg"], det.OPENING, outer, det.RECESS
-        )
+        door = collision_world.door_box(oven, cfg["door_open_deg"], det.OPENING, outer, det.RECESS)
         motion = sys.modules[place_motion.__name__]
 
         def prepare(cand, seed):
@@ -1203,7 +1206,14 @@ class Capability(CapabilityEngine):
                     payload_extent=payload,
                 )
                 if lo > hi:
-                    raise place_motion.StageFailed("height band", "hand and held container do not fit the cavity")
+                    raise place_motion.StageFailed(
+                        "height band",
+                        f"hand and held container do not fit the cavity: the tool would have to be {lo:.3f} m "
+                        f"(the container's {payload[0] * 100:.1f} cm / the hand's {extent[0] * 100:.1f} cm below it) "
+                        f"and {hi:.3f} m (the container's {payload[1] * 100:.1f} cm / the hand's "
+                        f"{extent[1] * 100:.1f} cm above it) high, at "
+                        f"{place_motion.nose_down_deg(model.fk(q)):.1f} deg nose-down",
+                    )
                 height = max(float(cand["target"][2]), lo)
                 if height > hi:
                     raise place_motion.StageFailed("height band", "carrying height exceeds the cavity ceiling band")
@@ -1217,8 +1227,14 @@ class Capability(CapabilityEngine):
             boxes = collision_world.cavity_boxes(
                 oven, det.OPENING, det.DEPTH, det.RECESS, det.FLOOR, outer, cfg["microwave_wall_m"], comp_down, comp_up
             )
+            keepout = [
+                *place_motion.carry_keepout(
+                    oven, outer, det.RECESS, det.DEPTH + cfg["microwave_wall_m"], payload, cfg["clear_min"]
+                ),
+                place_motion.carry_door_keepout(door, oven, payload, cfg["clear_min"]),
+            ]
             pushed = collision_world.pre_shrink(
-                collision_world.planner_boxes(boxes, "microwave_place"), padding, no_pad
+                collision_world.planner_boxes([*boxes, *keepout], "microwave_place"), padding, no_pad
             ) + collision_world.planner_boxes([door], "microwave_place")
             try:
                 collision_world.install_obstacles(self.arm, pushed)

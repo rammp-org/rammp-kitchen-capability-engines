@@ -127,8 +127,9 @@ mouth, the level container 3.1 cm and the sagging one 0.4 cm over the glass).
    instruction; `dock_line_up_s: 0` refuses once with the instruction instead of lining up;
    `dock_check: false` only records the dock (`state_dir/last_dock.json`).
 1. **Obstacles** (`cavity_model`, default): the shell, glass, back and open door
-   are built in the live cavity frame. Saved `door.json` supplies door dimensions
-   only. The shared `microwave_common` package uses PR 146's hollow geometry:
+   are built in the live cavity frame. The door's size is this microwave's
+   (`collision_world.DOOR`: 33.3 cm handle to hinge, 25.4 cm tall); no `door.json`
+   is read. The shared `microwave_common` package uses PR 146's hollow geometry:
    true-size boxes for local checks and a hollow cuRobo world corrected for its
    padding and oversized gripper spheres. `planner_config` must match the active
    planner and robot YAML. The deprecated `door_sweep_m` adds no virtual obstacles
@@ -311,7 +312,7 @@ All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 | `descent_m`                                                         | 0.20                                        | m, the line down is aimed this far below the target; the contact stop ends it (0: down to 2 cm over the glass)                                                                                                                    |
 | `release_above_m`                                                   | 0.01                                        | m, the lowering ends with the container's base (5.9 cm under the tool) this far over the glass and lets go there; the contact stop only ends it early. \< 0: lower until the contact stop (`descent_m`)                           |
 | `pitch_up_deg`                                                      | 0.0                                         | deg, the hand pitched this far nose-up before the transit and until the release, so a sagging container clears the glass on the line in; 0: the hand as the grasp left it                                                         |
-| `closer`                                                            | 0.02                                        | m, the spot this far back from the turntable's middle toward the opening (the pre-insert pose moves with it)                                                                                                                      |
+| `closer`                                                            | 0.035                                       | m, the spot this far back from the turntable's middle toward the opening (the pre-insert pose moves with it)                                                                                                                      |
 | `side_shifts_cm`                                                    | 3, -3, 6, -6, 9, -9                         | the hand moved this far level to its left before the transit, tried in order                                                                                                                                                      |
 | `heading_offsets_deg`                                               | 0                                           | the hand's headings off the oven's axis (+ = left), tried with each side shift                                                                                                                                                    |
 | `insert_out_m`                                                      | 0.03                                        | m, the pre-insert pose's stand-offs: the box this far outside the outer front (- = in the mouth), tried in order, each with every side shift and heading                                                                          |
@@ -442,6 +443,23 @@ back-out paths. The lowering/open/tilt contact sequence remains place-specific.
 Floor boxes are excluded only for these contact/release motions, not for the
 carrying insertion. The active planner YAML and robot YAML must be available at
 `planner_config` (default `/config/robot/curobo/planner.yaml`).
+
+Carrying, the hand is closed, so cuRobo's open-finger spheres overreach it by about
+5 cm below and 6 cm above; the compensated floor and ceiling move by that much
+(`cavity_boxes` keeps every slab solid for it). cuRobo can't carry the container,
+so the transit's world also gets `carry_keepout` boxes around the microwave's
+outside: over the top by how far the container hangs below the tool, and 10 cm
+beside the side walls, reaching 15 cm in front of the opening's face. Without
+them cuRobo swung the container over the control panel's corner in the twin.
+A fourth keep-out, `carry_door`, grows the open door for the transit (4 cm each face, 10 cm past
+its free edge toward the chair, taller by the container's hang). Every carrying leg is still checked with the
+container at true size.
+
+The true-size checks include the wrist camera (OAK-D) as a box on the gripper's base link: cuRobo's spheres
+carry it, the driver's URDF has no collision geometry for it. With the tool at the carrying height the camera
+rides above the opening, in front of the face, so `closer` defaults to 0.035 m (the reach-in stops with the
+camera 1 cm off the face), and the release tilt is the largest of 10, 7, 5 or 3 deg whose tilt and back-out
+clear it (chosen at planning, the same one run on the arm; 5 deg in every twin park on 2026-12-10).
 
 This refactor is not hardware validation. The carrying motion inside the cavity
 must pass an attended arm run before either capability is considered validated.

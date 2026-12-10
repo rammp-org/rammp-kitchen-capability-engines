@@ -10,7 +10,7 @@ Puts the container the gripper is already holding (after `grab_container`) into 
 finds the microwave's opening with the scene camera (the known-size opening fitted to SAM3's cavity mask,
 checked with depth), checks that the chair is docked inside the configured zone (outside it, it refuses with
 how to move the chair), and models the oven from that fit: the hollow cavity and the open door at true size
-(`door.json` gives the door's size only). It tries stand-offs, side shifts and hand headings until one passes:
+(the door's size is this microwave's, `collision_world.DOOR`; no `door.json` is read). It tries stand-offs, side shifts and hand headings until one passes:
 a side shift, cuRobo's level transit and a straight line in, with checks and fresh planning
 from measured joints between phases. Every leg, from the side shift to the back-out, is checked on the arm model against
 the cavity and the door with the held container in the hand, level and sagging. It lowers the container onto the turntable glass in impedance until the glass
@@ -141,7 +141,7 @@ Served under `/microwave_place/`, types from `rammp_orchestrator_interfaces`:
 | `descent_m`                                                         | `0.20`                                        | m, the line down is aimed this far below the target; the contact stop ends it (0: down to 2 cm over the glass)                                                                                          |
 | `release_above_m`                                                   | `0.01`                                        | m, the lowering ends with the container's base (5.9 cm under the tool) this far over the glass and lets go there; the contact stop only ends it early. \< 0: lower until the contact stop (`descent_m`) |
 | `pitch_up_deg`                                                      | `0.0`                                         | deg, the hand pitched this far nose-up before the transit and until the release, so a sagging container clears the glass on the line in; 0: the hand as the grasp left it                               |
-| `closer`                                                            | `0.02`                                        | The spot this far back from the turntable's middle toward the opening, along the oven's axis (m); the pre-insert pose moves with it                                                                     |
+| `closer`                                                            | `0.035`                                       | The spot this far back from the turntable's middle toward the opening, along the oven's axis (m); the pre-insert pose moves with it                                                                     |
 | `side_shifts_cm`                                                    | `[3, -3, 6, -6, 9, -9]`                       | The hand moved this far level to its left (- = right) before the transit, tried in order                                                                                                                |
 | `heading_offsets_deg`                                               | `[0.0]`                                       | The hand's headings off the oven's axis (+ = left), tried in order with each side shift                                                                                                                 |
 | `insert_out_m`                                                      | `[0.03]`                                      | The pre-insert pose's stand-offs: the container's box this far outside the oven's outer front (m, - = in the mouth), tried in order with every side shift and heading                                   |
@@ -225,6 +225,11 @@ accepted action creates `state_dir/runs/<action>_<UTC timestamp>_<unique id>/bag
 (sqlite3 ROS 2 bag) and a sibling `run.json`. The existing `state_dir` volume keeps
 these across container restarts. A successful result includes `bag_path` and
 `recording_errors`; failed runs log their bag path before behavior begins.
+A UI press (Place Tupperware in Microwave, Grab Tupperware) is one run named after
+the button (`place_in_microwave_...`, `retrieve_...`), recorded from the press on:
+the line-up, every retry and the place it starts, so a refusal before the place
+still leaves its bag and a `failed` run.json. Deployments must leave `record_bag`
+on for these to exist.
 
 | Parameter      | Default | Meaning                                                       |
 | -------------- | ------- | ------------------------------------------------------------- |

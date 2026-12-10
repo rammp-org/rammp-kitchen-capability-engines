@@ -69,7 +69,8 @@ params:
   lower_speed: 0.12
   # the plans (plans/, last_plan.json), the start position and the descent recordings (descents/)
   state_dir: /config/microwave_place
-  # Must match the microwave capability's data_dir so door_common reads its door.json.
+  # Must match the microwave capability's data_dir so door_common reads its door.json: only with cavity_model
+  # false (use_door_model). The cavity place reads no door.json.
   door_data_dir: /microwave_data
   # locate: the scene camera's depth and intrinsics (the 3D detections are not used)
   depth_topic: /scene_camera/depth/image_rect_raw
@@ -99,7 +100,7 @@ params:
   # in (at 6) instead of 0.4 cm. The release tilt takes it back out. 0: the hand as the grasp left it
   pitch_up_deg: 0.0
   # the container's spot this far (m) back from the turntable's middle toward the opening, along the oven's axis
-  closer: 0.02
+  closer: 0.035
   # the hand's heading off the oven's axis (deg, + = left), tried in this order; the first that passes wins
   heading_offsets_deg: [0.0]
   # before the transit, the hand moved this far (cm) level to its left (- = right), tried in this order

@@ -634,6 +634,8 @@ FLOOR = ("microwave_glass", "microwave_bottom")  # the cavity model's turntable 
 ROUTE_STEP_DEG = 1.0  # the route check interpolates every leg to at most this per joint
 RELEASE_TILT_DEG = 10.0  # after opening on the glass: the hand pitched this far nose-down (about the tool frame,
 # in joint impedance) so the container slides off the fingers; it backs out tilted
+# ... or the largest of these that keeps the gripper's back and wrist camera clear of the microwave's front face
+RELEASE_TILTS_DEG = (RELEASE_TILT_DEG, 7.0, 5.0, 3.0)
 TILT_STEP_DEG = 2.0  # between the tilt's joint waypoints
 TILT_SPEED_SCALE = 1.0  # the tilt's speed_scale of self.arm's joint speed
 TILT_JUMP_DEG = 15.0  # a tilt step moving any joint more than this is the IK flipping the arm: refused
@@ -712,8 +714,68 @@ def _box_body(model, box):
     return p.createMultiBody(0, shape, basePosition=pos, baseOrientation=orn, physicsClientId=cid)
 
 
+# The wrist camera (OAK-D-Pro-W-PoE, 111 x 40 x 31.3 mm) bolted above the gripper on the sensor puck's tab: cuRobo's
+# spheres carry it (gen_1_5 robot.yaml, on arm_robotiq_85_base_link), the driver's URDF has no collision geometry for
+# it. Every true-size check adds it as this box, in arm_robotiq_85_base_link (the extent those spheres cover). It stays
+# in front of the opening's face (the reach-in ends with the gripper's base outside), so it limits how far in and how
+# far nose-down the hand may go there, not the tool's height band.
+WRIST_CAMERA_BOX = ((-0.0555, 0.0555), (0.045, 0.091), (-0.019, 0.0313))  # m: x, y, z ranges
+WRIST_CAMERA_LINK = "arm_robotiq_85_base_link"
+_CAMERA = {}  # (physics client, robot) -> (the camera's body, its link's index)
+
+
+def _camera(rb):
+    import pybullet as p
+
+    cid = rb.physics_client_id
+    key = (cid, rb.robot_id)
+    if key not in _CAMERA:
+        link = next(
+            j
+            for j in range(p.getNumJoints(rb.robot_id, physicsClientId=cid))
+            if p.getJointInfo(rb.robot_id, j, physicsClientId=cid)[12].decode() == WRIST_CAMERA_LINK
+        )
+        half = [(hi - lo) / 2 for lo, hi in WRIST_CAMERA_BOX]
+        shape = p.createCollisionShape(p.GEOM_BOX, halfExtents=half, physicsClientId=cid)
+        _CAMERA[key] = (p.createMultiBody(0, shape, physicsClientId=cid), link)
+    return _CAMERA[key]
+
+
+def _camera_pose(rb):
+    """(centre, quat, rotation) of the wrist camera's box in the sim's world, with the arm as it is set."""
+    import pybullet as p
+
+    cid = rb.physics_client_id
+    body, link = _camera(rb)
+    state = p.getLinkState(rb.robot_id, link, computeForwardKinematics=True, physicsClientId=cid)
+    R = Rotation.from_quat(state[5])
+    centre = np.asarray(state[4]) + R.apply([(lo + hi) / 2 for lo, hi in WRIST_CAMERA_BOX])
+    return body, centre, state[5], R
+
+
+def camera_clearance(rb, bodies):
+    """(smallest distance, "wrist camera vs box") from the camera's box to `bodies`, with the arm as it is set."""
+    import pybullet as p
+
+    cid = rb.physics_client_id
+    body, centre, quat, _ = _camera_pose(rb)
+    p.resetBasePositionAndOrientation(body, centre.tolist(), quat, physicsClientId=cid)
+    best = (9.0, "")
+    for bid, name in bodies:
+        for pt in p.getClosestPoints(body, bid, sim.CLEARANCE_QUERY_M, physicsClientId=cid):
+            if pt[8] < best[0]:
+                best = (float(pt[8]), f"wrist camera vs {name}")
+    return best
+
+
 def finger_clearance(rb, q, bodies, closed):
-    """sim.clearance with `closed` True/False, or with the fingers at the angle `closed` (rad, 0 = open)."""
+    """sim.clearance with `closed` True/False, or with the fingers at the angle `closed` (rad, 0 = open); the wrist
+    camera's box included."""
+    best = _finger_clearance(rb, q, bodies, closed)
+    return min(best, camera_clearance(rb, bodies))
+
+
+def _finger_clearance(rb, q, bodies, closed):
     if isinstance(closed, bool):
         return sim.clearance(rb, q, bodies, closed=closed)
     import pybullet as p
@@ -852,6 +914,56 @@ def heading_pose(model, q0, oven, offset_deg, above, closer=0.0, insert_out=INSE
     return dict(
         offset_deg=float(offset_deg), heading=h, quat=quat, target=target, pre=target - insert_m * h, insert_m=insert_m
     )
+
+
+# cuRobo plans the carrying transit without the container (the planner API can't attach one): left to itself it swings
+# the hand over or round the microwave with the container hanging under and ahead of it (twin, 2026-12-10: over the
+# control panel's top corner, 2.4 cm into it). In the transit's world the microwave's outside is grown by the
+# container: over the top by how far it hangs below the tool, and beside and in front of the side walls by how far it
+# reaches ahead. The opening's face is not grown: the pre-insert pose keeps the container INSERT_OUT outside it, and
+# every carrying leg is still checked with the container at true size (check_route).
+CARRY_SIDE = 0.10  # m, beside the outer side walls (the container reaches 19 cm ahead; the hand turns up to ~30 deg)
+CARRY_FRONT = 0.15  # m, the side walls' keep-out in front of the opening's face (the pre-insert tool is ~22 cm out)
+
+
+def carry_keepout(oven, outer, recess, back, payload_extent, margin):
+    """The transit-only boxes around the microwave's outside (oven coordinates: `outer` = (a0, a1, z0, z1) of the
+    microwave's front, `back` its back face behind the opening): over the top, the control panel's side and the
+    left side."""
+    a0, a1, z0, z1 = (float(v) for v in outer)
+    up = float(payload_extent[0]) + float(margin)
+    s0 = -float(recess) - CARRY_FRONT
+    return [
+        oven.box("carry_over_top", (a0 - CARRY_SIDE, a1 + CARRY_SIDE), (s0, back), (z1, z1 + up)),
+        oven.box("carry_right", (a0 - CARRY_SIDE, a0), (s0, back), (z0, z1)),
+        oven.box("carry_left", (a1, a1 + CARRY_SIDE), (s0, back), (z0, z1)),
+    ]
+
+
+CARRY_DOOR_SIDE = 0.04  # m, each face of the open door: the container's half-width (8.4 cm) past the hand's (5.6 cm)
+# m, past the door's free edge, toward the chair (the container reaches ~19 cm ahead of the tool; 15 cm took in the
+# hand at home with the opening 85 cm out)
+CARRY_DOOR_END = 0.10
+
+
+def carry_door_keepout(door, oven, payload_extent, margin):
+    """The open door's box (door_box) grown for the carrying transit: its faces by CARRY_DOOR_SIDE, its free edge
+    (the end toward the chair) by CARRY_DOOR_END, its top by how far the container hangs below the tool and its bottom
+    by how far it stands above it, each plus `margin`."""
+    yaw = np.radians(door["rpy_deg"][2])
+    axes = np.array([[np.cos(yaw), np.sin(yaw), 0.0], [-np.sin(yaw), np.cos(yaw), 0.0], [0.0, 0.0, 1.0]])
+    dims, centre = np.asarray(door["dims"], dtype=float), np.asarray(door["position"], dtype=float)
+    thick = int(np.argmin(dims[:2]))
+    length = 1 - thick
+    # the free edge is the end of the length axis nearer the chair (back along the insertion axis)
+    toward = -np.sign(axes[length] @ np.r_[oven.n[:2], 0.0]) or 1.0
+    up, down = float(payload_extent[0]) + margin, float(payload_extent[1]) + margin
+    grown = dims.copy()
+    grown[thick] += 2 * CARRY_DOOR_SIDE
+    grown[length] += CARRY_DOOR_END
+    grown[2] += up + down
+    centre = centre + toward * CARRY_DOOR_END / 2 * axes[length] + (up - down) / 2 * axes[2]
+    return {**door, "name": "carry_door", "position": centre.tolist(), "dims": grown.tolist()}
 
 
 def probe_heading(model, q0, cand):
@@ -1030,25 +1142,41 @@ def plan_place_in(model, checker, q0, cand, Qs, floor_z, cfg, log=None, held=Non
     # the release and back-out, from where the model has the lowering stop
     i_hold = contact_index(descent, floor_z, BOX_BELOW if held is None else CONTAINER_BELOW)
     q_hold = descent[1][i_hold]
-    tilt_line = plan_tilt(model, q_hold, RELEASE_TILT_DEG + cfg.get("pitch_up_deg", 0.0))
-    back = plan_level_back_out(model, tilt_line[-1], pre)
-    if held is not None:
+    release_tilt = RELEASE_TILT_DEG
+    if held is None:
+        tilt_line = plan_tilt(model, q_hold, release_tilt + cfg.get("pitch_up_deg", 0.0))
+        plan_level_back_out(model, tilt_line[-1], pre)
+    else:
         released = RELEASE_OPEN * GRIPPER_FULL_RAD
+        checkpoint = cfg.get("checkpoint", lambda: None)
         legs = [
             ("side shift", shift, True, True, False),
             ("transit", Qs, True, True, False),
             ("line in", line, True, True, False),
             ("descent", descent[1][: i_hold + 1], True, True, True),
-            ("tilt", tilt_line, released, False, True),
-            ("back-out", back, released, False, False),
         ]
-        worst = check_route(model, checker, held, legs, clear_min, cfg.get("checkpoint", lambda: None))
+        worst = check_route(model, checker, held, legs, clear_min, checkpoint)
+        # the release tilt raises the back of the gripper, and its wrist camera, toward the microwave's front face
+        # over the opening: the largest of RELEASE_TILTS_DEG whose tilt and back-out clear
+        error = None
+        for release_tilt in RELEASE_TILTS_DEG:
+            try:
+                tilt_line = plan_tilt(model, q_hold, release_tilt + cfg.get("pitch_up_deg", 0.0))
+                back = plan_level_back_out(model, tilt_line[-1], pre)
+                out = [("tilt", tilt_line, released, False, True), ("back-out", back, released, False, False)]
+                worst = {**worst, **check_route(model, checker, held, out, clear_min, checkpoint)}
+                break
+            except Refused as e:
+                error = e
+        else:
+            raise error
     return dict(
         line=line,
         descent=descent,
         clearance=worst,
         tilt=tilt,
         end=(end_off, end_turn),
+        release_tilt_deg=release_tilt,
     )
 
 
@@ -1238,6 +1366,7 @@ def summarize(model, q0, loc, oven, world_info, boxes, cand, plan, res, attempts
         insert_cm=cm(cand["insert_m"]),
         clearance_cm={k: [cm(d), w] for k, (d, w) in res["clearance"].items()},
         max_tilt_deg=round(res["tilt"], 2),
+        release_tilt_deg=res.get("release_tilt_deg", RELEASE_TILT_DEG),
         end_off_cm=cm(res["end"][0]),
         end_turn_deg=round(res["end"][1], 2),
         joint_change_deg=dict(
@@ -1397,14 +1526,36 @@ def run_place(arm, model, q0, oven, cand, plan, cfg, ctx, log, descents_dir, res
         if path is not None:
             log(f"recorded {len(rec.rows)} /ee_state messages -> {path} (plot: plot_descent.py)")
     # still in impedance at the hold: open in place, tilt, then position control and the back-out
+    cfg["release_tilt_deg"] = res.get("release_tilt_deg", RELEASE_TILT_DEG)  # as planned and checked
     release_and_back_out(arm, model, cand["pre"], h, cfg, ctx, log)
     log("Done: container placed, hand back at the pre-insert pose outside the opening (position control).")
     return {"executed": True, "recording": str(path)}
 
 
+def actual_release_tilt(model, q, pre, c, log):
+    """From the arm's actual joints q (open, at the hold): the planned release tilt, or the next smaller one of
+    RELEASE_TILTS_DEG, whose tilt and the level back-out after it pass the true-size check from q. Returns (deg with
+    pitch_up_deg, the tilt's joint waypoints); Refused if none does (the arm still at the hold, nothing moved)."""
+    planned = c.get("release_tilt_deg", RELEASE_TILT_DEG)
+    error = None
+    for deg in [t for t in RELEASE_TILTS_DEG if t <= planned + 1e-9] or [planned]:
+        deg += c.get("pitch_up_deg", 0.0)
+        try:
+            tilt = plan_tilt(model, q, deg)
+            check_actual(c, "tilt", tilt, False, c["release_fingers"], on_floor=True)
+            back = plan_level_back_out(model, tilt[-1], pre)
+            check_actual(c, "back-out", back, False, c["release_fingers"], on_floor=False)
+            return deg, tilt
+        except Refused as e:
+            log(f"release tilt {deg:g} deg refused from the actual joints: {e}")
+            error = e
+    raise Refused(f"STOPPED, gripper open, in the oven: no release tilt clears from the actual joints ({error})")
+
+
 def release_and_back_out(arm, model, pre, h, cfg, ctx, log):
     """At the hold, still in the lowering's joint impedance (gripper closed): open to RELEASE_OPEN in place, pitch
-    the hand RELEASE_TILT_DEG nose-down about the tool frame (impedance), stop, back to position control, then the
+    the hand nose-down about the tool frame (impedance) by the planned tilt, or a smaller one if that no longer clears
+    from the actual joints (actual_release_tilt), stop, back to position control, then the
     level back-out with the hand tilted (_level_back_out). The cavity mode checks these at true size."""
     c = cfg
     pre, h = np.asarray(pre, dtype=float), np.asarray(h, dtype=float)
@@ -1424,12 +1575,8 @@ def release_and_back_out(arm, model, pre, h, cfg, ctx, log):
         # 2. the tilt, in impedance
         ctx.progress("tilt", 0.0)
         q = np.asarray(arm.raw_joints(), dtype=float)
-        tilt = plan_tilt(model, q, RELEASE_TILT_DEG + c.get("pitch_up_deg", 0.0))
-        log(
-            f"-> release tilt: the hand {RELEASE_TILT_DEG + c.get('pitch_up_deg', 0.0):g} deg nose-down about the "
-            "tool frame (impedance)"
-        )
-        check_actual(c, "tilt", tilt, False, c["release_fingers"], on_floor=True)
+        release_tilt, tilt = actual_release_tilt(model, q, pre, c, log)
+        log(f"-> release tilt: the hand {release_tilt:g} deg nose-down about the tool frame (impedance)")
         shared_planner.execute(
             sys.modules[__name__],
             arm,

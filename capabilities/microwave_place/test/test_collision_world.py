@@ -109,7 +109,7 @@ def test_invalid_fixed_dimensions_refused(panel, border, left):
 
 
 def test_left_door_opens_outward_and_uses_handle_width(oven, door):
-    box = world.door_box(oven, door, 90, OPENING, [-0.28, 0.21, -0.04, 0.25], RECESS)
+    box = world.door_box(oven, 90, OPENING, [-0.28, 0.21, -0.04, 0.25], RECESS, door=door)
     assert box["dims"] == pytest.approx([0.04, 0.40, 0.31])
     assert box["position"][0] == pytest.approx(-0.2286)
     assert box["position"][1] == pytest.approx(0.1724)
@@ -118,7 +118,7 @@ def test_left_door_opens_outward_and_uses_handle_width(oven, door):
 
 
 def test_open_door_right_surface_is_cavity_left_edge(oven, door):
-    box = world.door_box(oven, door, 90, OPENING, OUTER, RECESS)
+    box = world.door_box(oven, 90, OPENING, OUTER, RECESS, door=door)
     yaw = np.radians(box["rpy_deg"][2])
     normal = np.array([np.cos(yaw), np.sin(yaw), 0])
     along = np.array([-np.sin(yaw), np.cos(yaw), 0])
@@ -129,21 +129,21 @@ def test_open_door_right_surface_is_cavity_left_edge(oven, door):
 
 
 def test_door_follows_the_fit_not_the_saved_pose_or_angle(oven, door):
-    expected = world.door_box(oven, door, 90, OPENING, OUTER, RECESS)
+    expected = world.door_box(oven, 90, OPENING, OUTER, RECESS, door=door)
     moved = dict(door, door_open_deg=0.0)  # as the robot's door.json of 2026-12-06: stale, 17 cm off
     for key in ("hinge", "closed_grasp_pos"):
         moved[key] = (np.asarray(door[key]) + [0.3, -0.17, 0.05]).tolist()
-    assert world.door_box(oven, moved, 90, OPENING, OUTER, RECESS) == expected
+    assert world.door_box(oven, 90, OPENING, OUTER, RECESS, door=moved) == expected
     del moved["door_open_deg"]
-    assert world.door_box(oven, moved, 90, OPENING, OUTER, RECESS) == expected
+    assert world.door_box(oven, 90, OPENING, OUTER, RECESS, door=moved) == expected
 
 
 def test_door_rotates_and_translates_with_the_microwave(oven, door):
-    first = world.door_box(oven, door, 90, OPENING, OUTER, RECESS)
+    first = world.door_box(oven, 90, OPENING, OUTER, RECESS, door=door)
     R = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]])
     shift = np.array([0.7, -0.3, 0.2])
     oven.n, oven.w, oven.b0 = R @ oven.n, R @ oven.w, R @ oven.b0 + shift
-    second = world.door_box(oven, door, 90, OPENING, OUTER, RECESS)
+    second = world.door_box(oven, 90, OPENING, OUTER, RECESS, door=door)
     np.testing.assert_allclose(second["position"], R @ first["position"] + shift, atol=1e-9)
     assert second["dims"] == pytest.approx(first["dims"])
 
@@ -161,7 +161,7 @@ def test_door_rotates_and_translates_with_the_microwave(oven, door):
 def test_unusable_door_record_refused(oven, door, key, value):
     door[key] = value
     with pytest.raises((world.InvalidGeometry, TypeError)):
-        world.door_box(oven, door, 90, OPENING, OUTER, RECESS)
+        world.door_box(oven, 90, OPENING, OUTER, RECESS, door=door)
 
 
 def test_route_check_holds_each_leg_to_the_right_boxes():
@@ -280,7 +280,7 @@ def test_shorter_stand_off_moves_only_the_pre_insert_pose(oven):
 
 
 def test_swept_door_adds_copies_out_of_the_oven_for_the_planner_only(oven, door):
-    box = world.door_box(oven, door, 90, OPENING, OUTER, RECESS)
+    box = world.door_box(oven, 90, OPENING, OUTER, RECESS, door=door)
     assert world.swept_door(oven, box, 0.0) == []
     copies = world.swept_door(oven, box, 0.28)
     assert [c["name"] for c in copies] == [f"microwave_open_door_swept_{i}" for i in (1, 2, 3, 4)]
@@ -329,10 +329,11 @@ def test_node_builds_the_same_hollow_cavity_for_both_checkers(oven, door, tmp_pa
     ]
     assert planner == checked
     assert not any(inside(box, [0.15, 0.0, 0.10]) for box in planner)
-    assert info["door_width_cm"] == pytest.approx(40.0) and info["door_open_deg"] == 90.0
-    record.write_text("{}")
-    with pytest.raises(Refused, match="can't build the microwave's collision model"):
-        scope["_cavity_obstacles"](node, oven)
+    assert info["door_width_cm"] == pytest.approx(39.3) and info["door_open_deg"] == 90.0  # world.DOOR
+    record.write_text("{}")  # a broken door.json, or none: the cavity place reads no door.json
+    assert scope["_cavity_obstacles"](node, oven)[2]["door_width_cm"] == pytest.approx(39.3)
+    record.unlink()
+    assert scope["_cavity_obstacles"](node, oven)[2]["door_width_cm"] == pytest.approx(39.3)
 
 
 def lowering(release_above, stops_at=None):
@@ -445,11 +446,25 @@ def test_carrying_candidate_raises_into_payload_band_and_pushes_hollow_compensat
         Refused=ValueError,
         StageFailed=lambda stage, message: ValueError(f"{stage}: {message}"),
         nose_down_deg=payload.nose_down_deg,
+        **{
+            name: production(
+                [
+                    "CARRY_SIDE",
+                    "CARRY_FRONT",
+                    "carry_keepout",
+                    "CARRY_DOOR_SIDE",
+                    "CARRY_DOOR_END",
+                    "carry_door_keepout",
+                ],
+                {"np": np},
+            )[name]
+            for name in ("carry_keepout", "carry_door_keepout")
+        },
     )
     monkeypatch.setitem(sys.modules, motion.__name__, motion)
     monkeypatch.setattr(world, "planner_settings", lambda path: (0.02, Path("robot.yaml"), set()))
     monkeypatch.setattr(world, "robot_spheres", lambda path: {})
-    monkeypatch.setattr(world, "read_door", lambda path: door)
+    monkeypatch.setattr(world, "read_door", lambda path: pytest.fail(f"the cavity place read {path}"))
     seen = []
     monkeypatch.setattr(world, "hand_extent", lambda *args: (0.04, 0.03, 0.06, 0.05))
     monkeypatch.setattr(world, "install_obstacles", lambda arm, boxes: seen.append(boxes))
@@ -492,7 +507,7 @@ def test_carrying_candidate_raises_into_payload_band_and_pushes_hollow_compensat
     assert cand["target"][2] == pytest.approx(oven.floor_z + 0.09)
     assert info["pitch_deg"] == pytest.approx(10.0)
     assert info["sphere_compensation_m"] == pytest.approx([0.018, 0.018])
-    assert len(seen[-1]) == 7
+    assert len(seen[-1]) == 11
     assert {box["name"] for box in seen[-1]} == {
         f"microwave_place_{name}"
         for name in [
@@ -502,7 +517,193 @@ def test_carrying_candidate_raises_into_payload_band_and_pushes_hollow_compensat
             "microwave_bottom",
             "microwave_glass",
             "microwave_back",
+            "carry_over_top",
+            "carry_right",
+            "carry_left",
+            "carry_door",
             "microwave_open_door",
         ]
     }
     assert not any(inside(box, [0.15, 0, 0.10]) for box in seen[-1])
+
+
+def test_cavity_boxes_stay_solid_for_a_closed_hands_compensation(oven):
+    """A carrying hand is closed: cuRobo's open-finger spheres overreach it by ~5-6 cm (twin, 2026-12-10: 0.049 down,
+    0.061 up). The floor and ceiling move by that much and every slab keeps the thickness pre-shrinking needs."""
+    boxes = {b["name"]: b for b in world.cavity_boxes(oven, OPENING, DEPTH, RECESS, FLOOR, OUTER, WALL, 0.049, 0.061)}
+    top_of = lambda b: b["position"][2] + b["dims"][2] / 2  # noqa: E731
+    bottom_of = lambda b: b["position"][2] - b["dims"][2] / 2  # noqa: E731
+    assert top_of(boxes["microwave_glass"]) == pytest.approx(FLOOR - 0.049)
+    assert top_of(boxes["microwave_bottom"]) == pytest.approx(-0.049)
+    assert bottom_of(boxes["microwave_top"]) == pytest.approx(OPENING[1] + 0.061)
+    assert min(min(b["dims"]) for b in boxes.values()) >= world.THICK - 1e-9
+    compensated = world.pre_shrink(list(boxes.values()), 0.02)
+    assert all(min(b["dims"]) > 0 for b in compensated)
+    with pytest.raises(world.InvalidGeometry):
+        world.cavity_boxes(oven, OPENING, DEPTH, RECESS, FLOOR, OUTER, WALL, 0.09, 0.0)
+
+
+def test_carry_keepout_leaves_the_opening_and_the_pre_insert_pose_free(oven):
+    """The transit-only boxes cover the microwave's outside (over the top, beside the side walls), never the opening's
+    face, the cavity or the pre-insert pose (the tool ~22 cm in front, the container 3 cm outside the front)."""
+    keepout = production(["CARRY_SIDE", "CARRY_FRONT", "carry_keepout"], {"np": np})
+    boxes = keepout["carry_keepout"](oven, OUTER, RECESS, DEPTH + WALL, (0.086, 0.045), 0.01)
+    a0, a1, z0, z1 = OUTER
+    free = [
+        [-0.22, 0.0, 0.09],  # the pre-insert tool, in front of the opening's centre
+        [-0.22, 0.09, 0.09],  # ... side-shifted 9 cm
+        [0.15, 0.0, 0.09],  # in the cavity
+        [-RECESS - 0.01, 0.0, z1 - 0.01],  # just in front of the face above the opening
+    ]
+    blocked = [
+        [0.15, 0.0, z1 + 0.05],  # 5 cm over the top: the container would hang into it
+        [0.15, a0 - 0.05, 0.1],  # beside the control panel
+        [0.15, a1 + 0.05, 0.1],  # beside the left wall
+        [-RECESS - 0.10, a0 - 0.05, 0.1],  # in front of the panel's side
+    ]
+    assert not any(inside(b, p) for b in boxes for p in free)
+    assert all(any(inside(b, p) for b in boxes) for p in blocked)
+    assert all(min(b["dims"]) > 2 * 0.02 for b in boxes)  # pre-shrinking leaves them solid
+
+
+def test_carry_door_keepout_grows_the_door_toward_the_chair_and_round_the_container(oven, door):
+    """The open door's transit keep-out: thicker by the container's half-width past the hand's, longer at the free edge
+    (toward the chair, where cuRobo swung the container into it in the twin), taller by the container's hang."""
+    scope = production(["CARRY_DOOR_SIDE", "CARRY_DOOR_END", "carry_door_keepout"], {"np": np})
+    outer = world.fixed_outer_bounds(OPENING, 0.127, 0.0254, WALL)
+    box = world.door_box(oven, 90.0, OPENING, outer, RECESS, door=door)
+    grown = scope["carry_door_keepout"](box, oven, (0.086, 0.045), 0.01)
+    assert grown["name"] == "carry_door"
+
+    def corners(b):
+        a = np.radians(b["rpy_deg"][2])
+        R = np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1]])
+        h = np.asarray(b["dims"]) / 2
+        return [np.asarray(b["position"]) + R @ (h * s) for s in np.array(np.meshgrid(*[[-1, 1]] * 3)).T.reshape(-1, 3)]
+
+    old, new = np.array(corners(box)), np.array(corners(grown))
+    assert new[:, 0].min() == pytest.approx(old[:, 0].min() - scope["CARRY_DOOR_END"])  # toward the chair
+    assert new[:, 0].max() == pytest.approx(old[:, 0].max())  # not into the microwave
+    assert new[:, 1].min() == pytest.approx(old[:, 1].min() - scope["CARRY_DOOR_SIDE"])
+    assert new[:, 2].max() == pytest.approx(old[:, 2].max() + 0.096)
+    assert new[:, 2].min() == pytest.approx(old[:, 2].min() - 0.055)
+    assert not inside(grown, [-0.22, 0.0, 0.09])  # the pre-insert tool on the opening's centre line
+
+
+def test_the_release_tilt_backs_off_until_the_camera_clears():
+    """plan_place_in keeps the largest of RELEASE_TILTS_DEG whose tilt and back-out pass the true-size check (the tilt
+    raises the gripper's back and its wrist camera toward the front face over the opening), and refuses when none
+    does."""
+
+    class Refused(Exception):
+        pass
+
+    checked = []
+
+    def check_route(model, checker, held, legs, clear_min, checkpoint):
+        names = [leg[0] for leg in legs]
+        checked.append(names)
+        if "tilt" in names and legs[0][1][0] > limit[0]:
+            raise Refused(f"tilt clearance 0.1 cm < 1.0 (wrist camera vs microwave_top) at {legs[0][1][0]} deg")
+        return {name: [0.02, ""] for name in names}
+
+    scope = production(["RELEASE_TILT_DEG", "RELEASE_TILTS_DEG", "plan_place_in"], {"np": np})
+    scope.update(
+        Refused=Refused,
+        StageFailed=lambda stage, message: Refused(message),
+        _stage=lambda stage, fn, *args, **kw: fn(*args, **kw),
+        check_line=lambda *args: None,
+        cavity_line=lambda model, q, target, cfg, phase, carrying, direction: ["in"],
+        check_path=lambda *args: ({}, 0.5),
+        check_tilt=lambda *args: 0.5,
+        end_pose_error=lambda *args: (0.0, 0.0),
+        END_TOL=0.01,
+        END_TOL_DEG=2.0,
+        plan_down=lambda *args: ((np.array([0.1, 0.05]), ["d0", "d1"]), [], None),
+        contact_index=lambda descent, floor_z, below: 1,
+        BOX_BELOW=0.05,
+        CONTAINER_BELOW=0.059,
+        plan_tilt=lambda model, q, deg: [deg],
+        plan_level_back_out=lambda model, q, pre: ["back"],
+        check_route=check_route,
+        RELEASE_OPEN=0.5,
+        GRIPPER_FULL_RAD=0.8,
+        TRANSIT_STEP_DEG=1.0,
+        LINE_STEP_DEG=0.5,
+    )
+    model = SimpleNamespace(fk=lambda q: np.eye(4))
+    cand = dict(pre=np.zeros(3), target=np.ones(3), heading=np.array([1.0, 0, 0]))
+    cfg = dict(clear_min=0.01, tilt_max_deg=2.0)
+
+    def plan():
+        return scope["plan_place_in"](model, None, None, cand, [np.zeros(7)], 0.0, cfg, None, object(), [np.zeros(7)])
+
+    limit = [6.0]
+    res = plan()
+    assert res["release_tilt_deg"] == 5.0
+    assert checked[0] == ["side shift", "transit", "line in", "descent"]
+    assert [c for c in checked if "tilt" in c] == [["tilt", "back-out"]] * 3  # 10, 7, then 5 passed
+    limit[0] = 20.0
+    assert plan()["release_tilt_deg"] == scope["RELEASE_TILT_DEG"]
+    limit[0] = 1.0
+    with pytest.raises(Refused, match="wrist camera"):
+        plan()
+
+
+def test_the_release_tilt_on_the_arm_backs_off_from_the_actual_joints():
+    """At the release, actual_release_tilt re-checks the planned tilt and its back-out from the arm's actual joints and
+    falls back to the next smaller of RELEASE_TILTS_DEG (never a larger one), refusing when none clears."""
+
+    class Refused(Exception):
+        pass
+
+    calls = []
+
+    def check_actual(cfg, phase, qs, carrying, fingers, on_floor):
+        calls.append((phase, qs[0]))
+        if phase == "tilt" and qs[0] > limit[0]:
+            raise Refused(f"wrist camera at {qs[0]} deg")
+
+    scope = production(["RELEASE_TILT_DEG", "RELEASE_TILTS_DEG", "actual_release_tilt"], {"np": np})
+    scope.update(
+        Refused=Refused,
+        check_actual=check_actual,
+        plan_tilt=lambda model, q, deg: [deg],
+        plan_level_back_out=lambda model, q, pre: [q],
+    )
+    cfg = dict(release_tilt_deg=7.0, release_fingers=0.4)
+    log = []
+    limit = [6.0]
+    deg, tilt = scope["actual_release_tilt"](None, np.zeros(7), np.zeros(3), cfg, log.append)
+    assert (deg, tilt) == (5.0, [5.0])
+    assert [c for c in calls if c[0] == "tilt"] == [("tilt", 7.0), ("tilt", 5.0)]  # never 10, the unplanned larger
+    assert calls[-1] == ("back-out", 5.0)
+    limit[0] = 20.0
+    calls.clear()
+    assert scope["actual_release_tilt"](None, np.zeros(7), np.zeros(3), cfg, log.append)[0] == 7.0
+    limit[0] = 1.0
+    with pytest.raises(Refused, match="STOPPED, gripper open"):
+        scope["actual_release_tilt"](None, np.zeros(7), np.zeros(3), cfg, log.append)
+
+
+def test_the_cavity_door_is_this_microwaves_without_door_json(oven):
+    """The cavity place's door box needs no door.json: DOOR's size (the opener's measurement in every recorded
+    door.json of this microwave) gives the same box as such a file, placed by the live fit."""
+    recorded = dict(
+        closed_normal=[0.9, -0.3, 0.0],
+        hinge=[0.4, 0.3, 0.9],
+        closed_grasp_pos=[0.0, 0.0, 0.8],
+        door_z=[0.7, 0.954],
+    )
+    n = np.array(recorded["closed_normal"]) / np.linalg.norm(recorded["closed_normal"])
+    face = np.array(recorded["closed_grasp_pos"]) - 0.067 * n
+    along = np.array(recorded["hinge"]) - face
+    along -= n * (along @ n)
+    along[2] = 0.0  # the opener's hinge and handle at one height
+    recorded["hinge"] = (face + along / np.linalg.norm(along) * world.DOOR_SPAN_M).tolist()
+    box = world.door_box(oven, 90, OPENING, OUTER, RECESS)
+    same = world.door_box(oven, 90, OPENING, OUTER, RECESS, door=recorded)
+    for key in ("position", "dims", "rpy_deg"):
+        assert box[key] == pytest.approx(same[key], abs=1e-9)
+    assert box["dims"][1] == pytest.approx(world.DOOR_SPAN_M + 0.06)
+    assert box["dims"][2] == pytest.approx(world.DOOR_HEIGHT_M + 0.04)
