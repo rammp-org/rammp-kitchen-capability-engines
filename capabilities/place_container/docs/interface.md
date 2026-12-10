@@ -247,7 +247,8 @@ contact arming 2026-11-10).
 | `scene_wait_s`           | `3.0`                                        | `place_here`: wait this long for the camera's depth, camera_info and tf (s)                                                                                                                                                                                             |
 | `place_map`              | `""`                                         | `place_here`: the picker from a preplanned map (`place_map.py`, below): a directory (`map.npz`, `plans/`) by name in `<state_dir>/maps/` or a path (`counter_gen15` on gen_1_5). Refused if it can't be read; `""` = the picture picker (`picker_view`)                 |
 | `place_map_plan_tol_deg` | `0.1`                                        | map picker: the picked spot's stored plan runs as it is with every joint within this of the map's start (deg)                                                                                                                                                           |
-| `place_map_lineup_deg`   | `3.0`                                        | map picker: within this, a joint move to the map's start (its samples checked as the plan's) goes first; further, the spot is planned from where the arm is, the map's hand first (deg)                                                                                 |
+| `place_map_lineup_deg`   | `3.0`                                        | map picker: within this, a joint move to the map's start (its samples checked as the plan's) goes first; further, the arm goes to the map's start first (deg)                                                                                                           |
+| `place_map_start_speed`  | `0.3`                                        | map picker: the speed of going to the map's start, of cuRobo's speed                                                                                                                                                                                                    |
 | `place_map_hz`           | `3.0`                                        | map picker: the live picture's frames a second                                                                                                                                                                                                                          |
 | `place_map_frames`       | `5`                                          | map picker: the table is measured from this many frames together, once, and held while the user picks; again at Place here                                                                                                                                              |
 | `place_map_max_tilt_deg` | `5.0`                                        | map picker: a table seen more tilted than this can't be picked on (deg)                                                                                                                                                                                                 |
@@ -378,9 +379,15 @@ the counter.
   driver's URDF, compared by `urdf_id`) and `tip_past_tool`, `pitch_deg`, `lower_from`, `back_out_back_m` and
   `back_out_up_m`; anything else, or a map from before the first three were recorded, is planned live (one from
   before the others: taken as planned with their defaults). So is a spot whose plan can't be read, one of a map
-  replaced on disk since the node loaded it, and any spot with a joint a full turn from the map's start.
+  replaced on disk since the node loaded it. A joint that reads whole turns from the map's start runs the plan that
+  many turns on.
   Within `place_map_lineup_deg`, a minimum-jerk joint move to the start, checked like the plan, goes
-  in front of it as one trajectory. Further, the spot is planned live from where the arm is, the map's hand first.
+  in front of it as one trajectory. Further, the arm goes to the map's start first: cuRobo plans the hand there with the
+  container held level (`HOLD_LEVEL`), the joints turn the last few degrees to the map's, and every sample is checked
+  before it moves (the container's tilt, the padded chair and user boxes, joint limits, and its height over the table:
+  no lower than it starts). Refused, nothing moved, if there is no such way, or if the container is low and far out
+  (it may be in the microwave). A container held at another angle than the map's start holds it is taken to the start's
+  pose and the spot planned live from there.
   cuRobo's end check runs as for any place; a stored plan that passed it once is not asked again for the rest of
   the node's life (nothing is kept across restarts: the planner's volumes may have changed). The descent onto the
   table

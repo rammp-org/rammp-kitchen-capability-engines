@@ -191,9 +191,10 @@ params:
   place_map: ""
   # At Place here the picked spot's stored plan runs as it is with every joint within place_map_plan_tol_deg (deg)
   # of the map's start; within place_map_lineup_deg a checked joint move to the map's start goes first; further,
-  # the spot is planned from where the arm is (the map's hand direction first).
+  # the arm goes to the map's start first, the container kept level, at place_map_start_speed of cuRobo's speed.
   place_map_plan_tol_deg: 0.1
   place_map_lineup_deg: 3.0
+  place_map_start_speed: 0.3
   # The map picker's live picture: frames a second.
   place_map_hz: 3.0
   # The map picker measures the table from this many frames together when it opens (and again at Place here), and

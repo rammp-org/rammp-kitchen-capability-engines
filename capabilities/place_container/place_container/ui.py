@@ -74,6 +74,7 @@ LOOKING_HARDER = (
 )
 PHASES = {
     "plan": ("Checking the plan", 5),
+    "to_start": ("Moving to the starting position first", 8),
     "carry": ("Carrying the container over to the spot", 15),
     "adjust": ("Squaring the hand", 10),
     "lift": ("Lifting the container", 12),
@@ -295,6 +296,20 @@ def table_note(why):
 # The first match wins. Each entry: (pattern, function of the match -> (what happened, what to do or None)).
 TAP_OTHER = "Tap a different spot."
 _FAILURES = (
+    (
+        r"maybe inside the microwave",
+        lambda m: (
+            "The container is held low and far out, and may be inside the microwave, so the arm didn't move.",
+            "Bring the arm straight back out, then try again.",
+        ),
+    ),
+    (
+        r"^(?!STOPPED)(?=.*can't get to the place's starting position)",
+        lambda m: (
+            "The arm can't get to its starting position safely from where it is.",
+            "Move it closer to the chair, then try again.",
+        ),
+    ),
     (
         r"allow_execute is false",
         lambda m: (
