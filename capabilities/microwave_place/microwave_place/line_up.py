@@ -52,18 +52,19 @@ STYLES = ("ghost_top", "ghost", "top", "gauges", "arrow")
 TITLE = "Line up with the microwave"
 BUTTON_OPEN, BUTTON_ANYWAY = "Place it", "Place anyway"
 OPENING_W, OPENING_H = 0.3048, 0.1905  # the taped opening (microwave_detection.OPENING): width, height
-# Where the chair has to stand: the opening as the place's own fit saw it at the parking the user named for the place
-# (gen_1_5, 2026-12-09 23:07:54 UTC; 3 of 3 frames within 0.7 cm / 1.5 deg; a second measure 20 s earlier within
-# 0.2 cm / 0.5 deg): its centre 0.943 m ahead and 0.040 m left of arm_mount, heading -5.2 deg. Its corners (arm_mount,
-# bottom right, bottom left, top left, top right) and the fit's inward axis
+# Where the chair has to stand: the parking the user named for the place on gen_1_5 (2026-12-10 00:00 UTC), as the
+# place's own fit saw it in the run from there (place_20261209T235743, 3 of 3 frames within 1.0 cm / 2.3 deg): the
+# opening's centre 1.101 m ahead and 0.008 m left of arm_mount, its inward heading +1.7 deg. The run's log gives the
+# centre and heading; the opening's size is the taped one and its heights the same oven's on the same counter as the
+# 23:07 UTC measure (0.232-0.422 m). The 23:07 parking (0.943 m, +0.040 m, -5.2 deg) was the user's first choice
 REF_FIT = {
     "opening_corners": [
-        [0.929, -0.111, 0.232],
-        [0.957, 0.192, 0.232],
-        [0.957, 0.192, 0.422],
-        [0.929, -0.111, 0.422],
+        [1.105, -0.145, 0.232],
+        [1.096, 0.16, 0.232],
+        [1.096, 0.16, 0.422],
+        [1.105, -0.145, 0.422],
     ],
-    "insertion_axis": [0.9958, -0.0916, 0.0],
+    "insertion_axis": [0.9996, 0.0299, 0.0],
 }
 # base_link <- arm_mount on gen_1_5 (TF, 2026-12-09); the node reads it from TF and falls back to this
 T_BASE_ARM_GEN15 = (0.077, 0.344, 0.502)

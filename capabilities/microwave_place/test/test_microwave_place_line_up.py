@@ -172,7 +172,7 @@ def test_every_style_draws(guide, pose):
 def test_the_reference_is_the_opening_ahead_facing_the_chair():
     f = REF.moved(T_BASE_ARM)
     assert f.normal[0] < -0.98  # out of the oven, toward the chair
-    assert REF.handle == pytest.approx((0.943, 0.0405, 0.327), abs=1e-3)  # the opening's centre, arm_mount
+    assert REF.handle == pytest.approx((1.101, 0.008, 0.327), abs=1e-3)  # the opening's centre, arm_mount
     assert REF.door_span() == pytest.approx((-L.OPENING_W / 2, L.OPENING_W / 2))
     (outline,) = REF.lines()
     assert outline.shape == (5, 3)
