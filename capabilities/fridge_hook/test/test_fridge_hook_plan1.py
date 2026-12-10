@@ -40,7 +40,8 @@ def load(**extra):
     scope = dict(
         np=np, pl=pl, F=F, Refused=Refused, copy=copy, threading=threading, copy_context=copy_context,
         say=lambda text: None, finish_pose=lambda door, out: ("finish", out),
-        FridgeModel=lambda door: types.SimpleNamespace(cabinet=lambda: []), **extra,
+        FridgeModel=lambda door: types.SimpleNamespace(cabinet=lambda: []), wait_settled=lambda ai: ai.get_state(),
+        **extra,
     )  # fmt: skip
     exec(compile(ast.Module(body=body, type_ignores=[]), str(PUSH_OPEN), "exec"), scope)
     return scope

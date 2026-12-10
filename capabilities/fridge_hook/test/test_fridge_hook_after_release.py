@@ -19,7 +19,7 @@ def _after_release():
     tree = ast.parse(PUSH_OPEN.read_text())
     body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "after_release"]
     pl = types.SimpleNamespace(START_TOL_DEG=1.0, _short_delta=lambda a, b: np.asarray(b) - np.asarray(a))
-    scope = dict(np=np, pl=pl, Refused=Refused)
+    scope = dict(np=np, pl=pl, Refused=Refused, wait_settled=lambda ai: ai.get_state())  # one read: the arm still
     exec(compile(ast.Module(body=body, type_ignores=[]), str(PUSH_OPEN), "exec"), scope)
     return scope["after_release"]
 
@@ -63,3 +63,63 @@ def test_a_short_swing_whose_new_plan_fails_refuses():
     after.replan = True
     with pytest.raises(Refused, match="gripper open"):
         _after_release()(after, PLANNER, Arm(), {"door_open_deg": 54.2})
+
+
+def _wait_settled():
+    """push_open.wait_settled and its settings, with a clock the test steps (each sleep moves it on)."""
+    tree = ast.parse(PUSH_OPEN.read_text())
+    names = {"SETTLE_DEG", "SETTLE_WINDOW_S", "SETTLE_MAX_S", "SETTLE_POLL_S"}
+    body = [
+        n
+        for n in tree.body
+        if (isinstance(n, ast.FunctionDef) and n.name == "wait_settled")
+        or (isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in names)
+    ]
+    said = []
+    pl = types.SimpleNamespace(_short_delta=lambda a, b: np.asarray(b) - np.asarray(a))
+    scope = dict(np=np, pl=pl, say=said.append, time=types.SimpleNamespace(monotonic=None, sleep=None))
+    exec(compile(ast.Module(body=body, type_ignores=[]), str(PUSH_OPEN), "exec"), scope)
+    return scope, said
+
+
+class SettlingArm:
+    """J5 relaxing after the jaws let the bar go: `deg_per_s` until `stops_at` s, then still."""
+
+    def __init__(self, deg_per_s, stops_at):
+        self.t, self.rate, self.stops_at = 0.0, deg_per_s, stops_at
+
+    def sleep(self, s):
+        self.t += s
+
+    def get_state(self):
+        q = np.zeros(7)
+        q[4] = np.radians(self.rate * min(self.t, self.stops_at))
+        return {"position": q, "ee_pos": np.zeros(7)}
+
+
+def test_a_still_arm_is_read_after_one_window():
+    scope, said = _wait_settled()
+    arm = SettlingArm(0.0, 0.0)
+    st = scope["wait_settled"](arm, clock=lambda: arm.t, sleep=arm.sleep)
+    assert np.allclose(st["position"], 0.0)
+    assert scope["SETTLE_WINDOW_S"] <= arm.t < scope["SETTLE_WINDOW_S"] + 0.05
+    assert said == []
+
+
+def test_the_arm_is_read_once_it_has_stopped_not_while_the_wrist_unloads():
+    # 2026-12-10 03:48: J5 relaxed ~4 deg/s after the jaws opened; read at once, the back-off started 1.3 deg off
+    scope, said = _wait_settled()
+    arm = SettlingArm(4.0, 1.2)
+    st = scope["wait_settled"](arm, clock=lambda: arm.t, sleep=arm.sleep)
+    assert np.degrees(st["position"][4]) == pytest.approx(4.0 * 1.2)  # where the arm stays: a plan from it runs
+    assert 1.2 + scope["SETTLE_WINDOW_S"] <= arm.t < 1.2 + scope["SETTLE_WINDOW_S"] + 0.05
+    assert said and "settled" in said[0]
+
+
+def test_an_arm_still_moving_is_read_after_the_longest_wait():
+    scope, said = _wait_settled()
+    arm = SettlingArm(2.0, 99.0)
+    st = scope["wait_settled"](arm, clock=lambda: arm.t, sleep=arm.sleep)
+    assert scope["SETTLE_MAX_S"] <= arm.t < scope["SETTLE_MAX_S"] + 0.05
+    assert np.degrees(st["position"][4]) == pytest.approx(2.0 * arm.t)
+    assert said and "still moving" in said[0]

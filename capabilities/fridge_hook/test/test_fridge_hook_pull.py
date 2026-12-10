@@ -292,6 +292,7 @@ def test_release_only_after_a_hook_stop_backs_off_along_the_hand(settled_deg, pl
             return self.distance <= 0.04, "J6 within 6 deg of its limit"
 
     push = Mock()
+    push.wait_settled.side_effect = lambda ai: ai.get_state()  # one read: the arm already still
     planner = Mock()
     planner.run.return_value = True
     scope = dict(
@@ -645,6 +646,7 @@ def test_optional_home_keeps_the_open_door_and_omits_the_handle_padding(home_spe
     scope = {
         "np": np,
         "pl": SimpleNamespace(START_TOL_DEG=2.0, _short_delta=np.subtract),
+        "P": SimpleNamespace(wait_settled=lambda ai: ai.get_state()),
         "say": Mock(),
         "load_door": lambda: {"door_open_deg": 94.0},
         "FridgeModel": Mock(return_value=model),
