@@ -103,6 +103,10 @@ params:
   # missed, the grip from the look pose with no look, its own regrip its only retry. true: the look after
   # the press, and the press once more where the knob reads flush, as flown to 2026-12-03
   check_open: false
+  # once the lid is lifted and held, the user carries it with the chair's joystick (the base in SHARED: the chair
+  # stands still) and presses Place here; the lid is set down there, the hand comes back up and back the way the
+  # joystick took it, and home (tasks/hand_carry). No lid spot is looked for. Off: the planned carry, as before
+  hand_carry: false
   # a run's full lines on the node's console too, between the flight view's (off: kept in
   # runs/console-<stamp>.log of the state folder, and the console is the flight view)
   full_console: false
