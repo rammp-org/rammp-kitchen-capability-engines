@@ -262,7 +262,7 @@ def _edges(left, right):
     return Edges(float(np.median(left)), float(np.median(right)), int(rows))
 
 
-def rim_edges(mask, P, K, T_S_cam, axes, offset) -> Edges:
+def rim_edges(mask, P, K, T_S_cam, axes, offset, width: float | None = None) -> Edges:
     """The rim of a hole in the front plane n . p = offset (the fridge's opening), from the
     pixels seen through it (`mask`, the interior): in each row of its middle rows, the outer
     borders of its outermost pixels cast onto the plane. Whatever is seen through a hole lies
@@ -270,7 +270,9 @@ def rim_edges(mask, P, K, T_S_cam, axes, offset) -> Edges:
     hidden; the rim pixels' depth (the far wall's, or a mix) isn't used. A side counts in a row
     only where the face round the hole is seen there (a point of P, (rows, cols, 3) in S, within
     BODY_NEAR_M of the plane within RIM_SEEK_PX of it): where the door, or anything in front,
-    hides the rim, the outline there is its silhouette, not the rim."""
+    hides the rim, the outline there is its silhouette, not the rim. When `width` is provided and
+    exactly one rim side is occluded (e.g. the open door hides the hinge-side rim), falls back to
+    the single unobscured rim plus the inner opening width (`width - 0.08 m`)."""
     n, a, _ = axes
     rows = _edge_rows(mask)
     if not len(rows):
@@ -298,7 +300,22 @@ def rim_edges(mask, P, K, T_S_cam, axes, offset) -> Edges:
         out.append(aa)
     if np.nanmedian(raw[0] - raw[1]) < 0:  # the image's left is the robot's right (rolled)
         out = out[::-1]
-    return _edges(*out)
+    got = _edges(*out)
+    if got.left is not None or width is None:
+        return got
+    # Single-rim fallback: when the open door hides one side of the opening, infer the hidden
+    # rim from the visible rim and the known inner opening width (outer width minus 2 x 4 cm wall).
+    l_ok = np.asarray(out[0], dtype=float)
+    r_ok = np.asarray(out[1], dtype=float)
+    l_ok, r_ok = l_ok[np.isfinite(l_ok)], r_ok[np.isfinite(r_ok)]
+    inner_w = max(0.25, float(width) - 0.08)
+    if len(r_ok) >= EDGE_MIN_ROWS:
+        r_med = float(np.median(r_ok))
+        return Edges(r_med + inner_w, r_med, int(len(r_ok)))
+    if len(l_ok) >= EDGE_MIN_ROWS:
+        l_med = float(np.median(l_ok))
+        return Edges(l_med, l_med - inner_w, int(len(l_ok)))
+    return got
 
 
 def face_edges(P, mask, axes) -> Edges:
@@ -453,7 +470,7 @@ def sam_front(labels, dets, depth_m, K, T_S_cam, axes, face_ahead, width) -> tup
     face = pts[s <= offset + FACE_BAND_M]  # the body's front face: not its top seen from above
     # the lateral: the opening's rim on the front plane; checked by the body's outer edge on the
     # side away from the door (the door hides or touches the other) and the fridge's width
-    edges = rim_edges(reg.interior, P, K, T_S_cam, axes, offset)
+    edges = rim_edges(reg.interior, P, K, T_S_cam, axes, offset, width=width)
     checks = ()
     if edges.left is not None:
         with np.errstate(invalid="ignore"):

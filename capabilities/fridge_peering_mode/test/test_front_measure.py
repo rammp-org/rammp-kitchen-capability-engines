@@ -407,13 +407,14 @@ def test_twin_wrong_width_refused():
     assert "apart" in why and gap > 0.03
 
 
-def test_twin_door_ajar_hides_the_rim_refused():
-    """At 30 deg the door stands in front of the opening's left side: its outline there is the
-    door's, not the rim, and no row counts for that side."""
+def test_twin_door_ajar_hides_one_rim_uses_visible_rim_and_width():
+    """At 30 deg the door stands in front of the opening's left side: single-rim fallback uses
+    the unobscured right rim plus the inner opening width and agrees with body_right."""
     labels, dets, depth, _ = twin_sam(30.0)
     got, _ = fm.sam_front(labels, dets, depth, TW_K, TW_CAM, AXES, 0.0505, TW_W)
-    assert got.lateral is None and got.lateral_from == ""
-    assert "sides weren't seen" in fm.lateral_check(got.lateral, got.checks, 0.03)[0]
+    assert got.lateral == pytest.approx(0.0, abs=0.01) and got.lateral_from == "opening"
+    why, gap = fm.lateral_check(got.lateral, got.checks, 0.03)
+    assert why == "" and gap is not None and gap < 0.01
 
 
 def test_twin_closed_door_degraded_masks():
