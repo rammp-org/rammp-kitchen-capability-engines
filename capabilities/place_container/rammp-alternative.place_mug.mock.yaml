@@ -6,7 +6,8 @@ container:
   image: ghcr.io/rammp-org/rammp-kitchen-capability-engines/place_container:dev
   network_mode: host
   ipc: host
-  command: ["ros2", "run", "place_container", "place_mug_node", "--ros-args", "-p", "mock:=true"]
+  # The executable itself: as PID 1, `ros2 run` would not pass `docker stop`'s signal on to it.
+  command: ["/module_ws/install/place_container/lib/place_container/place_mug_node", "--ros-args", "-p", "mock:=true"]
 publishes: [/place_mug/status]
 subscribes:
   - /tf
