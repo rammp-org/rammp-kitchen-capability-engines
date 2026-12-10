@@ -155,6 +155,14 @@ params:
   line_up_across_m: 0.08
   line_up_yaw_deg: 6.0
   line_up_timeout_s: 300.0
+  # The UI's Close Fridge Door first shows the scene camera with a box on the floor where the close plans (one place
+  # empty-handed, another holding the container), until the person presses Close the door (or Close anyway).
+  ui_close_line_up: false
+  # ... parked within these of that place (close_line_up.TARGETS)
+  close_line_up_along_m: 0.05
+  close_line_up_across_m: 0.05
+  close_line_up_yaw_deg: 4.0
+  close_line_up_timeout_s: 300.0
   open_step_through: false
   data_dir: /fridge_data
   # The arm's forward lean in its mount (deg): 0 (dojo) or 30 (flatbot, gen_1_5).

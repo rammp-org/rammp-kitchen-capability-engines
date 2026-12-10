@@ -1008,3 +1008,40 @@ def test_the_line_up_is_armed_only_for_a_ui_open_someone_can_answer(button, sess
     _with_outcomes(f, OK, opening)
     f.press(button)
     assert seen == [armed]
+
+
+@pytest.mark.parametrize(
+    "session, on, gripper, parks",
+    [
+        (True, True, EMPTY, [False]),  # the floor box first, at the empty close's target
+        (True, True, HOLDING, [True]),  # ... at the holding close's
+        (False, True, EMPTY, []),  # no UI session: no one could press Close the door
+        (True, False, EMPTY, []),  # ui_close_line_up off (the default)
+    ],
+)
+def test_the_close_line_up_runs_before_close_base_with_the_hands_target(session, on, gripper, parks):
+    f = Flow(session=session)
+    f.gripper = gripper
+    f.node.cfg["ui_close_line_up"] = on
+    order = []
+    f.node._close_line_up = Mock(side_effect=lambda ctx, ui, holding: order.append(("line_up", holding)))
+    f.node._close_base = Mock(
+        side_effect=lambda params, ctx: order.append(("close_base",)) or {"executed": True, "why": "line end"}
+    )
+    f.press("close_door")
+    assert order == [*(("line_up", h) for h in parks), ("close_base",)]
+
+
+def test_a_refused_close_line_up_offers_the_close_again_and_parks_again():
+    f = Flow(answers=("retry", "done"))
+    f.node.cfg["ui_close_line_up"] = True
+    f.node._close_line_up = Mock(
+        side_effect=[
+            EngineError("refused", "close line-up: not parked in 300 s -- nothing moved.", recoverable=True),
+            None,
+        ]
+    )
+    f.node._close_base = Mock(return_value={"executed": True, "why": "line end"})
+    f.press("close_door")
+    assert f.node._close_line_up.call_count == 2
+    f.node._close_base.assert_called_once_with({"execute": True}, f.ctx)

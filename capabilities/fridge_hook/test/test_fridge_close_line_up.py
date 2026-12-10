@@ -1,0 +1,165 @@
+"""fridge_hook.close_line_up: the floor box that parks the chair for close_base, on ramms_ui_tools alone (no ROS, no
+camera): a fridge fixed in odom, looked at (close_base's find_door dict, arm_mount) from a chair at some pose. Skipped
+where ramms_ui_tools isn't installed (each test on its own: a module-level skip ends pytest 6's whole collection)."""
+
+import math
+import pickle
+
+import numpy as np
+import pytest
+
+try:
+    from ramms_ui_tools.lineup import box_zone, floorbox_overlay
+    from ramms_ui_tools.parking import FAR, NEAR, NO_POSE, PARKED, Face, FloorZone, Pose2D, Tolerance
+
+    from fridge_hook import close_line_up as C
+    from fridge_hook.line_up import planar
+except ImportError:  # the image's tests run without it
+    C = None
+
+pytestmark = pytest.mark.skipif(C is None, reason="ramms_ui_tools is not installed")
+T_BASE_ARM = None if C is None else C._T(0.077, 0.344, 0.0)
+TOL = None if C is None else Tolerance(along=0.05, across=0.05, yaw_deg=4.0)
+# the fridge in odom: its hinge, and the cabinet front's heading into the fridge
+FRIDGE = (2.0, 1.0, math.radians(30.0))
+
+
+def door_seen(pose):
+    """close_base's look (find_door's keys the guide reads, arm_mount) of FRIDGE from base_link at `pose` (odom)."""
+    arm = pose * C._pose(T_BASE_ARM)
+    f = arm.inverse() * Pose2D(*FRIDGE)
+    into = np.array([math.cos(f.yaw), math.sin(f.yaw)])
+    return {"hinge": [f.x, f.y], "front_n": [-into[0], -into[1], 0.0]}
+
+
+class Chair:
+    def __init__(self, pose, holding=False):
+        self.pose, self.t = pose, 0.0
+        self.guide = C.Guide(C.TARGETS[holding], T_BASE_ARM, TOL, odom=lambda: self.pose, clock=lambda: self.t)
+
+    def look(self, n=4):
+        for _ in range(n):
+            if self.guide.wants_looks():
+                self.guide.measured(door_seen(self.pose), self.pose)
+            self.t += 0.1
+            p = self.guide.update(self.pose)
+        return p
+
+    def wait(self, s=1.0):
+        for _ in range(int(s / 0.1)):
+            self.t += 0.1
+            p = self.guide.update(self.pose)
+        return p
+
+
+def test_the_front_and_the_hinge_round_trip():
+    door = {"hinge": [0.9, 0.08], "front_n": [-0.999, 0.046, 0.0]}
+    face = C.front_of(door)
+    h = C.fridge_frame(face)
+    assert (h.x, h.y) == pytest.approx((0.9, 0.08), abs=1e-9)
+    assert math.degrees(h.yaw) == pytest.approx(math.degrees(math.atan2(-0.046, 0.999)), abs=1e-6)
+    # the door spans from the hinge toward -y (the right of the chair), as find_door's `shut`
+    assert face.y < 0.08 and abs(face.y - 0.08) == pytest.approx(C.base_close.DOOR_WIDTH_M / 2, abs=0.01)
+
+
+@pytest.mark.parametrize("holding", [False, True])
+def test_at_the_goal_arm_mount_sees_the_fridge_as_the_target(holding):
+    face = C.front_of(door_seen(Pose2D(0.3, -0.2, 0.4))).moved(C._pose(T_BASE_ARM)).moved(Pose2D(0.3, -0.2, 0.4))
+    target = C.TARGETS[holding]
+    goal = C.goal_for(face, target, T_BASE_ARM)
+    seen = C.fridge_seen(face, goal, T_BASE_ARM)
+    assert (seen.x, seen.y, seen.yaw_deg) == pytest.approx((target.x, target.y, target.yaw_deg), abs=1e-9)
+    assert door_seen(goal)["hinge"] == pytest.approx([target.x, target.y], abs=1e-9)
+
+
+@pytest.mark.parametrize("holding", [False, True])
+def test_parked_at_the_goal(holding):
+    chair = Chair(Pose2D(0.0, 0.0, 0.3), holding)
+    chair.look()
+    chair.pose = chair.guide.target.goal
+    assert chair.wait().state == PARKED
+
+
+def test_no_look_no_pose():
+    chair = Chair(Pose2D(0.0, 0.0, 0.0))
+    assert chair.guide.update(chair.pose).state == NO_POSE
+    chair.guide.measured(None, chair.pose)
+    assert chair.guide.update(chair.pose).state == NO_POSE
+
+
+def test_far_from_the_goal_it_says_drive_and_odometry_alone_moves_the_box():
+    chair = Chair(Pose2D(-1.0, -1.0, 0.0))
+    assert chair.look().state in (FAR, NEAR)
+    goal, looks = chair.guide.target.goal, []
+    chair.guide.measured = lambda door, P: looks.append(door)  # no look while it drives
+    chair.pose = Pose2D(goal.x - 0.3, goal.y, goal.yaw)
+    p = chair.guide.update(chair.pose)
+    assert p.state in (FAR, NEAR) and p.offset.ahead == pytest.approx(-0.3, abs=0.06)
+    assert chair.guide.target.goal is goal
+
+
+def test_off_by_more_than_the_tolerance_is_not_parked():
+    chair = Chair(Pose2D(0.0, 0.0, 0.0))
+    chair.look()
+    g = chair.guide.target.goal
+    for dx, dy, dyaw in ((0.08, 0, 0), (0, 0.08, 0), (0, 0, math.radians(8))):
+        chair.pose = Pose2D(g.x, g.y, g.yaw) * Pose2D(dx, dy, dyaw)
+        assert chair.wait().state != PARKED
+
+
+def test_the_box_is_on_the_floor_in_front_of_the_scene_camera():
+    chair = Chair(Pose2D(0.0, 0.0, 0.0))
+    chair.look()
+    chair.pose = chair.guide.target.goal * Pose2D(-1.2, 0.0, 0.0)  # 1.2 m short of it
+    # the scene camera on the chair's right armrest, 1.0 m up, looking ahead and 35 deg down (optical: z ahead)
+    look = np.array([[0, 0, 1], [-1, 0, 0], [0, -1, 0]], float)  # columns: the camera's x, y, z in base_link
+    down = np.array(
+        [[math.cos(0.61), 0, math.sin(0.61)], [0, 1, 0], [-math.sin(0.61), 0, math.cos(0.61)]]
+    )  # pitch down about base_link's y
+    T_base_cam = np.eye(4)
+    T_base_cam[:3, :3] = down @ look
+    T_base_cam[:3, 3] = (0.25, -0.30, 1.0)
+    T_W_cam = planar(chair.pose) @ T_base_cam
+    K = np.array([[600.0, 0, 640], [0, 600.0, 360], [0, 0, 1]])
+    zone = box_zone(chair.guide.target.box, np.linalg.inv(T_W_cam), K)
+    assert zone.outline and all(0 <= u <= 1280 and 0 <= v <= 720 for u, v in zone.outline)
+    front, back = max(v for _, v in zone.front), min(v for _, v in zone.outline if (_, v) not in zone.front)
+    assert front < back  # the front edge (toward the fridge) further up the image: the box lies ahead on the floor
+
+
+@pytest.mark.parametrize("state", [PARKED, FAR])
+def test_every_state_draws_and_parked_is_green(state):
+    from ramms_ui_tools.render import render
+
+    chair = Chair(Pose2D(0.0, 0.0, 0.0))
+    chair.look()
+    if state == PARKED:
+        chair.pose = chair.guide.target.goal
+    else:
+        chair.pose = chair.guide.target.goal * Pose2D(-1.0, 0.0, 0.0)
+    p = chair.wait()
+    assert p.state == state
+    zone = FloorZone(outline=((160, 250), (480, 250), (480, 380), (160, 380)), front=((160, 250), (480, 250)))
+    ov = pickle.loads(pickle.dumps(floorbox_overlay(p, C.zone_for(zone, p), appliance="fridge", button=C.BUTTON_CLOSE)))
+    img = render(np.full((400, 640, 3), 128, np.uint8), ov, bgr=False, aspect=1.0, height=720).astype(int)
+    green = int(np.sum((img[..., 1] > img[..., 0] + 50) & (img[..., 1] > img[..., 2] + 30)))
+    assert (green > 500) == (state == PARKED)
+
+
+def test_the_words_ask_for_the_close_buttons():
+    chair = Chair(Pose2D(0.0, 0.0, 0.0))
+    chair.look()
+    chair.pose = chair.guide.target.goal
+    text, _ = C.box_sentence(chair.wait(), "fridge", C.BUTTON_CLOSE, C.BUTTON_ANYWAY)
+    assert text == "Parked at the fridge. Press Close the door."
+    assert isinstance(chair.guide.target.face, Face)
+
+
+def test_once_fixed_it_never_looks_again_and_the_box_stays():
+    chair = Chair(Pose2D(0.0, 0.0, 0.0))
+    chair.look()
+    target = chair.guide.target
+    chair.pose = target.goal
+    chair.wait(3.0)  # standing still: the open's guide would look again here
+    assert not chair.guide.wants_looks()
+    assert chair.guide.target is target

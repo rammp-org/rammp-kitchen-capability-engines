@@ -201,6 +201,16 @@ PARAMS = {
     "line_up_across_m": 0.08,
     "line_up_yaw_deg": 6.0,
     "line_up_timeout_s": 300.0,
+    # The UI's Close Fridge Door first shows the scene camera with a box on the floor where close_base plans, with or
+    # without the container in the hand (close_line_up.TARGETS), until the person presses Close the door (or Close
+    # anyway): the microwave's floor box (#173). Off by default; needs ramms_ui_tools in the image
+    "ui_close_line_up": False,
+    # parked: the chair within these of the target (close_line_up.TARGETS: the middle of the region close_base planned
+    # on the bench, 12-10), inside the region that planned both empty and holding
+    "close_line_up_along_m": 0.05,
+    "close_line_up_across_m": 0.05,
+    "close_line_up_yaw_deg": 4.0,
+    "close_line_up_timeout_s": 300.0,
     "open_early_empty_view_switch": False,
     # the side grasp's planning budget before any motion (s): 8 s on the desktop planner leaves ~1 s to spare on a
     # feasible plan (WS11-MON4), so a slower planner refuses opens it could plan. Raise it where robustness matters more
@@ -838,6 +848,9 @@ class Capability(CapabilityEngine):
             )
             self._line_up_ui = ui if line_up else None
             if action_id == "close_base":
+                # ui_close_line_up: the chair parked where close_base plans (with the container or without) first
+                if self.cfg.get("ui_close_line_up", False) and not self.mock and ui.connected is not False:
+                    self._close_line_up(ctx, ui, holding)
                 return self._ui_close_base(params, ctx)
             return self._execute(action_id, dict(params), ctx)
 
@@ -935,6 +948,33 @@ class Capability(CapabilityEngine):
         finally:
             ui.hide_overlay()
         ui.moving(UI_MOVING["open"])
+
+    def _close_line_up(self, ctx, ui, holding):
+        """Before close_base: the floor box on the scene camera (close_line_up.run) until Close the door (or Close
+        anyway) is pressed, then the close goes on as it would have. Refused (recoverable: the UI offers the close
+        again), nothing moved, if no one presses within close_line_up_timeout_s or there is no odometry."""
+        from . import close_line_up  # here: ramms_ui_tools is only needed with ui_close_line_up on
+
+        cfg = self.cfg
+        tolerance = close_line_up.Tolerance(
+            cfg["close_line_up_along_m"], cfg["close_line_up_across_m"], cfg["close_line_up_yaw_deg"]
+        )
+        try:
+            close_line_up.run(
+                self,
+                ctx,
+                ui,
+                self._scene_camera(ctx),
+                holding,
+                tolerance,
+                cfg["close_line_up_timeout_s"],
+                self.get_logger().info,
+            )
+        except (TimeoutError, RuntimeError) as error:  # not parked in time; no odometry: nothing moved
+            raise EngineError("refused", f"{error} -- nothing moved.", recoverable=True) from None
+        finally:
+            ui.hide_overlay()
+        ui.moving(self._ui_moving)
 
     def _ui_close_base(self, params, ctx):
         """close_base on its UI button: as the direct goal, but an executed close that ended anywhere other than on

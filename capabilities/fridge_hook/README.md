@@ -242,6 +242,32 @@ and fridge grabs don't write it. A close's result has `close_strategy`
 (`flick` or `push`). As before, a close writes nothing to the world state: the
 door's seal isn't measured, and the close never touches the gripper.
 
+Where the chair stands decides whether `close_base` plans, and the place is
+different with the container in the hand. With `ui_close_line_up` on, **Close
+Fridge Door** first guides the person there on the scene camera, before
+anything moves (`close_line_up.py`, the microwave's floor box from #173). It
+takes `close_base`'s own look (the open door's plane and the cabinet front)
+until two looks agree, which fixes the fridge in odom; then only the wheel
+odometry moves the box, as in the microwave's guide. It doesn't look again once
+the chair stands still (`RELOOK`): in the twin, a look from near the holding
+target sometimes took the fridge's inside wall for the door and put the hinge
+up to 7.6 cm off, where the first look had it within 3 cm.
+
+The box on the floor is the chair's footprint where `arm_mount` sees the hinge
+at `close_line_up.TARGETS`, grown by the tolerance (`close_line_up_along_m`,
+`_across_m`, `_yaw_deg`: 5 cm, 5 cm, 4°). It turns green once the chair is in
+it. The person presses **Close the door**, or **Close anyway** at any time;
+`close_base` then looks and plans from wherever the chair is. The targets put
+the hinge 0.96 m ahead and 0.05 m left of `arm_mount` with the cabinet front
+square (empty hand), and 1.06 m ahead, 0.07 m right, with the front turned 4°
+(holding). Each is the middle of the region where `close_base` planned on the
+bench, on the 12-09 door with the merged code, over 605 chair positions: 379
+planned empty-handed, from hinge x 0.80–1.15 m and y −0.15 to 0.25 m; 219
+planned holding, only from x 0.85 m out, mostly y ≤ 0, and most reliably with
+the front turned 3–7°. The 12-10 hardware `close_base` runs that pushed had the
+hinge 0.91 m ahead, inside the empty region; the two that refused had it
+0.68–0.69 m ahead.
+
 Select `fridge: fridge_hook` under `selections` in a Sheppy profile that
 includes the orchestrator, UI bridge, wrist RGB-D, SAM 3, arm and planner.
 The deployments profile `gen_1_5_fridge_hook` selects it with the touchscreen.
@@ -298,6 +324,8 @@ and a planned straight withdrawal from the settled arm pose.
 | `planner_fork_local_legs`                        | `true`. The node's own IK and door checks in a forked child, clear of its other threads.                |
 | `detect_fork_fit`                                | `true`. Each look's handle fit in a forked child, clear of the node's other threads.                    |
 | `record_bag`                                     | `false`. `true` records a rosbag of the cameras and TF into each run's folder under `data_dir/runs`.    |
+| `ui_close_line_up`                               | `false`. `true`: **Close Fridge Door** first guides the chair to where the close plans (floor box).     |
+| `close_line_up_along_m` / `_across_m`            | `0.05` / `0.05`. Parked within these of the target, and `close_line_up_yaw_deg` (`4.0`).                |
 | `debug_files`                                    | `false`. `true` writes each run's log, console, frames and `close_base` plan. Off: only state files.    |
 | `open_execute` / `allow_execute`                 | `true` / `false`. A default goal requests motion. The deployment gate makes it a dry run until enabled. |
 
