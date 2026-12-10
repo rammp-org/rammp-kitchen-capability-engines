@@ -6046,10 +6046,9 @@ def hand_carry_and_place(ctx, cfg, runner):
     from box_opening.tasks import hand_carry as hc
 
     world = _full_world(ctx)
-    spot = getattr(ctx, "lid_spot", None)
-    table_z = None if spot is None else getattr(spot, "table_z", None)
+    table_z = getattr(ctx, "hand_table_z", None)  # the scene camera's table the box stands on (reach_press)
     if table_z is None:
-        return put_lid_back(ctx, cfg, runner, "the joystick's carry has no table height (no spot before the press)")
+        return put_lid_back(ctx, cfg, runner, "the joystick's carry has no table height from the scene camera")
     runner.note("hand_carry", stage="asked")
     placed, path, why = hc.carry_by_hand(ctx, ctx.ear)
     runner.note("hand_carry", stage="placed" if placed else "ended", why=why, path_points=len(path))
@@ -6657,6 +6656,8 @@ def grip_ahead_rise(ctx, cfg, eyes, q_grip, quat, room=None):
     if lift is None:
         return None, why, None
     _abort_check(ctx)
+    if getattr(ctx, "hand_carry", False):
+        return lift, None, None  # the joystick carries the lid (tasks/hand_carry): no spot, no carry planned ahead
     return (
         lift,
         None,

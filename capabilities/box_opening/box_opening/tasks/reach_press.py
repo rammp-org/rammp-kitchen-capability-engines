@@ -4200,7 +4200,14 @@ def _reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
             why="no steady joint efforts at the rest pose — the reach-out's guards cannot be referenced",
         )
         return 1
-    if lid_off:
+    if lid_off and getattr(ctx, "hand_carry", False):
+        # the user carries the lid with the joystick and says where it goes (tasks/hand_carry): no spot is looked
+        # for, only the height of the table the box stands on, for the set-down where Place here is pressed
+        _node, watcher, scene_fix, _q = eyes
+        ctx.hand_table_z = rlo._table_z(watcher, scene_fix, ctx.cpose)
+        runner.note("hand_carry", stage="table", table_z=None if ctx.hand_table_z is None else float(ctx.hand_table_z))
+        log.info("[press_demo] the lid goes where the joystick takes it: no spot is looked for before the press")
+    elif lid_off:
         # the lid's spot, mapped and checked on the scene camera's map before the arm reaches out (owner
         # 2026-12-03): none, and the run ends here, the box shut
         none = rlo.choose_spot_before_press(ctx, cfg, runner, eyes, plan.stroke, float(prior_button[2]))

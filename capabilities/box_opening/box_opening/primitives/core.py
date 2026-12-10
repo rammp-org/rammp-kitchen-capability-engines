@@ -87,6 +87,7 @@ class Ctx:
     # asked of the engine on `ear` (press_demo.LineUpEar)
     hand_carry: bool = False
     ear: object = None
+    hand_table_z: float = None  # the table the box stands on, for the joystick's set-down
     # the scene camera's SceneLocator (its grabber streams the whole run) and
     # the lid-off's video of both cameras (perception/camera_video), --execute
     # full runs (reach_press._reach_press)
