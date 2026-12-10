@@ -63,6 +63,7 @@ hand was left holding.
     make action CAP=microwave_grab ACTION=place PARAMS='{"execute": false}'
 """
 
+import contextlib
 import json
 import threading
 import time
@@ -72,12 +73,12 @@ from pathlib import Path
 
 import numpy as np
 import rammp_arm
-from capability_engine import Action, CapabilityEngine, EngineError, run
+from capability_engine import Action, Cancelled, CapabilityEngine, EngineError, run
 from capability_engine.arm import HOLD_LEVEL
 from capability_engine.base import ODOM_TOPIC
 from capability_engine.driver_state import ArmError
 from capability_engine.driver_state import Refused as ArmRefused
-from capability_ui import RunUI, cancel_own_run
+from capability_ui import PROMPT_TIMEOUT_S, STOP, STOPPED_MESSAGE, RunUI, cancel_own_run
 from nav_msgs.msg import Odometry
 from rclpy.qos import qos_profile_sensor_data
 
@@ -85,6 +86,7 @@ from . import (
     collision_world,
     dock_guide,
     dock_zone,
+    manual_pick,
     microwave_detection,
     place_motion,
     rim_detection,
@@ -273,6 +275,18 @@ PARAMS = {
     "reach_in": 0.30,
     # the gripper's opening for the reach in (0 = fully open .. 1 closed)
     "grip_open": 0.0,
+    # Pick up from microwave (manual_pick.py): the driver lines the open hand up with the brim. Its ready pose (rad):
+    # the open hand out in front of the chair at the brim's height, as set on gen_1_5 on 2026-12-10 (tool at
+    # 0.83, -0.19, 0.33 m in arm_mount)
+    "manual_pick_joints": [0.1624, 0.2947, -2.7847, -1.4292, -2.5210, -0.6276, 2.4066],
+    "manual_pick_speed_scale": 0.3,  # cuRobo's move there (position control)
+    "manual_pick_lift_m": 0.02,  # straight up after the close: the container off the turntable
+    # before the reach (back_up.py): the scene camera locates the opening once, then odometry alone; with the chair
+    # too close, a top-down floor box on the UI until it has backed up. The opening's centre must be this far in front
+    # of the pick pose's tool (m): the fingers past the tool, the opening's recess behind the front, and a margin
+    "manual_pick_back_up": True,
+    "manual_pick_clear_m": 0.12,
+    "manual_pick_back_up_timeout_s": 300.0,
     # the last this far (m) of the line in, in joint impedance (a short stop to switch); position control before it, and
     # from the gripper's close on
     "impedance_in": 0.10,
@@ -314,17 +328,35 @@ MICROWAVE_CLASSES = ["microwave"]
 # that viewing pose looks); the fridge site stays a direct take_out goal, not a button.
 UI_ACTIONS = {
     "retrieve": ("take_out", "Grab Tupperware", {"execute": True}, MICROWAVE_CLASSES),
+    # the driver lines the open hand up with the brim (manual_pick.py): pick_ready, then pick_close
+    "manual_pick_from_microwave": ("pick_close", "Pick up from microwave", {"execute": True}, MICROWAVE_CLASSES),
 }
 UI_TITLE = {
     "retrieve": "Grab tupperware",
+    "manual_pick_from_microwave": "Pick up from microwave",
 }
 UI_MOVING = {
     "retrieve": "Grabbing the tupperware: the arm is moving.",
+    "pick_ready": "The arm is reaching out in front of the chair, the gripper open.",
+    "manual_pick_from_microwave": "Closing on the tupperware and lifting it.",
 }
 UI_DONE = {
     "retrieve": "Holding the tupperware.",
+    "manual_pick_from_microwave": "Holding the tupperware. Drive straight back, slowly.",
 }
-UI_RETRY = {"retrieve": "Grab Tupperware"}
+UI_RETRY = {"retrieve": "Grab Tupperware", "manual_pick_from_microwave": "Try Again"}
+# the manual pick's two questions: the path out in front, then the line-up
+CLEAR = {"button_id": "clear", "label": "Path is clear"}
+UI_ASK_CLEAR = "The arm will reach out in front of the chair with the gripper open. Is the path clear?"
+GRAB_NOW = {"button_id": "grab", "label": "Grab"}
+UI_ASK_LINE_UP = (
+    "Drive the chair until the tupperware's rim is between the open fingers, and stop. Then tap Grab: the gripper "
+    "closes and lifts it 2 cm."
+)
+UI_OPEN_FRONT = "The arm is out in front of the chair, the gripper open."
+UI_LOOKING = "Looking at the microwave. Keep the chair still."
+UI_UNSEEN = "The arm couldn't see the microwave: make sure the chair is far enough back for the arm to reach out."
+BEAT_S = 20.0  # ctx.progress while waiting on the user: the orchestrator cancels a run silent for 120 s
 # error codes a UI action offers again (when not "STOPPED ..."): checks that refused before the arm started
 UI_RETRYABLE = ("refused", "home_failed", "recording")
 
@@ -344,6 +376,13 @@ def _site_words(text, site):
 
 def _hand_note(action_id, phase, site="microwave"):
     """What the hand holds after a stop or failure in `phase` (the last ctx.progress phase of the run)."""
+    if action_id in ("pick_ready", "pick_close"):  # the manual pick (manual_pick.py)
+        notes = {
+            "reach": "The open hand is on its way out in front of the chair; nothing is held.",
+            "close": "The gripper was closing on the tupperware: it may be holding it.",
+            "lift": "The hand is holding the tupperware in the microwave.",
+        }
+        return notes.get(phase, "Nothing has been grasped.")
     where = "fridge" if site == "fridge" else "microwave"
     if action_id == "take_out" and site == "any":  # the UI's one grab: wherever the tupperware is
         notes = {
@@ -455,6 +494,8 @@ class Capability(CapabilityEngine):
             params_schema=EXECUTE,
         ),
         Action("take_out", "Take the container out of the open microwave (or the fridge)", params_schema=TAKE_OUT),
+        Action("pick_ready", "Open the gripper and reach out to the manual pick pose", params_schema=EXECUTE),
+        Action("pick_close", "At the manual pick pose: close on the brim and lift it", params_schema=EXECUTE),
         *(
             Action(ui_id, label, perception_classes=list(classes))
             for ui_id, (_, label, _, classes) in UI_ACTIONS.items()
@@ -585,6 +626,8 @@ class Capability(CapabilityEngine):
             message = f"{title} is disabled: {FRIDGE_DOOR_GAP}."
             ui.refuse(ui_text.fridge_unmodeled(title))
             raise EngineError("fridge_door_unmodeled", message, recoverable=True)
+        if ui_id == "manual_pick_from_microwave":
+            return self._manual_pick_ui(ui, ctx, ui_id)
         while True:
             ctx.checkpoint()
             run_ctx.phase, run_ctx.dock_press = "", None
@@ -615,6 +658,167 @@ class Capability(CapabilityEngine):
                 raise
             ui.done(UI_DONE[ui_id], mock=bool(result.get("mock")))
             return result
+
+    def _manual_pick_ui(self, ui, ctx, ui_id):
+        """Pick up from microwave: "Path is clear?", pick_ready, "line up, then tap Grab", pick_close, Done."""
+        title = UI_TITLE[ui_id]
+        checked = self._pick_back_up(ui, ctx)  # None: not checked; True: the person tapped Reach out on the floor box
+        if checked is not True:
+            ask = UI_ASK_CLEAR if checked is False else f"{UI_UNSEEN} {UI_ASK_CLEAR}"
+            self._ask(ui, ctx, ask, CLEAR, "Nothing moved.")
+        self._ui_step(ui, ctx, ui_id, "pick_ready", UI_MOVING["pick_ready"])
+        try:
+            with self._wrist_feed(ui, ctx):  # the driver lines the fingers up on the wrist camera
+                self._ask(ui, ctx, UI_ASK_LINE_UP, GRAB_NOW, UI_OPEN_FRONT)
+        except Cancelled:
+            if ui.user_stopped:  # RunUI's Stop shows nothing here: say where the arm is
+                ui.notice(f"{STOPPED_MESSAGE} {UI_OPEN_FRONT}", title=f"{title}: stopped", style="warning")
+            raise
+        result = self._ui_step(ui, ctx, ui_id, "pick_close", UI_MOVING[ui_id])
+        ui.done(UI_DONE[ui_id], mock=bool(result.get("mock")))
+        return result
+
+    def _wrist_feed(self, ui, ctx):
+        """pick_view.wrist_feed on the wrist camera; nothing without ramms_ui_tools (or in the mock)."""
+        log = self.get_logger().info
+        if self.mock:
+            return contextlib.nullcontext()
+        try:
+            from . import pick_view  # ramms_ui_tools: only for this
+        except ImportError as error:
+            log(f"wrist feed: not shown ({error!r})")
+            return contextlib.nullcontext()
+        return pick_view.wrist_feed(self, ctx, ui, self.cfg["wrist_topics"][0], log)
+
+    def _pick_back_up(self, ui, ctx):
+        """Before the reach (back_up.py): None when the microwave wasn't seen (or the check is off), False when the
+        chair is already clear, True once the person tapped Reach out on the floor box. Nothing moves; a timeout is a
+        recoverable refusal, Stop a cancel."""
+        c, log = self.cfg, self.get_logger().info
+        if self.mock or not c.get("manual_pick_back_up", True):
+            return False
+        try:
+            from . import back_up  # ramms_ui_tools: only for this
+        except ImportError as error:
+            log(f"back up: no floor box ({error!r})")
+            return None
+        topics = (c["depth_topic"], c["camera_info_topic"], c["detections_topic"])
+
+        def look():
+            camera = _goal_camera(
+                self, ("scene", *topics), lambda: microwave_detection.SceneCamera(self, rammp_arm.FRAME, topics)
+            )
+            loc = microwave_detection.locate(
+                self,
+                rammp_arm.FRAME,
+                topics,
+                int(c["frames"]),
+                c["timeout_s"],
+                c["agree_m"],
+                c["agree_deg"],
+                log,
+                camera=camera,
+                checkpoint=ctx.checkpoint,
+            )
+            return camera, loc
+
+        try:
+            camera, loc = ui.motion(UI_LOOKING, look)
+        except microwave_detection.NotLocated as error:
+            log(f"back up: the microwave not located ({error}) -- the driver checks the distance")
+            return None
+        tf, odom = back_up.tf_fns(camera._tf)
+        T_odom_arm, T_base_arm = tf("odom", rammp_arm.FRAME), tf("base_link", rammp_arm.FRAME)
+        if T_odom_arm is None or T_base_arm is None:
+            log("back up: no odom or base_link TF -- the driver checks the distance")
+            return None
+        try:
+            tool = place_motion.Model(c["flange_to_tip"]).fk(manual_pick.ready_joints(c))[:3, 3]
+        except place_motion.Refused as error:  # pick_ready refuses it with its reason
+            log(f"back up: {error}")
+            return None
+        clearance = back_up.Clearance(loc["fit"], T_odom_arm, T_base_arm, tool, c["manual_pick_clear_m"])
+        chair = odom() or clearance.chair_at_fit
+        short = clearance.short(chair)
+        log(
+            f"back up: the opening {clearance.clear(chair) * 100:.0f} cm in front of the pick pose's tool (needs "
+            f"{c['manual_pick_clear_m'] * 100:.0f}): {'clear' if short <= 0 else f'{short * 100:.0f} cm to back up'}"
+        )
+        if short <= 0:
+            return False
+        try:
+            back_up.run(
+                self,
+                ctx,
+                ui,
+                tf,
+                odom,
+                clearance,
+                c,
+                microwave_detection.SAM3_IMAGE_TOPIC,
+                c["manual_pick_back_up_timeout_s"],
+                log,
+            )
+        except TimeoutError as error:
+            ui.error(f"{error}. Nothing moved.")
+            raise EngineError("refused", f"{error} -- nothing moved", recoverable=True) from None
+        except Cancelled:
+            if ui.user_stopped:
+                ui.notice("Stopped. The arm did not move.", title=f"{ui.title}: stopped", style="warning")
+            raise
+        return True
+
+    def _ui_step(self, ui, ctx, ui_id, action_id, moving):
+        """`action_id` (execute) under ui's Stop panel; pick_ready offered again after a refusal before the arm
+        started (pick_close's refusals, off the pose or its settings, would refuse the same again)."""
+        title = UI_TITLE[ui_id]
+
+        def run(run_ctx):
+            result = self.execute(action_id, {"execute": True}, run_ctx)
+            run_ctx.checkpoint()  # a Stop as the step ended (self.arm checks only until then) is a cancel
+            return result
+
+        while True:
+            ctx.checkpoint()
+            run_ctx = _PhaseCtx(ctx)
+            try:
+                return ui.motion(
+                    moving,
+                    lambda run_ctx=run_ctx: run(run_ctx),
+                    stopped_note=lambda run_ctx=run_ctx: _hand_note(action_id, run_ctx.phase),
+                )
+            except EngineError as error:
+                self.get_logger().error(f"{ui_id}: {error}")
+                if ui.user_stopped or ctx.cancelled():
+                    raise  # Stop showed its own notice; an orchestrator cancel has taken the UI back
+                hand = _hand_note(action_id, run_ctx.phase)
+                retryable = error.recoverable and error.error_code in UI_RETRYABLE and action_id == "pick_ready"
+                if retryable and not str(error).startswith("STOPPED"):
+                    if ui.retry(ui_text.retry(str(error), "microwave"), UI_RETRY[ui_id], title=f"{title}: not done"):
+                        continue
+                    raise  # no UI session, no answer in time
+                ui.error(ui_text.failure(str(error), "microwave", hand))
+                raise
+            except Exception as error:  # Cancelled, an arm error, a bug
+                self.get_logger().error(f"{ui_id}: {error!r}")
+                if not (ui.user_stopped or ctx.cancelled()):
+                    ui.error(ui_text.unexpected(error, _hand_note(action_id, run_ctx.phase)))
+                raise
+
+    def _ask(self, ui, ctx, message, button, left):
+        """`message` with `button` and Stop, until `button` is tapped. Stop cancels the action (RunUI raises); no UI,
+        or no tap in PROMPT_TIMEOUT_S, fails it, saying what the arm was `left` like."""
+        if not ui.send(message, [button, STOP]):
+            raise EngineError("no_ui", f"Pick up from microwave needs the touchscreen. {left}", recoverable=True)
+        start = time.monotonic()
+        while time.monotonic() - start < PROMPT_TIMEOUT_S:
+            ctx.progress("wait", 0.0, f"waiting for {button['label']} on the UI", pausable=False)
+            if ui._wait({button["button_id"]}, BEAT_S) == button["button_id"]:
+                return
+        ui.error(f"No {button['label']} tap in {PROMPT_TIMEOUT_S / 60:.0f} minutes. {left}")
+        raise EngineError(
+            "no_answer", f"no {button['label']} within {PROMPT_TIMEOUT_S:.0f} s. {left}", recoverable=True
+        )
 
     def availability(self, instance_id, world_state):
         """Offer retrieve on a microwave tap. `place` / `take_out` remain direct actions only."""
@@ -647,6 +851,10 @@ class Capability(CapabilityEngine):
                 return self._finish_grasp(model, execute, ctx, log)
             if action_id == "move_to_grasp":
                 return self._move_to_grasp(model, execute, ctx, log)
+            if action_id == "pick_ready":
+                return {**manual_pick.pick_ready(self.arm, self.cfg, execute, ctx, log), "note": note}
+            if action_id == "pick_close":
+                return {**manual_pick.pick_close(self.arm, model, self.cfg, execute, ctx, log), "note": note}
             if action_id == "take_out":
                 if site == "microwave":
                     with self._grab_collision_world(
