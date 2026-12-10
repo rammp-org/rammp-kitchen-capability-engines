@@ -46,8 +46,8 @@ COPY capability_engine/ src/capability_engine/
 # capability_ui: the run's final notices (RunUI: Done, failed, Stopped; bounded waits) and the UI's line wrap,
 # shared with the other capabilities
 COPY shared/capability_ui/ src/capability_ui/
-# table_line_up: the chair's line-up with the table on the UI (ui_line_up_table), shared with grab_container and
-# place_container, and ramms_ui_tools for its frames, pinned as theirs; its dependencies are here already (numpy,
+# table_line_up: the chair's line-up with the table on the UI (ui_line_up_table), the shared guide, and
+# ramms_ui_tools for its frames, pinned; its dependencies are here already (numpy,
 # OpenCV, Pillow from ultralytics), so none are installed with it (pip's OpenCV would shadow the system cv2)
 COPY shared/table_line_up/ src/table_line_up/
 RUN pip install --no-cache-dir --no-deps \

@@ -25,15 +25,7 @@ WORKDIR /module_ws
 # 3.2.7 is the version the SheppyArm goldens were recorded with. numpy is in the
 # base; scipy comes from rosdep (capability_engine's package.xml). Its own layer,
 # before the COPYs, so editing code never recompiles it.
-# ramms_ui_tools (rammp-org/ramms-demo-ui-tools, pinned, as the microwave's line-up guide), in the same layer: the
-# RammpUI-styled frames of the table line-up guide (ui_line_up, shared/table_line_up). Its dependencies come from
-# elsewhere: numpy (the base), OpenCV and Pillow (rosdep, from table_line_up's package.xml), so none are installed
-# with it (pip's opencv-python-headless would shadow the system cv2)
-RUN pip install --no-cache-dir pybullet==3.2.7 \
-    && pip install --no-cache-dir --no-deps \
-    https://github.com/rammp-org/ramms-demo-ui-tools/archive/cb1b46f27f037bdc747d345b491b6af2045950fc.tar.gz
-# glibc's malloc keeps a frame's memory instead of faulting it in again every frame (ramms_ui_tools docs/performance.md)
-ENV MALLOC_MMAP_THRESHOLD_=33554432 MALLOC_TRIM_THRESHOLD_=268435456 MALLOC_TOP_PAD_=67108864
+RUN pip install --no-cache-dir pybullet==3.2.7
 
 # rammp_curobo_interfaces (the cuRobo planner's messages) is not in the base:
 # build it from the RAMMP-CuRobo v2.1.0 release (self.arm.set_obstacles needs its
@@ -44,8 +36,6 @@ RUN mkdir -p src && tar -xzf /tmp/curobo.tar.gz -C src --strip-components=1 --wi
 COPY capability_engine/ src/capability_engine/
 # capability_ui: place_here's panels (RunUI: Stop on every panel), shared with the other capabilities.
 COPY shared/capability_ui/ src/capability_ui/
-# table_line_up: the chair's line-up with the table before the place (ui_line_up), shared with grab_container.
-COPY shared/table_line_up/ src/table_line_up/
 COPY capabilities/place_container/ src/place_container/
 
 # /module_ws is an overlay on the base's /ros2_ws (the RAMMP interfaces); the
