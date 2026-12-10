@@ -121,6 +121,7 @@ PARAMS = {
     "grab_reach_max_m": 1.15,
     "grab_can_depth_m": 0.045,
     "grab_can_lateral_m": 0.0,
+    "grab_can_direct_stream": True,
     "grab_min_raise_m": 0.01,
     "grab_raise_m": 0.01,
     "grab_palm_contact_n": 7.5,
@@ -1026,6 +1027,8 @@ def grab_selected(
     base_ok()
     ctx.checkpoint()
     q_start = np.asarray(arm.raw_joints(), dtype=float)
+    stream_mod = getattr(grasp, "stream", None)
+    stream_abort = getattr(stream_mod, "Abort", grasp.Abort)
     try:
         if route == CUP:
             from . import cup_grab
@@ -1039,7 +1042,7 @@ def grab_selected(
         else:
             out = _take_out(item, front, cfg, arm, ctx, log, execute, above, take_out,
                             place_motion, collision_world, planned=planned)  # fmt: skip
-    except (grasp.Abort, place_motion.Refused, collision_world.InvalidGeometry) as e:
+    except (grasp.Abort, stream_abort, place_motion.Refused, collision_world.InvalidGeometry) as e:
         if _moved(arm, q_start):
             raise GrabFailed(str(e)) from e
         raise GrabRefused(str(e)) from e
@@ -1052,6 +1055,182 @@ def _moved(arm, q_start) -> bool:
     return bool(np.max(np.abs((d + math.pi) % (2.0 * math.pi) - math.pi)) > MOVED_RAD)
 
 
+def _predict_can_stream_segment(urdf_xml, q_start, p0, R0, p1, R1, n_steps: int = 12):
+    """Predict joint path along linear tool motion (p0, R0) -> (p1, R1) in arm_mount via
+    local damped-least-squares IK so MoveGuard checks body/forearm clearance before streaming."""
+    from scipy.spatial.transform import Rotation
+
+    from . import pre_grasp as pg
+    from .strategies._backoff import _wrapped
+
+    chain, T_tip = pg._cached_tool_chain(urdf_xml)
+    rot_vec = (Rotation.from_matrix(R1) * Rotation.from_matrix(R0).inv()).as_rotvec()
+    q = np.asarray(q_start, dtype=float).copy()
+    qs = [q.copy()]
+    for i in range(1, n_steps + 1):
+        u = i / float(n_steps)
+        T_k = np.eye(4)
+        T_k[:3, :3] = (Rotation.from_rotvec(u * rot_vec) * Rotation.from_matrix(R0)).as_matrix()
+        T_k[:3, 3] = (1.0 - u) * p0 + u * p1
+        got, why = chain.ik(T_k, q, T_tip, q_rest=q_start, rest_gain=0.05)
+        if got is None:
+            raise GrabRefused(f"can stream IK failed at {u:.0%}: {why}")
+        got = q + _wrapped(np.asarray(got, dtype=float) - q)
+        if math.degrees(float(np.max(np.abs(got - q)))) > 25.0:
+            raise GrabRefused("can stream IK jumped >25 deg in one step")
+        qs.append(got)
+        q = got
+    return np.asarray(qs, dtype=float)
+
+
+def _direct_can_stream(item, cfg, arm, ctx, log, execute, grasp, stream, centre, yaw, lift, held):
+    """Flip-free, jolt-free can / plain-cup grasp from the pre-look photo pose (Alex 12-10):
+      1. Open gripper wide (CAN_GRIP_OPEN = 0.0) in free space.
+      2. Stream straight down/laterally to p_level (exact grasp height, centered laterally,
+         staying >= 12 cm back from p_grasp so open fingertips stay >= 4.5 cm clear of the cup).
+      3. Stream a straight horizontal velocity line IN to p_grasp (with palm-contact early stop).
+      4. Close gripper, verify hold (held()), lift straight up `lift` m, then resume retreat."""
+    from scipy.spatial.transform import Rotation
+
+    from .move_guard import MoveRefused
+
+    _, p_grasp, _, R_grasp = grasp.can_targets(centre, yaw)
+    p_grasp = np.asarray(p_grasp, dtype=float)
+    R_grasp = np.asarray(R_grasp, dtype=float)
+    quat_grasp = Rotation.from_matrix(R_grasp).as_quat()
+
+    p_now, R_now_rot, _ = stream.tool_state(arm)
+    p_now = np.asarray(p_now, dtype=float)
+    R_now = R_now_rot.as_matrix()
+
+    u_in = np.array([R_grasp[0, 2], R_grasp[1, 2], 0.0], dtype=float)
+    u_in /= max(float(np.linalg.norm(u_in)), 1e-6)
+    d_in = float((p_grasp - p_now) @ u_in)
+    # Keep >= 12 cm standoff from p_grasp (can_depth 4.5 cm + fingertips 3 cm + cup radius 3.5 cm)
+    standoff = max(0.12, min(d_in, 0.28))
+    p_level = p_grasp - standoff * u_in
+    p_raise = p_grasp + np.array([0.0, 0.0, float(lift)], dtype=float)
+
+    len_level = float(np.linalg.norm(p_level - p_now))
+    len_push = float(np.linalg.norm(p_grasp - p_level))
+    max_seg = float(getattr(stream, "MAX_PATH_M", 0.35)) - 0.01
+    if len_level > max_seg:
+        raise GrabRefused(
+            f"{item.cls} level step {len_level * 100:.0f} cm > {max_seg * 100:.0f} cm: Adjust closer"
+        )
+    if len_push > max_seg:
+        raise GrabRefused(
+            f"{item.cls} push {len_push * 100:.0f} cm > {max_seg * 100:.0f} cm: Adjust closer"
+        )
+
+    log(
+        f"grab: {item.item_id} direct {item.cls} stream: down {len_level * 100:.1f} cm to level "
+        f"{np.round(p_level, 3).tolist()} ({standoff * 100:.0f} cm back), straight in "
+        f"{len_push * 100:.1f} cm to {np.round(p_grasp, 3).tolist()}, raise {lift * 100:.1f} cm"
+        + ("" if execute else " -- planned only")
+    )
+    out = {
+        "executed": bool(execute),
+        "route": "direct_stream",
+        "grasp_point": p_grasp.tolist(),
+        "level_point": p_level.tolist(),
+        "approach": R_grasp[:, 2].tolist(),
+    }
+    if not execute:
+        return out
+
+    body = getattr(arm, "check_path", None)
+    do_level = len_level >= 0.005
+    if body is not None:
+        urdf_xml = arm.robot_description()
+        q_cur = np.asarray(arm.raw_joints(), dtype=float)
+        try:
+            if do_level:
+                q_lvl = _predict_can_stream_segment(urdf_xml, q_cur, p_now, R_now, p_level, R_grasp)
+                body(q_lvl, f"grab: {item.cls} level (predicted joints)", "stream")
+                q_cur = q_lvl[-1]
+            q_push = _predict_can_stream_segment(
+                urdf_xml,
+                q_cur,
+                p_level if do_level else p_now,
+                R_grasp if do_level else R_now,
+                p_grasp,
+                R_grasp,
+            )
+            body(q_push, f"grab: {item.cls} push in (predicted joints)", "stream")
+            q_lift = _predict_can_stream_segment(
+                urdf_xml, q_push[-1], p_grasp, R_grasp, p_raise, R_grasp, n_steps=6
+            )
+            body(q_lift, f"grab: {item.cls} raise (predicted joints)", "stream")
+        except MoveRefused as e:
+            raise GrabRefused(str(e)) from e
+
+    cls = str(item.cls).capitalize()
+    grip_open = float(getattr(grasp, "CAN_GRIP_OPEN", 0.0))
+    ctx.checkpoint()
+    arm.gripper(
+        grip_open,
+        timeout_s=grasp.GRIP_SETTLE_S,
+        force=grasp.GRIP_FORCE,
+        speed=grasp.GRIP_SPEED,
+    )
+    if do_level:
+        ctx.checkpoint()
+        ctx.progress("approach", 30.0, f"{cls}: moving level with {item.cls}")
+        out["level"] = stream.stream_move(
+            arm,
+            stream.FilletPath(p_now, None, p_level),
+            quat_grasp,
+            0.05,
+            "level",
+            log,
+            rot_speed=0.25,
+        )
+    ctx.checkpoint()
+    p_cur, _, _ = stream.tool_state(arm)
+    p_cur = np.asarray(p_cur, dtype=float)
+    guard = {}
+    guarded_move = grab_stream(stream, {}, float(cfg["grab_palm_contact_n"]), log, guard)
+    ctx.progress("approach", 55.0, f"{cls}: streaming straight onto {item.cls}")
+    out["push"] = guarded_move(
+        arm,
+        stream.FilletPath(p_cur, None, p_grasp),
+        quat_grasp,
+        0.045,
+        "push",
+        log,
+        rot_speed=0.25,
+    )
+    if guard:
+        out["push_end"] = dict(guard)
+    ctx.checkpoint()
+    ctx.progress("grasp", 75.0, f"{cls}: closing on {item.cls}")
+    arm.gripper(
+        grasp.GRIP_CLOSE,
+        timeout_s=grasp.GRIP_SETTLE_S,
+        force=grasp.GRIP_FORCE,
+        speed=grasp.GRIP_SPEED,
+    )
+    if held is not None:
+        held()
+    ctx.checkpoint()
+    p_cur, _, _ = stream.tool_state(arm)
+    p_cur = np.asarray(p_cur, dtype=float)
+    ctx.progress("raise", 90.0, f"{cls}: lifting")
+    raise_force = float(getattr(grasp, "HYBRID_RAISE_STOP_FORCE_N", 20.0))
+    with constants(stream, STOP_FORCE_N=raise_force):
+        out["raise"] = stream.stream_move(
+            arm,
+            stream.FilletPath(p_cur, None, p_cur + np.array([0.0, 0.0, float(lift)])),
+            quat_grasp,
+            0.045,
+            "raise",
+            log,
+            rot_speed=0.25,
+        )
+    return out
+
+
 def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve=None,
               held=None) -> dict:  # fmt: skip
     n = heading(front)
@@ -1060,14 +1239,9 @@ def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve=N
     pos = np.asarray(
         arm.get_state()["ee_pos"][:3], dtype=float
     )  # the view: unused by the can's hybrid route
-    log(
-        f"grab: {item.item_id} by grab_container's grab_can (hybrid): centre "
-        f"{np.round(item.center, 3).tolist()}, "
-        f"yaw {yaw:.0f} deg, raise {lift * 100:.0f} cm" + ("" if execute else " -- planned only")
-    )
     centre = can_centre(item, front, cfg)
     log(
-        f"grab: the can grasped {cfg['grab_can_height_frac']:.0%} up its "
+        f"grab: the {item.cls} grasped {cfg['grab_can_height_frac']:.0%} up its "
         f"{item.size[2] * 100:.1f} cm (centre z {centre[2]:.3f}, its bottom "
         f"{item.center[2] - (item.height - item.bottom):.3f})"
     )
@@ -1082,6 +1256,24 @@ def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve=N
         PRE_J2_MAX_DEG=float(cfg["grab_pre_j2_max_deg"]),
         **extra,
     ):
+        stream = getattr(grasp, "stream", None)
+        if (
+            cfg.get("grab_can_direct_stream", True)
+            and stream is not None
+            and hasattr(stream, "stream_move")
+            and hasattr(stream, "tool_state")
+            and hasattr(stream, "FilletPath")
+            and hasattr(grasp, "can_targets")
+        ):
+            return _direct_can_stream(
+                item, cfg, arm, ctx, log, execute, grasp, stream, centre, yaw, lift, held
+            )
+        log(
+            f"grab: {item.item_id} by grab_container's grab_can (hybrid): centre "
+            f"{np.round(item.center, 3).tolist()}, "
+            f"yaw {yaw:.0f} deg, raise {lift * 100:.0f} cm"
+            + ("" if execute else " -- planned only")
+        )
         swap, checked, guard = {}, None, {}
         if execute and presolve is not None:
             q_now = np.asarray(arm.raw_joints(), dtype=float)

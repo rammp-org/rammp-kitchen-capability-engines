@@ -374,3 +374,95 @@ def test_container_direct_stream_drops_to_brim_level_then_streams_straight_in():
     assert np.allclose(streams[1][3], p_grasp)
     # Step 3 lifts straight up 2 cm
     assert np.allclose(streams[2][3], p_grasp + np.array([0.0, 0.0, 0.02]))
+
+
+def test_can_direct_stream_stays_clear_of_cup_then_streams_straight_in():
+    from scipy.spatial.transform import Rotation
+
+    from fridge_peering_mode import shelf_grab as sg
+
+    events = []
+    p_cur = [np.array([0.74, 0.10, 0.50])]  # photo pose: 6 cm above cup, 17 cm back from p_grasp
+    R_grasp = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    p_grasp = np.array([0.911, 0.11, 0.44])
+
+    class _FakeArm:
+        def raw_joints(self):
+            return np.zeros(7)
+
+        def robot_description(self):
+            return ""
+
+        def get_state(self):
+            return {"ee_pos": p_cur[0].tolist()}
+
+        def gripper(self, pos, **_k):
+            events.append(("gripper", pos))
+
+        def check_path(self, q, label, kind):
+            events.append(("check_path", label, kind))
+
+    class _FakeFillet:
+        def __init__(self, p0, corner, p1):
+            self.p0, self.corner, self.p1 = np.asarray(p0, float), corner, np.asarray(p1, float)
+            self.length = float(np.linalg.norm(self.p1 - self.p0))
+
+    def _fake_stream_move(arm, path, quat, speed, label, log, rot_speed=0.15):
+        events.append(("stream", label, path.p0.copy(), path.p1.copy()))
+        p_cur[0] = path.p1.copy()
+        return {"length_m": path.length}
+
+    fake_grasp = types.SimpleNamespace(
+        Abort=RuntimeError,
+        CAN_GRIP_OPEN=0.0,
+        GRIP_OPEN=0.35,
+        GRIP_CLOSE=1.0,
+        GRIP_SETTLE_S=2.0,
+        GRIP_FORCE=0.5,
+        GRIP_SPEED=1.0,
+        HYBRID_RAISE_STOP_FORCE_N=20.0,
+        can_targets=lambda c, yaw: (p_grasp - [0.08, 0, 0], p_grasp, p_grasp + [0, 0, 0.01], R_grasp),
+    )
+    fake_stream = types.SimpleNamespace(
+        Abort=RuntimeError,
+        MAX_PATH_M=0.35,
+        STOP_FORCE_N=12.0,
+        FilletPath=_FakeFillet,
+        tool_state=lambda arm: (p_cur[0].copy(), Rotation.from_matrix(R_grasp), np.zeros(3)),
+        stream_move=_fake_stream_move,
+    )
+    orig_pred = sg._predict_can_stream_segment
+    sg._predict_can_stream_segment = lambda *_a, **_k: np.zeros((5, 7))
+    try:
+        ctx = types.SimpleNamespace(checkpoint=lambda: None, progress=lambda *_a, **_k: None)
+        item = types.SimpleNamespace(item_id="cup_1", cls="cup")
+        held_called = []
+        out = sg._direct_can_stream(
+            item,
+            sg.PARAMS,
+            _FakeArm(),
+            ctx,
+            lambda _s: None,
+            True,
+            fake_grasp,
+            fake_stream,
+            np.array([0.866, 0.11, 0.449]),
+            0.0,
+            0.01,
+            lambda: held_called.append(True),
+        )
+    finally:
+        sg._predict_can_stream_segment = orig_pred
+
+    assert out["route"] == "direct_stream"
+    assert held_called == [True]
+    # Opened wide (0.0) BEFORE any motion
+    grips = [e for e in events if e[0] == "gripper"]
+    assert grips[0] == ("gripper", 0.0) and grips[1] == ("gripper", 1.0)
+    streams = [e for e in events if e[0] == "stream"]
+    assert [s[1] for s in streams] == ["level", "push", "raise"]
+    # p_level is >= 12 cm back from p_grasp and at exact grasp Z/Y
+    p_level = streams[0][3]
+    assert p_grasp[0] - p_level[0] >= 0.12 - 1e-6
+    assert np.isclose(p_level[2], p_grasp[2]) and np.isclose(p_level[1], p_grasp[1])
+    assert np.allclose(streams[1][3], p_grasp)
