@@ -272,6 +272,11 @@ GRIP_BELOW_LID_M = 0.002
 # side. The open pads stand ~10 mm over the shut ones then (13.5 fully open):
 # they still come down above the lid.
 GRIP_SIDE_CLEAR_M = 0.010
+# ... and that width narrowed to this share of it (owner 2026-12-10: "sometimes if it is too big, we just tilt the
+# lid": the pads opened wide come down on the lid's rim and tip it; "maybe 80% of what it was"). The pink box's
+# 74.5 mm becomes 59.6, 7.8 mm off the 44 mm knob each side (GRIP_SIDE_CLEAR_M's 10 no longer holds): tonight's
+# grips were aimed within 1 mm of the knob
+GRIP_OPEN_SCALE = 0.8
 # ... and wider than that where the lid leaves room: the pads midway between the knob's edge and the
 # lid's (grip_open_cmd), 74.5 mm for the pink canister's 44 mm knob on its 105 mm lid — 15 mm clear
 # of the knob either side and 15 mm inside the lid's edge. Flatbot 2026-11-12 19:12:49: the press
@@ -823,10 +828,11 @@ def grip_open_cmd(model):
     between the knob's edge (model.button_diameter_m) and the lid's
     (model.lid_dims), never nearer the knob than GRIP_SIDE_CLEAR_M either
     side, on the 2F-85's about-linear aperture (_width_cmd); never wider
-    than fully open."""
+    than fully open. Narrowed to GRIP_OPEN_SCALE of that, never to less than the knob."""
     knob = float(model.button_diameter_m)
     lid = float(min(model.lid_dims[0], model.lid_dims[1]))
-    return _width_cmd(max(knob + 2.0 * GRIP_SIDE_CLEAR_M, 0.5 * (knob + lid)))
+    width = GRIP_OPEN_SCALE * max(knob + 2.0 * GRIP_SIDE_CLEAR_M, 0.5 * (knob + lid))
+    return _width_cmd(max(width, knob + 0.004))
 
 
 def _width_cmd(width):
