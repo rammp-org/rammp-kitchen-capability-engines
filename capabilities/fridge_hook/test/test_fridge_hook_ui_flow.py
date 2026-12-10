@@ -928,13 +928,65 @@ def test_a_short_hook_open_that_let_go_is_not_a_stop_at_the_handle(backed_off):
     assert f.writes == []  # not recorded open
 
 
-def test_a_finished_close_never_records_the_door_closed():
+def test_a_finished_close_clears_the_door_record_and_never_records_it_closed():
     f = OpenFlow()
-    f.gripper = HOLDING  # the flick: `close`, as the direct goal
-    assert f.node.execute("close", {"execute": True}, f.ctx)["executed"] is True
-    f.node._close_base = Mock(return_value={"executed": True, "why": "contact"})
-    assert f.press("close_door")["executed"] is True
-    assert f.writes == []  # the trajectory ending is not a measured seal
+    f.gripper = HOLDING  # the flick: `close`, a direct goal only (the button runs close_base, which clears it itself:
+    assert f.node.execute("close", {"execute": True}, f.ctx)["executed"] is True  # the driving close's test below)
+    # the trajectory ending is not a measured seal: not closed, and no longer known open
+    assert f.writes == [("fridge_1", {"opened": None})]
+
+
+def test_a_dry_run_close_leaves_the_door_record():
+    f = OpenFlow()
+    assert f.node.execute("close", {"execute": False}, f.ctx)["executed"] is False
+    assert f.writes == []
+
+
+@pytest.mark.parametrize("allow_execute, writes", [(True, [("fridge_1", {"opened": None})]), (False, [])])
+def test_a_finished_driving_close_clears_the_door_record(allow_execute, writes):
+    settings = dict(
+        base_speed=0.1, base_max_m=0.3, force_stop_n=12.0, hold_force_n=8.0, arm_speed=0.7, home=True,
+        look_back_max_m=0.3,
+    )  # fmt: skip
+    ran = []
+    scope = load(
+        NODE,
+        set(),
+        {"_close_base", "_scene_camera"},
+        EngineError=EngineError,
+        BaseError=RuntimeError,
+        math=__import__("math"),
+        rammp_arm=types.SimpleNamespace(FRAME="base_link"),
+        WristCamera=lambda *a, **k: None,
+        dc=types.SimpleNamespace(set_output=lambda out: None, Refused=RuntimeError),
+        base_close=types.SimpleNamespace(
+            SETTINGS=settings,
+            run=lambda node, ctx, fk, camera, execute, **s: ran.append(execute) or {"executed": execute},
+        ),
+    )
+    node = scope["Capability"]()
+    node.mock, node.instance_id, node._fk, node._contact = False, "fridge_1", object(), Mock()
+    node.cfg = dict.fromkeys(("scene_color_topic", "scene_camera_info_topic", "scene_depth_topic"), "")
+    node.cfg.update(base_max_speed=0.2, allow_execute=allow_execute)
+    node.get_logger = lambda: Mock()
+    node._ui_holding = lambda action_id: False  # the gripper reads an empty hand
+    written = []
+    ctx = Mock()
+    ctx.update_object = lambda instance_id, **fields: written.append((instance_id, fields))
+    assert node._close_base({"execute": True}, ctx)["executed"] is allow_execute
+    assert ran == [allow_execute] and written == writes  # a dry run leaves the record
+
+
+def test_open_close_open_is_offered_again():
+    f = OpenFlow()
+    record = {"perception_class": "fridge"}
+    f.ctx.update_object = lambda instance_id, **fields: record.update(fields)
+    world = {"objects": {"fridge_1": record}}
+    door = DOOR["Capability"]()
+    f.node.execute("open", {"execute": True}, f.ctx)
+    assert door._ui_unavailable("open_door", "fridge_1", world) == "The fridge door is already open."
+    f.node.execute("close", {"execute": True}, f.ctx)
+    assert all(not door._ui_unavailable(a, "fridge_1", world) for a in DOOR["UI_ACTIONS"])
 
 
 def test_a_finished_open_records_the_door_open():

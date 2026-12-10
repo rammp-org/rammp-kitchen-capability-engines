@@ -7,6 +7,11 @@ by the line-up's tolerance), a map of the same box in a corner, and the next mov
 only the chair's wheel odometry moves the box on screen: nothing is measured again, so nothing jumps. The person
 presses Open the door (or Open anyway) when parked.
 
+The close (`close_target`, node param `ui_close_line_up`) shows the same box, at the chair's pose in odom when the open
+took the handle (CHAIR_KEY in the door file): the close plans from the door file, which is in arm_mount as the open
+saw it, so it is right only with the chair back where it stood then. Nothing is measured for it; the person presses
+Close the door (or Close anyway).
+
 Where the measurement comes from (try both):
 - scene (`scene_target`), before the arm moves: odom3d's tracked 3D box (/perception/object_detections), which can't
   see the handle: the handle is placed on the box's front by a calibration (HANDLE_ON_BOX; 12-09, 4 opens: ~8 cm,
@@ -67,6 +72,8 @@ FEED_HZ = 10.0
 LOOP_S = 0.05
 PANEL_MIN_S = 1.5
 BEAT_S = 20.0  # ctx.progress while the person drives: the orchestrator cancels a run silent for 120 s
+BUTTON_CLOSE, BUTTON_CLOSE_ANYWAY = "Close the door", "Close anyway"
+CHAIR_KEY = "chair_in_odom"  # the door file's [x, y, yaw]: base_link in odom when the open took the handle
 
 
 def _pose(T) -> Pose2D:
@@ -152,10 +159,10 @@ def zone_for(zone: FloorZone | None, parking: Parking | None) -> FloorZone | Non
 class Target:
     """The door and the chair's goal in odom, fixed once; then the words for the chair from its odometry alone."""
 
-    def __init__(self, door: Face, goal: Pose2D, tolerance, clock=time.monotonic):
+    def __init__(self, door: Face, goal: Pose2D, tolerance, clock=time.monotonic, task="open the door"):
         self.door, self.goal, self.clock = door, goal, clock
         self.box = floor_box(goal, tolerance)
-        self.model = ParkModel(spot_for(door, goal, tolerance), door, FOOTPRINT, task="open the door", settle_s=0.6)
+        self.model = ParkModel(spot_for(door, goal, tolerance), door, FOOTPRINT, task=task, settle_s=0.6)
 
     def update(self, pose: Pose2D | None) -> Parking:
         """The words for the chair at `pose` (odom) now."""
@@ -176,6 +183,25 @@ def wrist_target(face_W: Face, T_base_arm, width, tolerance) -> Target:
     start_placement.json's own look saw that face, i.e. that chair moved onto this face (line_up's goal)."""
     ref = start_front().face(T_base_arm, width)
     return Target(face_W, face_W.frame * ref.frame.inverse(), tolerance)
+
+
+def close_target(door: dict, T_base_arm, width, tolerance) -> Target | None:
+    """For the close, from the door file (`door`): the goal is the chair's pose in odom when the open took the handle
+    (CHAIR_KEY), the door's closed front (arm_mount) moved there for the map. None without that pose or that front
+    (an open from before CHAIR_KEY, or one with no odom)."""
+    chair = door.get(CHAIR_KEY)
+    front = Front.from_det(
+        dict(
+            handle=door.get("closed_handle"),
+            normal=door.get("closed_normal"),
+            hinge=door.get("hinge"),
+            door_z=door.get("door_z"),
+        )
+    )
+    if chair is None or front is None:
+        return None
+    goal = Pose2D(*map(float, chair))
+    return Target(front.face(T_base_arm, width).moved(goal), goal, tolerance, task="close the door")
 
 
 def wrist_face(cam, detector, odom, T_base_arm, width, log) -> Face | None:
@@ -206,15 +232,34 @@ def wrist_face(cam, detector, odom, T_base_arm, width, log) -> Face | None:
     return None
 
 
-def run(engine, ctx, ui, tf_buffer, cfg, tolerance, timeout_s: float, log, target: Target | None = None) -> bool:
-    """The floor box on the UI until the person presses Open the door (or Open anyway); returns whether the chair was
-    parked then. `target`: fixed already (the wrist's); None: from odom3d's boxes, once BOX_MEDIAN_N have come.
-    Raises Cancelled on Stop (ui), TimeoutError past `timeout_s`."""
+def run(
+    engine,
+    ctx,
+    ui,
+    tf_buffer,
+    cfg,
+    tolerance,
+    timeout_s: float,
+    log,
+    target: Target | None = None,
+    button: str = BUTTON_OPEN,
+    anyway: str = BUTTON_ANYWAY,
+    action: str = "open",
+    scope=None,
+) -> bool:
+    """The floor box on the UI until the person presses `button` (or `anyway`); returns whether the chair was parked
+    then. `target`: fixed already (the wrist's, the close's); None: from odom3d's boxes, once BOX_MEDIAN_N have come.
+    `action`: the run's action_id (progress, the button's id). `scope`: a capability_engine ActionScope for this
+    run's subscriptions (the scene camera, its camera_info, odom3d's boxes), which the caller closes as soon as this
+    returns, so none of them runs while the open or close plans after it; None: the action's own (they last until
+    the action ends). Raises Cancelled on Stop (ui), TimeoutError past `timeout_s`."""
     from rammp_perception_interfaces.msg import ObjectDetections
     from ramms_ui_tools import ros as uiros
     from rclpy.qos import qos_profile_sensor_data
     from scipy.spatial.transform import Rotation
-    from sensor_msgs.msg import CameraInfo
+    from sensor_msgs.msg import CameraInfo, Image
+
+    subscribe = engine.create_action_subscription if scope is None else scope.create_subscription
 
     tf, odom = tf_fns(tf_buffer)
     T_base_arm = tf("base_link", "arm_mount")
@@ -253,10 +298,10 @@ def run(engine, ctx, ui, tf_buffer, cfg, tolerance, timeout_s: float, log, targe
         state["K"] = np.asarray(msg.k, float).reshape(3, 3)
 
     if target is None:
-        engine.create_action_subscription(ObjectDetections, cfg["scene_detections_topic"], on_boxes, 10)
-    engine.create_action_subscription(CameraInfo, cfg["scene_camera_info_topic"], on_info, qos_profile_sensor_data)
+        subscribe(ObjectDetections, cfg["scene_detections_topic"], on_boxes, 10)
+    subscribe(CameraInfo, cfg["scene_camera_info_topic"], on_info, qos_profile_sensor_data)
     feed = uiros.overlay_feed(ctx, hz=FEED_HZ, logger=engine.get_logger())
-    uiros.subscribe_camera(engine, feed, cfg["scene_color_topic"])
+    subscribe(Image, cfg["scene_color_topic"], feed.set_source, qos_profile_sensor_data)  # as uiros.subscribe_camera
 
     def frame(_now):
         src = feed.source  # the scene image on screen: the box projected with the camera where it was then
@@ -267,7 +312,7 @@ def run(engine, ctx, ui, tf_buffer, cfg, tolerance, timeout_s: float, log, targe
             T_W_cam = tf("odom", src.header.frame_id, src.header.stamp)
             if T_W_cam is not None:
                 zone = box_zone(t.box, np.linalg.inv(T_W_cam), state["K"])
-        return floorbox_overlay(p, zone_for(zone, p), appliance="microwave", button=BUTTON_OPEN)
+        return floorbox_overlay(p, zone_for(zone, p), appliance="microwave", button=button)
 
     feed.set_overlay(frame)
     feed.start()
@@ -280,7 +325,7 @@ def run(engine, ctx, ui, tf_buffer, cfg, tolerance, timeout_s: float, log, targe
             if now - t0 > timeout_s:
                 raise TimeoutError(f"floor box: not parked in {timeout_s:.0f} s")
             if now - beat >= BEAT_S:
-                ctx.progress("open", 0.0, "driving to the microwave")
+                ctx.progress(action, 0.0, "driving to the microwave")
                 beat = now
             with lock:
                 t = state["target"]
@@ -293,10 +338,10 @@ def run(engine, ctx, ui, tf_buffer, cfg, tolerance, timeout_s: float, log, targe
             p = t.update(odom()) if t is not None else Parking(NO_POSE, footprint=FOOTPRINT, label="microwave")
             with lock:
                 state["parking"] = p
-            text, key = box_sentence(p, "microwave", BUTTON_OPEN, BUTTON_ANYWAY)
+            text, key = box_sentence(p, "microwave", button, anyway)
             if key != said and now - said_at >= PANEL_MIN_S:
-                button = BUTTON_OPEN if p.state == PARKED else BUTTON_ANYWAY
-                ui.send(text, [{"button_id": "open", "label": button}, {"button_id": "stop", "label": "Stop"}])
+                label = button if p.state == PARKED else anyway
+                ui.send(text, [{"button_id": action, "label": label}, {"button_id": "stop", "label": "Stop"}])
                 said, said_at = key, now
                 off = p.offset
                 log(
@@ -308,11 +353,11 @@ def run(engine, ctx, ui, tf_buffer, cfg, tolerance, timeout_s: float, log, targe
                         f"{off.left * 100:+.0f} cm left, {math.degrees(off.yaw):+.0f} deg)"
                     )
                 )
-            if ui._wait({"open"}, LOOP_S) == "open":  # Stop raises (ui's own cancel)
+            if ui._wait({action}, LOOP_S) == action:  # Stop raises (ui's own cancel)
                 parked = p.state == PARKED
                 off = p.offset
                 log(
-                    f"floor box: Open pressed, {'parked' if parked else 'NOT parked (open anyway)'}"
+                    f"floor box: {button} pressed, {'parked' if parked else f'NOT parked ({anyway.lower()})'}"
                     + (
                         ""
                         if off is None

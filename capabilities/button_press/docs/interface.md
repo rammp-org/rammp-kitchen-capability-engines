@@ -10,7 +10,7 @@ Presses one button on the microwave's control panel with the Kinova arm. Its act
 `press_button` finds the microwave (scene camera first, then the wrist camera's button model),
 stages in front of the panel with a cuRobo move, re-detects the button from about 25 cm, plans and
 gates every straight leg in a kinematic sim, then goes to a pre-press spot, presses by touch (the
-driver's `ee_twist` stream, stopped by the wrist torques), and returns to where the arm started.
+driver's `ee_twist` stream, stopped by the wrist torques), and goes to the driver's `home` preset.
 The UI is offered one one-button action, Start (below). It is activated when the user selects a
 `microwave`. Without it, no kitchen task can start the
 microwave.
@@ -81,7 +81,7 @@ directly (`make action`, a goal), unchanged.
 
 ### The UI's one-button actions
 
-Each presses one button, then returns the arm to where it started (`node.py` `UI_ACTIONS`). Only
+Each presses one button, then takes the arm to the driver's `home` preset (`node.py` `UI_ACTIONS`). Only
 `press_start` is registered for now (`UI_OFFERED`, 2026-12-08): the pitched press and its aim are set up
 for START. The others are a line in `UI_OFFERED` away:
 

@@ -25,7 +25,7 @@ def real():
     scope = load(
         NODE,
         {"UI_ACTIONS", "MOCK_FAILURE_CYCLE"},
-        {"execute", "_mock_outcome"},
+        {"execute", "_mock_outcome", "_before_grasp", "_save_chair_pose"},
         EngineError=EngineError,
         Cancelled=type("Cancelled", (Exception,), {}),
         dc=Mock(Refused=FakeRefused),
