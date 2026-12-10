@@ -13,7 +13,8 @@ through the orchestrator.
 
 The touchscreen has one open button, **Open Fridge**: it moves to the start
 pose and opens with the wheelchair still. There is no wheelchair-drive open
-button. The two close buttons are `close` and `close_base`.
+button. There is one close button, **Close Fridge Door**: it runs `close_base`,
+which reads the gripper and, holding the container, runs its level close.
 
 The fragment lists the topics and the ROS parameters accepted from Sheppy.
 The node reads aligned wrist RGB-D, queries SAM 3, and looks up the stamped

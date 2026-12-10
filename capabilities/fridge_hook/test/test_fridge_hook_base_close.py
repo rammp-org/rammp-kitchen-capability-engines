@@ -13,6 +13,13 @@ from fridge_hook.kinematics import Chain
 
 
 @pytest.fixture
+def low_handle(monkeypatch):
+    """The handle 4 cm lower than the 12-09 door's: the flatbot test arm reaches the synthetic door (1 m out) at the
+    push height the old bar constant gave (the container's bottom at 0.54 m), not at the 12-09 handle's (0.59 m)."""
+    monkeypatch.setattr(bc, "HOLD_HANDLE_Z_M", (0.10, 0.50))
+
+
+@pytest.fixture
 def door():
     rng = np.random.default_rng(10)
     n = 1200
@@ -184,7 +191,7 @@ def test_holding_the_first_touch_on_the_door_is_not_the_door_seating():
     assert close.s_cmd > 0.22
 
 
-def test_holding_the_line_ends_where_the_door_shuts_so_the_seat_is_inside_the_contact_window(door):
+def test_holding_the_line_ends_where_the_door_shuts_so_the_seat_is_inside_the_contact_window(door, low_handle):
     """With the container leading, the door shuts well before the tool reaches the fridge front: the line ends there,
     so the hand slows to V_SEAT for it and its contact counts (HOLD_CONTACT_WITHIN_M back from the line's end)."""
     from fridge_hook import close_door as cd
@@ -229,7 +236,7 @@ def test_holding_a_hand_pushing_turns_line_ends_within_a_step_of_the_seat(door, 
     assert 0.0 <= length - seat <= bc.HOLD_STEP_M
 
 
-def test_holding_the_container_meets_the_door_mid_span_as_it_shuts(door):
+def test_holding_the_container_meets_the_door_mid_span_as_it_shuts(door, low_handle):
     """plan_line aims the tool at mid-span; holding, the container (out ahead of the tool) met the door 5-13 cm from
     the hinge in the twin, where the hinge's friction took over the force stop and the door ran ahead of the plan. The
     holding line is aimed so the point that meets the door at the seat is HOLD_SEAT_R_M out, as the empty hand's is."""
@@ -277,6 +284,39 @@ def test_holding_a_turn_whose_door_is_met_by_the_hinge_is_refused(door, monkeypa
     with pytest.raises(dc.Refused, match="from the hinge as it shuts"):
         bc._holding_plan(None, fk, door, q0, quat, 0.6, 0.4, 0.1, 0.7, Mock(), report)
     assert "+0" in report["holding_refusals"]
+
+
+def test_holding_the_containers_gap_to_the_handle_counts_only_within_its_span(door):
+    """The handle is fixed numbers (the look doesn't see it): HOLD_HANDLE_SPAN_M round the hinge axis, HOLD_HANDLE_Z_M
+    high. Within the span the gap is how far the container is above (or below) the band; outside it, inf."""
+    from fridge_hook import constants as F
+
+    r = F.CONTAINER_M / 2
+    out = door["H"] - door["hinge"]  # along the opened door, from the hinge axis
+    out = out / np.linalg.norm(out)
+    mid = np.mean(bc.HOLD_HANDLE_SPAN_M)
+    top = bc.HOLD_HANDLE_Z_M[1]
+    over = np.r_[door["hinge"] + out * mid, top + r + 0.04]
+    assert bc.container_handle_gap(door, over) == pytest.approx(0.04)
+    assert bc.container_handle_gap(door, over - [0.0, 0.0, 0.10]) < 0.0  # in the band: on the handle
+    near_hinge = np.r_[door["hinge"] + out * (bc.HOLD_HANDLE_SPAN_M[0] - r - bc.HOLD_HANDLE_CLEAR_M - 0.01), top - 0.1]
+    assert bc.container_handle_gap(door, near_hinge) == np.inf  # at the handle's height, but inside its span
+    assert bc.container_handle_gap(door, [over, near_hinge]) == pytest.approx(0.04)
+
+
+def test_holding_the_push_starts_with_the_container_over_the_handle(door, low_handle):
+    """Every pre-push is raised so the container's bottom passes HOLD_HANDLE_CLEAR_M (and a centimetre) over the
+    handle's top: 12-09, a container on the bar's side swung the door on the bar and came out of the hand."""
+    from fridge_hook import close_door as cd
+    from fridge_hook import constants as F
+
+    fk = Chain(Path("/fixtures/urdf/flatbot.urdf").read_text())
+    q0 = np.radians((98.8, 10.2, 179.5, -94.7, 98.7, 100.2, 16.1))
+    pres = list(bc.holding_prepushes(door, fk, q0, fk.pose(q0)[1]))
+    assert pres
+    for pre in pres:
+        bottom = cd.container_centre(pre["pre"][:3, 3], pre["quat"])[2] - F.CONTAINER_M / 2
+        assert bottom == pytest.approx(bc.HOLD_HANDLE_Z_M[1] + bc.HOLD_HANDLE_CLEAR_M + bc.HOLD_HANDLE_RAISE_M)
 
 
 def test_stopped_with_the_base_still_the_hand_holds_still_on_the_arm():

@@ -89,7 +89,7 @@ PARAMS = {
     "open_profile": "standard",
     "open_hook_fallback": True,
     "open_speed": 0.7,
-    "close_speed": constants.CLOSE_SPEED,  # the close with no 'speed' in its goal (the UI's Close buttons)
+    "close_speed": constants.CLOSE_SPEED,  # a `close` goal with no 'speed' (direct: the UI's close runs close_base)
     # the arm driver's contact thresholds (N.m, joints 1..7) while an executed open holds or pushes the door: the
     # default with the wrist's J5 and J6 at the driver's ceiling of 7. 12-06, the hook pull at 0.5: J5 5.3 and J6 5.5
     # at most over two pulls that finished (J1..J4 at most 8.8, 7.6, 6.7, 7.4; J7 0.9); two at 0.6 stopped as J6
@@ -319,14 +319,13 @@ PARAMS = {
 # UI_START_SPEED 1: the start pose at cuRobo's full speed (speed_scale 1), as the hook's approach; until 12-09 0.5,
 # then GO_TO_SPEED_SCALE x 1 (0.3): ~26 s, then ~13 s from home. A wheelchair move the standard profile's push needs
 # is asked for on the UI (Continue, then the rest with chair_moved).
-# The one close button moves the arm and the wheelchair base together. It reads the gripper at its start (closed past
-# CLOSE_HOLDING_GRIPPER: the hand holds the container) and closes accordingly: empty, close_base (the 12-02 close, at
-# its own settings, base_close.SETTINGS); holding, the flick (`close`: the push fast enough that the door coasts shut,
-# the container level and carried clear), the base driving any wheelchair move it needs (UI_DRIVE). `close` without
-# drive_base (it names the move and waits for chair_moved) and close_base sent directly while holding (its level close,
-# base_close.holding_prepushes) stay callable as direct goals.
-# _ui_holding reads the same gripper for the moving notice.
-UI_DRIVE = {"drive_base": True, "base_speed": 0.03}
+# The one close button moves the arm and the wheelchair base together: close_base, at its own settings
+# (base_close.SETTINGS). It reads the gripper at its start (closed past CLOSE_HOLDING_GRIPPER: the hand holds the
+# container) and closes accordingly: empty, the 12-02 close; holding, its level close (base_close.holding_prepushes: the
+# hand turned only about vertical, the container kept clear of the door, the cabinet front and the handle). Until 12-09
+# the button ran the flick (`close`, the base driving its move) while holding; offline at the 12-09 door's height it
+# planned from fewer chair positions than close_base's level close, and slower (data/close_speed). `close` stays
+# callable as a direct goal. _ui_holding reads the same gripper for the moving notice.
 UI_START_SPEED = 1.0
 UI_ACTIONS = {
     "open_door": ("open", "Open Fridge", {"execute": True, "speed": 0.7}),
@@ -345,7 +344,7 @@ UI_MOVING = {
     "close_base": "Closing the fridge door. The arm and the wheelchair are moving.",
 }
 UI_MOVING_HOLDING = {
-    "close": "Closing the fridge door with the container in the hand. The arm is moving.",
+    "close_base": "Closing the fridge door with the container in the hand. The arm and the wheelchair are moving.",
 }
 UI_DONE = {"open": "Fridge door opened.", "close": "Fridge door closed.", "close_base": "Fridge door closed."}
 UI_NOT_MOVED = {
@@ -783,11 +782,8 @@ class Capability(CapabilityEngine):
         except EngineError as error:
             self._ui_failed(ui, action_id, error)
             raise
-        if holding and action_id == "close_base":  # holding: the flick, the base driving any wheelchair move
-            action_id, params = "close", {"execute": True, **UI_DRIVE}
         if holding:
-            how = "the flick, the base driving any wheelchair move" if params.get("drive_base") else "the flick"
-            log.info(f"{ui_id}: the hand holds the container: {how}")
+            log.info(f"{ui_id}: the hand holds the container: close_base's level close")
         self._ui_moving = UI_MOVING_HOLDING[action_id] if holding else UI_MOVING[action_id]
         parking = self.cfg.get("guided_parking_instruction", "").strip()
         if (

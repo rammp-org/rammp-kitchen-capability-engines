@@ -40,7 +40,6 @@ def _ui_text():
 ui_text = _ui_text()
 
 UI_NAMES = {
-    "UI_DRIVE",  # the close button, holding: the flick with the base driving
     "UI_START_SPEED",
     "CLOSE_BASE_SEATED",
     "UI_ACTIONS",
@@ -639,7 +638,7 @@ def test_no_ui_session():
 
 
 # -- the closes and the container in the hand (UI_ACTIONS' note) ---------------------------------------------------
-HOLDING_MOVING = "Closing the fridge door with the container in the hand. The arm is moving."
+HOLDING_MOVING = "Closing the fridge door with the container in the hand. The arm and the wheelchair are moving."
 
 
 def test_an_empty_hand_closes_with_close_base():
@@ -652,13 +651,14 @@ def test_an_empty_hand_closes_with_close_base():
     assert f.ctx.messages()[0] == "Closing the fridge door. The arm and the wheelchair are moving."
 
 
-def test_holding_the_container_the_close_flicks_and_the_base_drives_its_move():
-    f = Flow(OK)
+def test_holding_the_container_the_button_runs_close_bases_level_close():
+    f = Flow()
     f.gripper = HOLDING
-    f.node._close_base = Mock()
-    assert f.press("close_door") == OK
-    assert f.calls == [("close", {"execute": True, "drive_base": True, "base_speed": 0.03})]
-    assert not f.node._close_base.called  # close_base only with an empty hand (or sent directly)
+    result = {"executed": True, "why": "contact"}
+    f.node._close_base = Mock(return_value=result)  # it reads the gripper itself: holding, its level close
+    assert f.press("close_door") == result
+    assert f.calls == []  # never the flick (`close`): that is a direct goal only
+    f.node._close_base.assert_called_once_with({"execute": True}, f.ctx)
     assert f.ctx.messages() == [HOLDING_MOVING, "Fridge door closed."]
 
 
@@ -668,9 +668,9 @@ def test_the_close_is_told_what_the_world_state_says_the_gripper_holds():
     f.close_door.run = lambda *a, **k: runs.append(k) or run(*a, **k)
     f.node.world_state_snapshot = {"gripper": {"holding": "tupperware_1"}}
     f.gripper = HOLDING
-    f.press("close_door")
+    f.node.execute("close", {"execute": True, "drive_base": True}, f.ctx)
     f.node.world_state_snapshot = {}
-    f.press("close_door")
+    f.node.execute("close", {"execute": True, "drive_base": True}, f.ctx)
     assert [r["world_holding"] for r in runs] == ["tupperware_1", None]
 
 
@@ -733,12 +733,10 @@ def test_mock_takes_the_container_from_the_world_state():
     f = Flow(mock=True)
     f.gripper = None  # the mock never reads the gripper
     f.node.world_state_snapshot = {"gripper": {"holding": "tupperware_1"}}
-    f.node._close_base = Mock()
-    f = _with_outcomes(f, {"executed": False, "mock": True})
+    f.node._close_base = Mock(return_value={"executed": False, "mock": True})
     f.press("close_door")
-    assert not f.node._close_base.called
-    assert f.calls == [("close", {"execute": True, "drive_base": True, "base_speed": 0.03})]
-    assert f.ctx.messages() == [HOLDING_MOVING, "Mock: fridge door closed. No arm motion."]
+    assert f.node._close_base.called and f.calls == []
+    assert f.ctx.messages() == [HOLDING_MOVING, "Mock: fridge door closed. No arm or wheelchair motion."]
 
 
 def test_a_gripper_that_cant_be_read_stops_the_close_before_anything_moves():
@@ -934,6 +932,7 @@ def test_a_finished_close_never_records_the_door_closed():
     f = OpenFlow()
     f.gripper = HOLDING  # the flick: `close`, as the direct goal
     assert f.node.execute("close", {"execute": True}, f.ctx)["executed"] is True
+    f.node._close_base = Mock(return_value={"executed": True, "why": "contact"})
     assert f.press("close_door")["executed"] is True
     assert f.writes == []  # the trajectory ending is not a measured seal
 
@@ -978,12 +977,12 @@ def test_deployment_default_open_uses_the_stationary_hook(allow_execute, ui):
     assert settings["drive_chair"] is None
 
 
-def test_the_close_button_runs_at_the_deployments_close_speed():
+def test_a_close_goal_with_no_speed_runs_at_the_deployments_close_speed():
     f = DriveFlow(0.0)
-    f.gripper = HOLDING  # the flick (close_base, with an empty hand, runs at its own settings)
+    f.gripper = HOLDING  # the flick, sent directly (the button runs close_base, at its own settings)
     speeds, run = [], f.close_door.run
     f.close_door.run = lambda *a, speed, **k: speeds.append(speed) or run(*a, speed=speed, **k)
-    f.press("close_door")
+    f.node.execute("close", {"execute": True, "drive_base": True}, f.ctx)
     f.node.cfg["close_speed"] = 1.0
-    f.press("close_door")
+    f.node.execute("close", {"execute": True, "drive_base": True}, f.ctx)
     assert speeds == [0.7, 1.0]

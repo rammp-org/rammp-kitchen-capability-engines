@@ -163,6 +163,7 @@ def engine(*outcomes, mock=False, allow_execute=True):
         return out
 
     cap._execute = _execute
+    cap._close_base = lambda params, ctx: _execute("close_base", params, ctx)  # the close button
     return cap
 
 
@@ -232,8 +233,9 @@ def stopped_while_moving(ctx):
 OK = {"executed": True, "note": ""}
 START_CALL = ("go_to_start", {"execute": True, "speed": 1.0})
 OPEN_CALL = ("open", {"execute": True, "speed": 0.7})
-# holding, the close button runs the flick with the base driving
-CLOSE_CALL = ("close", {"execute": True, "drive_base": True, "base_speed": 0.03})
+# the close button runs close_base, which reads the gripper (holding: its level close)
+CLOSE_CALL = ("close_base", {"execute": True})
+SEATED = {"executed": True, "why": "contact"}
 HOLDING = 0.965  # the gripper's reading holding the container (11-11)
 
 
@@ -261,10 +263,8 @@ def test_each_button_runs_its_action_with_the_tested_settings(_fridge_node):
     assert constants.START_JOINTS_DEG == (103.04, -30.7, -169.63, -123.05, 101.64, 110.04, 2.5)
     assert ui["open_door"][2] == {"execute": True, "speed": 0.7}
     assert ui["open_door"][:2] == ("open", "Open Fridge")  # one open: the wheelchair stays still
-    # one close button: close_base with an empty hand, the flick with the base driving while
-    # holding (_ui_run); the close's own speed (0.7: slower doesn't shut it)
+    # one close button: close_base, empty or holding (it reads the gripper: its level close)
     assert ui["close_door"] == ("close_base", "Close Fridge Door", {"execute": True})
-    assert fridge_node.UI_DRIVE == {"drive_base": True, "base_speed": 0.03}
     declared = {a.action_id: a.label for a in fridge_node.Capability.actions}
     for ui_id, (action_id, label, _) in ui.items():
         assert declared[ui_id] == label and action_id in declared
@@ -320,15 +320,12 @@ def test_stop_while_the_arm_moves_cancels_the_run_and_says_stopped(clock):
     assert clock.t < 1.0  # ended at Done
 
 
-def test_holding_the_container_the_close_button_flicks_with_the_base_driving(clock):
-    cap, ctx = engine(OK), Ctx(clock, ["done"])
+def test_holding_the_container_the_close_button_runs_close_bases_level_close(clock):
+    cap, ctx = engine(SEATED), Ctx(clock, ["done"])
     cap.gripper = HOLDING
-    based = []
-    cap._close_base = lambda params, ctx_: based.append(params)
-    press(cap, "close_door", ctx)  # the flick: close_door.run reads the same gripper
-    assert cap.calls == [CLOSE_CALL]
-    assert based == []
-    assert messages(ctx)[0] == fridge_node.UI_MOVING_HOLDING["close"]
+    assert press(cap, "close_door", ctx) == SEATED  # close_base reads the same gripper
+    assert cap.calls == [CLOSE_CALL]  # never the flick (`close`): a direct goal only
+    assert messages(ctx) == [fridge_node.UI_MOVING_HOLDING["close_base"], "Fridge door closed."]
 
 
 def test_an_empty_hand_the_close_button_runs_close_base(clock):
@@ -396,7 +393,7 @@ def test_stop_instead_of_retry_cancels_the_run(clock):
 )
 def test_failures_that_are_not_retried(clock, error, ui_id, has, holding):
     cap, ctx = engine(*((error,) if ui_id == "close_door" else (OK, error))), Ctx(clock, ["done"])
-    cap.gripper = HOLDING  # a close: the flick (`close`, the base driving)
+    cap.gripper = HOLDING  # a close: close_base's level close
     with pytest.raises(EngineError) as raised:
         press(cap, ui_id, ctx)
     assert raised.value is error  # reported unchanged

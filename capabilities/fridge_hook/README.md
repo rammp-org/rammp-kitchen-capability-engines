@@ -7,10 +7,10 @@ it open. The hook package uses the same `fridge` engine id.
 
 The touchscreen has two buttons, one press each:
 
-| Button id    | Label             | What it runs                                                                                    |
-| ------------ | ----------------- | ----------------------------------------------------------------------------------------------- |
-| `open_door`  | Open Fridge       | `go_to_start` at speed 1, then `open`, in the one press                                         |
-| `close_door` | Close Fridge Door | Empty hand: `close_base`. Holding the container: `close` (the flick), the base driving any move |
+| Button id    | Label             | What it runs                                                         |
+| ------------ | ----------------- | -------------------------------------------------------------------- |
+| `open_door`  | Open Fridge       | `go_to_start` at speed 1, then `open`, in the one press              |
+| `close_door` | Close Fridge Door | `close_base`: empty hand, or holding the container (its level close) |
 
 The hook open keeps the wheelchair still, so it has one button and no driving
 variant. A direct `open` with `drive_base` true is still accepted.
@@ -194,11 +194,10 @@ the planned seat. A turn whose line can't meet the door at least
 `HOLD_SEAT_MIN_R_M` (15 cm) out from the hinge is refused. After a stop, once
 odometry shows the base still, the hand holds still on the arm rather than
 tracking its room position through the base estimate, which is still settling.
-In the twin, that settling pushed the container 2 mm on into the shut door. The
-push height is raised so the container passes over the handle bar. A turn is
-used only if, over the whole push, the arm's links stay clear of the door and
-the container stays clear of the cabinet front beside the door, and of the
-door too when the hand pushes. cuRobo doesn't see the container, so
+In the twin, that settling pushed the container 2 mm on into the shut door. A
+turn is used only if, over the whole push, the arm's links stay clear of the
+door and the container stays clear of the cabinet front beside the door, and of
+the door too when the hand pushes. cuRobo doesn't see the container, so
 `base_close.py` checks it itself. The reach-round is two level legs
 (`plan_to_pose`, blended), checked for the container and the tilt, then run
 as planned. After the push, the hand backs off with its orientation held and
@@ -210,12 +209,31 @@ counts only in the last `HOLD_CONTACT_WITHIN_M` (15 cm) before the seat: in
 the twin the container's first touch on the open door read over 8 N for 2-3
 ticks and ended two pushes there.
 
+Holding, `close_base` also keeps the container off the handle. The look finds
+the door's planes but not its handle, so the handle is fixed numbers: the close's
+handle ring on the 12-09 door file, `HOLD_HANDLE_SPAN_M` (0.34–0.405 m from the
+hinge axis) and `HOLD_HANDLE_Z_M` (z 0.154–0.555 m in `arm_mount`). The push is
+raised so the container's bottom passes `HOLD_HANDLE_CLEAR_M` (3 cm) over the
+handle's top, and a turn whose container comes nearer the handle than that, in
+the push or on the reach-round, is refused. On 12-09 a container that met the
+bar's side swung the door from 89° to 46° on the bar and came out of the hand.
+Offline at the 12-09 door's height (216 chair positions, no wheelchair move
+searched), the clearance trades region for margin: 1.27 cm planned 78, 3 cm
+planned 50, and 5 cm planned 14, its push at 0.725 m, 1 cm under the door's
+top. At 3 cm the push starts at z 0.70–0.71 m. If the handle or the chair's
+height changes, update both constants.
+
 **Close Fridge Door** is the one close button, and it moves the arm and the
-wheelchair base together. With an empty hand it runs `close_base`. With the
-container it runs the flick (`close`), and the base drives any wheelchair move
-it needs (`drive_base`, at 0.03 m/s). `close` without `drive_base`, which
-names the move and waits for `chair_moved`, and `close_base` sent directly
-while holding (its level close) stay available as direct goals. In mock,
+wheelchair base together. It runs `close_base`, which reads the gripper: with
+an empty hand, the 12-02 close; with the container, its level close. Until
+12-09 the button ran the flick (`close`) while holding. Offline at the 12-09
+door's height, both with the 3 cm handle clearance and the chair not moved, the
+flick planned from 35 of 216 chair positions and 1 of 13 recorded parks;
+`close_base` planned from 50 and 3, in 4.0 s median and 9.3 s at worst against
+the flick's 6.9 s and 21.5 s. They cover different positions: 13 plan with
+both, and the flick reaches more of the far side, where `close_base` finds no
+push start (`data/close_speed/runs/close_robot`). The flick stays available as
+a direct goal. In mock,
 the world state's `gripper.holding` stands in for the gripper. The world
 state's
 `gripper.holding` is logged against the gripper reading, but the gripper
@@ -261,7 +279,7 @@ and a planned straight withdrawal from the settled arm pose.
 | `open_pull_kq` / `open_pull_zeta`                | Stiffness 400 for joints 1–4, 60 for the wrist, damping ratio `1.5`.                                    |
 | `open_grasp_offset_m`                            | `0.10`. Grasp 10 cm above the middle of the bar.                                                        |
 | `open_speed`                                     | `0.5`. Default trajectory speed scale.                                                                  |
-| `close_speed`                                    | `0.7`. Speed scale of a close whose goal has no `speed` (the UI's Close buttons).                       |
+| `close_speed`                                    | `0.7`. Speed scale of a `close` goal with no `speed` (sent directly).                                   |
 | `open_contact_thresholds`                        | `[24, 24, 18, 18, 7, 7, 7]`. The driver's contact thresholds (N·m) while an open is on the door.        |
 | `close_contact_thresholds`                       | `[16, 16, 12, 12, 6, 6, 4]`. The same for the close's arm motion.                                       |
 | `close_base_contact_thresholds`                  | `[16, 16, 12, 12, 6, 6, 4]`. The same for `close_base`'s push and back-off.                             |
