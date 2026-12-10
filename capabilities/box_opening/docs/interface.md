@@ -1264,8 +1264,8 @@ view: one line each time what it says changes (a distance that only shrinks,
 or `Hold still, checking` and an instruction by turns, no oftener than once a
 second), and the question as `y / n`. Each is on the console once: the node's
 own copy of a line-up's line (`line-up: Move closer, about 15 cm`) is kept in
-the goal's file of full lines (`runs/console-<stamp>.log`), not on the console
-beside the flight view's:
+the goal's file of full lines (`runs/console-<stamp>.log`, with `console_file`
+on; off, it is not kept), not on the console beside the flight view's:
 
 ```text
  1 FIND      ok    box 0.79 m out (wrist camera, 1 view)                 8.0 s
@@ -1449,7 +1449,7 @@ passes them as a params file.
 | `state_dir`           | `""`                   | Where runs keep their logs, captures and videos; `""` = `~/.ros/box_opening`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `video`               | `false`                | Record both cameras from the grip to the set-down (the newest 20 kept); on for attended data collection                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `viz`                 | `false`                | Draw what the perception sees and decides for Foxglove                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `mission_frames`      | `false`                | Debug: each executed run keeps its camera frames (~10 MB, the newest 20), and its run record's flight files and room maps                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `mission_frames`      | `false`                | Debug: each executed run keeps its camera frames (~10 MB, the newest 20), and its run record's flight files and room maps; and every run (a preview too) its wrist captures in `captures/wrist-*` (the aim's, the survey's, a failed look's, the grip's close-up; the newest 20 of each). Off: none of them                                                                                                                                                                                                                                                                                                                                  |
 | `speed_scale`         | `1.0`                  | Every motion slowed to this fraction of its speed (0 \< x \<= 1)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `body_layers`         | see below              | The planner config whose chair and user the arm is held out of; `""` turns the check off (a bench with no chair)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `rest_pose`           | see below              | A file in the arm driver's presets format whose `presets.home` is the robot's rest pose, where a run starts and ends; `""`: the built-in pose; `BOX_OPENING_REST_POSE` in the environment beats it                                                                                                                                                                                                                                                                                                                                                                                                                                           |
@@ -1458,7 +1458,8 @@ passes them as a params file.
 | `wrist_first`         | `false`                | Facing a table: the wrist camera finds the container in front of the arm, the wrist turned where the arm rests (see below)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `wrist_alone`         | `false`                | With `wrist_first`: a selection the scene camera's detections do not hold (a list typed by hand) is looked for by the wrist alone, taken only where it sees one container (see below)                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `camera_check`        | `"run"`                | The scene camera checked against the wrist camera within a run: `"run"` (measured where both are known to have the same container, the run's own reading of the scene camera turned by it for the rest of that run; nothing kept from run to run), `"none"` (off). `"keep"` is refused. See "The two cameras checked against each other"                                                                                                                                                                                                                                                                                                     |
-| `full_console`        | `false`                | A run's full lines on the node's console too, between the flight view's. Off: they are kept in `runs/console-<stamp>.log` of the state folder (the result's last line names it; the newest 100 kept), and the console is the flight view                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `full_console`        | `false`                | A run's full lines on the node's console too, between the flight view's. Off, with `console_file` on: they are kept in that file, and the console is the flight view                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `console_file`        | `false`                | Debug: each goal's full lines in `runs/console-<stamp>.log` of the state folder (the result's last line names it; the newest 100 kept). Off: no file, and the full lines are on the node's console, as with `full_console`                                                                                                                                                                                                                                                                                                                                                                                                                   |
 
 ### The free air before the press
 
@@ -1587,7 +1588,7 @@ footing (a height read straight down and one read 30 degrees aslant are not
 one reading). The run says each on the console (`HOVER AFTER PRESS n: ...`,
 `HOVER: not planned (...)`), in the flight view's CHECK (`rising over the lid to look at the knob`, `knob is up: the box is open (seen from over the lid)`, or a note and on to the look pose) and in the run log's `hover` row
 (planned or why not, where the lens stood, what it read, whether the grip
-went from there). The frame it read is saved as the aim's are
+went from there). The frame it read is saved as the aim's are, with `mission_frames`
 (`wrist-reach-hover-*`). A grip from there that closes on air backs out to
 the hover and re-aims from there. Any stop with the hand at the hover (a grip
 from there that failed and backed out to it, a box the re-aim finds moved, a
@@ -1809,7 +1810,7 @@ the poses (about 10 s), up to two survey poses and two looks again, each a
 planned move, a still frame and the finder (`tasks/survey.py`,
 `perception/wrist_finder.py`). It runs only for a
 run without a selection (see the gap below), only with the body model on, and
-the survey's frames are kept as captures (`captures/wrist-survey-*`). The
+with `mission_frames` the survey's frames are kept as captures (`captures/wrist-survey-*`). The
 heights the wrist reads are its own (its mount's error, more the more its view
 tilts): the press goes by the higher of the survey's top and the aim's, and
 the press's contact band refuses the rest (`contact_early`).
@@ -1835,8 +1836,8 @@ finds is taken over the scene camera's; where it finds none the scene camera's
 fix is used, and with neither the run has found no container and says what each
 camera said (what follows, guidance or `not_found`, is in "A container no
 camera sees"; a run by hand stops with `not_found`). It adds about 3 s where the first view shows the container and
-up to about 15 s where none does (estimates from the look's re-timing); its frames are kept as captures
-(`captures/wrist-survey-*`). Only with the body model on.
+up to about 15 s where none does (estimates from the look's re-timing); with `mission_frames` its frames are kept as
+captures (`captures/wrist-survey-*`). Only with the body model on.
 
 With the orchestrator's selection the wrist looks too, and what it finds is the
 selected container only where it is tied to the selection. The selection is one
@@ -1917,7 +1918,7 @@ Where the aim finds no button (a compliant run, which every run is by default):
 
 - The wrist's finder (the survey's, by the lid's geometry; no button is asked
   of this frame) is asked of a still frame from the look pose, kept as a
-  capture (`captures/wrist-survey-*`). It is not told where the look was aimed.
+  capture with `mission_frames` (`captures/wrist-survey-*`). It is not told where the look was aimed.
 - A lid-sized top within half a lid of where the look was aimed is left out of
   everything: the look stood over it and the aim found no button on it. Of the
   tops elsewhere, the lid is the one the run's own rule takes, alone: with a

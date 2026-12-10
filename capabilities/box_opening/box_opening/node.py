@@ -123,8 +123,12 @@ PARAMS = {
     # id: the owner's to turn on (press_demo.wrist_look)
     "wrist_alone": False,
     # a run's full lines ("[press_demo] ...") on this node's console too, between the flight view's, as before
-    # 2026-11-17. Off (the default): they are kept in runs/console-<stamp>.log, and the console is the flight view
+    # 2026-11-17. Off (the default): with console_file on they are kept in runs/console-<stamp>.log, and the
+    # console is the flight view
     "full_console": False,
+    # debug: each goal's full lines in runs/console-<stamp>.log of the state folder (the newest 100 kept). Off
+    # (the default): no file is written, and the full lines are on the node's console, as with full_console
+    "console_file": False,
     # how the arm flies the free air before the press (constants.AIR_CONTROL_ENV): "impedance" (the default),
     # every leg in the driver's joint impedance, one motion to under the button, as flown on 2026-11-12;
     # "position", the look and the way in's free-air lines in position control and slower, the arm then
@@ -2384,11 +2388,12 @@ class Capability(CapabilityEngine):
 
     def _lines_to_file(self, runs):
         """This goal's full lines go to runs/console-<stamp>.log from here until it ends (NodeLogHandler); the
-        file's place as the flight view says it, or None where they stay on the console (full_console on, a
-        test's engine with no node log, a file that cannot be opened). The folder keeps the newest CONSOLES_KEPT
-        of them, this one made room for now (REVIEW_RULES R6), as the run makes room for its record."""
+        file's place as the flight view says it, or None where they stay on the console (console_file off,
+        full_console on, a test's engine with no node log, a file that cannot be opened). The folder keeps the
+        newest CONSOLES_KEPT of them, this one made room for now (REVIEW_RULES R6), as the run makes room for
+        its record."""
         lines = getattr(self, "lines", None)
-        if lines is None or self._param("full_console"):
+        if lines is None or self._param("full_console") or not self._param("console_file"):
             return None
         prune_consoles(runs, CONSOLES_KEPT - 1)
         name = time.strftime("console-%Y%m%d-%H%M%S.log", time.gmtime())

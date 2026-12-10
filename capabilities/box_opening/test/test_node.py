@@ -329,7 +329,9 @@ def engine(ros, tmp_path, monkeypatch):
     handlers = list(LOGGER.handlers)
     script = tmp_path / "fake_run.py"
     script.write_text(FAKE_RUN)
-    overrides = {"use_orchestrator": False, "allow_execute": True, "state_dir": str(tmp_path)}
+    # console_file on: the goal's file, as these tests were written (off, the default:
+    # test_a_goal_writes_no_console_file_by_default)
+    overrides = {"use_orchestrator": False, "allow_execute": True, "state_dir": str(tmp_path), "console_file": True}
     cap = node.Capability(parameter_overrides=[Parameter(k, value=v) for k, v in overrides.items()])
     real_argv = cap._argv
     monkeypatch.setattr(cap, "_argv", lambda *a: [sys.executable, str(script)] + real_argv(*a)[1:])
@@ -1302,6 +1304,21 @@ def test_a_goals_full_lines_are_kept_in_a_file_of_its_own_and_the_console_is_the
     engine.execute("open_box", {}, FakeCtx())
     seen = capfd.readouterr()
     assert "PRESSED with ~21 N" in seen.err and "full lines:" not in seen.out
+
+
+def test_a_goal_writes_no_console_file_by_default(engine, monkeypatch, tmp_path, capfd):
+    """REVIEW_RULES R6: no file logs in a run unless a debug parameter turns them on. With console_file off (the
+    default) a goal writes no runs/console-<stamp>.log: its full lines are on the console, and the result names
+    no file."""
+    p = "[press_demo] "
+    assert node.PARAMS["console_file"] is False
+    engine.set_parameters([Parameter("console_file", value=False)])
+    given(monkeypatch, FULL_RUN, [p + "PRESSED with ~21 N, 2 N sideways", p + "DONE — box open, arm home"])
+    capfd.readouterr()
+    engine.execute("open_box", {}, FakeCtx())
+    seen = capfd.readouterr()
+    assert "PRESSED with ~21 N" in seen.err and "full lines:" not in seen.out
+    assert not list((tmp_path / "runs").glob("console-*.log"))
 
 
 def test_the_runs_own_ros_log_lines_keep_their_level(engine, monkeypatch):

@@ -49,7 +49,9 @@ params:
   # what the perception sees and decides, drawn for Foxglove
   viz: false
   # debug: each executed run also keeps what its cameras saw (~10 MB a run,
-  # the newest 20 kept), and its record's flight files and room maps
+  # the newest 20 kept), and its record's flight files and room maps; and
+  # every run its wrist captures (captures/wrist-*: the aim's, the survey's,
+  # a failed look's, the grip's close-up; the newest 20 of each)
   mission_frames: false
   # every motion slowed to this fraction of its speed (0 < x <= 1)
   speed_scale: 1.0
@@ -107,9 +109,12 @@ params:
   # stands still) and presses Place here; the lid is set down there, the hand comes back up and back the way the
   # joystick took it, and home (tasks/hand_carry). No lid spot is looked for. Off: the planned carry, as before
   hand_carry: false
-  # a run's full lines on the node's console too, between the flight view's (off: kept in
-  # runs/console-<stamp>.log of the state folder, and the console is the flight view)
+  # a run's full lines on the node's console too, between the flight view's (off, with
+  # console_file on: kept in that file, and the console is the flight view)
   full_console: false
+  # debug: each goal's full lines in runs/console-<stamp>.log of the state folder (the
+  # newest 100 kept). false: no file, the full lines on the node's console
+  console_file: false
   # the run's measured table handed to the planner while a way HOME is planned, and at no other time
   # (docs/interface.md, "The planner's world"): one box through /rammp_curobo/update_scene, cleared when
   # the plans are made. false (the default): box opening sends the planner nothing
