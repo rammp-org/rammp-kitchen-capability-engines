@@ -2597,7 +2597,7 @@ def test_every_goal_says_which_settings_it_flies_on(engine, monkeypatch):
     assert "orchestrated=false" in line  # no token came with it: sent by hand, nothing cancels it at 120 s
     log.said.clear()
     monkeypatch.setattr(engine, "_ui_live", lambda: True)
-    monkeypatch.setattr(engine, "_lined_up_run", lambda *a: (_ for _ in ()).throw(Cancelled()))
+    monkeypatch.setattr(engine, "_lined_up_run", lambda *a, **k: (_ for _ in ()).throw(Cancelled()))
     with pytest.raises(Cancelled):
         engine.execute("open_box", {}, FakeCtx())
     line = next(ln for ln in log.said if ln.startswith("open_box goal:"))
