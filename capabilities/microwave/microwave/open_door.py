@@ -59,9 +59,9 @@ On the bench (rammp_arm.RammpArm, no node):
 motion: back straight off the handle, toward the base to clear the door's free edge, on to `PARK_JOINTS`
 (constants) -- every leg asked of cuRobo before the gripper opens.
 
-Under the engine: the node's `open` action (node.py -> `run`). Every run is recorded in RUNS_DIR/<time>_open: the
-arm's joints (RunLog, arm.npz), the node's log, errors too (console.log), and a size-capped rosbag (bag.RunBag:
-an occasional camera frame, colour and depth, and TF). On the bench:
+Under the engine: the node's `open` action (node.py -> `run`). With debug_files on, every run is recorded in
+RUNS_DIR/<time>_open: the arm's joints (RunLog, arm.npz), the node's log, errors too (console.log); with record_bag
+on, a size-capped rosbag there too (bag.RunBag: an occasional camera frame, colour and depth, and TF). On the bench:
 the commands above (rammp_arm.RammpArm). Refusals raise door_common.common.Refused: the arm holds where it is.
 
 The shared open (detect, plan, grasp, swing) is door_common.open_door; here is what is the microwave's: the view pose,
@@ -1524,7 +1524,7 @@ def run(
     rammp_arm.JOINT_SPEED *= speed
     rammp_arm.GO_TO_SPEED_SCALE = max(0.01, rammp_arm.GO_TO_SPEED_SCALE * speed)
     log = RunLog("open", log_args or {}, ai)
-    recording.set_console(log.dir / "console.log")
+    recording.set_console(log.dir / "console.log" if dc.DEBUG_FILES else None)
     recording.to_console("INFO", f"run log: {log.dir}")
     bag = recording.start_bag(log.dir)
     ok, error = False, None
@@ -1556,7 +1556,7 @@ def run(
             if ok and execute:
                 return_home(ai)
         log.event("open", ok=ok, returned_home=RETURNED_HOME)
-        if ok and not execute and not view_only:
+        if ok and not execute and not view_only and dc.DEBUG_FILES:  # the run dir exists only with debug files on
             _save_plan(ai, log.dir, push)
         say(f"\nOPEN {'OK' if ok else 'STOPPED'}{'' if execute else ' (dry run)'}")
         return ok

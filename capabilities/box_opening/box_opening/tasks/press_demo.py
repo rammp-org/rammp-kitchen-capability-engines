@@ -1541,6 +1541,9 @@ class LineUpEar:
         import threading
 
         self.go = self.stop = False
+        # --hand-carry (tasks/hand_carry): the engine handed the joystick over ({"carry": "go"}), and its Place
+        # here ({"place": true})
+        self.carry_go = self.place = False
         self._closed = False  # the pipe ended: nothing more will ever be heard
         self._stream = sys.stdin if stream is None else stream
         threading.Thread(target=self._listen, name="line-up-ear", daemon=True).start()
@@ -1556,6 +1559,10 @@ class LineUpEar:
                     continue
                 if isinstance(msg, dict) and msg.get("go") is True:
                     self.go = True
+                elif isinstance(msg, dict) and msg.get("carry") == "go":
+                    self.carry_go = True
+                elif isinstance(msg, dict) and msg.get("place") is True:
+                    self.place = True
                 elif isinstance(msg, dict) and msg.get("stop"):
                     self.stop = True
         except (OSError, ValueError):
@@ -1567,6 +1574,7 @@ class LineUpEar:
     def again(self):
         """The next round: neither a go nor a stop heard yet, unless the engine is gone."""
         self.go, self.stop = False, self._closed
+        self.carry_go = self.place = False
 
     def heard(self):
         return self.go or self.stop
@@ -3002,6 +3010,14 @@ def main():
         "and nothing moves before the go",
     )
     ap.add_argument(
+        "--hand-carry",
+        action="store_true",
+        help="for the engine: once the lid is lifted and held, the user carries it with the chair's joystick "
+        '(the run says {"carry": ...} on stdout, and streams the hand on {"carry": "go"} on stdin) and the lid is '
+        'set down where the hand stands on {"place": true}; then back the way it came, and home (tasks/hand_carry). '
+        "Only with --guide",
+    )
+    ap.add_argument(
         "--guide",
         action="store_true",
         help="for the engine (node.Capability._follow): where no press plans from where the chair stands, the "
@@ -3198,6 +3214,8 @@ def main():
         # the engine's answers on stdin, heard for the whole run: its go or stop to the line-up before the
         # run (--line-up), and to each one in the middle of it (--guide)
         ear = LineUpEar() if (getattr(args, "line_up", False) or args.guide) else None
+        # the joystick's carry after the lift (--hand-carry, tasks/hand_carry): it is asked for on this ear too
+        ctx.ear, ctx.hand_carry = ear, bool(getattr(args, "hand_carry", False) and ear is not None)
         if getattr(args, "line_up", False):
             # THE LINE-UP (--line-up; owner 2026-11-16): the user is told which way to drive until the
             # container is where the arm opens it, and nothing of the run starts but on their Open

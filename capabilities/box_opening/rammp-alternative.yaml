@@ -27,8 +27,10 @@ container:
     # starting: body model: cannot read /config/robot/curobo/planner.yaml ... Nothing moved."). And the
     # robot's rest pose, the arm driver's own arm_presets.yaml (rest_pose below, runtime/rest)
     - ./config/robots/current:/config/robot:ro
-  # No GPU: nothing in it runs a model. The box comes from the scene segmenter
+  # The GPU for the look's lid net (perception/lid_net), through JetPack's NVIDIA runtime, not --gpus (as
+  # button_press). Without it the look uses its geometry finder. The box itself comes from the scene segmenter
   # (/perception/object_detections).
+  runtime: nvidia
 # Defaults for every value a deployment may change per robot or from the sheppy
 # TUI; a profile can override only keys listed here.
 params:
@@ -103,6 +105,10 @@ params:
   # missed, the grip from the look pose with no look, its own regrip its only retry. true: the look after
   # the press, and the press once more where the knob reads flush, as flown to 2026-12-03
   check_open: false
+  # once the lid is lifted and held, the user carries it with the chair's joystick (the base in SHARED: the chair
+  # stands still) and presses Place here; the lid is set down there, the hand comes back up and back the way the
+  # joystick took it, and home (tasks/hand_carry). No lid spot is looked for. Off: the planned carry, as before
+  hand_carry: false
   # a run's full lines on the node's console too, between the flight view's (off, with
   # console_file on: kept in that file, and the console is the flight view)
   full_console: false
@@ -187,3 +193,10 @@ subscribes:
   # line-up waiting for the person ends when the screen no longer shows its question. The node's own
   # subscription, held only while an action runs
   - /ui_bridge_node/ue_connection
+  # hand_carry (the joystick's carry of the lid, tasks/hand_carry), only while it runs: the chair's joystick, the arm
+  # driver's stream status, and the MIB's state (self.base, the base in SHARED). Its stream's /setpoint/twist and
+  # self.base's /rammp/drive_command and /base/setpoint/twist are opened only during the carry, so not declared (as
+  # grab_container's self.arm streams)
+  - /rammp/joystick/xy_twist
+  - /stream_status
+  - /rammp/mib/status
