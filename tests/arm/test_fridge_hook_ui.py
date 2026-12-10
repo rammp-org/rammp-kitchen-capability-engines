@@ -163,7 +163,8 @@ def engine(*outcomes, mock=False, allow_execute=True):
         return out
 
     cap._execute = _execute
-    cap._close_base = lambda params, ctx: _execute("close_base", params, ctx)  # the close button
+    # the close button
+    cap._close_base = lambda params, ctx, scene=None: _execute("close_base", params, ctx)
     return cap
 
 
@@ -332,7 +333,7 @@ def test_an_empty_hand_the_close_button_runs_close_base(clock):
     cap, ctx = engine(), Ctx(clock, ["done"])
     result = {"executed": True, "why": "contact"}
     based = []
-    cap._close_base = lambda params, ctx_: based.append(params) or result
+    cap._close_base = lambda params, ctx_, scene=None: based.append(params) or result
     assert press(cap, "close_door", ctx) == result
     assert based == [{"execute": True}] and cap.calls == []
     assert messages(ctx) == [fridge_node.UI_MOVING["close_base"], "Fridge door closed."]
