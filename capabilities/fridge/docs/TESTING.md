@@ -334,9 +334,9 @@ when the gripper is closed at its start, and not when it is open.
 
 ## Runs
 
-Saved in `/tmp/fridge_data/` (`door.json`, `runs/`, `detections/`). Each run has a `console.log` and a rosbag of the
-cameras, boxer's boxes and TF (`-p record_bag:=false` turns it off). Copy them off after a session: `/tmp` is cleared on
-reboot.
+Saved in `/tmp/fridge_data/` (`door.json`; with `-p debug_files:=true`, `runs/` and `detections/`). With
+`debug_files` each run has a `console.log`, and with `-p record_bag:=true` a rosbag of the cameras, boxer's boxes and TF.
+Copy them off after a session: `/tmp` is cleared on reboot.
 
 ## Building offline (no internet)
 
