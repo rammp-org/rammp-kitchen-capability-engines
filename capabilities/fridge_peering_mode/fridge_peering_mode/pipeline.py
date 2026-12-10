@@ -124,6 +124,17 @@ class ScannerWrist:
             if self._on_look is not None:
                 self._on_look(False)
 
+    def latest_stamp_ns(self) -> int | None:
+        """Header stamp (ns) of the newest wrist colour frame currently buffered, or None."""
+        try:
+            from .arm_views import itm_stamp_ns
+
+            with self._s._lock:
+                color = self._s._colors[-1] if self._s._colors else None
+            return None if color is None else itm_stamp_ns(color.header.stamp)
+        except Exception:  # noqa: BLE001
+            return None
+
     def latest(self, *, exact_tf: bool = False):
         s = self._s
         try:
@@ -132,17 +143,54 @@ class ScannerWrist:
             from .shelf_io import image_array
 
             with s._lock:
-                color = s._colors[-1] if s._colors else None
+                colors = list(s._colors)
                 depths = list(s._depths)
                 info = s._info
-            if color is None or info is None:
+            if not colors or info is None:
                 return None
-            c_ns = itm_stamp_ns(color.header.stamp)
-            depth = None
-            if depths:
+
+            def pair_depth(c_ns: int):
+                if not depths:
+                    return None
                 cand = min(depths, key=lambda m: abs(itm_stamp_ns(m.header.stamp) - c_ns))
                 if abs(itm_stamp_ns(cand.header.stamp) - c_ns) <= SYNC_S * 1e9:
-                    depth = cand
+                    return cand
+                return None
+
+            color = depth = T = None
+            c_ns = 0
+            if exact_tf and hasattr(s, "_tf") and s._tf is not None:
+                import rammp_arm
+                from rclpy.time import Time
+                from tf2_ros import TransformException
+
+                from .front_measure import _matrix
+
+                # Walk newest -> oldest so a 10-30 ms TF lag behind OAK-D picks the newest
+                # frame TF has reached instead of dropping 100% of frames.
+                for cand_c in reversed(colors):
+                    cand_ns = itm_stamp_ns(cand_c.header.stamp)
+                    cand_d = pair_depth(cand_ns)
+                    if cand_d is None:
+                        continue
+                    try:
+                        tr = s._tf.lookup_transform(
+                            rammp_arm.FRAME,
+                            cand_c.header.frame_id,
+                            Time.from_msg(cand_c.header.stamp),
+                        )
+                    except TransformException:
+                        continue
+                    color, depth, T, c_ns = cand_c, cand_d, _matrix(tr), cand_ns
+                    break
+                if color is None:
+                    return None
+            else:
+                color = colors[-1]
+                c_ns = itm_stamp_ns(color.header.stamp)
+                depth = pair_depth(c_ns)
+                T = s._pose_at(color.header.frame_id, color.header.stamp)
+
             K = np.asarray(info.k, dtype=float).reshape(3, 3)
             arr, is_bgr = image_array(color)
             if arr is None:
@@ -157,16 +205,6 @@ class ScannerWrist:
                 K_d = K.copy()
                 K_d[0, :] *= d.shape[1] / float(info.width)
                 K_d[1, :] *= d.shape[0] / float(info.height)
-            if exact_tf and hasattr(s, "_tf") and s._tf is not None:
-                import rammp_arm
-
-                from .front_measure import _matrix
-
-                T = _matrix(
-                    s._tf.lookup_transform(rammp_arm.FRAME, color.header.frame_id, color.header.stamp)
-                )
-            else:
-                T = s._pose_at(color.header.frame_id, color.header.stamp)
             return st.WristFrame(rgb, d, K_c, K_d, T, c_ns)
         except Exception as exc:  # noqa: BLE001 -- no frame is an answer
             if not self._err_logged and self._log is not None:

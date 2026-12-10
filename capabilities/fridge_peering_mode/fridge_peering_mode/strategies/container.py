@@ -373,16 +373,23 @@ class WristCameraAdapter:
     detect_ring expects: upright BGR colour + aligned float32 depth (metres), intrinsics and
     pose_in_base."""
 
-    def __init__(self, wrist):
+    def __init__(self, wrist, *, exact_tf: bool = False, fresh: bool = False):
         self._wrist = wrist
+        self._exact_tf = bool(exact_tf)
+        self._min_stamp: int | None = None
+        if fresh and hasattr(wrist, "latest_stamp_ns"):
+            self._min_stamp = wrist.latest_stamp_ns()
         self._turns: int | None = None
         self._frame = None
         self.stamp: int | None = None
 
     def frame(self, timeout: float, after=None):
+        floor = self._min_stamp
+        if after is not None:
+            floor = after if floor is None else max(after, floor)
         deadline = time.monotonic() + max(float(timeout), 0.0)
         while True:
-            if getattr(self, "_exact_tf", False):
+            if self._exact_tf:
                 try:
                     f = self._wrist.latest(exact_tf=True)
                 except TypeError:
@@ -393,7 +400,7 @@ class WristCameraAdapter:
                 f is not None
                 and f.color is not None
                 and f.depth is not None
-                and (after is None or f.stamp_ns > after)
+                and (floor is None or f.stamp_ns > floor)
             ):
                 break
             if time.monotonic() >= deadline:
@@ -546,8 +553,7 @@ class LocalBrim:
 
         a = grasp.grasp_orientation(yaw_deg)[:2, 2]
         a = a / max(float(np.linalg.norm(a)), 1e-6)
-        cam = WristCameraAdapter(self._wrist)
-        cam._exact_tf = True
+        cam = WristCameraAdapter(self._wrist, exact_tf=True)
         last_stamp = None
         hits: list[tuple] = []  # (ring, conf, bbox_frac)
         t0 = time.monotonic()
@@ -673,7 +679,7 @@ class LocalBrim:
             model = self._loader.get(checkpoint=checkpoint)
         except NoDetector:
             return False, [], after
-        cam = WristCameraAdapter(self._wrist)
+        cam = WristCameraAdapter(self._wrist, fresh=(after is None))
         got = cam.frame(timeout=1.5, after=after)
         if got is None:
             return False, [], after
@@ -735,7 +741,7 @@ class LocalBrim:
             detect_ring = grasp.detect_ring
             abort_cls = (grasp.Abort,)
         t0 = time.monotonic()
-        cam = WristCameraAdapter(self._wrist)
+        cam = WristCameraAdapter(self._wrist, fresh=True)
         try:
             if self._detect_fn is not None:
                 edge, ev = detect_ring(cam, model, yaw_deg, checkpoint)

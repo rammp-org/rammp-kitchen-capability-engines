@@ -367,8 +367,7 @@ class CanStrategy:
         model = self._can_loader.get(timeout_s=2.0)
         if model is None:
             return
-        cam = WristCameraAdapter(wrist)
-        cam._exact_tf = True
+        cam = WristCameraAdapter(wrist, exact_tf=True)
         c_est = np.asarray(item.center, dtype=float)
         last_stamp = None
         t0 = time.monotonic()
@@ -435,7 +434,7 @@ class CanStrategy:
         model = self._can_loader.get(timeout_s=0.5)
         if model is None:
             return None
-        cam = WristCameraAdapter(wrist)
+        cam = WristCameraAdapter(wrist, fresh=True)
         c_est = np.asarray(item.center, dtype=float)
         debug_dir = str(cfg.get("grab_refine_debug_dir", "") or "")
         after_stamp = None
