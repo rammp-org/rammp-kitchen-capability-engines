@@ -62,7 +62,9 @@ JOY_TOPIC = "/rammp/joystick/xy_twist"
 HAND_RAISE_M = 0.06  # the hand over the lift's top while carried
 HAND_BOX_M = 0.35  # the target within this of the lift's top, in x and y
 HAND_MIN_REACH_M = 0.30  # ... and at least this far from the arm's base axis
-HAND_CARRY_MAX_S = 300.0  # no Place here within this: the lid goes back on the box
+# no time limit on the person's carry (the owner, 12-10: where the lid goes is never the run's failure): it ends on
+# Place here or a stop
+HAND_CARRY_MAX_S = float("inf")
 PATH_STEP_M = 0.01
 GO_WAIT_S = 15.0  # the engine's go (the chair in SHARED) within this, or no carry
 # The set-down at the user's spot, gentler than the planned one's (SETDOWN_PAST_M 8 mm, PLACE_TOUCH_SPEED): snorlax

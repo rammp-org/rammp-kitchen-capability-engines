@@ -6055,18 +6055,41 @@ def hand_carry_and_place(ctx, cfg, runner):
     (watch_setdown), and _release_and_home with the retreat back up to there, the joystick's path reversed and
     home planned from its end. No Place here (the hand-over refused, its time, the stream refused): the lid goes
     back on the box (put_lid_back). Returns the exit code."""
-    from box_opening.runtime import approach
     from box_opening.tasks import hand_carry as hc
 
     table_z = getattr(ctx, "hand_table_z", None)  # the scene camera's table the box stands on (reach_press)
     if table_z is None:
-        return put_lid_back(ctx, cfg, runner, "the joystick's carry has no table height from the scene camera")
-    runner.note("hand_carry", stage="asked")
-    placed, path, why = hc.carry_by_hand(ctx, ctx.ear)
-    hc.fresh_joints(ctx.client)  # however it ended: the run's node heard no joint state while it streamed
-    runner.note("hand_carry", stage="placed" if placed else "ended", why=why, path_points=len(path))
-    if not placed:
-        return put_lid_back(ctx, cfg, runner, "the joystick's carry ended without Place here (%s)" % why)
+        # (the owner, 12-10: where the lid goes is the person's, never the run's failure) the table the box itself
+        # stands on: the set-down goes down until it feels it, no lower than SETDOWN_PAST_M under it
+        table_z = float(ctx.cpose.xyz[2])
+        log.info("[press_demo] the joystick's carry: no table height from the scene camera, the box's: %.3f" % table_z)
+    while True:
+        runner.note("hand_carry", stage="asked")
+        placed, path, why = hc.carry_by_hand(ctx, ctx.ear)
+        hc.fresh_joints(ctx.client)  # however it ended: the run's node heard no joint state while it streamed
+        runner.note("hand_carry", stage="placed" if placed else "ended", why=why, path_points=len(path))
+        if not placed:
+            # a stop, or the stream or the driver refused: the arm cannot be carried, and the lid goes back
+            return put_lid_back(ctx, cfg, runner, "the joystick's carry ended without Place here (%s)" % why)
+        code = _hand_place(ctx, cfg, runner, path, table_z)
+        if not isinstance(code, SetDownAgain):
+            return code
+        # no set-down from where the person put the lid: the joystick again, from there (no failure of the run)
+        log.info("[press_demo] no set-down from where Place here was pressed (%s): the joystick again" % code.why)
+        runner.note("hand_carry", stage="again", why=code.why)
+
+
+class SetDownAgain:
+    """_hand_set_down's answer where it cannot set the lid down from where the person put it: carried again."""
+
+    def __init__(self, why):
+        self.why = why
+
+
+def _hand_place(ctx, cfg, runner, path, table_z):
+    """_hand_set_down with the counter's edge boxes not held (below), put back as it ends."""
+    from box_opening.runtime import approach
+
     # The counter's edges as keep-out boxes (press_demo.keep_out_counter) are not held against the set-down at the
     # user's spot, its retreat and the way back: on a table with things on it the edge finder reads their sides as
     # counter edges (snorlax 12-10 08:59: 8 "edges", one 74 mm deep, and the touch refused 1 mm into one's 25 mm
@@ -6100,7 +6123,7 @@ def _hand_set_down(ctx, cfg, runner, path, table_z):
     hover = [float(v) for v in p]
     contact_z = tcp_z(float(table_z) + float(ctx.model.lid_dims[2]) - GRIP_BELOW_LID_M)
     if hover[2] <= contact_z:
-        return put_lid_back(ctx, cfg, runner, "the hand stands below where the lid would meet the table")
+        return SetDownAgain("the hand stands below where the lid would meet the table")
 
     def set_down_lines(at, over):
         """The straight lines down from joints `at` over `over` (the hand there), to the touch past the table and
@@ -6147,12 +6170,9 @@ def _hand_set_down(ctx, cfg, runner, path, table_z):
                 hover = over
                 break
         if lines is None:
-            return put_lid_back(
-                ctx,
-                cfg,
-                runner,
+            return SetDownAgain(
                 "no straight set-down from where Place here was pressed (%s), nor from %d points back along the way "
-                "it came" % (why, tried),
+                "it came" % (why, tried)
             )
     k_z = float(dp.fingertip_stiffness_z(chain, lines[0][-1]))
     down_speed = max(float(cfg.setdown_speed), rp.free_line_speed(ctx))
@@ -8101,6 +8121,10 @@ def _release_and_home(ctx, cfg, runner, carry, drop, tier, home, why, search=Non
         _video(ctx, "NO TABLE FELT: the lid let go at the touch's end")
     if not met and kept and not let_go_at_end:
         felt = refused[1] if refused else "nothing says the lid met the table"
+        if getattr(ctx, "hand_carry", False):
+            # the person's spot, no table felt under it (the owner, 12-10: never the run's failure): the joystick
+            # again from where the hand stands, the lid still held (hand_carry_and_place)
+            return SetDownAgain("no table felt under the lid (%s)" % felt)
         if search is None:
             return carry_back(ctx, cfg, runner, carry, felt)
         blind = watch is None or refused is None or refused[0] == "failed" or not (watched or {}).get("watched", True)

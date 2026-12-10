@@ -117,7 +117,7 @@ PARAMS = {
     # chair stands still) and presses Place here; the lid is set down there, the hand comes back up and back
     # the way the joystick took it, and home (tasks/hand_carry). Off: the planned carry to the spot chosen
     # before the press, as before
-    "hand_carry": False,
+    "hand_carry": True,  # the owner, 12-10: the person places the lid, never the arm
     # with wrist_first, for a selection that is NO detection of the scene camera's (the selected id in none of
     # its frames: the UI's object list typed by hand): the wrist looks from its own views, tied to nothing, and
     # what it finds is taken only where it is the ONE container it sees; two or more, NO BOX. Off (the default):
@@ -188,9 +188,11 @@ PARAMS = {
     "line_up_sweet_xy": [0.65, 0.0],
     "line_up_tolerance": [0.06, 0.08, 8.0],  # along m, across m, yaw deg: grab's, loose as the microwave's found
     "line_up_table_s": 300.0,
-    "scene_color_topic": "/scene_camera/color/image_raw",
-    "scene_depth_topic": "/scene_camera/depth/image_rect_raw",
-    "scene_camera_info_topic": "/scene_camera/color/camera_info",
+    # the camera the guide is drawn on: the wrist's, the arm homed and its wrist turned to look first (the owner,
+    # 12-10: home the arm, then the wrist camera on the UI)
+    "line_up_color_topic": "/wrist_camera/color/image_raw",
+    "line_up_depth_topic": "/wrist_camera/depth/image_rect_raw",
+    "line_up_camera_info_topic": "/wrist_camera/color/camera_info",
     # how far from the arm's base (m) the line-up trusts the boundary: a container further out is told to come
     # closer, though the run's proof plans a press for it there. 0 (the default): as far as the proof plans.
     # A deployment's own: on flatbot the proof plans presses to about 0.90 m, and the arm has opened boxes
@@ -1898,18 +1900,20 @@ class Capability(CapabilityEngine):
         if lines is not None:
             lines.keep(text, logging.getLevelName(level))
 
-    def _lined_up_run(self, ctx, env, action_id, instance_id, ask):
+    def _lined_up_run(self, ctx, env, action_id, instance_id, ask, table=False):
         """The run started with --line-up and taken through its line-up (_run_lines_up): the Run, told to
         go on the user's yes. Until then it only watches: with wrist_first the wrist turned to look, gently,
         where the arm stands at rest; without it the scene camera alone, the arm at rest."""
         argv = self._argv(action_id, instance_id) + ["--line-up", "--guide"]
+        if table and "--wrist-first" not in argv:
+            argv.append("--wrist-first")  # home first, then the wrist turned to look: the guide's camera
         # (its time: the whole budget from here, the line-up inside it; by hand, from its go: budget_env)
         run_ = Run(argv, budget_env(env, RUN_BUDGET_S, ask.timed), ask.view.relay(LOGGER.log), talk=True)
         self._run = run_  # a shutdown stops it (_on_shutdown)
-        self._run_lines_up(ctx, env, run_, action_id, instance_id, ask)
+        self._run_lines_up(ctx, env, run_, action_id, instance_id, ask, table=table)
         return run_
 
-    def _run_lines_up(self, ctx, env, run_, action_id, instance_id, ask, asked=None):
+    def _run_lines_up(self, ctx, env, run_, action_id, instance_id, ask, asked=None, table=False):
         """`run_`, which watches the container, taken through one line-up; returns once it is told to go,
         on the user's yes alone. Before its first move (--line-up), or in the middle of it (`asked`: its
         request to be guided, where no press plans from where the chair stands: press_demo.guide_chair).
@@ -2006,7 +2010,10 @@ class Capability(CapabilityEngine):
                 raise EngineError(
                     "not_lined_up", LINE_UPS_SPENT % (why, ask.waited_s, UI_LINE_UPS_MAX_S), recoverable=True
                 )
-            self._line_up(ctx, source, ask, on_cancel=stop_first, asked=asked)
+            if table:
+                self._table_line_up(ctx, env)  # the shared guide on the wrist camera (ui_line_up_table)
+            else:
+                self._line_up(ctx, source, ask, on_cancel=stop_first, asked=asked)
             if self._cancelled_before_go(ctx):
                 raise Cancelled()  # ended as any cancel of the line-up is, below: the run is never told to go
         except BaseException as e:
@@ -2467,13 +2474,25 @@ class Capability(CapabilityEngine):
         name = time.strftime("console-%Y%m%d-%H%M%S.log", time.gmtime())
         return "runs/%s" % name if lines.to_file(Path(runs) / name) else None
 
-    def _table_line_up(self, ctx):
-        """The shared table line-up guide before the run (ui_line_up_table), until the person presses Open, offered
-        only once lined up (or Stop). Refused, nothing moved, where no one lines up within line_up_table_s."""
+    def _table_line_up(self, ctx, env=None):
+        """The shared table line-up guide (ui_line_up_table), drawn on the wrist camera while the run (started
+        with --line-up --wrist-first: _lined_up_run) has homed the arm and turned its wrist to look, until the
+        person presses Open (or Stop). Open is offered once the container's lid is inside the arm's reach for
+        opening it (table_guide.reach_check), not at one exact spot (the owner, 12-10); where the arm's URDF
+        cannot be read, once the chair is within line_up_tolerance of line_up_sweet_xy. Refused, nothing
+        pressed, where no one lines up within line_up_table_s."""
         from . import table_guide
 
         ui = RunUI(ctx, PANEL_TITLE, cancel=lambda: cancel_own_run(self), logger=self.get_logger())
-        topics = [self._param(k) for k in ("scene_color_topic", "scene_depth_topic", "scene_camera_info_topic")]
+        topics = [self._param(k) for k in ("line_up_color_topic", "line_up_depth_topic", "line_up_camera_info_topic")]
+        urdf = state_dir(env) / "arm_robot_description.urdf"
+        try:
+            reachable = table_guide.reach_check(config_path(self._param("container"), "containers"), urdf)
+        except Exception as e:  # noqa: BLE001 -- any: the guide then lines up on its tolerance, said
+            reachable = None
+            self.get_logger().warning("line-up: no reach check (%s): lined up within the tolerance" % e)
+        if reachable is None:
+            self.get_logger().warning("line-up: no arm URDF at %s: lined up within the tolerance" % urdf)
         try:
             table_guide.line_up(
                 self,
@@ -2484,9 +2503,10 @@ class Capability(CapabilityEngine):
                 self._param("line_up_sweet_xy"),
                 self._param("line_up_tolerance"),
                 self._param("line_up_table_s"),
+                reachable=reachable,
             )
         except TimeoutError as e:
-            raise EngineError("refused", f"{e} -- nothing moved", recoverable=True) from None
+            raise EngineError("refused", f"{e} -- nothing pressed", recoverable=True) from None
         finally:
             ui.hide_overlay()
 
@@ -2550,9 +2570,10 @@ class Capability(CapabilityEngine):
         # goal), every write and the run's argv
         instance_id = self.instance_id
         lines_up, carried, refused = self._lines_up(instance_id)
-        if ui and action_id == "open_box" and self._param("ui_line_up_table") and not self.mock:
-            self._table_line_up(ctx)
-            lines_up = False  # lined up with the table on the shared guide: the run's own line-up is not shown
+        # the shared table guide (ui_line_up_table) in the run's own line-up's place: the run started at once,
+        # homing the arm and turning its wrist to look, held until the person's Open (_lined_up_run)
+        table = bool(ui and action_id == "open_box" and self._param("ui_line_up_table") and not self.mock)
+        lines_up = lines_up or table
         t0 = time.monotonic()
         ask = Asking(
             ui,
@@ -2593,7 +2614,7 @@ class Capability(CapabilityEngine):
             # the cameras) while the user lines up: started only on the yes, as it was without wrist_first,
             # 3.7 s of the 4.2 s from Open to the box's fix were the new process starting (2026-12-08 21:43).
             # Its budget runs from here, the line-up inside it (for a goal sent by hand, from its go: went_at)
-            run_ = self._lined_up_run(ctx, env, action_id, instance_id, ask)
+            run_ = self._lined_up_run(ctx, env, action_id, instance_id, ask, table=table)
             went_at = time.monotonic()
         elif lines_up:
             # the mock: nothing moves, and nothing runs but on the line-up's yes. Its box comes into reach over

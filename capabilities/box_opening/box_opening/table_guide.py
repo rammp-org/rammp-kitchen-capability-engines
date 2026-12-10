@@ -20,10 +20,35 @@ def open_task(sweet_xy):
     )
 
 
-def line_up(engine, ctx, ui, topics, log, sweet_xy, tolerance, timeout_s):
+def reach_check(container_path, urdf_path):
+    """A callable (x, y in arm_mount, the table's top z) -> bool: whether the lid of the container standing there
+    is inside the arm's reach for opening it -- reach_press.out_of_reach, the bound the run itself refuses a
+    reach on before any planner is asked -- or None where the arm's URDF cannot be read."""
+    from pathlib import Path
+
+    if not Path(urdf_path).is_file():
+        return None
+    from box_opening.models.container import ContainerModel
+    from box_opening.runtime import approach
+    from box_opening.tasks import reach_press
+
+    model = ContainerModel.load(str(container_path))
+    approach.set_chain_root("arm_mount", str(urdf_path))
+    if not approach.chain_ready()[0]:
+        return None
+    height = float(model.dims[2])
+
+    def reachable(xyz):
+        x, y, table_z = (float(v) for v in xyz)
+        return not reach_press.out_of_reach(model, (x, y, table_z + height))
+
+    return reachable
+
+
+def line_up(engine, ctx, ui, topics, log, sweet_xy, tolerance, timeout_s, reachable=None):
     """The guide until the person presses Open (or Stop): the shared guide's run. `topics`: the scene camera's
     (colour, depth, camera_info); `tolerance`: (along m, across m, yaw deg). Raises TimeoutError where no one lines
-    up within `timeout_s`."""
+    up within `timeout_s`. `reachable` (reach_check's): lined up once the container is in the arm's reach."""
     along, across, yaw_deg = (float(v) for v in tolerance)
     return line_up_run.run(
         engine,
@@ -34,4 +59,5 @@ def line_up(engine, ctx, ui, topics, log, sweet_xy, tolerance, timeout_s):
         log,
         timeout_s=float(timeout_s),
         tolerance=line_up_guide.Tolerance(along, across, yaw_deg),
+        reachable=reachable,
     )

@@ -42,10 +42,14 @@ def run(
     spot_arm=None,
     timeout_s=300.0,
     tolerance=G.TOLERANCE,
+    reachable=None,
 ):
     """Until the person presses task.button (or task.anyway). `topics`: (colour, depth, camera_info) of the scene
     camera. `spot_arm`: the place's spot (x, y, z in arm_mount, now), None for the grab (the container is measured).
-    Returns (lined up when pressed, the spot in arm_mount now or None). Raises Cancelled on Stop, TimeoutError."""
+    Returns (lined up when pressed, the spot in arm_mount now or None). Raises Cancelled on Stop, TimeoutError.
+    `reachable`: None, or a callable (the item's x, y in arm_mount and the table's top z) -> bool that says the
+    chair is lined up in place of the tolerance round the sweet spot (box opening: inside the arm's reach).
+    The camera's pose is read again every loop: a camera on the arm (the wrist's) may still be moving."""
     from rammp_perception_interfaces.msg import ObjectDetections
     from ramms_ui_tools import ros as uiros
     from rclpy.qos import qos_profile_sensor_data
@@ -113,11 +117,29 @@ def run(
     feed.start()
     ui.show_overlay()
     said, said_at, beat, last_obj, looks, found = None, 0.0, t0, None, 0, 0
+    asked = [None, False]  # reachable's last item (arm_mount) and its answer: asked again once it moves 5 mm
+
+    def lined_up(view):
+        if reachable is None:
+            return view.parking.state == PARKED
+        fixed, P = g.fixed, odom()
+        if fixed is None or fixed[1] is None or P is None or g.top_z is None:
+            return False
+        ib = P.inverse().points([fixed[1]])[0]
+        item = G.apply(np.linalg.inv(T_base_arm), [float(ib[0]), float(ib[1]), float(g.top_z)])[0]
+        if asked[0] is None or float(np.linalg.norm(item - asked[0])) > 0.005:
+            asked[0], asked[1] = item, bool(reachable(tuple(float(v) for v in item)))
+        return asked[1]
+
     try:
         while True:
             now = time.monotonic()
             if now - t0 > timeout_s:
                 raise TimeoutError(f"line-up: not lined up in {timeout_s:.0f} s")
+            T_cam = tf("base_link", cam_frame)
+            if T_cam is not None:
+                with lock:
+                    g.T_base_cam = T_cam
             if now - beat >= BEAT_S:
                 ctx.progress("line_up", 0.0, "lining up the chair")
                 beat = now
@@ -166,9 +188,16 @@ def run(
             with lock:
                 view = g.view()
             text, key = G.sentence(view.parking, task)
+            lined = lined_up(view)
+            if reachable is not None:
+                key = (key, lined)
+                if lined and view.parking.state != PARKED:
+                    text = f"The chair is close enough: {task.item} is in reach. Press {task.button}."
+                elif not lined and view.parking.state == PARKED:
+                    text = f"Not in reach yet: move the chair a little closer to {task.item}."
             if key != said and time.monotonic() - said_at >= PANEL_MIN_S:
                 # a task with no "anyway" (box opening) offers its button only once the chair is lined up
-                label = task.button if view.parking.state == PARKED else task.anyway
+                label = task.button if lined else task.anyway
                 go = [{"button_id": "go", "label": label}] if label else []
                 ui.send(text, [*go, {"button_id": "stop", "label": "Stop"}])
                 said, said_at = key, time.monotonic()
@@ -183,7 +212,7 @@ def run(
                 )
                 log(f"line-up ({task.name}): {view.parking.state} {where}({found}/{looks} looks found the table)")
             if ui._wait({"go"}, LOOP_S) == "go":  # Stop raises (the UI's own cancel)
-                lined = view.parking.state == PARKED
+                lined = lined_up(view)
                 log(f"line-up ({task.name}): {label} pressed, {'lined up' if lined else 'NOT lined up'}")
                 spot_now = None
                 if spot_odom is not None:
