@@ -41,11 +41,12 @@ from box_opening import LOGGER as log
 
 # the carry's servo
 RATE_HZ = 50.0
-STREAM_TIMEOUT_S = 1.0  # the driver closes the stream when setpoints stop for this long (> 1 / RATE_HZ)
-# A pose stream, not a twist: the hand goes to where it is told to be, so a late setpoint holds it there instead of
-# carrying it on at the last speed. The run's other threads (its cameras' grabbers, the video) held its loop up 404 ms
-# once on snorlax (12-10 09:12), past a twist stream's 0.3 s timeout: the driver closed it
-CONTROLLER = "ee_pose_position"
+STREAM_TIMEOUT_S = 0.2  # the driver closes the stream when setpoints stop for this long (> 1 / RATE_HZ)
+# A twist stream, as the arm panel's jog: the pose stream did not move the arm (12-10 10:21). Streamed from a process
+# of its own (_carry_child): from the run's, its other threads held a tick up 404 ms (12-10 09:12) and the driver
+# closed the stream
+CONTROLLER = "ee_twist"
+CHILD_START_S = 15.0  # the stream's process up and its stream open within this
 MAX_SPEED = 0.06  # m/s: how fast the stick slides the target, full deflection
 EXPO = 2.0  # the stick's magnitude shaped (1 = linear): fine moves near neutral
 DEADZONE = 0.08
@@ -136,131 +137,169 @@ def ask_engine(ear, out, n=1):
     return False
 
 
-class _Io:
-    """The carry's own ROS node, spun on its own thread: the stick, the joint states (into the run's client, as its
-    own /joint_states callback keeps them) and the driver's /stream_status. The run's node is never spun here: its
-    camera callbacks took long enough that the stream missed its STREAM_TIMEOUT_S (snorlax 12-10 09:07: the
-    driver's stream closed, 7160 setpoints rejected, the arm never moved)."""
+def _carry_child(conn, p0_tool):
+    """The carry's streaming loop, in a process of its own (the arm panel's jog, kinova_gen3_panel, streams from its
+    own process too): its own rclpy, node and interpreter, so nothing of the run's (its cameras' grabbers, its
+    video, the GIL) holds it up. Answers on `conn`: ("open", None) or ("fail", why) once, then, at the end, ("done",
+    placed, why, path, worst_ms). Hears "place" or "stop" on it; the pipe's end (the run gone) is a stop."""
+    import signal
+    import threading
 
-    def __init__(self, client):
-        import threading
+    import rclpy
+    from rammp_arm_interfaces.msg import EeState, StreamStatus, TwistSetpoint
+    from rammp_arm_interfaces.srv import CloseStream, OpenStream
+    from rammp_peripheral_interfaces.msg import XYTwist
+    from rclpy.executors import SingleThreadedExecutor
+    from rclpy.qos import (
+        DurabilityPolicy,
+        HistoryPolicy,
+        QoSProfile,
+        ReliabilityPolicy,
+        qos_profile_sensor_data,
+    )
+    from scipy.spatial.transform import Rotation
 
-        import rclpy
-        from rammp_arm_interfaces.msg import StreamStatus
-        from rammp_peripheral_interfaces.msg import XYTwist
-        from rclpy.executors import SingleThreadedExecutor
-        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
-        from sensor_msgs.msg import JointState
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # the run's Ctrl+C is the run's: it says "stop" down the pipe
+    rclpy.init()
+    node = rclpy.create_node("box_opening_hand_carry")
+    joy = _Joy()
+    st = {"ee": None, "ee_at": 0.0, "open": None}
 
-        self.node = rclpy.create_node("box_opening_hand_carry")
-        self.joy = _Joy()
-        self.stream_open = None  # the driver's /stream_status open, as last heard
-        self.ee = None  # (position, quat xyzw) of /ee_state's frame in arm_mount, as last heard
-        from rammp_arm_interfaces.msg import EeState
+    def on_ee(m):
+        p, o = m.pose.position, m.pose.orientation
+        R = Rotation.from_quat([o.x, o.y, o.z, o.w]).as_matrix()
+        st["ee"], st["ee_at"] = (np.array([p.x, p.y, p.z], float), R), time.monotonic()
 
-        self.node.create_subscription(EeState, "/ee_state", self._on_ee, qos_profile_sensor_data)
-        self.node.create_subscription(XYTwist, JOY_TOPIC, self.joy, qos_profile_sensor_data)
-        self.node.create_subscription(JointState, "/joint_states", client._js_cb, qos_profile_sensor_data)
-        latched = QoSProfile(
-            depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL
-        )
-        self.node.create_subscription(StreamStatus, "/stream_status", self._on_status, latched)
-        self._exe = SingleThreadedExecutor()
-        self._exe.add_node(self.node)
-        self._thread = threading.Thread(target=self._spin, name="hand-carry-io", daemon=True)
-        self._stop = False
-        self._thread.start()
+    def on_status(m):
+        st["open"] = bool(m.open)
 
-    def _on_ee(self, msg):
-        p, o = msg.pose.position, msg.pose.orientation
-        self.ee = (np.array([p.x, p.y, p.z], float), np.array([o.x, o.y, o.z, o.w], float))
+    latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+    node.create_subscription(XYTwist, JOY_TOPIC, joy, qos_profile_sensor_data)
+    node.create_subscription(EeState, "/ee_state", on_ee, qos_profile_sensor_data)
+    node.create_subscription(StreamStatus, "/stream_status", on_status, latched)
+    open_cli = node.create_client(OpenStream, "/open_stream")
+    close_cli = node.create_client(CloseStream, "/close_stream")
+    sp_qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=1)
+    pub = node.create_publisher(TwistSetpoint, "/setpoint/twist", sp_qos)
+    exe = SingleThreadedExecutor()
+    exe.add_node(node)
+    spinning = {"on": True}
 
-    def _on_status(self, msg):
-        self.stream_open = bool(msg.open)
-
-    def _spin(self):
-        while not self._stop:
+    def spin():
+        while spinning["on"]:
             try:
-                self._exe.spin_once(timeout_sec=0.01)
-            except Exception:  # noqa: BLE001 -- the context shut down as the run ends
+                exe.spin_once(timeout_sec=0.005)
+            except Exception:  # noqa: BLE001 -- shutting down
                 return
 
-    def close(self):
-        self._stop = True
-        self._thread.join(timeout=1.0)
+    threading.Thread(target=spin, daemon=True).start()
+
+    def call(cli, req, timeout_s):
+        if not cli.wait_for_service(timeout_sec=timeout_s):
+            return None
+        fut = cli.call_async(req)
+        t0 = time.monotonic()
+        while not fut.done() and time.monotonic() - t0 < timeout_s:
+            time.sleep(0.002)
+        return fut.result() if fut.done() else None
+
+    def send(tw):
+        m = TwistSetpoint()
+        lin, ang = m.twist.linear, m.twist.angular
+        lin.x, lin.y, lin.z, ang.x, ang.y, ang.z = (float(v) for v in tw)
+        pub.publish(m)
+
+    opened, placed, why, path, worst = False, False, None, [], 0.0
+    try:
+        t0 = time.monotonic()
+        while st["ee"] is None and time.monotonic() - t0 < 3.0:
+            time.sleep(0.01)
+        if st["ee"] is None:
+            conn.send(("fail", "no /ee_state from the driver"))
+            return
+        while pub.get_subscription_count() == 0 and time.monotonic() - t0 < 3.0:
+            time.sleep(0.01)  # the driver's subscriber matched first, or the first setpoints go nowhere
+        ee0, R0 = st["ee"]
+        res = call(open_cli, OpenStream.Request(controller=CONTROLLER, timeout_s=STREAM_TIMEOUT_S), 3.0)
+        if res is None or not res.accepted:
+            conn.send(("fail", "/open_stream %s" % ("did not answer" if res is None else "refused: %s" % res.message)))
+            return
+        opened = True
+        send(np.zeros(6))
+        conn.send(("open", None))
+        target = ee0.copy()  # raised to HAND_RAISE_M at MAX_SPEED, then slid by the stick
+        raise_z = float(ee0[2]) + HAND_RAISE_M
+        path = [ee0.copy()]
+        neutral, period = False, 1.0 / RATE_HZ
+        t_open = last = time.monotonic()
+        while True:
+            try:
+                if conn.poll():
+                    msg = conn.recv()
+                    if msg == "place":
+                        placed = True
+                        break
+                    why = "stopped"
+                    break
+            except (EOFError, OSError):
+                why = "the run is gone"
+                break
+            now = time.monotonic()
+            gap, last = now - last, now
+            worst = max(worst, gap)
+            if st["open"] is False and now - t_open > 0.5:
+                why, opened = "the driver closed the stream (worst tick %.0f ms)" % (1000 * worst), None
+                break
+            if now - t_open > HAND_CARRY_MAX_S:
+                why = "no Place here within %.0f s" % HAND_CARRY_MAX_S
+                break
+            ee = st["ee"]
+            if ee is None or now - st["ee_at"] > 0.2:
+                send(np.zeros(6))  # no fresh pose: nothing to servo on, the hand held
+            else:
+                p, R = ee
+                dt = min(gap, 2.0 / RATE_HZ)
+                target[2] = min(raise_z, float(target[2]) + MAX_SPEED * dt)
+                s = joy.stick()
+                if s is not None and not neutral and float(np.linalg.norm(s)) == 0.0:
+                    neutral = True
+                if s is not None and neutral:
+                    # stick right is the user's right: -y in the arm's frame (x ahead, y left); forward is +x
+                    nxt = clamp_target(target + MAX_SPEED * dt * np.array([s[1], -s[0], 0.0]), ee0[:2])
+                    if float(np.linalg.norm(nxt[:2] - p[:2])) <= MAX_LEAD_M:
+                        target = nxt
+                send(servo_twist(target, p, R0, R))
+                if float(np.linalg.norm(p - path[-1])) >= PATH_STEP_M:
+                    path.append(p.copy())
+            time.sleep(max(0.0, period - (time.monotonic() - now)))
+    finally:
+        if opened is not False:
+            # always closed, even where /stream_status said it was: a session left open refuses every goal after
+            # it (12-10 10:22: the put-back refused, "a stream session open")
+            for _ in range(3):
+                send(np.zeros(6))
+                time.sleep(0.01)
+            call(close_cli, CloseStream.Request(), 1.0)
         try:
-            self._exe.remove_node(self.node)
-            self.node.destroy_node()
+            tool_path = [(np.asarray(p0_tool) + (q - path[0])).tolist() for q in path] if path else []
+            conn.send(("done", placed, why, tool_path, 1000.0 * worst))
+        except (EOFError, OSError, BrokenPipeError):
+            pass
+        spinning["on"] = False
+        try:
+            node.destroy_node()
+            rclpy.shutdown()
         except Exception:  # noqa: BLE001
             pass
 
 
-class _Stream:
-    """The driver's streaming session on CONTROLLER from the carry's node (capability_engine's Stream, as the run
-    has no self.arm): open, send twists, close on the hold (zeros). The node is spun elsewhere (_Io)."""
-
-    def __init__(self, node):
-        from rammp_arm_interfaces.msg import PoseSetpoint
-        from rammp_arm_interfaces.srv import CloseStream, OpenStream
-        from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
-
-        self._msg = PoseSetpoint
-        self._open = node.create_client(OpenStream, "/open_stream")
-        self._close = node.create_client(CloseStream, "/close_stream")
-        qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=1)
-        self._pub = node.create_publisher(PoseSetpoint, "/setpoint/pose", qos)
-        self.hold = None  # the pose sent at the open and the close: where the hand stands
-        self._OpenReq, self._CloseReq = OpenStream.Request, CloseStream.Request
-        self.opened = False
-
-    @staticmethod
-    def _call(client, req, timeout_s=3.0):
-        if not client.wait_for_service(timeout_sec=timeout_s):
-            return None
-        fut = client.call_async(req)
-        t0 = time.monotonic()
-        while not fut.done() and time.monotonic() - t0 < timeout_s:
-            time.sleep(0.005)
-        return fut.result() if fut.done() else None
-
-    def open(self):
-        """None, or why the driver would not open it."""
-        t0 = time.monotonic()
-        while self._pub.get_subscription_count() == 0 and time.monotonic() - t0 < 2.0:
-            time.sleep(0.02)  # the driver's subscriber matched first, or the first setpoints go nowhere
-        res = self._call(self._open, self._OpenReq(controller=CONTROLLER, timeout_s=STREAM_TIMEOUT_S))
-        if res is None:
-            return "/open_stream did not answer"
-        if not res.accepted:
-            return "/open_stream refused (%s) %s" % (res.error_code, res.message)
-        self.opened = True
-        if self.hold is not None:
-            self.send(*self.hold)  # at once: the driver's timeout runs from the open
-        return None
-
-    def send(self, pos, quat):
-        m = self._msg()
-        p, o = m.pose.position, m.pose.orientation
-        p.x, p.y, p.z = (float(v) for v in pos)
-        o.x, o.y, o.z, o.w = (float(v) for v in quat)
-        self._pub.publish(m)
-
-    def close(self, hold=None):
-        if not self.opened:
-            return
-        self.opened = False
-        if hold is not None:
-            self.send(*hold)
-        res = self._call(self._close, self._CloseReq(), timeout_s=1.0)
-        if res is None:
-            log.warning("[hand_carry] /close_stream did not answer")
-
-
 def carry_by_hand(ctx, ear, out=None):
-    """Steps 1-2: the engine's go, then the joystick's carry until Place here. Returns (placed, path, why):
-    `placed` True with the hand where Place here was pressed, `path` the tool positions kept from the carry's
-    start (the lift's top) to there; False with why (no go, a stop, the time, the stream refused or closed by the
-    driver) and the hand where the stream left it (still at the lift's top when it never opened)."""
+    """Steps 1-2: the engine's go, then the joystick's carry until Place here, streamed by a process of its own
+    (_carry_child). Returns (placed, path, why): `placed` True with the hand where Place here was pressed, `path`
+    the tool positions kept from the carry's start (the lift's top) to there; False with why (no go, a stop, the
+    time, the stream refused or closed by the driver) and the hand where the stream left it."""
+    import multiprocessing
+
     from box_opening.runtime import approach
 
     out = sys.stdout if out is None else out
@@ -270,78 +309,51 @@ def carry_by_hand(ctx, ear, out=None):
         return False, [], "rammp_peripheral_interfaces is not in this image: no joystick"
     if not ask_engine(ear, out):
         return False, [], "the engine did not hand the joystick over (the chair not in SHARED, or Stop)"
-    chain = approach._chain()
-    io = _Io(ctx.client)
-    stream = _Stream(io.node)
-    t_ee = time.monotonic()
-    while io.ee is None and time.monotonic() - t_ee < 2.0:
-        time.sleep(0.02)
-    if io.ee is None:
-        io.close()
-        return False, [], "no /ee_state from the driver: the pose stream has nothing to start from"
-    time.sleep(0.1)  # the joint states into the client from this node too
-    p0 = np.asarray(chain.fk(ctx.client.joints())[1], float)
-    # the setpoint is /ee_state's frame: the tool's move, the same move of that frame (the hand is never turned,
-    # and the chain's root is arm_mount)
-    ee0_pos, ee0_quat = io.ee
-    stream.hold = (ee0_pos, ee0_quat)
-    target = p0.copy()  # raised to HAND_RAISE_M at MAX_SPEED: a pose stream goes where it is told at once
-    raise_z = float(p0[2]) + HAND_RAISE_M
-    path = [p0.copy()]
-    neutral = False  # the stick seen at neutral since the carry began: nothing moves before
-    ticks, slow, worst = 0, 0, 0.0
+    p0 = np.asarray(approach._chain().fk(ctx.client.joints())[1], float)
+    mp = multiprocessing.get_context("spawn")
+    here, there = mp.Pipe()
+    proc = mp.Process(target=_carry_child, args=(there, p0.tolist()), name="hand-carry", daemon=True)
+    proc.start()
+    told, result = None, None
     try:
-        why = stream.open()
-        if why is not None:
+        t0 = time.monotonic()
+        while not here.poll(0.05):
+            if time.monotonic() - t0 > CHILD_START_S or not proc.is_alive():
+                return False, [], "the carry's stream process did not start"
+        kind, why = here.recv()
+        if kind != "open":
             return False, [], why
         log.info(
-            "[hand_carry] CARRY: the stream is open (%s); the joystick moves the lid, Place here sets it down"
-            % CONTROLLER
+            "[hand_carry] CARRY: the stream is open (%s, its own process); the joystick moves the lid" % CONTROLLER
         )
-        t0 = last = time.monotonic()
-        period = 1.0 / RATE_HZ
-        while True:
-            if ear.stop:
-                return False, path, "stopped"
-            if ear.place:
-                stream.close(hold=(ee0_pos + (target - p0), ee0_quat))
-                log.info(
-                    "[hand_carry] PLACE HERE after %.1f s, %d ticks (%d over %.0f ms, worst %.0f ms)"
-                    % (time.monotonic() - t0, ticks, slow, 1000 * STREAM_TIMEOUT_S / 2, 1000 * worst)
-                )
-                return True, path, None
-            now = time.monotonic()
-            if now - t0 > HAND_CARRY_MAX_S:
-                return False, path, "no Place here within %.0f s" % HAND_CARRY_MAX_S
-            if io.stream_open is False and now - t0 > 0.5:
-                stream.opened = False  # the driver closed it: no CloseStream, which would close another's
-                return False, path, "the driver closed the stream (worst tick %.0f ms)" % (1000 * worst)
-            p = np.asarray(chain.fk(ctx.client.joints())[1], float)
-            # the target's step: at most two ticks' worth, so a stall (the run's other threads) is lost time, never
-            # a jump the hand catches up on (the bench: after 0.47 s stalls the hand surged to 10 cm/s)
-            dt = min(now - last, 2.0 / RATE_HZ)
-            target[2] = min(raise_z, float(target[2]) + MAX_SPEED * dt)
-            s = io.joy.stick()
-            if s is not None and not neutral and float(np.linalg.norm(s)) == 0.0:
-                neutral = True
-                log.info("[hand_carry] the stick is at neutral: it moves the lid from now")
-            if s is not None and neutral:
-                # stick right is the user's right: -y in the arm's frame (x ahead, y left); forward is +x
-                step = MAX_SPEED * dt * np.array([s[1], -s[0], 0.0])
-                nxt = clamp_target(target + step, p0[:2])
-                if float(np.linalg.norm(nxt[:2] - p[:2])) <= MAX_LEAD_M:
-                    target = nxt
-            gap = now - last
-            ticks, worst = ticks + 1, max(worst, gap if ticks else 0.0)
-            slow += gap > STREAM_TIMEOUT_S / 2
-            last = now
-            stream.send(ee0_pos + (target - p0), ee0_quat)
-            if float(np.linalg.norm(p - path[-1])) >= PATH_STEP_M:
-                path.append(p.copy())
-            time.sleep(max(0.0, period - (time.monotonic() - now)))
+        while result is None:
+            if told is None and (ear.place or ear.stop):
+                told = "place" if ear.place and not ear.stop else "stop"
+                here.send(told)
+            if here.poll(0.02):
+                result = here.recv()
+            elif not proc.is_alive():
+                return False, [], "the carry's stream process ended without a word"
     finally:
-        stream.close(hold=None if io.ee is None else io.ee)
-        io.close()
+        if result is None and proc.is_alive():
+            try:
+                here.send("stop")  # a Ctrl+C (the run's cancel) or an error here: the stream closed on its hold
+            except (OSError, BrokenPipeError):
+                pass
+            t1 = time.monotonic()
+            while time.monotonic() - t1 < 2.0 and proc.is_alive():
+                if here.poll(0.05):
+                    result = here.recv()
+                    break
+        proc.join(timeout=2.0)
+        if proc.is_alive():
+            proc.terminate()
+    _kind, placed, why, path, worst = result
+    log.info(
+        "[hand_carry] %s, %d path points, worst tick %.0f ms"
+        % ("PLACE HERE" if placed else "the carry ended (%s)" % why, len(path), worst)
+    )
+    return bool(placed), [np.asarray(p, float) for p in path], why
 
 
 def way_back(ctx, path, quat, world, start_joints):
