@@ -140,7 +140,9 @@ def test_every_state_draws_and_parked_is_green(state):
     p = chair.wait()
     assert p.state == state
     zone = FloorZone(outline=((160, 250), (480, 250), (480, 380), (160, 380)), front=((160, 250), (480, 250)))
-    ov = pickle.loads(pickle.dumps(floorbox_overlay(p, C.zone_for(zone, p), appliance="fridge", button=C.BUTTON_CLOSE)))
+    ov = pickle.loads(
+        pickle.dumps(floorbox_overlay(p, C._box.zone_for(zone, p), appliance="fridge", button=C.BUTTON_CLOSE))
+    )
     img = render(np.full((400, 640, 3), 128, np.uint8), ov, bgr=False, aspect=1.0, height=720).astype(int)
     green = int(np.sum((img[..., 1] > img[..., 0] + 50) & (img[..., 1] > img[..., 2] + 30)))
     assert (green > 500) == (state == PARKED)
@@ -150,7 +152,7 @@ def test_the_words_ask_for_the_close_buttons():
     chair = Chair(Pose2D(0.0, 0.0, 0.0))
     chair.look()
     chair.pose = chair.guide.target.goal
-    text, _ = C.box_sentence(chair.wait(), "fridge", C.BUTTON_CLOSE, C.BUTTON_ANYWAY)
+    text, _ = C.words(chair.wait(), 1, 1)
     assert text == "Parked at the fridge. Press Close the door."
     assert isinstance(chair.guide.target.face, Face)
 
@@ -165,10 +167,28 @@ def test_once_fixed_it_never_looks_again_and_the_box_stays():
     assert chair.guide.target is target
 
 
-def test_the_nodes_tolerance_params_make_the_guides_tolerance():
-    """node._close_line_up builds the tolerance with tolerance_from: the node's defaults give the guide's Tolerance."""
-    t = C.tolerance_from({"close_line_up_along_m": 0.05, "close_line_up_across_m": 0.06, "close_line_up_yaw_deg": 4})
-    assert isinstance(t, Tolerance) and (t.along, t.across, t.yaw_deg) == (0.05, 0.06, 4.0)
+def test_the_nodes_tolerance_params_make_the_guides_tolerance_for_each_hand():
+    """node._close_line_up builds the tolerance with tolerance_from: one per hand, from the fragment's lists."""
+    cfg = {"close_line_up_tolerance_empty": [0.12, 0.15, 7], "close_line_up_tolerance_holding": [0.08, 0.1, 5.0]}
+    for holding, want in ((False, (0.12, 0.15, 7.0)), (True, (0.08, 0.1, 5.0))):
+        t = C.tolerance_from(cfg, holding)
+        assert isinstance(t, Tolerance) and (t.along, t.across, t.yaw_deg) == want
+
+
+def test_the_node_and_the_fragment_give_both_tolerances():
+    """The defaults the node declares and the fragment's: a list of three for each hand (tolerance_from reads them)."""
+    import pathlib
+    import re
+
+    pkg = pathlib.Path(C.__file__).resolve().parents[1]
+    node = (pkg / "fridge_hook" / "node.py").read_text()
+    fragment = (pkg / "rammp-alternative.yaml").read_text()
+    for hand in ("empty", "holding"):
+        key = f"close_line_up_tolerance_{hand}"
+        for text, pattern in ((node, rf'"{key}": \[([^\]]*)\]'), (fragment, rf"{key}: \[([^\]]*)\]")):
+            m = re.search(pattern, text)
+            assert m, (key, pattern)
+            C.tolerance_from({key: [float(v) for v in m.group(1).split(",")]}, hand == "holding")
 
 
 def test_the_box_is_gen_1_5s_chair_round_base_link():
@@ -185,3 +205,14 @@ def test_the_panel_says_why_it_waits_when_no_look_finds_the_door():
     assert C.words(unseen, C.UNSEEN_LOOKS + 5, 1)[1] != ("unseen",)  # one look found it: the tracker is fixing it
     placed = Chair(Pose2D(0.0, 0.0, 0.0)).look()
     assert placed.state != NO_POSE and C.words(placed, 10, 0)[1] != ("unseen",)  # placed: the box's own words
+
+
+def test_the_frame_is_the_opens_floor_box_frame_before_and_after_the_fix():
+    """run's frame: floor_box.overlay (#215) with no box before the fix and with the target's box after it."""
+    chair = Chair(Pose2D(0.0, 0.0, 0.0))
+    K = np.array([[600.0, 0, 640], [0, 600.0, 360], [0, 0, 1]])
+    before = C._box.overlay(C.Parking(NO_POSE, footprint=C.FOOTPRINT, label="fridge"), None, None, None, K, "x")
+    p = chair.look()
+    after = C._box.overlay(p, chair.guide.target.box, None, np.eye(4), K, C.BUTTON_CLOSE)
+    for ov in (before, after):
+        pickle.loads(pickle.dumps(ov))

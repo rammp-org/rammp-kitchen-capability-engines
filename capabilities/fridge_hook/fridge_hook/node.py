@@ -213,11 +213,11 @@ PARAMS = {
     # without the container in the hand (close_line_up.TARGETS), until the person presses Close the door (or Close
     # anyway): the microwave's floor box (#173). Off by default; needs ramms_ui_tools in the image
     "ui_close_line_up": False,
-    # parked: the chair within these of the target (close_line_up.TARGETS: the middle of the region close_base planned
-    # on the bench, 12-10), inside the region that planned both empty and holding
-    "close_line_up_along_m": 0.05,
-    "close_line_up_across_m": 0.05,
-    "close_line_up_yaw_deg": 4.0,
+    # parked: the chair within [along m, across m, yaw deg] of the target (close_line_up.TARGETS), one per hand. Every
+    # bench position inside these planned (12-10 sweeps: 80 of 80 empty, 42 of 42 holding); all planned out to
+    # 14 cm / 20 cm / 12 deg empty and 12 cm / 13 cm / 12 deg holding
+    "close_line_up_tolerance_empty": [0.10, 0.12, 8.0],
+    "close_line_up_tolerance_holding": [0.08, 0.10, 8.0],
     "close_line_up_timeout_s": 300.0,
     "open_early_empty_view_switch": False,
     # the side grasp's planning budget before any motion (s): 8 s on the desktop planner leaves ~1 s to spare on a
@@ -974,7 +974,7 @@ class Capability(CapabilityEngine):
                 ui,
                 self._scene_camera(ctx),
                 holding,
-                close_line_up.tolerance_from(cfg),
+                close_line_up.tolerance_from(cfg, holding),
                 cfg["close_line_up_timeout_s"],
                 self.get_logger().info,
             )
