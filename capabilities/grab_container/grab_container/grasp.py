@@ -28,7 +28,7 @@ import math
 import threading
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 
 import cv2
 import numpy as np
@@ -766,6 +766,7 @@ PUSH_MAX_CHANGE_DEG = 30.0  # the grasp's joints within this of the pre-grasp's:
 # cuRobo, while the gripper opens
 _BACKGROUND = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pre-grasp search")
 _ALTERNATIVES = ThreadPoolExecutor(max_workers=1, thread_name_prefix="brim points IK")  # ... and the other points' IK
+SEARCH_BEAT_S = 20.0  # s: while the search is still planning, progress this often
 
 
 def brim_points(ring, yaw_deg, edge, tool):
@@ -1013,7 +1014,7 @@ def _grab_hybrid(arm, execute, log, progress, result, p_grasp, R, mock, mock_out
                     f"approach: cuRobo planned the pre-grasp at {o['around']:+.0f} deg round the brim ({took}), "
                     f"{time.monotonic() - t_plan:.2f} s in all ({len(refused)} refused before it)"
                 )
-                return o, plan, refused, time.monotonic() - t_plan
+                return o, plan
             refused.append(f"{o['around']:+.0f} deg: {why}")
             log(f"approach: {who} refused the pre-grasp at {o['around']:+.0f} deg round the brim ({why}) -- {took}")
         log(
@@ -1058,8 +1059,11 @@ def _grab_hybrid(arm, execute, log, progress, result, p_grasp, R, mock, mock_out
     else:
         # a joint goal: a pose goal let cuRobo take another IK solution, and the wrist spun ~180 deg (J5, J7) right
         # before the push (gen_1_5 2026-12-07 plswork). The brim points in order until cuRobo plans one.
-        chosen, plan, refused, planned_in = searched.result()  # the search ran while the gripper opened
-        o = chosen
+        # the search ran while the gripper opened. Not done: progress, which keeps the orchestrator from ending a quiet
+        # action (120 s)
+        while not wait([searched], timeout=SEARCH_BEAT_S).done:
+            progress("approach", 25.0, "view -> pre-grasp, still planning")
+        o, plan = searched.result()
         try:
             run = arm.execute_joint_trajectory(
                 rammp_arm.JOINTS,

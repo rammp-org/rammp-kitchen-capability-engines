@@ -766,12 +766,12 @@ class Capability(CapabilityEngine):
                 log(f"return skipped ({self.arm.last_error}) -- holding in place")
         return {**located, **grabbed}
 
-    def _check_floor(self, plan, z, container, what, step_, held=None):
+    def _check_floor(self, plan, z, container, what, step_):
         """The planned joint path stays over the floor at height `z` (floor.py), or grasp.Abort: nothing moved."""
-        shut = 1.0 if held is not None else float(self.arm.gripper_state().position)
+        shut = float(self.arm.gripper_state().position)
         try:
             with floor.Floor(z, container) as lowest:
-                return lowest.check(plan.q, shut, what, held)
+                return lowest.check(plan.q, shut, what)
         except floor.TooLow as e:
             self.get_logger().info(f"floor: {e}")
             raise grasp.Abort(

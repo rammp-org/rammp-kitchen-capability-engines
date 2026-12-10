@@ -2,6 +2,7 @@
 straight up; the pre-grasp of the detected brim point, or of another round the brim (brim_points, pre_grasp_options)
 when cuRobo refuses it."""
 
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -62,6 +63,7 @@ def run(
     standoff=grasp.HYBRID_STANDOFF_M,
     low=lambda i: None,
     pick_up_low=lambda i: None,
+    progress=lambda *a, **k: None,
     **motion,
 ):
     """grab, hybrid, executing, with pre_grasp_options faked: every brim point it is given has a pre-grasp (q_of(its
@@ -104,7 +106,7 @@ def run(
     monkeypatch.setattr(grasp, "_pick_up_low", pick_up)
     monkeypatch.setattr(grasp, "_way_low", lambda option, plan: low(index(option)))
     monkeypatch.setattr(route_check, "ToolModel", lambda description: object())
-    out = grasp.grab(arm, cam, FakeModel(cam), True, lambda s: None, lambda *a, **k: None, VIEW_POS, "hybrid", **motion)
+    out = grasp.grab(arm, cam, FakeModel(cam), True, lambda s: None, progress, VIEW_POS, "hybrid", **motion)
     return out, pushed, seen["points"], seen["options"]
 
 
@@ -227,6 +229,21 @@ def test_slow_refusals_do_not_end_the_search(monkeypatch):
     arm.plan_to_joints = slow
     out, _, points, _ = run(monkeypatch, arm)
     assert len(arm.planned) == 9 and out["around_deg"] == points[8][0]
+
+
+def test_a_long_search_keeps_saying_it_is_alive(monkeypatch):
+    """The orchestrator ends an action that reports no progress for 120 s."""
+    arm, said = HybridArm(), []
+    real = arm.plan_to_joints
+
+    def slow(*a, **k):
+        time.sleep(0.2)
+        return real(*a, **k)
+
+    arm.plan_to_joints = slow
+    monkeypatch.setattr(grasp, "SEARCH_BEAT_S", 0.02)
+    out, *_ = run(monkeypatch, arm, progress=lambda *a, **k: said.append(a))
+    assert out["raised"] and any("still planning" in str(a) for a in said)
 
 
 def test_a_pick_up_under_the_floor_costs_no_curobo_plan(monkeypatch):
