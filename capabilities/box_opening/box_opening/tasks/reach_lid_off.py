@@ -6046,6 +6046,7 @@ def hand_carry_and_place(ctx, cfg, runner):
         return put_lid_back(ctx, cfg, runner, "the joystick's carry has no table height from the scene camera")
     runner.note("hand_carry", stage="asked")
     placed, path, why = hc.carry_by_hand(ctx, ctx.ear)
+    hc.fresh_joints(ctx.client)  # however it ended: the run's node heard no joint state while it streamed
     runner.note("hand_carry", stage="placed" if placed else "ended", why=why, path_points=len(path))
     if not placed:
         return put_lid_back(ctx, cfg, runner, "the joystick's carry ended without Place here (%s)" % why)
@@ -6076,7 +6077,7 @@ def _hand_set_down(ctx, cfg, runner, path, table_z):
 
     world = _full_world(ctx)
     chain = approach._chain()
-    q = ctx.client.joints()
+    q = hc.fresh_joints(ctx.client)  # the carry streamed from its own process: the run's node heard nothing of it
     R, p = chain.fk(q)
     quat = [float(v) for v in Rotation.from_matrix(np.asarray(R, float)).as_quat()]
     hover = [float(v) for v in p]

@@ -356,6 +356,22 @@ def carry_by_hand(ctx, ear, out=None):
     return bool(placed), [np.asarray(p, float) for p in path], why
 
 
+def fresh_joints(client, settle_s=0.3, timeout_s=3.0):
+    """The arm's joints now: the run's node spun (`settle_s`, then until a joint state comes) past whatever it
+    kept from before the carry. The carry streams from its own process, so the run's node heard no joint state
+    while it moved (snorlax 12-10 10:32: the set-down was planned from where the lift had ended, 1.258 rad from
+    the arm, and refused at the runner's start gate)."""
+    import rclpy
+
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < settle_s:
+        rclpy.spin_once(client.node, timeout_sec=0.02)
+    client._q = None  # only a joint state heard from here on
+    while client._q is None and time.monotonic() - t0 < settle_s + timeout_s:
+        rclpy.spin_once(client.node, timeout_sec=0.02)
+    return client.joints()
+
+
 def way_back(ctx, path, quat, world, start_joints):
     """Step 4's leg: the kept path reversed, from where the release's retreat ends (the hand where Place here was
     pressed) to the lift's top, a compliant line through each point at the lift top's attitude `quat`. None when
