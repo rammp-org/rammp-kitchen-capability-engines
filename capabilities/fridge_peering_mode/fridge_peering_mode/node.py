@@ -501,7 +501,7 @@ PARAMS = {
     "grab_mode": "grasp",
     "grab_reach_min_m": 0.70,
     "grab_reach_max_m": 1.15,
-    "grab_can_depth_m": 0.055,
+    "grab_can_depth_m": 0.045,
     # snorlax 12-09 run 16 (Alex floated the gripper to the right grasp): 2.3 cm right of and
     # 2.1 cm under #142's push end, the depth right (+0.1 cm), the approach within 0.4 deg
     "grab_can_lateral_m": 0.0,
@@ -576,7 +576,7 @@ PARAMS = {
     # the wrist camera grab_container_look_back_m (m, level) out from the brim's centre and
     # grab_container_look_up_m (m) over it (less under a low shelf); the brim point nearest the
     # gripper moved grab_container_brim_offset_m (m: in, left, up of the front; a float demo's)
-    "grab_container_brim_offset_m": [0.0, 0.0, 0.0],
+    "grab_container_brim_offset_m": [0.015, 0.0, 0.022],
     "grab_container_look_back_m": 0.35,
     "grab_container_look_up_m": 0.12,
 }

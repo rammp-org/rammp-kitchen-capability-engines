@@ -23,6 +23,7 @@ grasp     shelf_grab.grab_selected (#142's push to the palm's touch, close, rais
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from dataclasses import replace
@@ -38,9 +39,9 @@ from ._backoff import BACKOFF_MAX_STEPS, BACKOFF_STEP_M, mask_clipped, step_back
 from .container import WristCameraAdapter
 
 # Alex 2026-12-09 Demo #1: stop 19 cm behind #142's 8 cm pre-grasp (= 27 cm from grasp point,
-# camera ~35 cm from can) so the full can + shelf fit cleanly inside the wrist frame for close-up
-# segmentation before moving in to grasp.
+# camera ~35 cm from can) and pitch slightly down (7 deg) so the full can fits cleanly with margin.
 CAN_LOOK_BACK_M = 0.19
+CAN_LOOK_PITCH_DOWN_DEG = 7.0
 CAN_REFINE_MAX_SHIFT_M = 0.15
 CAN_YOLOE_WEIGHTS = "yoloe-26m-seg.pt"
 CAN_YOLOE_PE = "yoloe_can_pe.pt"
@@ -283,10 +284,19 @@ class CanStrategy:
         return got
 
     def pre_look(self, item, front, cfg, env=None) -> np.ndarray:
+        from scipy.spatial.transform import Rotation
+
         p_pre, R = sg.can_pre_pose(item, front, cfg)
-        # Pull back CAN_LOOK_BACK_M along -approach so the wrist camera frames the entire can
-        p_look = np.asarray(p_pre, dtype=float) - CAN_LOOK_BACK_M * np.asarray(R, dtype=float)[:, 2]
-        return pose(p_look, R)
+        R = np.asarray(R, dtype=float)
+        # Pull back level (instead of climbing +3.3 cm along -R[:, 2]) and pitch 7 deg down about
+        # the tool's horizontal left axis (R[:, 0]) so the can sits centered with top/bottom margin.
+        a_h = np.array([R[0, 2], R[1, 2], 0.0], dtype=float)
+        a_h /= max(float(np.linalg.norm(a_h)), 1e-6)
+        p_look = np.asarray(p_pre, dtype=float) - CAN_LOOK_BACK_M * a_h
+        R_pitch = Rotation.from_rotvec(
+            math.radians(CAN_LOOK_PITCH_DOWN_DEG) * R[:, 0]
+        ).as_matrix()
+        return pose(p_look, R_pitch @ R)
 
     def warm(self, item, front, cfg, env=None) -> None:
         if _key(item) not in self.warmed:

@@ -490,18 +490,26 @@ def level_reverse_route(lv, T_cam_G, q_now, route_path):
 
     R0 = (lv.cameras(q_now[None])[0])[:3, :3]
     q, qs = q_now.copy(), [q_now.copy()]
+    cur_yaw = 0.0
     for k in range(1, len(q_base)):
         g = q.copy()
         g[:4] = q_base[k, :4]
-        got, _why = wrist_level(lv, g, R0)
-        if got is not None:
-            got = q + _wrapped(got - q)
-            if math.degrees(float(np.max(np.abs(got[4:] - q[4:])))) <= 12.0:
-                qs.append(got)
-                q = got
-                continue
+        solved = None
+        # Allow small vertical-axis yaw turns so the wrist stays strictly level across J6 ~ 0
+        for dy in (0.0, 15.0, -15.0, 30.0, -30.0, 45.0, -45.0):
+            Rz = Rotation.from_euler("z", math.radians(cur_yaw + dy)).as_matrix()
+            got, _why = wrist_level(lv, g, Rz @ R0)
+            if got is not None:
+                got = q + _wrapped(got - q)
+                if math.degrees(float(np.max(np.abs(got[4:] - q[4:])))) <= 20.0:
+                    solved = (got, cur_yaw + dy)
+                    break
+        if solved is not None:
+            q, cur_yaw = solved
+            qs.append(q)
+            continue
         # Wrist near singularity on this knot: keep big joints on the exact reversed corridor and
-        # smoothly hold wrist level-ish instead of aborting the whole return path
+        # smoothly hold wrist level-ish instead of aborting (caller rejects if max tilt > 20 deg)
         g[4:] = q[4:] + 0.15 * _wrapped(q_base[k] - q)[4:]
         qs.append(g)
         q = g
@@ -1063,7 +1071,7 @@ def _auto_grab_text(item, tk, b0) -> tuple:
     go, most = max(lo - b, 0.0), max(hi - b, 0.0)
     frac = min(max((b - b0) / (lo - b0), 0.0), 1.0) if lo > b0 else 1.0
     return (
-        f"Forward {go * 100:.0f} cm  {gauge(frac)}",
+        "",
         f"Drive forward {go * 100:.0f} cm (no more than {most * 100:.0f}). "
         f"The {item.cls} is grabbed when you get there.",
         frac,
@@ -2339,26 +2347,32 @@ class ApproachViews:
             self._ui("grab_preview", None, state, "carry", k, n_try, why)
 
         # First choice (Alex 12-09): retrace the exact move-out trajectory in reverse with a
-        # level-ish wrist — fast (<0.1 s), familiar, and guaranteed clear of the user/chair.
+        # level wrist — fast (<0.1 s), familiar, and guaranteed clear of the user/chair.
+        # Reject if the held item tilts more than 20 deg (prevents dumping containers/cups;
+        # falls through to level_home which strictly enforces level wrist at every knot).
         if route_path is not None and not stop():
             knots_rev, why_rev = level_reverse_route(lv, T_cam_G, q_now, route_path)
             if knots_rev is not None:
                 path_rev = paced(knots_rev)
-                got_rev = self.guard.measure(path_rev.q, remember=True)
-                p_m = float(getattr(got_rev, "person_m", math.inf))
-                s_m = float(getattr(got_rev, "seat_m", math.inf))
-                f_m = float(getattr(got_rev, "forearm_m", math.inf))
-                if got_rev.ok:
-                    return found(path_rev, f"carry: reversed move-out, the {item.cls} level-ish")
-                if p_m >= 0.08 and s_m >= 0.005 and f_m >= 0.020:
-                    self.guard.approve_confirmed(
-                        path_rev.q, got_rev, "reversed move-out carry (>=2 cm clear)"
+                rev_tilt = tilt_deg(path_rev.q)
+                if rev_tilt > 20.0:
+                    whys.append(f"reversed move-out: tilts {rev_tilt:.0f} deg (> 20)")
+                else:
+                    got_rev = self.guard.measure(path_rev.q, remember=True)
+                    p_m = float(getattr(got_rev, "person_m", math.inf))
+                    s_m = float(getattr(got_rev, "seat_m", math.inf))
+                    f_m = float(getattr(got_rev, "forearm_m", math.inf))
+                    if got_rev.ok:
+                        return found(path_rev, f"carry: reversed move-out, the {item.cls} level")
+                    if p_m >= 0.08 and s_m >= 0.005 and f_m >= 0.020:
+                        self.guard.approve_confirmed(
+                            path_rev.q, got_rev, "reversed move-out carry (>=2 cm clear)"
+                        )
+                        return found(path_rev, f"carry: reversed move-out, the {item.cls} level")
+                    note_uncertain(
+                        path_rev, f"carry: reversed move-out, the {item.cls} level", got_rev
                     )
-                    return found(path_rev, f"carry: reversed move-out, the {item.cls} level-ish")
-                note_uncertain(
-                    path_rev, f"carry: reversed move-out, the {item.cls} level-ish", got_rev
-                )
-                whys.append(f"reversed move-out: {got_rev.why}")
+                    whys.append(f"reversed move-out: {got_rev.why}")
             else:
                 whys.append(f"reversed move-out: {why_rev}")
 

@@ -247,7 +247,7 @@ params:
   grab_mode: grasp
   grab_reach_min_m: 0.7
   grab_reach_max_m: 1.15
-  grab_can_depth_m: 0.055
+  grab_can_depth_m: 0.045
   grab_can_lateral_m: 0.0
   grab_can_scene_offset_m: [0.0, -0.023, -0.021]
   grab_min_raise_m: 0.01
@@ -283,7 +283,7 @@ params:
   grab_cup_scene_offset_m: [0.008, -0.011, -0.005]
   grab_cup_look_back_m: 0.1
   grab_cup_as_can_extra_m: 0.01
-  grab_container_brim_offset_m: [0.0, 0.0, 0.0]
+  grab_container_brim_offset_m: [0.015, 0.0, 0.022]
   grab_container_look_back_m: 0.35
   grab_container_look_up_m: 0.12
 publishes:

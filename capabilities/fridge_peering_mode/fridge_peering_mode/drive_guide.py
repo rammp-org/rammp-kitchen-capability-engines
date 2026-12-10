@@ -104,20 +104,24 @@ class DriveBand:
         x = pad
         if self.arrow:
             canvas.arrow(self.arrow, x, ym, icon, style.ROLE_TEXT)
-        else:  # stop: a bar
+            x += icon + gap
+        elif self.words:  # stop: a bar (only when words like "Stop here" are shown)
             canvas.fill(x, ym - canvas.px(5), x + icon, ym + canvas.px(5), style.ROLE_TEXT)
-        x += icon + gap
+            x += icon + gap
         room = canvas.w - x - pad
         if self.fraction is not None:
             room -= canvas.px(self.MIN_TRACK) + gap + glyph
-        px = canvas.px(style.TEXT_HINT)
-        while px > canvas.px(style.TEXT_MIN) and canvas.text_size(self.words, px)[0] > room:
-            px -= 1
-        tw, th = canvas.text(self.words, x, ym - canvas.text_size(self.words, px)[1] / 2.0, px)
+        tw = 0
+        if self.words:
+            px = canvas.px(style.TEXT_HINT)
+            while px > canvas.px(style.TEXT_MIN) and canvas.text_size(self.words, px)[0] > room:
+                px -= 1
+            tw, _th = canvas.text(self.words, x, ym - canvas.text_size(self.words, px)[1] / 2.0, px)
         if self.fraction is None:
             return
         ex = canvas.w - pad - glyph / 2.0  # the end glyph's centre
-        tx0, tx1 = x + tw + gap + canvas.px(8), ex - glyph / 2.0 - gap
+        tx0 = (x + tw + gap + canvas.px(8)) if self.words else (x + canvas.px(8))
+        tx1 = ex - glyph / 2.0 - gap
         if tx1 - tx0 < canvas.px(40):
             return  # no room: the words alone
         h = canvas.px(12)
@@ -252,13 +256,12 @@ class DriveGuide:
         return (self.kind, self.state, self.shown_m)
 
     def band(self) -> DriveBand:
-        arrow = {FORWARD: "^", BACK: "v"}.get(self.state, "")
-        words = self.hint[2:] if arrow else self.hint
-        return DriveBand(arrow, words, self.fraction, HOME if self.kind == BACKOFF else TARGET)
+        # DriveCue already displays the big arrow + cm text; keep the bottom band as a clean
+        # single progress track without repeating the distance text.
+        return DriveBand("", "", self.fraction, HOME if self.kind == BACKOFF else TARGET)
 
     def layers(self, top: bool = True) -> tuple:
-        """The band, the cue, the banner, and the map (in a bottom corner, else a top one when
-        `top`)."""
+        """The band (progress track), the cue (single big arrow + cm), the banner, and the map."""
         out = [self.band(), self.cue()]
         if self.banner:
             out.append(StatusPill(self.banner))
@@ -267,18 +270,16 @@ class DriveGuide:
         return tuple(out)
 
     def apply(self, overlay: Overlay | None = None) -> Overlay:
-        """`overlay` with the guide: the title, the band in place of its hints and countdown, the
-        map. A message pill on the image stays (the map keeps off the top corners then), unless the
-        banner takes its place."""
+        """`overlay` with the guide: title, single DriveCue, clean progress track, and MiniMap
+        (suppressing duplicate MessagePill text while the guide is up)."""
         ov = overlay or Overlay()
-        pill = (MessagePill(ov.message),) if ov.message and not self.banner else ()
         return replace(
             ov,
             title=self.title,
             hints=(),
             message="",
             countdown=None,
-            layers=ov.layers + self.layers(top=not (ov.message or self.banner)) + pill,
+            layers=ov.layers + self.layers(top=not self.banner),
         )
 
 
