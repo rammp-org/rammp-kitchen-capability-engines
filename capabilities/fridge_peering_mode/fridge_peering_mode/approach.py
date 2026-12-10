@@ -124,8 +124,8 @@ class ApproachParams:
         ):
             if not getattr(self, name) > 0.0:
                 out.append(f"approach {name} must be > 0, got {getattr(self, name)}")
-        if not 0.0 < self.speed <= 0.15:
-            out.append(f"approach_speed_mps must be in (0, 0.15], got {self.speed}")
+        if not 0.0 < self.speed <= 0.25:
+            out.append(f"approach_speed_mps must be in (0, 0.25], got {self.speed}")
         if not 0.0 < self.base_speed <= 0.15:
             out.append(f"approach_base_speed_mps must be in (0, 0.15], got {self.base_speed}")
         if not 0.0 <= self.base_max <= 0.4:
