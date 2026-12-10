@@ -475,12 +475,10 @@ class Capability(CapabilityEngine):
                 if holding or not error.recoverable:
                     ui.error(ui_text.failure(action_id, str(error), holding, said, arm_error))
                     raise
-                box_next = close_box and not close_needs_box and close_line_up.plan_refused(error)
+                box_next = bool(close_box and not close_needs_box and close_line_up.plan_refused(error))
                 close_needs_box = close_needs_box or box_next
                 # no UI session (standalone), no answer in time: the recoverable failure as it is
-                message = ui_text.retry(action_id, str(error), said, arm_error) + (
-                    UI_CLOSE_BOX_NEXT if box_next else ""
-                )
+                message = ui_text.retry(action_id, str(error), said, arm_error) + UI_CLOSE_BOX_NEXT * box_next
                 if not ui.retry(message, label, title=f"Unable to {title.lower()}"):
                     raise
                 if view is not None:
