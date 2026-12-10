@@ -68,6 +68,9 @@ GO_WAIT_S = 15.0  # the engine's go (the chair in SHARED) within this, or no car
 # watch let go. Half the touch's speed, half as far past; the gains stay the run's (the watch is tuned on them)
 TOUCH_SPEED_SCALE = 0.5
 SETDOWN_PAST_M = 0.004
+LIMIT_GUARD_RAD = 0.20  # the carry stops a way that brings a joint this close to its limit (LimitGuard)
+LIMIT_RELEASE_RAD = 0.05
+LIMIT_FLOOR_RAD = 0.08
 WAY_BACK_SPEED = 0.06  # m/s along the kept path
 WAY_BACK_EVERY = 3  # every this many kept points (PATH_STEP_M apart) on the way back
 
@@ -94,6 +97,58 @@ class _Joy:
             return np.zeros(2)
         r1 = min(1.0, (r - DEADZONE) / (1.0 - DEADZONE))
         return v / r * r1**EXPO
+
+
+class LimitGuard:
+    """The carry kept off the arm's joint limits (snorlax 12-10 11:04: the servo held the hand's attitude and drove
+    arm_joint_6 onto its limit, -2.09 rad, and no line down could leave from there). Fed the least room any joint
+    with limits has to them (rad) each tick and the direction the target last stepped: where that room is under
+    LIMIT_GUARD_RAD and closing, the target stops (hold()) and no step with any part along that direction is taken
+    (allow()) until the room is back over LIMIT_GUARD_RAD + LIMIT_RELEASE_RAD; under LIMIT_FLOOR_RAD only a step
+    back against it is."""
+
+    def __init__(self):
+        self.prev = None
+        self.blocked = None  # the unit xy direction refused
+        self.last_dir = None  # the unit xy direction of the last step taken
+        self.hold = False  # the target to be brought back to the hand now
+
+    def update(self, room):
+        """This tick's least room (None: no joint states)."""
+        self.hold = False
+        if room is None:
+            return
+        closing = self.prev is not None and room < self.prev - 1e-4
+        if room < LIMIT_GUARD_RAD and closing and self.last_dir is not None:
+            if self.blocked is None or float(np.dot(self.blocked, self.last_dir)) < 0.99:
+                self.hold = True
+            self.blocked = self.last_dir
+        elif self.blocked is not None and room > LIMIT_GUARD_RAD + LIMIT_RELEASE_RAD:
+            self.blocked = None
+        self.prev = room
+
+    def allow(self, step_xy, room):
+        n = float(np.linalg.norm(step_xy))
+        if n < 1e-12:
+            return True
+        d = np.asarray(step_xy, float) / n
+        if self.blocked is not None and float(np.dot(d, self.blocked)) > 0.0:
+            return False
+        if room is not None and room < LIMIT_FLOOR_RAD and self.last_dir is not None:
+            if float(np.dot(d, self.last_dir)) > -0.5:
+                return False
+        return True
+
+    def took(self, step_xy):
+        n = float(np.linalg.norm(step_xy))
+        if n > 1e-12:
+            self.last_dir = np.asarray(step_xy, float) / n
+
+
+def limit_room(q, limits):
+    """The least room (rad) any joint with limits ((lo, hi), None for a continuous one) has to them at `q`."""
+    rooms = [min(v - lo, hi - v) for v, (lo, hi) in zip(q, limits, strict=False) if lo is not None and hi is not None]
+    return float(min(rooms)) if rooms else None
 
 
 def _rot_err(R_goal, R):
@@ -143,7 +198,7 @@ def ask_engine(ear, out, n=1):
     return False
 
 
-def _carry_child(conn, p0_tool):
+def _carry_child(conn, p0_tool, limits=None):
     """The carry's streaming loop, in a process of its own (the arm panel's jog, kinova_gen3_panel, streams from its
     own process too): its own rclpy, node and interpreter, so nothing of the run's (its cameras' grabbers, its
     video, the GIL) holds it up. Answers on `conn`: ("open", None) or ("fail", why) once, then, at the end, ("done",
@@ -169,7 +224,18 @@ def _carry_child(conn, p0_tool):
     rclpy.init()
     node = rclpy.create_node("box_opening_hand_carry")
     joy = _Joy()
-    st = {"ee": None, "ee_at": 0.0, "open": None}
+    st = {"ee": None, "ee_at": 0.0, "open": None, "room": None}
+    names = ["arm_joint_%d" % i for i in range(1, 8)]
+
+    def on_js(m):
+        if not limits:
+            return
+        idx = {n: i for i, n in enumerate(m.name)}
+        try:
+            q = [float(m.position[idx[n]]) for n in names]
+        except (KeyError, IndexError):
+            return
+        st["room"] = limit_room(q, limits)
 
     def on_ee(m):
         p, o = m.pose.position, m.pose.orientation
@@ -183,6 +249,11 @@ def _carry_child(conn, p0_tool):
     node.create_subscription(XYTwist, JOY_TOPIC, joy, qos_profile_sensor_data)
     node.create_subscription(EeState, "/ee_state", on_ee, qos_profile_sensor_data)
     node.create_subscription(StreamStatus, "/stream_status", on_status, latched)
+    from sensor_msgs.msg import JointState
+
+    node.create_subscription(JointState, "/joint_states", on_js, qos_profile_sensor_data)
+    guard = LimitGuard()
+    held_off = 0  # ticks the guard held a way off
     open_cli = node.create_client(OpenStream, "/open_stream")
     close_cli = node.create_client(CloseStream, "/close_stream")
     sp_qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=1)
@@ -269,11 +340,19 @@ def _carry_child(conn, p0_tool):
                 s = joy.stick()
                 if s is not None and not neutral and float(np.linalg.norm(s)) == 0.0:
                     neutral = True
+                room = st["room"]
+                guard.update(room)
+                if guard.hold:
+                    target[:2] = p[:2]  # stopped where the hand is: a joint closing on its limit
                 if s is not None and neutral:
                     # stick right is the user's right: -y in the arm's frame (x ahead, y left); forward is +x
                     nxt = clamp_target(target + MAX_SPEED * dt * np.array([s[1], -s[0], 0.0]), ee0[:2])
-                    if float(np.linalg.norm(nxt[:2] - p[:2])) <= MAX_LEAD_M:
+                    step = nxt[:2] - target[:2]
+                    if not guard.allow(step, room):
+                        held_off += 1
+                    elif float(np.linalg.norm(nxt[:2] - p[:2])) <= MAX_LEAD_M:
                         target = nxt
+                        guard.took(step)
                 send(servo_twist(target, p, R0, R))
                 if float(np.linalg.norm(p - path[-1])) >= PATH_STEP_M:
                     path.append(p.copy())
@@ -288,7 +367,7 @@ def _carry_child(conn, p0_tool):
             call(close_cli, CloseStream.Request(), 1.0)
         try:
             tool_path = [(np.asarray(p0_tool) + (q - path[0])).tolist() for q in path] if path else []
-            conn.send(("done", placed, why, tool_path, 1000.0 * worst))
+            conn.send(("done", placed, why, tool_path, 1000.0 * worst, held_off))
         except (EOFError, OSError, BrokenPipeError):
             pass
         spinning["on"] = False
@@ -315,10 +394,12 @@ def carry_by_hand(ctx, ear, out=None):
         return False, [], "rammp_peripheral_interfaces is not in this image: no joystick"
     if not ask_engine(ear, out):
         return False, [], "the engine did not hand the joystick over (the chair not in SHARED, or Stop)"
-    p0 = np.asarray(approach._chain().fk(ctx.client.joints())[1], float)
+    chain = approach._chain()
+    p0 = np.asarray(chain.fk(ctx.client.joints())[1], float)
+    limits = [tuple(lim) for lim in getattr(chain, "limits", None) or []] or None
     mp = multiprocessing.get_context("spawn")
     here, there = mp.Pipe()
-    proc = mp.Process(target=_carry_child, args=(there, p0.tolist()), name="hand-carry", daemon=True)
+    proc = mp.Process(target=_carry_child, args=(there, p0.tolist(), limits), name="hand-carry", daemon=True)
     proc.start()
     told, result = None, None
     try:
@@ -354,10 +435,15 @@ def carry_by_hand(ctx, ear, out=None):
         proc.join(timeout=2.0)
         if proc.is_alive():
             proc.terminate()
-    _kind, placed, why, path, worst = result
+    _kind, placed, why, path, worst, held_off = result
     log.info(
-        "[hand_carry] %s, %d path points, worst tick %.0f ms"
-        % ("PLACE HERE" if placed else "the carry ended (%s)" % why, len(path), worst)
+        "[hand_carry] %s, %d path points, worst tick %.0f ms%s"
+        % (
+            "PLACE HERE" if placed else "the carry ended (%s)" % why,
+            len(path),
+            worst,
+            ", the lid held off a joint limit for %.1f s" % (held_off / RATE_HZ) if held_off else "",
+        )
     )
     return bool(placed), [np.asarray(p, float) for p in path], why
 

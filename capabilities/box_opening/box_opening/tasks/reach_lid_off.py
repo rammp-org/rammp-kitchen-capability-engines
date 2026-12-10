@@ -6084,27 +6084,67 @@ def _hand_set_down(ctx, cfg, runner, path, table_z):
     contact_z = tcp_z(float(table_z) + float(ctx.model.lid_dims[2]) - GRIP_BELOW_LID_M)
     if hover[2] <= contact_z:
         return put_lid_back(ctx, cfg, runner, "the hand stands below where the lid would meet the table")
-    lines, at = [], q
-    for name, z in (
-        ("place:down", min(contact_z + SETDOWN_SLOW_M, hover[2] - 0.005)),
-        ("place:touch", contact_z - hc.SETDOWN_PAST_M),
-        ("place:retreat", hover[2]),
-    ):
-        pts, bad = chain.straight_line(at, [hover[0], hover[1], z], quat)
-        if pts is not None:
-            bad = dp.line_refusal(chain, pts)
-        if pts is None or bad is not None:
+
+    def set_down_lines(at, over):
+        """The straight lines down from joints `at` over `over` (the hand there), to the touch past the table and
+        back up: (lines, None), or (None, why)."""
+        lines = []
+        for name, z in (
+            ("place:down", min(contact_z + SETDOWN_SLOW_M, over[2] - 0.005)),
+            ("place:touch", contact_z - hc.SETDOWN_PAST_M),
+            ("place:retreat", over[2]),
+        ):
+            pts, bad = chain.straight_line(at, [over[0], over[1], z], quat)
+            if pts is not None:
+                bad = dp.line_refusal(chain, pts)
+            if pts is None or bad is not None:
+                return None, "%s: %s" % (name, bad)
+            lines.append([[float(v) for v in pt] for pt in pts])
+            at = lines[-1][-1]
+        return lines, None
+
+    back = None  # the way back along the joystick's path to where a set-down does leave from
+    lines, why = set_down_lines(q, hover)
+    if lines is None:
+        # no straight line down from here (snorlax 12-10 11:04: arm_joint_6 on its limit): back along the user's own
+        # path, at the carry's height, to the nearest point a set-down leaves from, and down there
+        tried = 0
+        for xyz in reversed(path[:-1][:: hc.WAY_BACK_EVERY]):
+            over = [float(v) for v in xyz]
+            if over[2] <= contact_z:
+                continue
+            tried += 1
+            pts, bad = chain.straight_line(q, over, quat)
+            if pts is not None:
+                bad = dp.line_refusal(chain, pts)
+            if pts is None or bad is not None:
+                continue
+            got, _ = set_down_lines(pts[-1], over)
+            if got is not None:
+                back, lines = [[float(v) for v in pt] for pt in pts], got
+                log.info(
+                    "[press_demo] no straight set-down from where Place here was pressed (%s): the lid goes back "
+                    "%.0f mm along the way it came and down there"
+                    % (why, 1000 * float(np.linalg.norm(np.subtract(over, hover))))
+                )
+                hover = over
+                break
+        if lines is None:
             return put_lid_back(
-                ctx, cfg, runner, "no straight set-down from where Place here was pressed (%s: %s)" % (name, bad)
+                ctx,
+                cfg,
+                runner,
+                "no straight set-down from where Place here was pressed (%s), nor from %d points back along the way "
+                "it came" % (why, tried),
             )
-        lines.append([[float(v) for v in pt] for pt in pts])
-        at = lines[-1][-1]
     k_z = float(dp.fingertip_stiffness_z(chain, lines[0][-1]))
     down_speed = max(float(cfg.setdown_speed), rp.free_line_speed(ctx))
     legs = [
         dp.compliant_line(ctx, "place:down", lines[0], quat, down_speed, world),
         dp.compliant_line(ctx, "place:touch", lines[1], quat, PLACE_TOUCH_SPEED * hc.TOUCH_SPEED_SCALE, world),
     ]
+    if back is not None:  # (in the same execution: the set-down's watch rides its last stretch, final)
+        legs.insert(0, dp.compliant_line(ctx, "lid:back-to-spot", back, quat, hc.WAY_BACK_SPEED, world))
     drop = SimpleNamespace(xyz=[hover[0], hover[1], float(table_z)], lean_deg=0.0)
     carry = Carry(legs, lines[2], quat, drop, over_m=hc.SETDOWN_PAST_M, k_z=k_z)
     watch_setdown(ctx, legs, carry)

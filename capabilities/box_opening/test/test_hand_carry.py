@@ -206,3 +206,32 @@ def test_a_hand_over_the_base_refuses_tells_the_run_to_stop_and_offers_nothing()
     eng, run_, panel = _Engine(_Base(reenter=False)), _Run(), node.Panel(_Ctx(), lambda: True)
     assert node.Capability._hand_over(eng, run_, panel) is None
     assert run_.sent == [{"stop": True}] and not panel.placing
+
+
+def test_the_limit_guard_stops_a_way_that_closes_on_a_joint_limit_and_lets_the_stick_back():
+    g = hc.LimitGuard()
+    fwd, back = np.array([0.001, 0.0]), np.array([-0.001, 0.0])
+    g.update(0.5)
+    assert g.allow(fwd, 0.5)
+    g.took(fwd)
+    g.update(0.25)
+    g.update(0.19)  # under the guard, closing: the target held, that way refused
+    assert g.hold and not g.allow(fwd, 0.19)
+    assert g.allow(back, 0.19)  # the stick back the other way
+    assert g.allow(np.array([0.0, 0.001]), 0.19)  # across it, while the room is over the floor
+    g.update(0.30)  # back over the guard and its release: free again
+    assert g.allow(fwd, 0.30)
+
+
+def test_under_the_floor_only_a_step_back_is_taken():
+    g = hc.LimitGuard()
+    g.took(np.array([0.001, 0.0]))
+    assert not g.allow(np.array([0.0, 0.001]), hc.LIMIT_FLOOR_RAD / 2)
+    assert g.allow(np.array([-0.001, 0.0]), hc.LIMIT_FLOOR_RAD / 2)
+
+
+def test_limit_room_is_the_least_over_the_joints_with_limits():
+    lims = [(None, None), (-2.24, 2.24), (None, None), (-2.57, 2.57), (None, None), (-2.09, 2.09), (None, None)]
+    q = [-1.83, -0.42, -1.67, -0.41, 0.65, -2.09, 1.31]  # snorlax 12-10 11:04, arm_joint_6 on its limit
+    assert abs(hc.limit_room(q, lims)) < 1e-9
+    assert hc.limit_room(q, [(None, None)] * 7) is None
