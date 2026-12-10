@@ -134,13 +134,15 @@ def select(msg, cls: str, min_score: float):
 
 
 class FrontTracker:
-    """Keeps the latest fridge front (in arm.frame) and publishes it as TF while it is fresh."""
+    """Keeps the latest fridge front (in arm.frame) and publishes it as TF while active.
 
-    def __init__(self, node, cfg):
+    When given an action-scoped `tf_buffer` (the normal live path), every ROS entity lives inside
+    the action's ActionScope (`create_action_subscription`, `create_action_publisher`) so zero
+    `/tf` or detection callbacks run when the capability is idle."""
+
+    def __init__(self, node, cfg, tf_buffer=None):
         from rammp_perception_interfaces.msg import ObjectDetections
-        from rclpy.callback_groups import ReentrantCallbackGroup
         from rclpy.qos import qos_profile_sensor_data
-        from tf2_ros import Buffer, TransformBroadcaster, TransformListener
 
         self._node, self._log = node, node.get_logger()
         self.topic = cfg["front_detections_topic"]
@@ -162,22 +164,70 @@ class FrontTracker:
         self._held = None  # a run's measured front: published instead of odom3d's
         self._chosen_id = None  # the track the last estimate came from
         self._warned = set()
-        self._buffer = Buffer()
-        self._listener = TransformListener(self._buffer, node, spin_thread=False)
-        self._tfb = TransformBroadcaster(node)
-        group = ReentrantCallbackGroup()
-        node.create_subscription(
-            ObjectDetections,
-            self.topic,
-            safe_callback(self._on_dets, self._log, "front.dets"),
-            qos_profile_sensor_data,
-            callback_group=group,
-        )
-        node.create_timer(
-            1.0 / float(cfg["front_tf_hz"]),
-            safe_callback(self._publish, self._log, "front.publish"),
-            callback_group=group,
-        )
+        self._pub_stop = threading.Event()
+        self._pub_thread = None
+        self._tf_pub = None
+        self._tfb = None
+        if tf_buffer is not None:
+            self._buffer = tf_buffer
+            self._listener = None
+            node.create_action_subscription(
+                ObjectDetections,
+                self.topic,
+                safe_callback(self._on_dets, self._log, "front.dets"),
+                qos_profile_sensor_data,
+            )
+            try:
+                from tf2_msgs.msg import TFMessage
+
+                self._tf_msg_cls = TFMessage
+                self._tf_pub = node.create_action_publisher(TFMessage, "/tf", 10)
+            except ImportError:
+                from tf2_ros import TransformBroadcaster
+
+                self._tf_msg_cls = None
+                self._tfb = TransformBroadcaster(node)
+            period = 1.0 / max(0.5, float(cfg["front_tf_hz"]))
+            self._pub_thread = threading.Thread(
+                target=self._publish_loop, args=(period,), daemon=True, name="front_tf_pub"
+            )
+            self._pub_thread.start()
+        else:
+            from rclpy.callback_groups import ReentrantCallbackGroup
+            from tf2_ros import Buffer, TransformBroadcaster, TransformListener
+
+            self._buffer = Buffer()
+            self._listener = TransformListener(self._buffer, node, spin_thread=False)
+            self._tfb = TransformBroadcaster(node)
+            self._tf_msg_cls = None
+            group = ReentrantCallbackGroup()
+            node.create_subscription(
+                ObjectDetections,
+                self.topic,
+                safe_callback(self._on_dets, self._log, "front.dets"),
+                qos_profile_sensor_data,
+                callback_group=group,
+            )
+            node.create_timer(
+                1.0 / float(cfg["front_tf_hz"]),
+                safe_callback(self._publish, self._log, "front.publish"),
+                callback_group=group,
+            )
+
+    def close(self) -> None:
+        """Stop the action-scoped TF publish thread before ActionScope tears down its publisher."""
+        self._pub_stop.set()
+        t = self._pub_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=1.0)
+        self._pub_thread = None
+
+    def _publish_loop(self, period: float) -> None:
+        while not self._pub_stop.wait(period):
+            try:
+                self._publish()
+            except Exception as exc:  # noqa: BLE001 -- best-effort RViz TF frame
+                self._warn_once("pub", f"fridge front: TF publish failed: {exc!r}")
 
     # ---------------------------------------------------------------- input
 
@@ -341,4 +391,8 @@ class FrontTracker:
         )
         r = t.transform.rotation
         r.x, r.y, r.z, r.w = (float(v) for v in qv)
-        self._tfb.sendTransform(t)
+        if self._tf_pub is not None and self._tf_msg_cls is not None:
+            if not self._pub_stop.is_set():
+                self._tf_pub.publish(self._tf_msg_cls(transforms=[t]))
+        elif self._tfb is not None:
+            self._tfb.sendTransform(t)

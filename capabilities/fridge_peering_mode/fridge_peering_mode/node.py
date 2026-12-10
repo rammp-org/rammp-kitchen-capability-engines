@@ -857,8 +857,9 @@ class Capability(UiGoalRetry, CapabilityEngine):
         self.fpm_sam3 = self.create_client(
             Detect, self.fpm_cfg["sam3_service"], callback_group=ReentrantCallbackGroup()
         )
-        # The fridge front from odom3d: node-level (wanted between actions, and in RViz)
-        self.fpm_front = None if self.mock else FrontTracker(self, self.fpm_cfg)
+        # Action-scoped fridge front tracker: created inside _fpm_live/_fpm_run on the action's
+        # ActionScope TF buffer so idle CPU stays near zero (no permanent /tf or detection subs).
+        self.fpm_front = None
         # the guarded look-at's trajectory, kept for the next run (lookat_cache.py)
         self.fpm_lookat_cache = lookat_cache.Cache()
         self.fpm_lookat_early = None  # this run's lookat_early.Early (sent at the front's capture)
@@ -1055,23 +1056,32 @@ class Capability(UiGoalRetry, CapabilityEngine):
         line and what the robot does, through homing and the front's measure, until the session
         takes it over."""
         tf = self.create_action_tf_buffer()
+        front_tracker = FrontTracker(self, self.fpm_cfg, tf_buffer=tf)
+        self.fpm_front = front_tracker
         feed = ShelfFeed(self, ctx, self.fpm_cfg, tf, None)
         try:
             feed.start()
             return self._fpm_run(ctx, ui, feed, tf)
         finally:
             feed.stop()
+            self.fpm_front = None
+            front_tracker.close()
 
     def _fpm_run(self, ctx, ui, feed=None, tf=None) -> dict:
         cfg, log = self.fpm_cfg, self.get_logger()
-        ctx.checkpoint()
-        if cfg["home_at_start"]:
-            self._fpm_home_at_start(ctx, feed)
-        if feed is not None:
-            feed.say(MEASURING)
-        t0 = time.monotonic()
-        t_base = 0.0
+        own_front = None
+        if self.fpm_front is None:
+            tf = self.create_action_tf_buffer() if tf is None else tf
+            own_front = FrontTracker(self, cfg, tf_buffer=tf)
+            self.fpm_front = own_front
         try:
+            ctx.checkpoint()
+            if cfg["home_at_start"]:
+                self._fpm_home_at_start(ctx, feed)
+            if feed is not None:
+                feed.say(MEASURING)
+            t0 = time.monotonic()
+            t_base = 0.0
             ctx.progress(LOOK, 0.0, "measuring the fridge front")
             if cfg["front_source"] == "odom3d_unsafe":
                 self._fpm_enter_base(ctx)
@@ -1116,7 +1126,11 @@ class Capability(UiGoalRetry, CapabilityEngine):
             if early is not None:  # the arm still before anything else lets go
                 early.hold("the run ended")
                 early.wait()
-            self.fpm_front.hold_for_run(None)
+            if self.fpm_front is not None:
+                self.fpm_front.hold_for_run(None)
+            if own_front is not None:
+                self.fpm_front = None
+                own_front.close()
             if self._fpm_base_held:  # not handed back: a grab, a stop, a failure -> IDLE
                 self._fpm_base_held = False
                 self.fpm_base.exit()
