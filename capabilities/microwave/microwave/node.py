@@ -429,7 +429,7 @@ class Capability(CapabilityEngine):
             arm_error_before = getattr(getattr(self, "arm", None), "last_error", "")
             line_up = action_id == "open" and self.cfg.get("ui_line_up") and not self.mock
             close_box = action_id == "close" and self.cfg.get("ui_close_line_up") and not self.mock
-            mode = self.cfg["ui_line_up_mode"]
+            mode = self.cfg.get("ui_line_up_mode")  # read only with ui_line_up on
             if line_up and mode != "floor_box_scene":
                 open_door.LINE_UP = lambda mode=mode: self._line_up(ctx, ui, label, mode)
             # the line-up runs before the open's looks, the planning view's feed from the first look: one at a time
