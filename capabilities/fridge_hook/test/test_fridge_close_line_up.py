@@ -216,3 +216,22 @@ def test_the_frame_is_the_opens_floor_box_frame_before_and_after_the_fix():
     after = C._box.overlay(p, chair.guide.target.box, None, np.eye(4), K, C.BUTTON_CLOSE)
     for ov in (before, after):
         pickle.loads(pickle.dumps(ov))
+
+
+def test_a_stop_during_a_look_goes_through_and_a_bad_frame_is_a_look_that_found_nothing():
+    from capability_engine import Cancelled
+
+    logged = []
+
+    class Cam:
+        def __init__(self, error):
+            self.error = error
+
+        def grab(self):
+            raise self.error
+
+    with pytest.raises(Cancelled):
+        C.grab_and_look(Cam(Cancelled()), logged.append)
+    assert logged == []  # a Stop isn't a failed look
+    assert C.grab_and_look(Cam(RuntimeError("no RGB-D frames")), logged.append) == (None, None)
+    assert len(logged) == 1 and "look failed" in logged[0]

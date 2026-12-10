@@ -837,6 +837,14 @@ class Capability(CapabilityEngine):
             if not self._ui_answer(ui, "parking at the fridge", pressed, "continue"):
                 raise EngineError("parking_required", parking, recoverable=True)
         leg = [action_id]  # the action a failure or a Stop belongs to: go_to_start during the open's first leg
+        cameras = {}
+
+        def scene():
+            """The scene camera, one per press (its subscriptions end with the action): the close's line-up and
+            close_base, and every retry within the press, share it."""
+            if "scene" not in cameras:
+                cameras["scene"] = self._scene_camera(ctx)
+            return cameras["scene"]
 
         def run():
             if start_first and not params.get("chair_moved"):
@@ -858,8 +866,8 @@ class Capability(CapabilityEngine):
             if action_id == "close_base":
                 # ui_close_line_up: the chair parked where close_base plans (with the container or without) first
                 if self.cfg.get("ui_close_line_up", False) and not self.mock and ui.connected is not False:
-                    self._close_line_up(ctx, ui, holding)
-                return self._ui_close_base(params, ctx)
+                    self._close_line_up(ctx, ui, holding, scene())
+                return self._ui_close_base(params, ctx, scene)
             return self._execute(action_id, dict(params), ctx)
 
         while True:
@@ -960,7 +968,7 @@ class Capability(CapabilityEngine):
             ui.hide_overlay()
         ui.moving(UI_MOVING["open"])
 
-    def _close_line_up(self, ctx, ui, holding):
+    def _close_line_up(self, ctx, ui, holding, camera):
         """Before close_base: the floor box on the scene camera (close_line_up.run) until Close the door (or Close
         anyway) is pressed, then the close goes on as it would have. Refused (recoverable: the UI offers the close
         again), nothing moved, if no one presses within close_line_up_timeout_s or there is no odometry."""
@@ -972,7 +980,7 @@ class Capability(CapabilityEngine):
                 self,
                 ctx,
                 ui,
-                self._scene_camera(ctx),
+                camera,
                 holding,
                 close_line_up.tolerance_from(cfg, holding),
                 cfg["close_line_up_timeout_s"],
@@ -984,10 +992,10 @@ class Capability(CapabilityEngine):
             ui.hide_overlay()
         ui.moving(self._ui_moving)
 
-    def _ui_close_base(self, params, ctx):
+    def _ui_close_base(self, params, ctx, scene=None):
         """close_base on its UI button: as the direct goal, but an executed close that ended anywhere other than on
         the seated door (CLOSE_BASE_SEATED) is a failure here, where the direct goal reports it in its result."""
-        result = self._close_base(dict(params), ctx)
+        result = self._close_base(dict(params), ctx, scene=scene)
         why = str(result.get("why", ""))
         if result.get("executed") and not why.startswith(CLOSE_BASE_SEATED):
             raise EngineError(
@@ -1420,7 +1428,7 @@ class Capability(CapabilityEngine):
             wrist=lambda detected: bool(detected[0].get(WRIST_LOOK)),
         )
 
-    def _close_base(self, params, ctx):
+    def _close_base(self, params, ctx, scene=None):
         self._contact.restore()  # asks only if the default did not come back when the last action ended
         settings = {key: params.get(key, default) for key, default in base_close.SETTINGS.items()}
         if not isinstance(params.get("execute", False), bool) or not isinstance(settings["home"], bool):
@@ -1451,7 +1459,7 @@ class Capability(CapabilityEngine):
         ctx.checkpoint()
         if self._fk is None:
             self._fk = Chain(self.arm.robot_description())
-        camera = self._scene_camera(ctx)
+        camera = scene() if scene is not None else self._scene_camera(ctx)  # scene: the UI press's, shared
         dc.set_output(self.get_logger().info)
         try:
             report = base_close.run(self, ctx, self._fk, camera, execute, container=container, **settings)

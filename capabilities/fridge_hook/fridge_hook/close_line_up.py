@@ -33,6 +33,7 @@ import time
 from dataclasses import dataclass, replace
 
 import numpy as np
+from capability_engine import Cancelled
 from ramms_ui_tools.parking import (
     NO_POSE,
     PARKED,
@@ -220,6 +221,23 @@ def tf_fns(tf_buffer):
     return tf, odom
 
 
+def grab_and_look(camera, log):
+    """One look: (find_door's dict or None, the frame or None). A frame that fails is a look that found nothing
+    (logged); a Stop (camera.grab's checkpoint raises Cancelled) goes through at once."""
+    from fridge_hook._door import common as dc
+
+    f = None
+    try:
+        f = camera.grab()
+        with dc.quiet():
+            return look(f), f
+    except Cancelled:
+        raise
+    except Exception as error:  # noqa: BLE001 -- one bad frame is a look that found nothing
+        log(f"close line-up: look failed: {error!r}")
+        return None, f
+
+
 def words(parking: Parking, n_looks: int, n_found: int) -> tuple[str, tuple]:
     """The panel's words and their key: box_sentence's, or why it is still waiting once UNSEEN_LOOKS looks have found
     no door and none has been found yet."""
@@ -243,8 +261,6 @@ def run(
     was parked then. `camera`: the scene RGB-D camera (the node's _scene_camera: grab(), tf_buffer, base_frame,
     topics). Raises Cancelled on Stop (ui), TimeoutError past `timeout_s`, RuntimeError without odometry."""
     from ramms_ui_tools import ros as uiros
-
-    from fridge_hook._door import common as dc
 
     target = target or TARGETS[bool(holding)]
     tf, odom = tf_fns(camera.tf_buffer)
@@ -284,13 +300,7 @@ def run(
                 ctx.progress("close_base", 0.0, "parking at the fridge")
                 beat = now
             if g.wants_looks():  # else odometry alone moves the box
-                door, f = None, None
-                try:
-                    f = camera.grab()
-                    with dc.quiet():
-                        door = look(f)
-                except Exception as error:  # noqa: BLE001 -- one bad frame is a look that found nothing
-                    log(f"close line-up: look failed: {error!r}")
+                door, f = grab_and_look(camera, log)
                 n_looks += 1
                 n_found += door is not None
                 with lock:
