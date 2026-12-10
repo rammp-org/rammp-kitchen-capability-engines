@@ -317,13 +317,15 @@ def carry_by_hand(ctx, ear, out=None):
                 stream.opened = False  # the driver closed it: no CloseStream, which would close another's
                 return False, path, "the driver closed the stream (worst tick %.0f ms)" % (1000 * worst)
             p = np.asarray(chain.fk(ctx.client.joints())[1], float)
-            target[2] = min(raise_z, float(target[2]) + MAX_SPEED * (now - last))
+            # the target's step: at most two ticks' worth, so a stall (the run's other threads) is lost time, never
+            # a jump the hand catches up on (the bench: after 0.47 s stalls the hand surged to 10 cm/s)
+            dt = min(now - last, 2.0 / RATE_HZ)
+            target[2] = min(raise_z, float(target[2]) + MAX_SPEED * dt)
             s = io.joy.stick()
             if s is not None and not neutral and float(np.linalg.norm(s)) == 0.0:
                 neutral = True
                 log.info("[hand_carry] the stick is at neutral: it moves the lid from now")
             if s is not None and neutral:
-                dt = now - last
                 # stick right is the user's right: -y in the arm's frame (x ahead, y left); forward is +x
                 step = MAX_SPEED * dt * np.array([s[1], -s[0], 0.0])
                 nxt = clamp_target(target + step, p0[:2])
