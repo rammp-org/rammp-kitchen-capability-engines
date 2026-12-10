@@ -44,6 +44,9 @@ is preserved.
 | `/wrist_camera/color/image_raw`      | `sensor_msgs/Image`                            | take_out | The frame used for container detection           |
 | `/wrist_camera/depth/image_rect_raw` | `sensor_msgs/Image`                            | take_out | Depth aligned to color                           |
 | `/wrist_camera/color/camera_info`    | `sensor_msgs/CameraInfo`                       | take_out | Intrinsics                                       |
+| `/base/odom`                         | `nav_msgs/Odometry`                            | take_out | Dock line-up stillness; the drive-out's travel   |
+| `/rammp/joystick/xy_twist`           | `rammp_peripheral_interfaces/XYTwist`          | take_out | The drive-out's stick (broadcast in SHARED)      |
+| `/rammp/mib/status`                  | `rammp_base_interfaces/MibStatus`              | take_out | The drive-out: the MIB's mode and drive profile  |
 
 It also calls `/perception/sam3/detect` (`rammp_perception_interfaces/srv/Detect`, prompts "inside of
 microwave" and "microwave" on `/scene_camera/color/image_raw`; for take_out with `container_detector: sam3`, `container_prompt` on
@@ -197,6 +200,11 @@ Served under `/microwave_grab/`, types from `rammp_orchestrator_interfaces`:
 | `cavity_lift_pitch_deg`                                    | `-14.0`                                       | Relative fitted-cavity lift pitch in degrees, negative nose-up.                                                                                                                    |
 | `take_lift`                                                | `0.03`                                        | take_out: straight up this far after the close (m)                                                                                                                                 |
 | `take_lift_speed`                                          | `0.05`                                        | take_out: that raise's peak speed (m/s)                                                                                                                                            |
+| `drive_out`                                                | `true`                                        | Microwave take-out with a fitted cavity: after the lift the user backs the chair out on the joystick and the arm goes home ("Take-out drive-out"); false: the arm's own withdrawal |
+| `drive_out_clear_m`                                        | `0.15`                                        | The drive-out's trigger: the held container and the fingertips this far outside the mouth (m)                                                                                      |
+| `drive_out_accel_mps2`, `drive_out_disagree_m`             | `0.5`, `0.10`                                 | The chair's travel: the commanded twists' model acceleration (m/s²); odometry and commands further apart than this (m) stop the chair                                              |
+| `drive_out_person_clear_m`                                 | `0.10`                                        | The drive-out's return home: every point of its path at least this far from the user's boxes (m)                                                                                   |
+| `joystick_topic`, `joystick_timeout_s`                     | `/rammp/joystick/xy_twist`, `0.25`            | The chair's stick for the drive-out; a sample older than this (s) is none                                                                                                          |
 
 The capability engine itself also reads `use_orchestrator` (default `true`; `false` runs standalone: no
 registration, drive it by CLI) and `mock` (default `false`; `true` skips hardware, the mock alternative
@@ -373,6 +381,36 @@ joints 1-4 and the wrist turned to the tilt the hand left the oven with (the han
 does), the oven still in the planner's world
 (the held container is not). The result's `returned` says whether it got there; refused, the arm holds the
 container where the withdrawal left it and the action still succeeds. Unset: no carry.
+
+## Take-out drive-out
+
+With `drive_out` (the default) a microwave take-out with a fitted cavity ends with the chair, not the arm
+(`drive_out.py`, after fridge_peering_mode's "wheels first" retreat, PR #153). The engine declares `"base"`, so
+the orchestrator grants it the base; it drives it through `self.base` in SHARED and never calls a control service.
+
+1. Just before the lift, SHARED is asked for in the background: the stick stops driving the chair, which stands
+   still, and the MIB broadcasts the stick on `/rammp/joystick/xy_twist`.
+1. After the lift the arm holds its joints (the driver holds them, nothing is streamed) and rides with the chair.
+   The panel says "Back up with the joystick" with a bar filling as the container comes out. The stick's pull back
+   drives the chair backward as in ENABLED (the same speed for the same stick on the MIB's active profile, no cap);
+   its turn and its push forward are ignored while the arm is out in front.
+1. When the held container's far edge (the wrist camera's brim point plus one holder diameter, fixed in the tool
+   frame at the grasp) and the fingertips are `drive_out_clear_m` outside the mouth the scene camera measured, the
+   arm goes back to the joints it had when the goal began, level (cuRobo `HOLD_LEVEL`, the wrist turned to keep the
+   container's tilt), without stopping the chair. Before it is sent, the oven's boxes in cuRobo's world are moved
+   by the chair's travel and the plan is checked to keep `drive_out_person_clear_m` from the user's boxes
+   (`body_check.py`). Refused: the arm holds the container where it is.
+1. Once the arm's move is over and the stick has been centred 0.5 s, driving is handed back (ENABLED). With the arm
+   home the stick drives fully in between.
+
+How far out the container is: FK of the measured joints against the mouth, minus the chair's backward travel. The
+travel is the smaller of the odometry's forward speed integrated (never its pose, whose heading drifts) and the
+commanded twists through `drive_out_accel_mps2`; a gap over `drive_out_disagree_m` stops the chair. The result's
+`drive_out` records both, the depth at the start and whether the arm got home.
+
+The arm withdraws by itself as before when the chair can't be driven: SHARED refused, no joystick within 1 s, or
+the oven more than 30° off the chair's axis. Stop, a cancel, a failure or an e-stop stop the chair (zero twists,
+then IDLE) and the arm where it is, the gripper holding.
 
 A fully closed gripper reading does not establish an empty grasp and does not
 block lifting or retreat. Finger motion and insufficient closure still refuse.

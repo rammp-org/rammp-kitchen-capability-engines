@@ -36,9 +36,11 @@ Action:
              (rim_detection), cuRobo moves to pre-grasp with the hand turned 90 deg, then reaches straight in to
              `grasp_depth` /
              `grasp_up` from that point (position control, the last `impedance_in` in joint impedance), the gripper
-             closed in position control, a `take_lift` raise and the level line back out. cuRobo plans the approach
-             against flatbot collision layers; the insertion onward is planned on the arm model
-             first; a dry run stops there and returns the plan (also written to state_dir/plans with
+             closed in position control, a `take_lift` raise and the level line back out; with `drive_out` (a fitted
+             cavity, executing) the line back out is the chair's instead: the user backs out with the joystick while
+             the arm holds, and the arm goes home once the container is `drive_out_clear_m` out (drive_out.py).
+             cuRobo plans the approach against flatbot collision layers; the insertion onward is planned on the arm
+             model first; a dry run stops there and returns the plan (also written to state_dir/plans with
              debug_files).
 
 SAFETY: the arm moves only if the node runs with `allow_execute:=true` AND the goal sets `execute`.
@@ -72,7 +74,7 @@ from pathlib import Path
 
 import numpy as np
 import rammp_arm
-from capability_engine import Action, CapabilityEngine, EngineError, run
+from capability_engine import Action, BaseError, Cancelled, CapabilityEngine, EngineError, run
 from capability_engine.arm import HOLD_LEVEL
 from capability_engine.base import ODOM_TOPIC
 from capability_engine.driver_state import ArmError
@@ -82,9 +84,11 @@ from nav_msgs.msg import Odometry
 from rclpy.qos import qos_profile_sensor_data
 
 from . import (
+    body_check,
     collision_world,
     dock_guide,
     dock_zone,
+    drive_out,
     microwave_detection,
     place_motion,
     rim_detection,
@@ -285,6 +289,22 @@ PARAMS = {
     # after closing: straight up this far (m), then the place's level retract
     "take_lift": 0.02,
     "take_lift_speed": take_out.LIFT_SPEED,  # m/s peak, that raise
+    # the microwave take-out (a fitted cavity, executing) ends with the chair, not the arm (drive_out.py): after the
+    # lift the arm holds and the user backs out with the joystick (the base in SHARED); once the held container and
+    # the fingertips are drive_out_clear_m outside the mouth the arm goes back to where the action started, level,
+    # while the user keeps driving. false, or the chair can't be driven: the arm's own level withdrawal
+    "drive_out": True,
+    "drive_out_clear_m": 0.15,
+    # the chair's travel: the smaller of the odometry's forward speed integrated and the commanded twists through
+    # this acceleration (m/s^2, the MIB's LOW profile); the two this far apart (m) stop the chair
+    "drive_out_accel_mps2": 0.5,
+    "drive_out_disagree_m": 0.10,
+    # the return home: every point of its path at least this far (m) from the user's boxes (body_check.py)
+    "drive_out_person_clear_m": 0.10,
+    # the chair's joystick (rammp_peripheral_interfaces/XYTwist: x + right, y + forward, broadcast in SHARED); a
+    # sample older than joystick_timeout_s (s) is none
+    "joystick_topic": "/rammp/joystick/xy_twist",
+    "joystick_timeout_s": 0.25,
 }
 EXECUTE = {"type": "object", "properties": {"execute": {"type": "boolean", "default": False}}}
 PLACE = EXECUTE
@@ -350,6 +370,7 @@ def _hand_note(action_id, phase, site="microwave"):
             "reach": "The open hand is at the tupperware; nothing is held.",
             "close": "The gripper was closing on the tupperware: it may be holding it.",
             "lift": "The hand is holding the tupperware where it stood.",
+            "drive_out": "The hand is holding the tupperware, lifted where it stood; the chair is stopped.",
             "retract": "The hand is holding the tupperware, part way back from where it stood.",
             "return": "The hand is holding the tupperware, on its way home.",
         }
@@ -359,6 +380,7 @@ def _hand_note(action_id, phase, site="microwave"):
             "reach": f"The open hand is in the {where}; nothing is held.",
             "close": f"The gripper was closing on the container in the {where}: it may be holding it.",
             "lift": f"The hand is holding the container in the {where}.",
+            "drive_out": f"The hand is holding the container at the {where}'s opening; the chair is stopped.",
             "retract": f"The hand is holding the container, part way out of the {where}.",
             "return": f"The hand is holding the container, out of the {where}, on its way home.",
         }
@@ -412,6 +434,7 @@ class _PhaseCtx:
         self.phase = ""
         self.dock_ui = None
         self.dock_press = None
+        self.ui = None  # the run's RunUI (the drive-out's panels)
 
     def poll_ui_event(self):
         event = self._ctx.poll_ui_event()
@@ -436,11 +459,58 @@ def _json_default(o):
     raise TypeError(f"{type(o).__name__} is not JSON serializable")
 
 
+class _DriveIO:
+    """drive_out.run()'s io on the node: self.base (SHARED), the joystick, FK of the measured joints against the
+    held container, and the panels (`ui`: the run's RunUI, None for a direct goal; ctx.progress either way)."""
+
+    PANELS = {
+        drive_out.BACK: ("drive_out", 0.85, ui_text.DRIVE_BACK),
+        drive_out.RETRACT: ("return", 0.95, ui_text.DRIVE_HOME),
+        drive_out.DRIVE: ("return", 0.95, ui_text.DRIVE_LET_GO),
+        drive_out.HELD: ("return", 0.95, ui_text.DRIVE_ARM_HELD),
+    }
+
+    def __init__(self, node, model, held, stick, profile, ui, ctx, log):
+        self._node, self._model, self._held, self._ui, self._ctx = node, model, held, ui, ctx
+        self.stick, self.profile, self.log = stick, profile, log
+        self.checkpoint = ctx.checkpoint
+        self.now, self.sleep = time.monotonic, time.sleep
+        self._shown = None
+
+    def odom_vx(self):
+        return float(self._node.base.odometry().twist.twist.linear.x)  # BaseError when stale
+
+    def depth(self):
+        return self._held.depth(self._model.fk(np.asarray(self._node.arm.raw_joints(), dtype=float)))
+
+    def send(self, v, w):
+        self._node.base.send_twist(v, w)
+
+    def stop(self):
+        try:
+            self._node.base.stop()
+        except Exception as error:  # noqa: BLE001 -- the way out must not fail; the engine stops the base too
+            self.log(f"drive-out: stop: {error}")
+
+    def show(self, step):
+        phase, pct, message = self.PANELS[step.phase]
+        key = (step.phase, round(step.frac, 1) if step.phase == drive_out.BACK else None)
+        if key == self._shown:
+            return
+        if self._shown is None or self._shown[0] != step.phase:
+            self._ctx.progress(phase, pct, message, pausable=False)
+        self._shown = key
+        if self._ui is not None:
+            self._ui.moving(message, step.frac if step.phase == drive_out.BACK else None, phase)
+
+
 class Capability(CapabilityEngine):
     display_name = "Grab from microwave"
     # A microwave tap offers retrieve; placement has no UI action in this engine.
     perception_classes = list(MICROWAVE_CLASSES)
-    required_resources = ["arm", "gripper"]
+    # "base": the take-out's drive-out drives the chair in SHARED on the joystick (drive_out.py); declared always,
+    # as box_opening does: self.base takes no request from an engine that does not declare it, read at startup
+    required_resources = ["arm", "gripper", "base"]
     actions = [
         Action("place", "Place the held container in the open microwave", params_schema=PLACE),
         Action(
@@ -509,6 +579,8 @@ class Capability(CapabilityEngine):
     def execute(self, action_id, params, ctx):
         if action_id in UI_ACTIONS:
             return self._ui_goal(action_id, ctx)
+        if getattr(self, "_goal_cameras", None) is None:  # a direct goal (a UI goal keeps its first attempt's)
+            self._start_joints = None
         if not self.cfg["record_bag"]:
             return self._execute_behavior(action_id, params, ctx)
         # Lazy imports keep the pure planning helpers usable without ROS bag tools.
@@ -559,6 +631,7 @@ class Capability(CapabilityEngine):
     def _ui_goal(self, ui_id, ctx):
         """_ui_run with one set of cameras for all its attempts (_goal_camera), dropped as the goal ends."""
         self._goal_cameras = {}
+        self._start_joints = None  # where the arm was when the goal began: the drive-out's return
         try:
             return self._ui_run(ui_id, ctx)
         finally:
@@ -590,6 +663,7 @@ class Capability(CapabilityEngine):
             run_ctx.phase, run_ctx.dock_press = "", None
             live_dock = not self.mock and site != "fridge" and self._live_dock()
             run_ctx.dock_ui = ui if live_dock and getattr(self, "orchestrated", True) else None
+            run_ctx.ui = ui
             try:
                 result = ui.motion(
                     dock_guide.LOOKING if live_dock else UI_MOVING[ui_id],
@@ -1188,6 +1262,8 @@ class Capability(CapabilityEngine):
         inside_dock = bool(scene and scene.get("dock", {}).get("inside"))
         home = c["take_home_joints"]
         ctx.checkpoint()
+        if execute and getattr(self, "_start_joints", None) is None:
+            self._start_joints = self.arm.raw_joints()  # the drive-out's return goal
         try:
             if cavity and c.get("take_home_dock_m") is not None:
                 mouth_xy = dock_zone.pose_from_fit(scene["metadata"])[:2]
@@ -1355,10 +1431,12 @@ class Capability(CapabilityEngine):
         if not execute:
             log("DRY RUN -- planned, nothing commanded")
             return {"executed": False, "plan": summary}
+        if cavity and site == "microwave" and c["drive_out"]:
+            c["drive_out_prepare"], c["drive_out_run"] = self._drive_out_hooks(model, scene, cand, rim, c, ctx, log)
         with _started("take-out", inside_dock):
             result = take_out.run_take_out(self.arm, model, q0, cand, legs, c, ctx, log)
         # the oven and its open door are still in the planner's world
-        if scene is not None and c.get("take_return_joints") is not None:
+        if scene is not None and c.get("take_return_joints") is not None and "drive_out" not in result:
             result["returned"] = self._return_home(model, c["take_return_joints"], c["take_exit_speed_scale"], ctx, log)
         ctx.progress("done", 1.0)
         return {**result, "plan": summary}
@@ -1370,25 +1448,37 @@ class Capability(CapabilityEngine):
         the arm got there. No such pose, or the planner refuses: the arm holds the container where the withdrawal
         left it and the take-out still stands."""
         ctx.checkpoint()
+        plan, goal, why = self._plan_level_return(model, shape, log)
+        if plan is None:
+            log(f"return skipped ({why}) -- holding the container in place")
+            return False
+        ctx.progress("return", 0.95)
+        return self._run_level_return(plan, goal, speed_scale, ctx, log)
+
+    def _plan_level_return(self, model, shape, log):
+        """(cuRobo's HOLD_LEVEL plan from the measured joints to near `shape` (take_out.near_home: shape's joints
+        1-4, the wrist turned to keep the hand's tilt), its goal joints, '') or (None, None, why). Nothing is
+        sent."""
         goal = take_out.near_home(model, self.arm.raw_joints(), shape)
         if goal is None:
-            log("return skipped (no wrist turn at take_return_joints gives the hand's tilt) -- holding in place")
-            return False
+            return None, None, f"no wrist turn at {np.round(np.asarray(shape), 3).tolist()} gives the hand's tilt"
         T = model.fk(goal)
-        ctx.progress("return", 0.95)
         log(
             f"-> cuRobo level carry (HOLD_LEVEL) to near home: tool to {np.round(T[:3, 3], 3).tolist()}, the wrist "
-            f"{np.round(place_motion.wrap_deg(goal[4:] - np.asarray(shape)[4:]), 0).tolist()} deg from "
-            "take_return_joints'"
+            f"{np.round(place_motion.wrap_deg(goal[4:] - np.asarray(shape)[4:]), 0).tolist()} deg from the goal "
+            "joints'"
         )
         quat = take_out.Rotation.from_matrix(T[:3, :3]).as_quat()
         start = np.asarray(self.arm.raw_joints(), dtype=float)
         plan = self.arm.plan_to_pose(T[:3, 3], quat, start, hold=HOLD_LEVEL)
         if not plan.success:
-            log(f"return skipped ({plan.message}) -- holding the container in place")
-            return False
+            return None, None, plan.message
         if len(plan.q) < 2:
             raise EngineError("carry_failed", "Level carry planner returned no trajectory", recoverable=False)
+        return plan, goal, ""
+
+    def _run_level_return(self, plan, goal, speed_scale, ctx, log):
+        """Send _plan_level_return's plan; True once the arm stopped at its end. EngineError if the driver stops it."""
         ctx.checkpoint()
         result = self.arm.execute_joint_trajectory(
             rammp_arm.JOINTS, zip(plan.t, plan.q, plan.qd, strict=True), speed_scale=speed_scale
@@ -1404,6 +1494,166 @@ class Capability(CapabilityEngine):
             f"{np.round(place_motion.wrap_deg(end - goal), 0).tolist()} deg from the pose asked for"
         )
         return True
+
+    def _drive_out_hooks(self, model, scene, cand, rim, c, ctx, log):
+        """take_out.run_take_out's drive-out (drive_out.py): (prepare, run). prepare(), just before the lift: SHARED
+        asked for in the background (the joystick then drives nothing; the chair stands still) and the odometry
+        subscribed. run(q_grasp), after the lift: None when the chair can't be driven (SHARED refused, no joystick,
+        the oven not ahead of the chair: the arm's own withdrawal follows, the chair still), else the drive-out
+        (drive_out.run) and driving handed back, its summary. Its stops raise "STOPPED ..." (the chair stopped,
+        the arm holding the container)."""
+        from concurrent.futures import ThreadPoolExecutor
+        from concurrent.futures import TimeoutError as FutureTimeout
+
+        from capability_engine.base import MIB_STATUS_TOPIC
+        from rammp_base_interfaces.msg import MibStatus
+        from rammp_peripheral_interfaces.msg import XYTwist
+
+        clear, accel, disagree, person = (
+            float(c[k])
+            for k in ("drive_out_clear_m", "drive_out_accel_mps2", "drive_out_disagree_m", "drive_out_person_clear_m")
+        )
+        joy_timeout = float(c["joystick_timeout_s"])
+        if not (np.isfinite([clear, accel, disagree, person, joy_timeout]).all() and min(clear, accel, disagree) > 0):
+            raise place_motion.Refused(
+                "drive_out_clear_m, drive_out_accel_mps2 and drive_out_disagree_m must be positive and finite, "
+                "drive_out_person_clear_m and joystick_timeout_s finite"
+            )
+        oven = scene["cavity"]["oven"]
+        start = getattr(self, "_start_joints", None)
+        joy = {}
+
+        def on_joy(msg):
+            x, y = float(msg.x), float(msg.y)
+            if np.isfinite(x) and np.isfinite(y):
+                joy["xy"], joy["at"] = (x, y), time.monotonic()
+
+        def stick():
+            at = joy.get("at")
+            return None if at is None or time.monotonic() - at > joy_timeout else joy["xy"]
+
+        def on_status(msg):
+            joy["profile"] = int(msg.active_profile)
+
+        self.create_action_subscription(XYTwist, c["joystick_topic"], on_joy, qos_profile_sensor_data)
+        # the MIB's active drive profile: the stick's speeds as ENABLED drives them (self.base reads MibStatus too,
+        # but keeps it to itself)
+        self.create_action_subscription(MibStatus, MIB_STATUS_TOPIC, on_status, qos_profile_sensor_data)
+        pool, entering = ThreadPoolExecutor(1), {}
+
+        def enter():
+            self.base.request_mode("shared")
+            self.base.odometry()  # subscribed now, and fresh
+
+        def prepare():
+            entering["future"] = pool.submit(enter)
+
+        def run_drive_out(q_grasp):
+            ui = getattr(ctx, "ui", None)
+            future = entering.get("future")
+            try:
+                if future is None:
+                    return None
+                try:
+                    future.result(timeout=3 * 3.0 + 10.0)  # request_mode's DISABLE and SHARED, then odometry
+                except (BaseError, FutureTimeout) as error:
+                    log(f"drive-out: the chair can't be driven ({error}): the arm withdraws by itself")
+                    return None
+                deadline = time.monotonic() + 1.0
+                while stick() is None:
+                    if time.monotonic() > deadline:
+                        log(f"drive-out: no joystick on {c['joystick_topic']}: the arm withdraws by itself")
+                        return None
+                    ctx.checkpoint()
+                    time.sleep(0.02)
+                fwd_n = float(oven.n[0])  # arm_mount x is the chair's forward (the person layer faces +x)
+                if fwd_n < np.cos(np.radians(30.0)):
+                    log(f"drive-out: the oven faces {oven.yaw_deg:.0f} deg off the chair: the arm withdraws by itself")
+                    return None
+                held = drive_out.HeldItem(
+                    model.fk(q_grasp),
+                    np.r_[np.asarray(rim["point"], dtype=float)[:2], cand["target"][2]],
+                    cand["heading"],
+                    collision_world.BRIM_DIAMETER,
+                    [0.0, 0.0, float(c["flange_to_tip"]) - rammp_arm.TOOL_Z],
+                    oven.b0,
+                    oven.n,
+                )
+                logic = drive_out.Logic(clear, fwd_n, disagree, accel)
+                # not pausable: a pause would leave the chair on its last twist (README, self.base)
+                ctx.progress("drive_out", 0.85, ui_text.DRIVE_BACK, pausable=False)
+                deep = held.depth(model.fk(self.arm.raw_joints()))
+                log(
+                    f"drive-out: SHARED; the arm holds the container {deep * 100:.0f} cm past the mouth; the chair "
+                    f"backs on the stick until it is {clear * 100:.0f} cm out"
+                )
+                io = _DriveIO(self, model, held, stick, lambda: joy.get("profile"), ui, ctx, log)
+
+                def retract(back_m):
+                    return self._drive_out_return(model, scene, start, back_m, person, c, ctx, log)
+
+                summary = drive_out.run(io, logic, retract)
+            except drive_out.Stopped as error:
+                raise place_motion.Refused(f"STOPPED holding the container, the chair stopped: {error}") from error
+            except BaseError as error:
+                raise place_motion.Refused(
+                    f"STOPPED holding the container, the chair stopped: the chair's drive failed ({error})"
+                ) from error
+            finally:
+                pool.shutdown(wait=False)
+            why = ""
+            try:
+                self.base.request_mode("manual")  # the stick is centred (drive_out's DONE): no lurch
+            except Cancelled:
+                raise
+            except Exception as error:  # noqa: BLE001 -- the take-out stands; the user re-enables driving
+                why = str(error)
+            summary["driving_handed_back"] = not why
+            log(
+                "drive-out: done; " + ("the joystick drives the chair again" if not why else f"not handed back ({why})")
+            )
+            return summary
+
+        return prepare, run_drive_out
+
+    def _drive_out_return(self, model, scene, start, back_m, person_clear, c, ctx, log):
+        """The drive-out's arm move (in its thread): back to where the action started (`start`, the joints when the
+        goal began; take_return_joints if unknown), level (_plan_level_return), from where the arm holds. First the
+        oven's boxes in cuRobo's world moved `back_m` along the chair's forward (the smaller travel estimate: the
+        oven modelled no further than it is). The plan is checked against the user's body (body_check) before it
+        is sent. True at its goal, False held where it is (no plan, or refused: nothing sent)."""
+        shape = start if start is not None else c.get("take_return_joints")
+        if shape is None:
+            log("drive-out: no start joints and no take_return_joints: the arm holds the container where it is")
+            return False
+        moved = [
+            {**box, "position": (np.asarray(box["position"], dtype=float) + [back_m, 0.0, 0.0]).tolist()}
+            for box in scene["metadata"]["obstacles"]
+        ]
+        try:
+            collision_world.install_obstacles(self.arm, collision_world.planner_boxes(moved))
+        except collision_world.InvalidGeometry as error:
+            log(f"drive-out: {error}: the arm holds the container where it is")
+            return False
+        plan, goal, why = self._plan_level_return(model, shape, log)
+        if plan is None:
+            log(f"drive-out: the return is refused ({why}): the arm holds the container where it is")
+            return False
+        samples = place_motion.dense(
+            [np.asarray(self.arm.raw_joints(), dtype=float), *np.asarray(plan.q, dtype=float)],
+            place_motion.LINE_STEP_DEG,
+        )
+        least, pair, why = body_check.path_clearance(
+            lambda within: place_motion.Checker(model, body_check.person_boxes(), within=within),
+            samples,
+            person_clear,
+            ctx.checkpoint,
+        )
+        if why:
+            log(f"drive-out: the return is refused: {why}: the arm holds the container where it is")
+            return False
+        log(f"drive-out: the return keeps {least * 100:.1f} cm from the user ({pair or 'nothing near'})")
+        return self._run_level_return(plan, goal, c["take_exit_speed_scale"], ctx, log)
 
     def _release_and_back_out(self, model, execute, ctx, log):
         """Return from an interrupted insertion or pre-lift grasp along a checked reverse line."""

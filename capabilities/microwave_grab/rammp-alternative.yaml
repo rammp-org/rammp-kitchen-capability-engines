@@ -171,6 +171,20 @@ params:
   impedance_speed: 0.08
   # after closing: straight up this far (m), then the level line back out
   take_lift: 0.02
+  # the take-out ends with the chair (drive_out.py): the user backs out on the joystick while the arm holds the
+  # container; once it is drive_out_clear_m (m) outside the mouth, the arm goes back to where the action started.
+  # false: the arm's own level withdrawal (also the fallback when the chair can't be driven)
+  drive_out: true
+  drive_out_clear_m: 0.15
+  # the chair's travel: the smaller of the odometry and the commanded twists through this acceleration (m/s^2);
+  # the two this far apart (m) stop the chair
+  drive_out_accel_mps2: 0.5
+  drive_out_disagree_m: 0.10
+  # the return home: every point at least this far (m) from the user's boxes
+  drive_out_person_clear_m: 0.10
+  # the chair's joystick (XYTwist), broadcast in SHARED; a sample older than joystick_timeout_s (s) is none
+  joystick_topic: /rammp/joystick/xy_twist
+  joystick_timeout_s: 0.25
   # arm.*: every tunable of self.arm; see Parameters in docs/interface.md.
   "arm.tool_z": 0.12
   "arm.dt": 0.02
@@ -241,6 +255,11 @@ subscribes:
   - /arm/robot_description
   - /microwave_grab/sam3_overlay
   - /base/odom
+  # the take-out's drive-out, only while it runs: the chair's joystick and the MIB's state (its drive profile).
+  # self.base's /rammp/drive_command and /base/setpoint/twist are opened only during the drive-out, so not declared
+  # (as box_opening's carry)
+  - /rammp/joystick/xy_twist
+  - /rammp/mib/status
   # the run bag (microwave_grab/bag.py): SAM3's scene-camera input, the arm's commands and control state, the
   # driver's motion goals, this engine's status
   - /scene_camera/color/image_raw

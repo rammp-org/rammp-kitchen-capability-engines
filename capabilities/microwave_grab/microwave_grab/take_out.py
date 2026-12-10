@@ -11,7 +11,10 @@ gripper open).
   3. impedance off (the position setpoint on the current joints), then the gripper closed on the brim (grab_container's
      force), checked: the fingers stopped and closed sufficiently;
   4. lift `take_lift`, pitching nose-up with a fitted cavity to raise the far side of the holder;
-  5. local fixed-heading level withdrawal at lifted height, past the mouth for a fitted cavity.
+  5. local fixed-heading level withdrawal at lifted height, past the mouth for a fitted cavity; or, with the node's
+     drive-out (cfg "drive_out_run", drive_out.py), the user backs the chair out with the joystick while the arm holds,
+     and the arm goes home once the container is out. The withdrawal stays as its fallback when the chair can't be
+     driven (no SHARED mode, no joystick).
 Steps 3-5 use position control. HOME and approach use cuRobo collision checking;
 local insertion, lift and withdrawal retain IK and are gated against the microwave
 shell/door in PyBullet when the collision scene is supplied. The held container is not modelled.
@@ -774,6 +777,7 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
     ctx.checkpoint()
     if save_back_out is not None:
         save_back_out()
+    c.get("drive_out_prepare", lambda: None)()  # the chair's SHARED mode asked for while the arm lifts
     move_timed(
         arm,
         model,
@@ -785,6 +789,18 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
         settle_s=0.0,  # execute_withdrawal waits for the arm at the lift's end
     )
     ctx.checkpoint()
+    drive_out = c.get("drive_out_run")
+    if drive_out is not None:
+        stopped_at(arm, lift[-1], "drive-out", log)  # the arm still at the lift's end
+        summary = drive_out(q_in)  # None: the chair can't be driven, the arm withdraws itself
+        if summary is not None:
+            return {
+                "executed": True,
+                "gripper": pos,
+                "held_container_collision_checked": False,
+                "drive_out": summary,
+            }
+        ctx.checkpoint()
     ctx.progress("retract", 0.85)
     exit_plan = execute_withdrawal(arm, model, withdrawal, c, ctx, log, route)
     T = model.fk(np.asarray(arm.raw_joints(), dtype=float))
