@@ -69,6 +69,9 @@ ARM_MOVED = 1794074180.0  # 2026-11-07T17:56:20Z
 REPLAN_DEG = 1.0
 # place_here's map picker: no new picture for this long (s) and nothing can be picked until one comes
 MAP_STALE_S = 2.0
+# place_here, while it looks at the table (the arm still): no Stop on the panel for this long (s). A second tap on the
+# button that opened it would land on the Stop that takes its place (2026-12-10: pressed 0.9 s after Place here).
+NO_STOP_S = 1.5
 
 # ROS parameter -> default: the flatbot's values (2026-10-26, unless noted).
 PARAMS = {
@@ -614,7 +617,7 @@ class Capability(CapabilityEngine):
                 if not run_ui.user_stopped:
                     run_ui.error(ui.bug_message("place_here"))
                 raise
-        run_ui.done(ui.placed_message(result.get("not_back")), mock=self.mock)
+        run_ui.done(ui.placed_message(result.get("not_back"), result.get("not_home")), mock=self.mock)
         return result
 
     def _place_here_run(self, pctx, choice):
@@ -629,6 +632,31 @@ class Capability(CapabilityEngine):
             self.get_logger().info(f"run recorded: {bag.run_dir} (bag + run.json)")
             result = {**result, "bag_path": str(bag.path), "recording_errors": list(bag.errors)}
         return result
+
+    @contextlib.contextmanager
+    def _looking(self, pctx, run_ui, message):
+        """The panel while place_here looks at the table, the arm still: `message` alone for NO_STOP_S, then with Stop.
+        It lasts at least that long, so what follows doesn't put its Stop under that tap either. Yields
+        `say(message)`, which changes the message."""
+        t0 = time.monotonic()
+        run_ui.send(message)
+        show_stop = threading.Timer(NO_STOP_S, run_ui.moving, (message,))
+        show_stop.daemon = True
+        show_stop.start()
+
+        def say(text):
+            show_stop.cancel()  # or it would put the first message back
+            run_ui.moving(text)
+
+        try:
+            yield say
+            while run_ui.connected and time.monotonic() - t0 < NO_STOP_S:
+                pctx.checkpoint()
+                time.sleep(0.05)
+        finally:
+            show_stop.cancel()
+            show_stop.join()
+            run_ui.quiet()
 
     def _pick_spot(self, pctx, run_ui, note=""):
         """Ask the user where to put the container: the free spots on the scene camera's view of the table as
@@ -927,21 +955,20 @@ class Capability(CapabilityEngine):
                 quit_.wait(max(0.0, period - (time.monotonic() - t0)))
 
         t0 = time.monotonic()
-        run_ui.moving(ui.LOOKING_MAP)
-        try:
-            first = measure(float(self.cfg["scene_wait_s"]), checkpoint=pctx.checkpoint)
-        except RuntimeError as e:
-            with lock:
-                trouble(f"the scene camera isn't ready ({e})")
-        else:
-            with lock:
-                take(first)
-                trouble(first.problem)
-            log.info(
-                f"place_here: map picker: first picture in {(time.monotonic() - t0) * 1000:.0f} ms: {measured(first)}"
-            )
-        finally:
-            run_ui.quiet()
+        with self._looking(pctx, run_ui, ui.LOOKING_MAP):
+            try:
+                first = measure(float(self.cfg["scene_wait_s"]), checkpoint=pctx.checkpoint)
+            except RuntimeError as e:
+                with lock:
+                    trouble(f"the scene camera isn't ready ({e})")
+            else:
+                with lock:
+                    take(first)
+                    trouble(first.problem)
+                log.info(
+                    f"place_here: map picker: first picture in {(time.monotonic() - t0) * 1000:.0f} ms: "
+                    f"{measured(first)}"
+                )
         thread = threading.Thread(target=refresh, daemon=True)
         thread.start()
 
@@ -991,16 +1018,15 @@ class Capability(CapabilityEngine):
                     note = ui.TAP_FIRST
                     continue
                 checking.set()
-                run_ui.moving(ui.MAP_CHECK)
                 try:
-                    # newer than the picture the user pressed on: the next frames, from now
-                    now = measure(float(self.cfg["scene_wait_s"]), camera.newest_stamp(), pctx.checkpoint)
+                    with self._looking(pctx, run_ui, ui.MAP_CHECK):
+                        # newer than the picture the user pressed on: the next frames, from now
+                        now = measure(float(self.cfg["scene_wait_s"]), camera.newest_stamp(), pctx.checkpoint)
                 except RuntimeError as e:
                     with lock:
                         trouble(f"the scene camera isn't ready ({e})")
                     continue
                 finally:
-                    run_ui.quiet()
                     checking.clear()
                 why = place_map.moved(pmap, v, now, k)
                 log.info(f"place_here: map picker: at Place here: {measured(now)}{'; ' + why if why else ''}")
@@ -1040,11 +1066,8 @@ class Capability(CapabilityEngine):
         overlay = _Overlay(run_ui, self.get_logger())
         try:
             while True:
-                run_ui.moving(ui.LOOKING)  # a panel with Stop while it looks: a look can take seconds (SAM3)
-                try:
-                    view = self._look(pctx, marked, run_ui.moving)
-                finally:
-                    run_ui.quiet()
+                with self._looking(pctx, run_ui, ui.LOOKING) as say:  # a look can take seconds (SAM3)
+                    view = self._look(pctx, marked, say)
                 spot = None if view.problem else view.spot
                 radius = plan.BOWL_RADIUS + plan.LIP_WIDTH
                 if view.image is not None:
@@ -1416,6 +1439,9 @@ class Capability(CapabilityEngine):
                         # refused before it moved: the container is down, say so, don't go back to the picker
                         self.get_logger().warning(f"place_here: placed, but not back at the start: {e}")
                         result = {**result, "not_back": str(e)}
+                if "not_back" not in result:
+                    ctx.progress("home", 0.0)
+                    result = {**result, **self._home(log)}
                 return result
             if action_id == "place":
                 return {**self._place(model, params, execute, ctx, log), "note": note}
@@ -1682,6 +1708,19 @@ class Capability(CapabilityEngine):
         self.arm.gripper(1.0)  # ready for the next run, up here clear of the container
         log("Back at the start position.")
         return {"executed": True, "plan": steps}
+
+    def _home(self, log):
+        """After a place, back at its start with the hand empty: the driver's `home` preset, planned by cuRobo. From
+        the start and not from over the table, which cuRobo doesn't know. No plan: the arm stays at the start, and
+        the result says why ("not_home")."""
+        log("-> home")
+        if self.arm.go_to_preset("home", speed_scale=self.cfg["go_to_speed_scale"]):
+            return {}
+        why = self.arm.last_error or "no reason given"
+        if "PLANNING_FAILED" not in why:
+            raise plan.Refused(f"STOPPED on the way home: {why}")
+        self.get_logger().warning(f"place_here: placed, but not home: {why}")
+        return {"not_home": why}
 
     # -- helpers -------------------------------------------------------------------------------
 

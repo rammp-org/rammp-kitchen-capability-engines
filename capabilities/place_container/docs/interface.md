@@ -54,13 +54,13 @@ Served under `/place_container/`, types from `rammp_orchestrator_interfaces`:
 Every action is a dry run (plan and check, nothing moves) unless the node runs with
 `allow_execute: true` and the goal sets `execute: true`.
 
-| Action       | Params                                                                                                        | Result payload                                        |
-| ------------ | ------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| `place_here` | — (the UI's tap-to-place: pick a spot, then for real, back to the start); `x`, `y`, `table_z` skip the picker | `{"executed", "recording", "spot", "bag_path"}`       |
-| `place`      | `execute`; `x`, `y`, `table_z` (m, arm_mount; all or none = the marked spot); `allow_empty_gripper`           | `{"executed", "plan"}` or `{"executed", "recording"}` |
-| `mark`       | —                                                                                                             | `{"spot": [x, y], "table_z"}`                         |
-| `retreat`    | `execute`                                                                                                     | `{"executed", "to"}`                                  |
-| `reset`      | `execute`, `save` (save the current joints as the start), `empty` (no tilt check), `big_turn`                 | `{"executed", "plan"}` or `{"saved"}`                 |
+| Action       | Params                                                                                                                   | Result payload                                        |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------- |
+| `place_here` | — (the UI's tap-to-place: pick a spot, then for real, back to the start, then home); `x`, `y`, `table_z` skip the picker | `{"executed", "recording", "spot", "bag_path"}`       |
+| `place`      | `execute`; `x`, `y`, `table_z` (m, arm_mount; all or none = the marked spot); `allow_empty_gripper`                      | `{"executed", "plan"}` or `{"executed", "recording"}` |
+| `mark`       | —                                                                                                                        | `{"spot": [x, y], "table_z"}`                         |
+| `retreat`    | `execute`                                                                                                                | `{"executed", "to"}`                                  |
+| `reset`      | `execute`, `save` (save the current joints as the start), `empty` (no tilt check), `big_turn`                            | `{"executed", "plan"}` or `{"saved"}`                 |
 
 Progress phases of `place`: `carry` (`carry_targets` level, the default: however the start holds the
 container is the reference -- no squaring, no check of the start pose; straight to above the spot at
@@ -81,7 +81,8 @@ impedance, before it in position control.
 The UI offers this engine when the user taps a **table** (`perception_classes`), with one action:
 **Place Tupperware on Table** (`place_here`; `availability()` hides the others, which with the UI's
 empty params would only dry-run). It is tap-to-place, on the shared `capability_ui.RunUI` (Stop on
-every panel; Stop cancels the engine's own run, as the orchestrator's cancel does):
+every panel, but not for the first 1.5 s of a look at the table, the arm still: a second tap on the button
+that started the look would land on it; Stop cancels the engine's own run, as the orchestrator's cancel does):
 
 1. **Spots.** The scene camera's newest depth frame (`spots.py`, `scene.py`): every pixel into
    `arm_mount` (the colour optical frame's pose, from tf). The table is the scene segmenter's
@@ -116,9 +117,10 @@ every panel; Stop cancels the engine's own run, as the orchestrator's cancel doe
    and stops on contact; a table found several cm too high (the hand lags its command in impedance)
    ends with "went down ... without stopping on anything", nothing let go (`lower.py`). A table
    found too low is the dangerous way: it would be met during the fast approach or while contact is
-   still ignored. Then reset back to the start (`return_mode` legacy) as before. The panel shows each
+   still ignored. Then reset back to the start (`return_mode` legacy) as before, and from there to the driver's
+   `home` preset (cuRobo). The panel shows each
    phase with a progress bar and Stop.
-1. **End.** Done: "The container is on the table and the arm is back at its start." Stop: "Stopped.
+1. **End.** Done: "The container is on the table and the arm is home." (or that it found no way home). Stop: "Stopped.
    The arm is holding still where it was." and where the container was left (still in the hand
    before the gripper opened, on the table after). A refusal before anything moved goes back to the
    picker with the reason; a failure after the arm moved ("STOPPED ...") is shown with Done and ends

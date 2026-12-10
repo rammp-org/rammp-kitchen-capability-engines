@@ -24,14 +24,15 @@ LOOK = {"button_id": "look", "label": "Look again"}
 PICK = "Tap where to put the container, then press Place here."
 TAP_FIRST = "Tap a spot on the table first. "
 MOVING = "Placing the container: the arm is moving. Press Stop to stop it."
-PLACED = "The container is on the table and the arm is back at its start."
+PLACED = "The container is on the table and the arm is home."
+NOT_HOME = "The container is on the table. The arm couldn't find a way home, so it is back at its start."
 
 
-def placed_message(not_back=None):
+def placed_message(not_back=None, not_home=None):
     """place_here's Done notice; `not_back`: why the arm didn't go back to its start after the place (it stayed by
-    the container, the hand open)."""
+    the container, the hand open); `not_home`: why it didn't go home from there."""
     if not not_back:
-        return PLACED
+        return NOT_HOME if not_home else PLACED
     return (
         f"The container is on the table, but the arm stayed by it. {reason(not_back)[0]} "
         "Move it away from the container before the next step."
@@ -83,6 +84,7 @@ PHASES = {
     "retreat": ("Backing the hand away", 85),
     "return": ("Backing the hand away and going back to the start", 85),
     "reset": ("Going back to the start", 50),
+    "home": ("Going home", 95),
 }
 # mock place: the phases it walks through, and how long it shows each (s)
 MOCK_PHASES = ("carry", "lower", "open", "return")
@@ -577,6 +579,8 @@ def state(action_id, raw):
             return "The container is on the table and the gripper is open. The arm is holding still."
         if "STOPPED in reset" in text:
             return "The container is on the table. The arm stopped on its way back to its start and is holding still."
+        if "STOPPED on the way home" in text:
+            return "The container is on the table. The arm stopped on its way home and is holding still."
         if "gripper only opened" in text:
             return "The gripper is partly open around the container. The arm is holding still."
         if "NOT letting go" in text:
@@ -621,7 +625,7 @@ def bug_message(action_id):
 
 def stopped_note(phase):
     """What a Stop left behind, from the last phase the place reported."""
-    if phase in ("retreat", "return", "reset"):
+    if phase in ("retreat", "return", "reset", "home"):
         return "The container is on the table; the gripper had let go of it."
     if phase == "open":
         return "The gripper was opening: the container may still be in the hand."
