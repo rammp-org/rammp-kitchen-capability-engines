@@ -62,7 +62,7 @@ Stop after each instruction so the guide can use a fresh fit. Set
 
 A standalone goal logs the same instructions and proceeds automatically after
 the dock is inside and steady, followed by a fresh fit. The
-node default line-up budget is 20 seconds; the tested fragments use a one-shot check. Set `dock_line_up_s` to `0.0` for a
+node default line-up budget is 20 seconds; the real fragment gives 90 s. Set `dock_line_up_s` to `0.0` for a
 recoverable one-shot refusal, or set `dock_check` to `false` to record the
 pose and advice and continue. The deployment fragments supply the three bounds.
 Set them as double arrays for a standalone real run.
@@ -700,8 +700,10 @@ remain unchanged. This changes model acceptance, not a motion clearance margin.
 
 ### Cavity insertion
 
-With a fitted cavity, take-out tries the configured stand-off and the shorter
-25, 20 and 15 cm stand-offs in descending order. It selects the first complete
+With a fitted cavity, take-out first tries the deep stand-off: the pre-grasp 5 cm in front of the
+microwave's front face (`MOUTH_STAND_OFF_M`), so cuRobo's approach does the travel and the straight line
+in runs only through the opening. Then the fixed one that worked last time, then the configured stand-off
+and the shorter 25, 20 and 15 cm in descending order. It selects the first complete
 approach, insertion, lift and withdrawal that passes planning and clearance.
 The two insertion segments use local straight-line IK by default. They run as
 planned when the arm stops where the approach plan ends (0.1 deg) and are

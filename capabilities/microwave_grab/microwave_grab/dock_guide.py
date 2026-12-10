@@ -1,7 +1,7 @@
 """State and wording for lining up with a stationary microwave."""
 
 from collections import deque
-from math import ceil, hypot, isfinite, radians
+from math import ceil, hypot, isfinite, pi, radians
 from statistics import median
 
 from . import dock_zone
@@ -27,8 +27,7 @@ FIT_ONLY_FRAMES = 3
 PAIRING_MISS = "no depth frame or camera_info at SAM3's frame"
 PAIRING_MISS_WINDOWS = 3
 NO_ODOMETRY = "no chair odometry, judging stillness from the fits"
-STILL_LINEAR_M_S = 0.001
-STILL_YAW_RAD_S = radians(0.5)
+STILL_WINDOW_S, STILL_M, STILL_DEG = 0.6, 0.005, 1.0  # the open's line-up (#180), 1 deg: parked yaw jitter to 0.72
 LARGE_LATERAL_MISS_M = 0.15
 
 
@@ -46,17 +45,27 @@ def agrees(first, second, agree_m, agree_deg):
 
 
 class ChairStillness:
-    """Fresh read-only odometry to distinguish small creep from agreed camera fits."""
+    """Fresh read-only odometry to distinguish small creep from agreed camera fits. The chair is moving while its
+    odometry pose changed more than STILL_M or STILL_DEG within the last STILL_WINDOW_S (as the microwave open's
+    line-up judges it). The pose, not the twist: on gen_1_5 (12-10) the parked chair's twist read 2.8 cm/s and up to
+    7 deg/s on average while its pose moved a median 0.7 mm per 0.6 s, so a twist threshold never saw it still. A crawl
+    under about 8 mm/s passes as still; the final fit must still agree with the steady one (agree_m)."""
 
     def __init__(self):
         self.sample = None
+        self._poses = deque()
 
-    def observe(self, now, speed, yaw_rate):
+    def observe(self, now, x, y, yaw):
         previous, last_moving = self.sample or (now, float("-inf"))
-        moving = (
-            not isfinite(speed) or not isfinite(yaw_rate) or speed > STILL_LINEAR_M_S or abs(yaw_rate) > STILL_YAW_RAD_S
+        poses = self._poses
+        poses.append((now, x, y, yaw))
+        while poses[0][0] < now - STILL_WINDOW_S:
+            poses.popleft()
+        moved = any(
+            hypot(x - px, y - py) > STILL_M or abs((yaw - pyaw + pi) % (2 * pi) - pi) > radians(STILL_DEG)
+            for _, px, py, pyaw in poses
         )
-        if moving or now - previous > ODOM_FRESH_S:
+        if not all(map(isfinite, (x, y, yaw))) or moved or now - previous > ODOM_FRESH_S:
             last_moving = now
         self.sample = now, last_moving
 
