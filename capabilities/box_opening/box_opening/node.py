@@ -1125,6 +1125,8 @@ PANEL_CANCEL = "cancel"  # the Stop button's id (its label is Stop, as on every 
 # with its style, as the orchestrator's own progress panel sends its Cancel (engine_node._progress_panel:
 # "warning") and the bridge's schema asks of every button (rammp-UI-bridge docs/USER_INPUT_JSON_SCHEMA.md 6.3)
 PANEL_CANCEL_BUTTON = {"button_id": PANEL_CANCEL, "label": "Stop", "style": "warning"}
+BASE_HOLD_S = 0.1  # the joystick carry's zero twist to the base, this often (the MIB stops 0.3 s after the last)
+BASE_REASK_S = 2.0  # ... and SHARED asked for again no oftener than this where the MIB left it
 PANEL_PLACE = "place_here"  # the joystick carry's Place here (--hand-carry)
 PANEL_PLACE_BUTTON = {"button_id": PANEL_PLACE, "label": ui_text.PLACE_HERE, "style": "primary"}
 PANEL_PCT = 100.0
@@ -2639,6 +2641,7 @@ class Capability(CapabilityEngine):
         sent = escalated = None
         since = run_.started if since is None else since
         carrying = None  # when the joystick's carry was handed over (--hand-carry), until Place here
+        held_at = asked_at = 0.0  # the base's last zero twist, and its last SHARED request, while carrying
         while run_.proc.poll() is None:
             self._progress(log, track, ctx, panel)
             if panel.tick():
@@ -2651,6 +2654,8 @@ class Capability(CapabilityEngine):
             carry = take_carry() if take_carry is not None else None
             if carry is not None and sent is None and not cancelled:
                 carrying = self._hand_over(run_, panel)
+            if carrying is not None and not panel.placed:
+                held_at, asked_at = self._hold_shared(held_at, asked_at)
             if carrying is not None and panel.placed:
                 # the user's time with the joystick is none of the run's own: its budget moves on by as much
                 self.get_logger().info("Place here: the lid is set down where the hand stands")
@@ -2717,6 +2722,32 @@ class Capability(CapabilityEngine):
                 run_.proc.kill()
             time.sleep(POLL_S)
         return run_.finish()
+
+    def _hold_shared(self, held_at, asked_at):
+        """While the joystick carries the lid: a zero twist to the base every BASE_HOLD_S (the MIB in SHARED drives
+        only on setpoints, and stops 300 ms after the last; snorlax 12-10 09:03:26 it left SHARED for IDLE 30 s
+        into a carry that sent none, and the user's joystick then drove the chair), and SHARED asked for again,
+        at most every BASE_REASK_S, where it left it. Returns the two times."""
+        now = time.monotonic()
+        if now - held_at < BASE_HOLD_S:
+            return held_at, asked_at
+        try:
+            self.base.send_twist(0.0, 0.0)
+            return now, asked_at
+        except Cancelled:
+            raise
+        except Exception as e:  # noqa: BLE001 -- BaseError: the MIB left SHARED (or its status is stale)
+            if now - asked_at < BASE_REASK_S:
+                return now, asked_at
+            self.get_logger().warning(f"joystick carry: {e}: SHARED asked for again")
+            try:
+                self.base.request_mode("shared")
+                self.get_logger().info("joystick carry: the base is in SHARED again")
+            except Cancelled:
+                raise
+            except Exception as e2:  # noqa: BLE001
+                self.get_logger().warning(f"joystick carry: SHARED again refused ({e2})")
+            return time.monotonic(), time.monotonic()
 
     def _hand_over(self, run_, panel):
         """The run asked for the joystick's carry (--hand-carry, tasks/hand_carry): the base to SHARED (the
