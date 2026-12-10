@@ -357,6 +357,20 @@ DRIVER_SPAN_S = 0.03
 # button pull less up, and a median would take them for the hand. The driver's z is read whole (-0.5..+3.4 N with
 # nothing touched)
 STROKE_STOP_MARGIN_N = 3.0
+# A stop is a touch only where it is believed (2026-12-10, the false touches of 00:42, 10:18, 10:21 and 10:30): the
+# springs read 12.2-15.4 N the instant the watch armed, 57-59 mm over the cameras' lid top, the arm still lagging its
+# reference from the approach (to the right of the arm, y -0.20..-0.27, its pads 2-2.5x stiffer, so the same lag
+# reads as more newtons), while the driver's own estimate read -1.3..-0.5 N (none at 10:18); the grip then closed on
+# air. Every real touch on record met the button +21..+38 mm over that top (tonight's four +25.5..+30.1, the driver
+# reading 10.9-11.8 N). So a reading of the ceiling counts as the touch only: with the pads TOUCH_BAND_M over the
+# cameras' top or lower, where the driver's estimate also shows DRIVER_AGREES_N up (or where it gives none: the
+# springs alone, as before); above that band, only where the driver has shown DRIVER_AGREES_N up for
+# ABOVE_BAND_HOLD_S (something real there still stops the stroke: the driver feels it too, and the contact's band
+# refuses the press, "early"). One not believed is noted (StrokeForce.unbelieved) and the stroke goes on; the
+# depth backstop and the planned end stay as they are
+TOUCH_BAND_M = (0.015, 0.045)
+DRIVER_AGREES_N = 5.0
+ABOVE_BAND_HOLD_S = 0.1
 STROKE_J_EVERY_M = 0.005  # the pads' Jacobian is worked out again each time they went this far (StrokeForce)
 # The depth backstop (2026-12-03, the lead, for the owner's "never past 10 N"; owner 2026-12-04: press to 12 N,
 # never past 15 N): with the contact's cut off (the
@@ -1592,7 +1606,9 @@ def watch_press(ctx, legs, stroke, top_z, cut=True):
     if touch:
         # ... and the force on the button: the stroke stops where it reads the touch's, whether or not the rise
         # has been seen (STROKE_STOP_MARGIN_N's note). Off, as bc3c880 flew
-        contact.ceiling = StrokeForce(contact.chain, ctx.client, COMPLIANT_PRESS_MAX_N - STROKE_STOP_MARGIN_N)
+        contact.ceiling = StrokeForce(
+            contact.chain, ctx.client, COMPLIANT_PRESS_MAX_N - STROKE_STOP_MARGIN_N, top_z=top_z
+        )
     legs[0].stop_when = contact
     return contact
 
@@ -1710,10 +1726,11 @@ class StrokeForce:
     None; peak_n and driver_peak_n are the most each read, `stopped` what stopped the stroke and
     `stopped_n` its reading (N) (None: nothing did)."""
 
-    def __init__(self, chain, client, stop_n):
+    def __init__(self, chain, client, stop_n, top_z=None):
         from collections import deque
 
         self.chain, self.client, self.stop_n = chain, client, float(stop_n)
+        self.top_z = None if top_z is None else float(top_z)  # the cameras' top: the band a touch is believed in
         self.kept = deque()  # (heard, the pads' z, the springs' pull up) of the samples read
         self.reset()
 
@@ -1722,6 +1739,27 @@ class StrokeForce:
         self.kept.clear()
         self.J = self._J_z = None
         self.peak_n = self.driver_peak_n = self.stopped = self.stopped_n = None
+        self.agree_since = None  # since when the driver's estimate has shown DRIVER_AGREES_N up, unbroken
+        self._last_d = None  # the driver's estimate at the last sample read (None: it gave none)
+        self.unbelieved = 0  # readings of the ceiling not believed (believes)
+        self.first_unbelieved = None  # (above the top mm, springs N, driver N or None) of the first
+
+    def believes(self, t, z):
+        """Whether a touch at `t` with the pads at `z` is believed (TOUCH_BAND_M's note): in or under the band,
+        the driver agreeing or giving no estimate; above it, the driver agreeing for ABOVE_BAND_HOLD_S. Always
+        where no top is known."""
+        if self.top_z is None:
+            return True
+        if float(z) - self.top_z > TOUCH_BAND_M[1]:
+            return self.agree_since is not None and t - self.agree_since >= ABOVE_BAND_HOLD_S
+        return self.agree_since is not None or self._last_d is None
+
+    def believes_rise(self, t, z):
+        """Whether the contact watch's rise at `t`, the pads at `z`, is the button: always in or under the band (it
+        is met before the force builds), above it only as believes() has it."""
+        if self.top_z is None or float(z) - self.top_z <= TOUCH_BAND_M[1]:
+            return True
+        return self.believes(t, z)
 
     def __call__(self, t, q, q_ref, z):
         from box_opening.runtime.branches import on_branch
@@ -1744,11 +1782,31 @@ class StrokeForce:
         self.peak_n = n if self.peak_n is None else max(self.peak_n, n)
         got = getattr(self.client, "ee_force", lambda **k: None)(span_s=DRIVER_SPAN_S)
         d = None if not got else float(got["mean_n"][2])
+        self._last_d = d
         if d is not None:
             self.driver_peak_n = d if self.driver_peak_n is None else max(self.driver_peak_n, d)
+        if d is not None and d >= DRIVER_AGREES_N:
+            self.agree_since = float(t) if self.agree_since is None else self.agree_since
+        else:
+            self.agree_since = None
+        if self.stopped is not None:
+            return self.stopped
+        if n < self.stop_n and (d is None or d < self.stop_n):
+            return None
+        if not self.believes(t, z):
+            self.unbelieved += 1
+            if self.first_unbelieved is None:
+                above = None if self.top_z is None else round(1000 * (float(z) - self.top_z), 1)
+                self.first_unbelieved = (above, round(n, 1), None if d is None else round(d, 1))
+                log.info(
+                    "[press_demo] the force ceiling read %.1f N (the driver %s) %s mm over the cameras' top: not "
+                    "believed as the touch (TOUCH_BAND_M, DRIVER_AGREES_N), the stroke goes on"
+                    % (n, "gave none" if d is None else "%.1f N" % d, above)
+                )
+            return None
         if n >= self.stop_n:
             self.stopped, self.stopped_n = "the springs read %.1f N" % n, n
-        elif d is not None and d >= self.stop_n:
+        else:
             self.stopped, self.stopped_n = "the driver read %.1f N" % d, d
         return self.stopped
 
@@ -1761,6 +1819,8 @@ class StrokeForce:
             driver_peak_n=None if self.driver_peak_n is None else round(float(self.driver_peak_n), 1),
             stopped=self.stopped,
             stopped_n=None if self.stopped_n is None else round(float(self.stopped_n), 1),
+            unbelieved=self.unbelieved,
+            first_unbelieved=self.first_unbelieved,
         )
 
 
