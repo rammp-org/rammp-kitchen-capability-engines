@@ -445,6 +445,7 @@ def test_carrying_candidate_raises_into_payload_band_and_pushes_hollow_compensat
         Refused=ValueError,
         StageFailed=lambda stage, message: ValueError(f"{stage}: {message}"),
         nose_down_deg=payload.nose_down_deg,
+        carry_keepout=production(["CARRY_SIDE", "CARRY_FRONT", "carry_keepout"], {"np": np})["carry_keepout"],
     )
     monkeypatch.setitem(sys.modules, motion.__name__, motion)
     monkeypatch.setattr(world, "planner_settings", lambda path: (0.02, Path("robot.yaml"), set()))
@@ -492,7 +493,7 @@ def test_carrying_candidate_raises_into_payload_band_and_pushes_hollow_compensat
     assert cand["target"][2] == pytest.approx(oven.floor_z + 0.09)
     assert info["pitch_deg"] == pytest.approx(10.0)
     assert info["sphere_compensation_m"] == pytest.approx([0.018, 0.018])
-    assert len(seen[-1]) == 7
+    assert len(seen[-1]) == 10
     assert {box["name"] for box in seen[-1]} == {
         f"microwave_place_{name}"
         for name in [
@@ -502,7 +503,49 @@ def test_carrying_candidate_raises_into_payload_band_and_pushes_hollow_compensat
             "microwave_bottom",
             "microwave_glass",
             "microwave_back",
+            "carry_over_top",
+            "carry_right",
+            "carry_left",
             "microwave_open_door",
         ]
     }
     assert not any(inside(box, [0.15, 0, 0.10]) for box in seen[-1])
+
+
+def test_cavity_boxes_stay_solid_for_a_closed_hands_compensation(oven):
+    """A carrying hand is closed: cuRobo's open-finger spheres overreach it by ~5-6 cm (twin, 2026-12-10: 0.049 down,
+    0.061 up). The floor and ceiling move by that much and every slab keeps the thickness pre-shrinking needs."""
+    boxes = {b["name"]: b for b in world.cavity_boxes(oven, OPENING, DEPTH, RECESS, FLOOR, OUTER, WALL, 0.049, 0.061)}
+    top_of = lambda b: b["position"][2] + b["dims"][2] / 2  # noqa: E731
+    bottom_of = lambda b: b["position"][2] - b["dims"][2] / 2  # noqa: E731
+    assert top_of(boxes["microwave_glass"]) == pytest.approx(FLOOR - 0.049)
+    assert top_of(boxes["microwave_bottom"]) == pytest.approx(-0.049)
+    assert bottom_of(boxes["microwave_top"]) == pytest.approx(OPENING[1] + 0.061)
+    assert min(min(b["dims"]) for b in boxes.values()) >= world.THICK - 1e-9
+    compensated = world.pre_shrink(list(boxes.values()), 0.02)
+    assert all(min(b["dims"]) > 0 for b in compensated)
+    with pytest.raises(world.InvalidGeometry):
+        world.cavity_boxes(oven, OPENING, DEPTH, RECESS, FLOOR, OUTER, WALL, 0.09, 0.0)
+
+
+def test_carry_keepout_leaves_the_opening_and_the_pre_insert_pose_free(oven):
+    """The transit-only boxes cover the microwave's outside (over the top, beside the side walls), never the opening's
+    face, the cavity or the pre-insert pose (the tool ~22 cm in front, the container 3 cm outside the front)."""
+    keepout = production(["CARRY_SIDE", "CARRY_FRONT", "carry_keepout"], {"np": np})
+    boxes = keepout["carry_keepout"](oven, OUTER, RECESS, DEPTH + WALL, (0.086, 0.045), 0.01)
+    a0, a1, z0, z1 = OUTER
+    free = [
+        [-0.22, 0.0, 0.09],  # the pre-insert tool, in front of the opening's centre
+        [-0.22, 0.09, 0.09],  # ... side-shifted 9 cm
+        [0.15, 0.0, 0.09],  # in the cavity
+        [-RECESS - 0.01, 0.0, z1 - 0.01],  # just in front of the face above the opening
+    ]
+    blocked = [
+        [0.15, 0.0, z1 + 0.05],  # 5 cm over the top: the container would hang into it
+        [0.15, a0 - 0.05, 0.1],  # beside the control panel
+        [0.15, a1 + 0.05, 0.1],  # beside the left wall
+        [-RECESS - 0.10, a0 - 0.05, 0.1],  # in front of the panel's side
+    ]
+    assert not any(inside(b, p) for b in boxes for p in free)
+    assert all(any(inside(b, p) for b in boxes) for p in blocked)
+    assert all(min(b["dims"]) > 2 * 0.02 for b in boxes)  # pre-shrinking leaves them solid

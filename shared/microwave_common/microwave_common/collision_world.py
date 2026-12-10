@@ -219,6 +219,7 @@ THICK = (
     0.06  # every cavity box grown outward (into the shell, the counter) to at least this, so pre-shrinking leaves a box
 )
 GRIPPER_PREFIX = "arm_robotiq_85_"
+MAX_COMPENSATION = 0.08  # m: more than any 2F-85 sphere excess, open or closed
 
 
 def minimum_withdrawal(oven, brim_point, heading, mouth_clearance):
@@ -241,15 +242,20 @@ def cavity_boxes(oven, opening, depth, recess, floor, outer, wall, comp_down=0.0
     values = [width, height, depth, recess, floor, wall, comp_down, comp_up, thick]
     if not np.isfinite(values).all() or min(width, height, depth, recess, wall, thick) <= 0:
         raise InvalidGeometry("invalid cavity dimensions")
-    if not (0 <= comp_down < floor + 0.05 and 0 <= comp_up < 0.05):
+    # The bound is the reach of cuRobo's open-finger spheres past a closed hand (a 2F-85 finger opens about 4.3 cm
+    # each side, plus its spheres' radius): a carrying hand is closed, so its excess is far larger than an open one's.
+    if not (0 <= comp_down < MAX_COMPENSATION and 0 <= comp_up < MAX_COMPENSATION):
         raise InvalidGeometry(f"implausible sphere compensation {comp_down:.3f} / {comp_up:.3f} m")
     w2, back = width / 2, depth + wall
+    # a compensated floor or ceiling moves the slab's inner face; its outer face moves with it when it would otherwise
+    # leave the slab thinner than `thick` (which pre-shrinking needs), so the boxes stay solid for any compensation
+    top = height + comp_up
     return [
         oven.box("microwave_control_panel", (a0 - thick, -w2), (-recess, back + thick), (z0 - thick, z1 + thick)),
         oven.box("microwave_left_wall", (w2, a1 + thick), (-recess, back + thick), (z0 - thick, z1 + thick)),
-        oven.box("microwave_top", (-w2, w2), (-recess, back + thick), (height + comp_up, z1 + thick)),
-        oven.box("microwave_bottom", (-w2, w2), (-recess, back + thick), (z0 - thick, -comp_down)),
-        oven.box("microwave_glass", (-w2, w2), (0.0, depth), (-thick, floor - comp_down)),
+        oven.box("microwave_top", (-w2, w2), (-recess, back + thick), (top, max(z1, top) + thick)),
+        oven.box("microwave_bottom", (-w2, w2), (-recess, back + thick), (min(z0, -comp_down) - thick, -comp_down)),
+        oven.box("microwave_glass", (-w2, w2), (0.0, depth), (min(0.0, floor - comp_down) - thick, floor - comp_down)),
         oven.box("microwave_back", (-w2, w2), (depth, back + thick), (0.0, height)),
     ]
 

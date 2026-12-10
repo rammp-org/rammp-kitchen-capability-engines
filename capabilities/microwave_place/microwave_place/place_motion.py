@@ -854,6 +854,30 @@ def heading_pose(model, q0, oven, offset_deg, above, closer=0.0, insert_out=INSE
     )
 
 
+# cuRobo plans the carrying transit without the container (the planner API can't attach one): left to itself it swings
+# the hand over or round the microwave with the container hanging under and ahead of it (twin, 2026-12-10: over the
+# control panel's top corner, 2.4 cm into it). In the transit's world the microwave's outside is grown by the
+# container: over the top by how far it hangs below the tool, and beside and in front of the side walls by how far it
+# reaches ahead. The opening's face is not grown: the pre-insert pose keeps the container INSERT_OUT outside it, and
+# every carrying leg is still checked with the container at true size (check_route).
+CARRY_SIDE = 0.10  # m, beside the outer side walls (the container reaches 19 cm ahead; the hand turns up to ~30 deg)
+CARRY_FRONT = 0.15  # m, the side walls' keep-out in front of the opening's face (the pre-insert tool is ~22 cm out)
+
+
+def carry_keepout(oven, outer, recess, back, payload_extent, margin):
+    """The transit-only boxes around the microwave's outside (oven coordinates: `outer` = (a0, a1, z0, z1) of the
+    microwave's front, `back` its back face behind the opening): over the top, the control panel's side and the
+    left side."""
+    a0, a1, z0, z1 = (float(v) for v in outer)
+    up = float(payload_extent[0]) + float(margin)
+    s0 = -float(recess) - CARRY_FRONT
+    return [
+        oven.box("carry_over_top", (a0 - CARRY_SIDE, a1 + CARRY_SIDE), (s0, back), (z1, z1 + up)),
+        oven.box("carry_right", (a0 - CARRY_SIDE, a0), (s0, back), (z0, z1)),
+        oven.box("carry_left", (a1, a1 + CARRY_SIDE), (s0, back), (z0, z1)),
+    ]
+
+
 def probe_heading(model, q0, cand):
     """The quick tests of a heading before cuRobo: IK at the target and at the pre-insert pose, and the straight
     line in from there (no collision check: from the line in on nothing is). Raises StageFailed."""

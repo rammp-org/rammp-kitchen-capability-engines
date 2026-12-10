@@ -1217,8 +1217,11 @@ class Capability(CapabilityEngine):
             boxes = collision_world.cavity_boxes(
                 oven, det.OPENING, det.DEPTH, det.RECESS, det.FLOOR, outer, cfg["microwave_wall_m"], comp_down, comp_up
             )
+            keepout = place_motion.carry_keepout(
+                oven, outer, det.RECESS, det.DEPTH + cfg["microwave_wall_m"], payload, cfg["clear_min"]
+            )
             pushed = collision_world.pre_shrink(
-                collision_world.planner_boxes(boxes, "microwave_place"), padding, no_pad
+                collision_world.planner_boxes([*boxes, *keepout], "microwave_place"), padding, no_pad
             ) + collision_world.planner_boxes([door], "microwave_place")
             try:
                 collision_world.install_obstacles(self.arm, pushed)

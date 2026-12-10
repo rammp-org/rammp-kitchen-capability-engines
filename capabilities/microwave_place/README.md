@@ -443,6 +443,15 @@ Floor boxes are excluded only for these contact/release motions, not for the
 carrying insertion. The active planner YAML and robot YAML must be available at
 `planner_config` (default `/config/robot/curobo/planner.yaml`).
 
+Carrying, the hand is closed, so cuRobo's open-finger spheres overreach it by about
+5 cm below and 6 cm above; the compensated floor and ceiling move by that much
+(`cavity_boxes` keeps every slab solid for it). cuRobo can't carry the container,
+so the transit's world also gets `carry_keepout` boxes around the microwave's
+outside: over the top by how far the container hangs below the tool, and 10 cm
+beside the side walls, reaching 15 cm in front of the opening's face. Without
+them cuRobo swung the container over the control panel's corner in the twin.
+Every carrying leg is still checked with the container at true size.
+
 This refactor is not hardware validation. The carrying motion inside the cavity
 must pass an attended arm run before either capability is considered validated.
 
