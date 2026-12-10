@@ -50,6 +50,14 @@ ENV YOLO_AUTOINSTALL=false YOLO_OFFLINE=true YOLO_CONFIG_DIR=/tmp/ultralytics
 # One OpenBLAS thread: the scene look's many small solves ran twice as slow threaded (button_press/__init__.py).
 ENV OPENBLAS_NUM_THREADS=1
 
+# ramms_ui_tools (rammp-org/ramms-demo-ui-tools, pinned; the same pin and line as microwave's line-up guide, #173):
+# the RammpUI-styled frames of the button choice on the screen (dome_screen.py). Its own dependencies are already
+# here: numpy (the base), OpenCV and Pillow (Ultralytics'), so none are installed with it.
+RUN pip install --no-cache-dir --no-deps \
+    https://github.com/rammp-org/ramms-demo-ui-tools/archive/1f9e6b3b3e69b0be7b936cece005276cb75cd675.tar.gz
+# glibc's malloc keeps a frame's memory instead of faulting it in again every frame (ramms_ui_tools docs/performance.md)
+ENV MALLOC_MMAP_THRESHOLD_=33554432 MALLOC_TRIM_THRESHOLD_=268435456 MALLOC_TOP_PAD_=67108864
+
 # rammp_curobo_interfaces (the cuRobo planner's messages) is not in the base:
 # build it from the RAMMP-CuRobo v2.1.0 release (self.arm.set_obstacles needs its
 # UpdateScene) alongside the packages below.

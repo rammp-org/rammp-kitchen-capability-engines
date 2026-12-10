@@ -136,6 +136,54 @@ docker exec <container> bash -c 'source /module_ws/install/setup.bash && ros2 ru
 The file name carries the weights' hash and the TensorRT and Ultralytics versions: after new weights or
 a new image the node runs on torch until the engine is rebuilt. The node loads the model when it starts.
 
+## Choosing the button on the screen
+
+`press_chosen` (the UI's "Choose a button to press"), or `press_button` with `choose_on_screen: true`, lets the user
+pick which of the five buttons the arm presses, on the touchscreen, after the arm has staged in front of them. The
+motion sequence is unchanged; the choice only changes which dome the pre-press spot is built on.
+
+![Choosing on the screen: the five domes, a tap between them (nothing there), Start 30s picked, Defrost picked by a tap just beside it, Press, the press](docs/img/choose-on-screen.gif)
+
+1. The run looks, stages and re-detects the domes exactly as before (staging aims at `target`, Start by default).
+1. At the staging pose the arm holds still (a new step, `choose`). The wrist image goes to the engine overlay camera
+   (`ctx.publish_overlay_image`), framed on the five domes, each a translucent blue disc with its name; the panel asks
+   "Which button should the arm press?" and offers the five as buttons too, for anyone who can't tap precisely.
+1. A tap on a disc, or its name, or within 5 mm of a disc's edge (or a fingertip, 32 px of the 720 px frame), picks
+   the nearest dome: it turns yellow and the panel asks "Press Start 30s?" with Press, Choose another and Stop. A tap
+   on nothing says "No button there" and moves nothing.
+1. Press: the press is planned for that dome and runs as always (plan, approach, press, return). The overlay keeps the
+   picture the choice was made on, the chosen dome alone, and the step in words; it is hidden when the run ends,
+   however it ends.
+
+How a tap becomes a target: RammpUI reports the tap in pixels of its own view of our frame; the frame's layout (bands,
+crop, scale) maps it to the wrist image's pixels (`dome_choice.map_tap`). The five dome pixels of the staging
+measurement (each the median over the frames that agreed) fit the 3-over-2 layout as a 2D affine map, so the tap is
+measured on the panel in dome pitches, also at a slant (`Domes.hit`). The chosen dome's 3D point is its pixel's ray on
+the panel plane fitted in that same measurement (`measure_panel_frame_domes` keeps all five), and the collision boxes
+are moved with it (`press_button.choose_button`). No new detection, no new camera look.
+
+| Choose                                          | A tap on nothing                            | Picked                                              | Pressing                                            |
+| ----------------------------------------------- | ------------------------------------------- | --------------------------------------------------- | --------------------------------------------------- |
+| ![choose](docs/img/choose-on-screen-choose.png) | ![miss](docs/img/choose-on-screen-miss.png) | ![selected](docs/img/choose-on-screen-selected.png) | ![pressing](docs/img/choose-on-screen-pressing.png) |
+
+The images are offline renders (`tools/preview_dome_choice.py`) on a drawn stand-in for the wrist image, in a drawn
+mock of RammpUI's screen; not the robot or RammpUI.
+
+- **Stop** while choosing cancels the action: the arm holds at the staging pose, as for any cancel. **No choice** in
+  10 minutes fails the step (`choose_failed`, recoverable) and the arm goes back to where it started, as for any
+  failed check before the panel. While waiting, the run re-sends its progress every 20 s (the orchestrator cancels a
+  run silent for 120 s).
+- **No UI** (standalone, no session token): the run presses `target`, as before, and never waits. The overlay can't be
+  shown, or the image has no `ramms_ui_tools`: the panel's five buttons only.
+- **Drawn off the engine's process**: by `ramms_ui_tools` (rammp-org/ramms-demo-ui-tools, pinned in the Dockerfile)
+  in a worker process the node starts with the first choosing run and keeps; in the engine's process each frame
+  waits for the GIL behind the engine's threads (the toolkit's `docs/performance.md`). The feed takes the wrist
+  camera's frames from the run's own subscription (`Perception.on`), at 20 Hz.
+- **Not yet run on the arm or RammpUI.** Taps, the overlay and the panel are tested against fakes, the picture
+  offline. The aim (`prepress_aim_mm`) is START's; the other four buttons have not been pressed with it.
+- **Dry runs** that stage stop before the choice (the press is planned only after it), as they stop before the
+  re-detect today.
+
 ## What changed from `button-task`
 
 | Old (`ArmInterfaceClient`)                       | Now (`PressArm` on `self.arm`, `press_arm.py`)                                                                                                      |

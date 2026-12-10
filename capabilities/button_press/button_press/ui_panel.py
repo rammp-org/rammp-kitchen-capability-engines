@@ -21,6 +21,7 @@ TEXT = {
     "detect": "Looking for the microwave",
     "stage": "Moving in front of the buttons",
     "redetect": "Finding the button",
+    "choose": "Waiting for your choice",
     "plan": "Planning the press",
     "approach": "Reaching for the button",
     "press": "Pressing the button",
