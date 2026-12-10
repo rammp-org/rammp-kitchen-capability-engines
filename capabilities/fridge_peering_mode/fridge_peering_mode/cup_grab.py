@@ -270,6 +270,8 @@ def wall_room(item, front, cfg) -> str:
     the gripper round it (GRIPPER_HALF_M across) must keep PATH_CLEAR_M off the left wall or the
     open door's bins (left_limit); the cup's right side off the right wall. Geometry only: the
     true-size check decides."""
+    if cfg.get("_confirm_walls"):
+        return ""
     _, a, _ = front_axes(front)
     lateral = float((cup_axis(item, front) - np.asarray(front["origin"], dtype=float)) @ a)
     left, what = left_limit(front, cfg)
@@ -665,8 +667,7 @@ def _grab_from_look(item, front, cfg, arm, ctx, log, execute, above, world, lib,
                     collision_world, take_out, seg, closing, prep=None) -> dict:  # fmt: skip
     from scipy.spatial.transform import Rotation
 
-    from .obstacles import fridge_boxes
-    from .shelf_grab import GrabRefused, curobo_boxes, shelf_boxes
+    from .shelf_grab import GrabRefused, curobo_boxes, path_boxes
 
     D = lib.D()
     G = D.grasp
@@ -703,7 +704,7 @@ def _grab_from_look(item, front, cfg, arm, ctx, log, execute, above, world, lib,
     seated *= place_motion.GRIPPER_FULL_RAD
     deeper = float(seat["retry"]["max_shift_m"]) if seat["retry"]["use"] else 0.0
     into = -np.asarray(h.R, dtype=float)[:, 2]
-    boxes = fridge_boxes(front, cfg) + shelf_boxes(item, front, cfg, above)
+    boxes = path_boxes(item, front, cfg, above)
     log(
         f"grab: {item.item_id} by drinking's handle grasp: pre {np.round(p_pre, 3).tolist()}, in "
         f"{np.round(p_in, 3).tolist()}, lift {lift * 100:.1f} cm"
@@ -881,7 +882,7 @@ def _shower(ctx, arm, P, lift):
 LEG_MAX_RAD = 0.35  # leg(): no joint turning more than this ...
 LEG_MAX_M = 0.15  # ... the tool moving at most this (routes.LEG_MAX_M) ...
 LEG_STEP_RAD = math.radians(1.0)  # ... checked every this on the joints
-LEG_JOINT_RAD_S = 0.4  # routes.JOINT_SPEED_RAD_S: its largest joint at most this
+LEG_JOINT_RAD_S = 0.8  # routes.JOINT_SPEED_RAD_S: its largest joint at most this
 
 
 def leg(model, pm, cw, checker, cup_check, q_now, q_pre, closed, ctx, log):
@@ -1458,8 +1459,7 @@ def _nominal_shapes(item, front, cfg, above, urdf, libs, log, body, want=1, q_se
     `moved`: the scene moved by grab_cup_scene_offset_m, as the grab moves it."""
     from scipy.spatial.transform import Rotation
 
-    from .obstacles import fridge_boxes
-    from .shelf_grab import shelf_boxes
+    from .shelf_grab import path_boxes
 
     t0 = time.monotonic()
     if libs is None:
@@ -1491,7 +1491,7 @@ def _nominal_shapes(item, front, cfg, above, urdf, libs, log, body, want=1, q_se
     model = place_motion.Model()
     goal = goal_check(item, front, cfg, above, urdf, log)
     checker = place_motion.Checker(
-        model, fridge_boxes(front, cfg) + shelf_boxes(item, front, cfg, above)
+        model, path_boxes(item, front, cfg, above)
     )
     cup_check = place_motion.Checker(model, cup)
     ctx, why, good = _NoCtx(), [], []

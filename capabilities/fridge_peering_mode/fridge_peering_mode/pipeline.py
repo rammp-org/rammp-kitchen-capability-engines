@@ -60,7 +60,7 @@ from . import recovery as rc
 from . import shelf_grab as sg
 from . import strategies as st
 from .grab_recovery import PLOTTING, RAIL, Recovering
-from .shelf_view import ADJUST, BACK_OUT, CARRY, EXIT, GRAB, PICK, RETRY, Screen
+from .shelf_view import ADJUST, BACK_OUT, CARRY, CONTINUE, EXIT, GRAB, PICK, RETRY, Screen
 
 WARM_WAIT_S = 0.05  # the warm thread joined this often, a checkpoint between
 BUNDLE_WAIT_S = 5.0  # a failure's bundle (its own thread) waited for this long at the grab's end
@@ -596,6 +596,7 @@ class Pipeline(Recovering):
             ControlTaken = EStopped = ()
 
         confirm_ceiling = False
+        confirm_walls = False
         while True:
             tries += 1
             stop_early_drive(halt_base=True)
@@ -603,7 +604,11 @@ class Pipeline(Recovering):
             closed.clear()  # a miss's close showed the back-off guide: the next close shows it
             grec = a.recorder()
             lines = []
-            cfg_try = {**cfg, "_confirm_ceiling": True} if confirm_ceiling else cfg
+            cfg_try = dict(cfg)
+            if confirm_ceiling:
+                cfg_try["_confirm_ceiling"] = True
+            if confirm_walls:
+                cfg_try["_confirm_walls"] = True
 
             def tee(msg, lines=lines):
                 lines.append(msg)
@@ -664,15 +669,44 @@ class Pipeline(Recovering):
             ceiling_uncertain = any(
                 k in low_err for k in ("ceiling", "room over", "headroom", "fridge_peering_top", "shelf_above")
             )
+            body_hit = any(k in low_err for k in ("person/", "seat/", "forearm/", "body check"))
+            wall_uncertain = (
+                not body_hit
+                and any(
+                    k in low_err
+                    for k in (
+                        "left_wall",
+                        "right_wall",
+                        "left wall",
+                        "right wall",
+                        "back wall",
+                        "fridge_peering_back",
+                        "fridge_peering_door",
+                        "cabinet_left",
+                        "cabinet_right",
+                        "wall",
+                    )
+                )
+            )
+            risk_shown = False
             if ceiling_uncertain and not confirm_ceiling:
                 reason = replace(
                     reason,
-                    line=f"fridge ceiling clearance uncertain ({reason.line}) — press Retry if safe to continue with low lift",
+                    line=f"fridge ceiling clearance uncertain ({reason.line}) — press Continue anyway if safe with low lift",
+                )
+            elif wall_uncertain and not confirm_walls:
+                T_risk, risk_boxes, risk_label = self._wall_risk_overlay(it, front, cfg_try, low_err)
+                if T_risk is not None:
+                    a._ui("grab_risk", T_risk, risk_boxes, risk_label)
+                    risk_shown = True
+                reason = replace(
+                    reason,
+                    line=f"wall collision risk shown in red ({reason.line}) — press Continue anyway if clear, or Back out",
                 )
             cands = ()
             step = (
                 self._recover(tally, it, front, b, reason, failed, strat, fwd)
-                if (auto and not ceiling_uncertain)
+                if (auto and not ceiling_uncertain and not wall_uncertain)
                 else None
             )
             self.last["recovery"] = tally.to_dict()
@@ -688,44 +722,66 @@ class Pipeline(Recovering):
                         self._onto_found(found_from, it, front, strat, env)
                     continue
                 reason, cands = step.reason or reason, step.candidates
-            while True:
-                choice = self._hold(it, front, reason, anchor is not None or self._can_drive(),
-                                    pick=bool(cands))  # fmt: skip
-                log.info(f"pipeline: {item.item_id}: {choice} (the grab held: {reason.line})")
-                if choice == RETRY and ceiling_uncertain:
-                    confirm_ceiling = True
-                    log.info(f"pipeline: {item.item_id}: user confirmed safe to continue past ceiling check")
-                    break
-                if choice == PICK:
-                    got_it = self._pick(it, front, cands, reason.line)
-                    if got_it is None:
+            confirm_risk = (ceiling_uncertain and not confirm_ceiling) or (
+                wall_uncertain and not confirm_walls
+            )
+            try:
+                while True:
+                    choice = self._hold(
+                        it,
+                        front,
+                        reason,
+                        anchor is not None or self._can_drive(),
+                        pick=bool(cands),
+                        confirm_risk=confirm_risk,
+                    )
+                    log.info(f"pipeline: {item.item_id}: {choice} (the grab held: {reason.line})")
+                    if choice in (RETRY, CONTINUE) and ceiling_uncertain and not confirm_ceiling:
+                        confirm_ceiling = True
+                        choice = RETRY
+                        log.info(f"pipeline: {item.item_id}: user confirmed safe to continue past ceiling check")
+                        break
+                    if choice in (RETRY, CONTINUE) and wall_uncertain and not confirm_walls:
+                        confirm_walls = True
+                        choice = RETRY
+                        log.info(f"pipeline: {item.item_id}: user confirmed safe to continue past wall risk")
+                        break
+                    if choice == CONTINUE:
+                        choice = RETRY
+                        break
+                    if choice == PICK:
+                        got_it = self._pick(it, front, cands, reason.line)
+                        if got_it is None:
+                            continue
+                        found_from, it, choice = it, got_it, RETRY
+                        env = self.env(it, front, b)
+                        self._onto_found(found_from, it, front, strat, env)
+                        break
+                    if choice != ADJUST:
+                        break
+                    f3, out, db = self._adjust(it, fwd, reason)
+                    if f3 is None:
+                        reason = failures.explain(out, it.cls, "adjust", held=True)
                         continue
-                    found_from, it, choice = it, got_it, RETRY
-                    env = self.env(it, front, b)
-                    self._onto_found(found_from, it, front, strat, env)
-                    break
-                if choice != ADJUST:
-                    break
-                f3, out, db = self._adjust(it, fwd, reason)
-                if f3 is None:
-                    reason = failures.explain(out, it.cls, "adjust", held=True)
-                    continue
-                anchor = anchor or f3
-                if abs(db) > 1e-3:
-                    d = -db * np.asarray(fwd, dtype=float)
-                    front = ap.shifted_front(front, d)
-                    it = replace(it, center=tuple(np.asarray(it.center, dtype=float) + d))
-                    b += db
-                    v._front = front
-                    env = self.env(it, front, b)
-                    log.info(f"pipeline: Adjust: the chair drove {db * 100:.1f} cm in "
-                             f"({b * 100:.1f} cm since the scan)")  # fmt: skip
-                    self._onto_pre_look(it, front, strat, env, "Adjust")
-                if out == GRAB:
-                    choice = RETRY
-                    break
-                reason = replace(reason, line=f"the chair drove {db * 100:.0f} cm: Retry, Adjust "
-                                 "or Back out")  # fmt: skip
+                    anchor = anchor or f3
+                    if abs(db) > 1e-3:
+                        d = -db * np.asarray(fwd, dtype=float)
+                        front = ap.shifted_front(front, d)
+                        it = replace(it, center=tuple(np.asarray(it.center, dtype=float) + d))
+                        b += db
+                        v._front = front
+                        env = self.env(it, front, b)
+                        log.info(f"pipeline: Adjust: the chair drove {db * 100:.1f} cm in "
+                                 f"({b * 100:.1f} cm since the scan)")  # fmt: skip
+                        self._onto_pre_look(it, front, strat, env, "Adjust")
+                    if out == GRAB:
+                        choice = RETRY
+                        break
+                    reason = replace(reason, line=f"the chair drove {db * 100:.0f} cm: Retry, Adjust "
+                                     "or Back out")  # fmt: skip
+            finally:
+                if risk_shown:
+                    a._ui("grab_risk", None)
             if choice == RETRY:
                 self.last["retries"] = tries
                 continue
@@ -853,21 +909,77 @@ class Pipeline(Recovering):
         a = self.a
         return a._base is not None and bool(a.p.base_enabled)
 
-    def _hold(self, item, front, reason, drive, pick=False, carry=False) -> str:
+    def _wall_risk_overlay(self, item, front, cfg, low_err: str):
+        """Return (T_tool_S, risk_boxes, label) for the 3D red gripper collision composite."""
+        from .obstacles import fridge_boxes, front_axes
+
+        try:
+            all_boxes = fridge_boxes(front, cfg)
+            want = set()
+            tag = "wall"
+            if "left_wall" in low_err or "left wall" in low_err or "cabinet_left" in low_err:
+                want.update(("fridge_peering_left_wall", "fridge_peering_cabinet_left"))
+                tag = "left wall"
+            if "right_wall" in low_err or "right wall" in low_err or "cabinet_right" in low_err:
+                want.update(("fridge_peering_right_wall", "fridge_peering_cabinet_right"))
+                tag = "right wall"
+            if "back" in low_err:
+                want.add("fridge_peering_back")
+                tag = "back wall"
+            if "door" in low_err:
+                want.add("fridge_peering_door")
+                tag = "door"
+            if not want:
+                want.update(sg.WALL_BOX_NAMES)
+            risk_boxes = [b for b in all_boxes if b.get("name") in want]
+
+            n, a, up = front_axes(front)
+            route = sg.route_of(item)
+            p_g = sg.grasp_point(item, front, cfg)
+            if p_g is None:
+                p_g = np.asarray(item.center, dtype=float)
+            T = np.eye(4)
+            if route == sg.CAN:
+                tilt = math.radians(sg.CAN_TILT_DEG)
+                z_ax = math.sin(tilt) * n - math.cos(tilt) * up
+                z_ax /= max(float(np.linalg.norm(z_ax)), 1e-6)
+                x_ax = a / max(float(np.linalg.norm(a)), 1e-6)
+                y_ax = np.cross(z_ax, x_ax)
+                y_ax /= max(float(np.linalg.norm(y_ax)), 1e-6)
+                T[:3, :3] = np.column_stack([x_ax, y_ax, z_ax])
+            elif route == sg.TAKE_OUT:
+                # Brim grasp: jaws open vertically (tool +X up, tool +Z into fridge)
+                z_ax = n / max(float(np.linalg.norm(n)), 1e-6)
+                x_ax = up / max(float(np.linalg.norm(up)), 1e-6)
+                y_ax = np.cross(z_ax, x_ax)
+                T[:3, :3] = np.column_stack([x_ax, y_ax, z_ax])
+            else:
+                z_ax = n / max(float(np.linalg.norm(n)), 1e-6)
+                x_ax = a / max(float(np.linalg.norm(a)), 1e-6)
+                y_ax = np.cross(z_ax, x_ax)
+                T[:3, :3] = np.column_stack([x_ax, y_ax, z_ax])
+            T[:3, 3] = np.asarray(p_g, dtype=float)
+            return T, risk_boxes, f"WALL RISK: {tag}"
+        except Exception:  # noqa: BLE001 -- overlay must never interrupt hold
+            return None, (), ""
+
+    def _hold(self, item, front, reason, drive, pick=False, carry=False, confirm_risk=False) -> str:
         """The arm holds at the pre-look; the feed says why (reason.line) and the user chooses:
-        RETRY (Retry, Grab, a tap on the item), ADJUST (Adjust, the stick forward; `drive`: the
-        chair is ours), BACK_OUT (Back out, Exit, the stick held sideways) or, with `pick` (a look
-        found several), PICK (Pick on screen). `carry`: the item is in the fingers after a failure:
-        CARRY (Carry home, Retry, Grab, a tap on it: the back-off and the level carry, as after a
-        grab) or BACK_OUT (as before: back along the route, then home). Stop cancels (the arm
-        already still); losing SHARED stops."""
+        RETRY (Retry, Grab, a tap on the item), CONTINUE (Continue anyway when confirm_risk),
+        ADJUST (Adjust, the stick forward; `drive`: the chair is ours), BACK_OUT (Back out, Exit,
+        the stick held sideways) or, with `pick` (a look found several), PICK (Pick on screen)."""
         from .base_follow import stopped
 
         a, v, io = self.a, self.a._v, self.a._io
         hold = ap.SideHold(a.p)
         name = item.cls.capitalize()
-        buttons = (RETRY, ADJUST, BACK_OUT) if drive else (RETRY, BACK_OUT)
-        ask = "Retry, Adjust (drive) or Back out." if drive else "Retry or Back out."
+        primary = CONTINUE if confirm_risk else RETRY
+        buttons = (primary, ADJUST, BACK_OUT) if drive else (primary, BACK_OUT)
+        ask = (
+            ("Continue anyway, Adjust (drive) or Back out." if drive else "Continue anyway or Back out.")
+            if confirm_risk
+            else ("Retry, Adjust (drive) or Back out." if drive else "Retry or Back out.")
+        )
         if pick:
             buttons, ask = (PICK, *buttons), "Pick on screen, " + ask[0].lower() + ask[1:]
         if carry:
@@ -888,13 +1000,15 @@ class Pipeline(Recovering):
                     raise stopped(why)
                 now = io.now()
                 if k % HOLD_SHOW_EVERY == 0:
-                    io.show(Screen(HELD, title=f"{name}: the grab stopped", hints=hints,
+                    io.show(Screen(HELD, title=f"{name}: confirm risk" if confirm_risk else f"{name}: the grab stopped", hints=hints,
                                    message=reason.line, countdown=hold.countdown(now),
                                    buttons=buttons, panel=f"{reason.line[0].upper()}"
                                    f"{reason.line[1:]}. The arm holds here. {ask}"))  # fmt: skip
                 b = io.button()
-                if b in (RETRY, GRAB, CARRY):
-                    return CARRY if carry else RETRY
+                if b in (RETRY, CONTINUE, GRAB, CARRY):
+                    if carry:
+                        return CARRY
+                    return CONTINUE if b == CONTINUE else RETRY
                 if b == ADJUST and drive:
                     return ADJUST
                 if b in (BACK_OUT, EXIT):

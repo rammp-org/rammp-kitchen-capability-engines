@@ -56,7 +56,7 @@ from .. import shelf_grab as sg
 from ..items import from_front
 from ..obstacles import front_axes
 from . import NoWrist
-from ._backoff import BACKOFF_MAX_STEPS, BACKOFF_STEP_M, mask_clipped, step_back_ee
+from ._backoff import BACKOFF_MAX_STEPS, BACKOFF_STEP_M, mask_clipped, step_back_ee, step_in_ee
 
 # grab_container's node and the action this strategy needs on it (not there yet: proposed to its
 # owner, docs/grab-pipeline-spec.md "D: container")
@@ -78,13 +78,14 @@ LOCAL_BRIM_FIT_RMS_M = 0.020
 LOCAL_BRIM_AGREE_M = 0.025
 # the brim found this far (level) from the container the scan placed: another container, refused
 BRIM_MATCH_M = 0.15
-# Continuous YOLO watch during the final approach: start predicting once the wrist camera is
-# within APPROACH_WATCH_DIST_M of the scan brim; latch as soon as an unclipped brim fills at least
-# APPROACH_BBOX_FRAC of the frame (2 agreeing frames, or 1 crisp frame >= APPROACH_FAST_BBOX_FRAC).
-APPROACH_WATCH_DIST_M = 0.65
-APPROACH_BBOX_FRAC = 0.10
-APPROACH_FAST_BBOX_FRAC = 0.16
-APPROACH_FAST_CONF = 0.50
+# Continuous YOLO watch during the final approach & slow creep-in: demo-twin measured the brim
+# bbox at 5.1-6.2% of frame at 32 cm back, so 3.0% (2-frame) / 4.8% (1-frame fast) lets YOLO lock
+# on reliably while moving in instead of sitting still at pre_look.
+APPROACH_WATCH_DIST_M = 0.80
+APPROACH_BBOX_FRAC = 0.030
+APPROACH_FAST_BBOX_FRAC = 0.048
+APPROACH_FAST_CONF = 0.42
+BRIM_CREEP_IN_M = 0.05
 # the approach turned at most this far off the fridge's normal toward the gripper (a pinch from
 # further round scrapes the opening's side)
 SKEW_MAX_DEG = 20.0
@@ -94,7 +95,7 @@ LOOK_MARGIN_M = 0.02  # the sight line this far under the shelf over the contain
 # ROS parameter -> default (node.py's PARAMS repeats them literally)
 PARAMS = {
     "grab_container_brim_offset_m": [0.015, 0.0, 0.022],
-    "grab_container_look_back_m": 0.32,
+    "grab_container_look_back_m": 0.35,
     "grab_container_look_up_m": 0.10,
 }
 
@@ -504,6 +505,14 @@ class LocalBrim:
             ev.set()
         if th is not None and th.is_alive() and th is not threading.current_thread():
             th.join(0.5)
+
+    def peek_approach_brim(self) -> Brim | None:
+        with self._watch_lock:
+            return self._approach_brim
+
+    def watch_alive(self) -> bool:
+        with self._watch_lock:
+            return self._watch_thread is not None and self._watch_thread.is_alive()
 
     def take_approach_brim(self) -> Brim | None:
         """Stop the continuous approach watcher and return its latched Brim (or None)."""
@@ -1016,6 +1025,17 @@ class ContainerStrategy:
         if hasattr(self.detector, "set_wrist") and env is not None:
             self.detector.set_wrist(env.wrist)
         urdf = self.robot_description() if self.robot_description is not None else None
+        if (
+            execute
+            and isinstance(self.detector, LocalBrim)
+            and self.detector.peek_approach_brim() is None
+            and self.detector.watch_alive()
+        ):
+            ctx.progress("detect", 0.0, f"{cls.capitalize()}: moving in while spotting its brim")
+            log(f"grab: brim YOLO creeping in {BRIM_CREEP_IN_M * 100:.0f} cm while watching live")
+            step_in_ee(arm, front, BRIM_CREEP_IN_M, duration_s=1.2, ctx=ctx, log=log, urdf=urdf)
+            tool = np.asarray(arm.get_state()["ee_pos"][:3], dtype=float)
+            yaw0, _ = approach_yaw(c_scan, tool, front)
         brim = (
             self.detector.take_approach_brim()
             if isinstance(self.detector, LocalBrim)

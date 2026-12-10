@@ -35,21 +35,22 @@ from .. import items as itm
 from .. import routes
 from .. import shelf_grab as sg
 from . import NoWrist, pose
-from ._backoff import BACKOFF_MAX_STEPS, BACKOFF_STEP_M, mask_clipped, step_back_ee
+from ._backoff import BACKOFF_MAX_STEPS, BACKOFF_STEP_M, mask_clipped, step_back_ee, step_in_ee
 from .container import WristCameraAdapter
 
-# Demo-twin 2026-12-10 framing study: stop 20 cm behind #142's 8 cm pre-grasp, drop tool 2.0 cm
-# (keeping >= 21-41 mm open-finger clearance over the shelf), and pitch 4 deg down (net cam -11 deg)
-# to lower the camera ~3.1 cm under the upper shelf while centering the can (~50% frame height).
-CAN_LOOK_BACK_M = 0.20
+# Demo-twin 2026-12-10 framing + live creep-in YOLO: pull pre_look slightly back (24 cm behind
+# #142's 8 cm pre-grasp) so continuous YOLOE latches while gliding in, or creeps forward 5 cm
+# smoothly if not yet latched, without sitting still.
+CAN_LOOK_BACK_M = 0.24
 CAN_LOOK_DOWN_M = 0.020
 CAN_LOOK_PITCH_DOWN_DEG = 4.0
+CAN_CREEP_IN_M = 0.05
 CAN_REFINE_MAX_SHIFT_M = 0.15
 CAN_YOLOE_WEIGHTS = "yoloe-26m-seg.pt"
 CAN_YOLOE_PE = "yoloe_can_pe.pt"
-CAN_WATCH_DIST_M = 0.65
-CAN_MIN_MASK_FRAC = 0.025  # Demo #1 can at 34 cm is 3.5%, Demo #4 is 4.8%
-CAN_WATCH_CONF = 0.35
+CAN_WATCH_DIST_M = 0.80
+CAN_MIN_MASK_FRAC = 0.014  # ~1.4% at ~45 cm lets YOLOE latch smoothly during approach/creep-in
+CAN_WATCH_CONF = 0.30
 CAN_STATIONARY_CONF = 0.25
 CAN_YOLOE_CLASSES = ("bottle", "can")
 
@@ -311,6 +312,14 @@ class CanStrategy:
         if th is not None and th.is_alive() and th is not threading.current_thread():
             th.join(0.5)
 
+    def _peek_latched(self):
+        with self._watch_lock:
+            return self._latched
+
+    def _watch_alive(self) -> bool:
+        with self._watch_lock:
+            return self._watch_thread is not None and self._watch_thread.is_alive()
+
     def _take_latched(self):
         self.stop_watch()
         with self._watch_lock:
@@ -504,10 +513,15 @@ class CanStrategy:
         return None
 
     def _refine_closeup(self, item, front, cfg, arm, ctx, log, env):
-        """Use continuous YOLOE-26m-seg latch from approach (0.0 s wait), else stationary
-        YOLOE-26m-seg (~150 ms) with 8 cm clipped-mask backoff, else SAM 3 (~1.0 s) fallback."""
-        latched = self._take_latched()
+        """Use continuous YOLOE-26m-seg latch from approach (0.0 s wait); if not yet latched,
+        slowly creep forward 5 cm while YOLOE keeps predicting, else stationary YOLOE / SAM 3."""
         c_est = np.asarray(item.center, dtype=float)
+        urdf = self.robot_description() if self.robot_description is not None else None
+        if self._peek_latched() is None and self.execute and self._watch_alive():
+            ctx.progress("detect", 0.0, f"Moving in while spotting the {item.cls}")
+            log(f"grab: can YOLOE creeping in {CAN_CREEP_IN_M * 100:.0f} cm while watching live")
+            step_in_ee(arm, front, CAN_CREEP_IN_M, duration_s=1.2, ctx=ctx, log=log, urdf=urdf)
+        latched = self._take_latched()
         if latched is not None:
             refined, meta = latched
             shift = np.asarray(refined.center, dtype=float) - c_est
@@ -522,7 +536,6 @@ class CanStrategy:
         wrist = None if env is None else getattr(env, "wrist", None)
         if wrist is None or isinstance(wrist, NoWrist):
             return item, False
-        urdf = self.robot_description() if self.robot_description is not None else None
         got_y = self._refine_with_yoloe(item, front, cfg, arm, ctx, log, wrist, urdf)
         if got_y is not None:
             return got_y, True

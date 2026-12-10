@@ -338,6 +338,182 @@ def fridge_model_layer(front, cfg, T_cam_S, K, prominent: bool = False) -> Fridg
     return FridgeModelLayer(tuple(wall_runs), tuple(ceil_runs), tag_pt, prominent=prominent)
 
 
+# Robotiq 2F-85 open geometry in arm_tool_frame (x = jaw opening axis, z = approach axis;
+# arm_robotiq_85_base_link is at z = -0.120 m in arm_tool_frame per gen_1_5_arm.urdf).
+_GRIPPER_PARTS = (
+    ("palm", (-0.038, 0.038), (-0.038, 0.038), (-0.120, -0.045)),
+    ("left jaw", (0.032, 0.068), (-0.014, 0.014), (-0.068, -0.020)),
+    ("left tip", (0.038, 0.056), (-0.013, 0.013), (-0.022, 0.030)),
+    ("right jaw", (-0.068, -0.032), (-0.014, 0.014), (-0.068, -0.020)),
+    ("right tip", (-0.056, -0.038), (-0.013, 0.013), (-0.022, 0.030)),
+)
+_RISK_SAFE_RGB = (60, 215, 245)
+_RISK_RED_RGB = (255, 50, 50)
+_RISK_WALL_RGB = (255, 85, 85)
+
+
+@dataclass(frozen=True)
+class GripperRiskLayer:
+    """3D Robotiq 2F-85 composite projected onto the live camera feed showing planned gripper
+    placement over the target object, with colliding / tight links highlighted in red so the
+    user can inspect false-positive wall flags and decide whether to continue."""
+
+    safe_polys: tuple  # tuple of ((u, v), ...) 2D convex hull polygons in source px
+    risk_polys: tuple  # colliding / tight gripper links drawn in bright red
+    wall_polys: tuple  # colliding wall face polygons drawn in translucent red
+    hotspot: tuple | None = None  # (u, v) source px of closest gripper-wall contact
+    label: str = ""
+    z: float = Z_RETICLE + 2
+
+    def draw(self, canvas, layout) -> None:
+        if not self.safe_polys and not self.risk_polys and not self.wall_polys:
+            return
+
+        def draw_polys(polys, rgb, fill_alpha, edge_px):
+            pts_list = []
+            for poly in polys:
+                P = np.array([layout.to_frame(p) for p in poly], dtype=np.float32)
+                if len(P) >= 3:
+                    pts_list.append(np.round(P).astype(np.int32))
+            if not pts_list:
+                return
+            col = canvas.c(rgb)
+            overlay = canvas.img.copy()
+            cv2.fillPoly(overlay, pts_list, col)
+            cv2.addWeighted(
+                overlay, float(fill_alpha), canvas.img, 1.0 - float(fill_alpha), 0.0, dst=canvas.img
+            )
+            cv2.polylines(canvas.img, pts_list, True, col, max(1, canvas.px(edge_px)), cv2.LINE_AA)
+
+        if self.wall_polys:
+            draw_polys(self.wall_polys, _RISK_WALL_RGB, 0.20, 2)
+        if self.safe_polys:
+            draw_polys(self.safe_polys, _RISK_SAFE_RGB, 0.28, 2)
+        if self.risk_polys:
+            draw_polys(self.risk_polys, _RISK_RED_RGB, 0.58, 3)
+
+        if self.hotspot is not None:
+            hx, hy = layout.to_frame(self.hotspot)
+            cx, cy = int(round(hx)), int(round(hy))
+            ax0, ay0, ax1, ay1 = layout.area
+            if ax0 <= cx <= ax1 and ay0 <= cy <= ay1:
+                red = canvas.c(_RISK_RED_RGB)
+                white = canvas.c(style.WHITE)
+                cv2.circle(canvas.img, (cx, cy), canvas.px(12), white, canvas.px(4), cv2.LINE_AA)
+                cv2.circle(canvas.img, (cx, cy), canvas.px(12), red, canvas.px(2), cv2.LINE_AA)
+                cv2.circle(canvas.img, (cx, cy), canvas.px(4), red, -1, cv2.LINE_AA)
+                if self.label:
+                    fs = canvas.px(14)
+                    tw, th = canvas.text_size(self.label, fs)
+                    px, py = canvas.px(8), canvas.px(4)
+                    rx0 = max(ax0 + 6, min(ax1 - tw - 2 * px - 6, cx - tw // 2 - px))
+                    ry0 = max(ay0 + 6, min(ay1 - th - 2 * py - 6, cy - th - 2 * py - canvas.px(16)))
+                    canvas.round_rect(
+                        rx0, ry0, rx0 + tw + 2 * px, ry0 + th + 2 * py, canvas.px(6), style.ROLE_SURFACE
+                    )
+                    canvas.text(self.label, rx0 + px, ry0 + py, fs, _RISK_RED_RGB)
+
+
+def _project_hull_2d(pts_S: np.ndarray, T_cam_S: np.ndarray, K: np.ndarray) -> tuple | None:
+    """Project 3D points in arm_mount onto the camera and return their 2D convex hull polygon."""
+    C = np.asarray(pts_S, dtype=float) @ T_cam_S[:3, :3].T + T_cam_S[:3, 3]
+    in_front = C[:, 2] >= NEAR_M
+    if int(np.sum(in_front)) < 3:
+        return None
+    Q = C[in_front]
+    lim = 2.0e4
+    u = np.clip(K[0, 0] * Q[:, 0] / Q[:, 2] + K[0, 2], -lim, lim)
+    v = np.clip(K[1, 1] * Q[:, 1] / Q[:, 2] + K[1, 2], -lim, lim)
+    uv = np.column_stack([u, v]).astype(np.float32)
+    hull = cv2.convexHull(uv).reshape(-1, 2)
+    if len(hull) < 3:
+        return None
+    return tuple((float(p[0]), float(p[1])) for p in hull)
+
+
+def _box_corners_S(box: dict) -> np.ndarray:
+    """8 corners (8x3) of a set_obstacles box dict in arm_mount."""
+    from scipy.spatial.transform import Rotation
+
+    c = np.asarray(box["position"], dtype=float)
+    h = np.asarray(box["dims"], dtype=float) / 2.0
+    R = Rotation.from_euler("xyz", box.get("rpy_deg", (0.0, 0.0, 0.0)), degrees=True).as_matrix()
+    signs = np.array(
+        [[sx, sy, sz] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)], dtype=float
+    )
+    return c[None] + (signs * h[None]) @ R.T
+
+
+def gripper_risk_layer(
+    T_tool_S, risk_boxes, T_cam_S, K, label: str = "", risk_clear_m: float = 0.030
+) -> GripperRiskLayer | None:
+    """Build a picklable GripperRiskLayer projecting the planned 2F-85 gripper over the live
+    object, highlighting links within `risk_clear_m` of `risk_boxes` (and always the closest
+    link) in bright red."""
+    if T_tool_S is None or T_cam_S is None or K is None:
+        return None
+    try:
+        from .pre_grasp import box_distance
+
+        T_tool = np.asarray(T_tool_S, dtype=float)
+        T_cam = np.asarray(T_cam_S, dtype=float)
+        K_mat = np.asarray(K, dtype=float)
+        R_t, p_t = T_tool[:3, :3], T_tool[:3, 3]
+        rboxes = list(risk_boxes or ())
+    except Exception:  # noqa: BLE001 -- picture only
+        return None
+
+    part_data = []
+    for name, (x0, x1), (y0, y1), (z0, z1) in _GRIPPER_PARTS:
+        corners_local = np.array(
+            [[x, y, z] for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)], dtype=float
+        )
+        pts_S = p_t[None] + corners_local @ R_t.T
+        min_d = math.inf
+        best_pt = pts_S.mean(axis=0)
+        for box in rboxes:
+            ds = box_distance(box, pts_S)
+            i = int(np.argmin(ds))
+            if float(ds[i]) < min_d:
+                min_d = float(ds[i])
+                best_pt = pts_S[i]
+        poly = _project_hull_2d(pts_S, T_cam, K_mat)
+        part_data.append((name, min_d, best_pt, poly))
+
+    if not any(p[3] is not None for p in part_data):
+        return None
+
+    closest = min(part_data, key=lambda p: p[1])
+    safe_polys, risk_polys = [], []
+    for name, min_d, _pt, poly in part_data:
+        if poly is None:
+            continue
+        is_risk = (min_d < risk_clear_m) or (name == closest[0] and rboxes)
+        (risk_polys if is_risk else safe_polys).append(poly)
+
+    wall_polys = []
+    for box in rboxes:
+        wp = _project_hull_2d(_box_corners_S(box), T_cam, K_mat)
+        if wp is not None:
+            wall_polys.append(wp)
+
+    hotspot = None
+    hp = closest[2] @ T_cam[:3, :3].T + T_cam[:3, 3]
+    if float(hp[2]) >= NEAR_M:
+        hotspot = (
+            float(K_mat[0, 0] * hp[0] / hp[2] + K_mat[0, 2]),
+            float(K_mat[1, 1] * hp[1] / hp[2] + K_mat[1, 2]),
+        )
+    tag = label
+    if not tag and rboxes and math.isfinite(closest[1]):
+        tag = f"WALL RISK: {closest[0]} ({closest[1] * 1000:.0f} mm)"
+    elif tag and rboxes and math.isfinite(closest[1]) and "mm" not in tag:
+        tag = f"{tag} ({closest[0]} {closest[1] * 1000:.0f} mm)"
+    return GripperRiskLayer(
+        tuple(safe_polys), tuple(risk_polys), tuple(wall_polys), hotspot=hotspot, label=tag
+    )
+
+
 @dataclass(frozen=True)
 class PathPreview:
     """A candidate path on the image (GrabTracker.preview, projected by the feed): `runs` of
@@ -621,6 +797,7 @@ class Hud:
     chips: tuple | None = None  # (n, k, rejected, accepted) of the search's candidates
     clear: bool = False  # "Path clear": a candidate was just taken
     mask: SegMaskLayer | None = None  # latest YOLO/YOLOE/SAM3 segmentation mask on the live feed
+    risk: tuple | None = None  # (T_tool_S, risk_boxes, label) for red gripper collision overlay
 
     @property
     def eta_text(self) -> str:
@@ -694,6 +871,7 @@ class GrabTracker:
             self._move = None  # (start, seconds) of the last trajectory sent in this step
             self._banner = None  # (text, until)
             self._paused = False
+            self._risk = None
             self._quiet()
 
     def _quiet(self) -> None:
@@ -738,6 +916,7 @@ class GrabTracker:
                 return
             self._step, self._since, self._move = i, now, None
             self._banner = None  # the arm's next step: the banner has done its job
+            self._risk = None
             self._quiet()
 
     def move(self, seconds: float, label: str = "") -> None:
@@ -751,6 +930,7 @@ class GrabTracker:
                 self._banner = None
                 self._doing = None
                 self._chips = None
+                self._risk = None
 
     def hold(self) -> None:
         """The grab holds (refused or failed at the pre-look, the user choosing): no ETA."""
@@ -784,6 +964,18 @@ class GrabTracker:
         until = self._clock() + max(float(hold_s), 0.5)
         with self._lock:
             self._mask = (layer, until)
+
+    def set_risk(self, T_tool_S, risk_boxes=(), label: str = "") -> None:
+        """Show (or clear when T_tool_S is None) a 3D gripper collision-risk composite overlay."""
+        with self._lock:
+            if T_tool_S is None:
+                self._risk = None
+            else:
+                self._risk = (
+                    np.asarray(T_tool_S, dtype=float).copy(),
+                    tuple(risk_boxes or ()),
+                    str(label),
+                )
 
     def preview(self, pts_S, state: str, what: str = "path", k: int = 0, n: int = 0,
                 reason: str = "", item_id: str | None = None) -> None:  # fmt: skip
@@ -868,12 +1060,13 @@ class GrabTracker:
         now = self._clock() if now is None else now
         with self._lock:
             step, since, banner, paused = self._step, self._since, self._banner, self._paused
-            doing, pv, ghost, chips, mask_rec = (
+            doing, pv, ghost, chips, mask_rec, risk = (
                 self._doing,
                 self._preview,
                 self._ghost,
                 self._chips,
                 self._mask,
+                self._risk,
             )
         if step is None:
             return None
@@ -900,7 +1093,7 @@ class GrabTracker:
                 ch = (chips[1], chips[2], tuple(chips[3]), chips[4])
         seg_mask = mask_rec[0] if mask_rec is not None and now < mask_rec[1] else None
         return Hud(step, max(0.0, now - since), left, exact, text, paused, label, sweep, path,
-                   gpath, ch, clear, seg_mask)  # fmt: skip
+                   gpath, ch, clear, seg_mask, risk)  # fmt: skip
 
 
 def banner_only(text: str = RESUMING) -> tuple:

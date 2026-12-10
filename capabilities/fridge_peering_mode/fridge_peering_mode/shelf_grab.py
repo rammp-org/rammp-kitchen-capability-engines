@@ -392,6 +392,8 @@ def back_wall_fit(item, front, cfg, ahead=GRIPPER_AHEAD_M):
     put every push on the check's threshold, "10 mm (needs 10)"). note '' when nothing changed."""
     from .items import to_front
 
+    if cfg.get("_confirm_walls"):
+        return cfg, "back wall check bypassed (user confirmed)"
     depth, wall = float(cfg["obstacle_body_depth_m"]), float(cfg["obstacle_wall_m"])
     model = float(cfg.get("back_wall_model_depth_m", depth))
     inner = depth - wall
@@ -689,6 +691,8 @@ def wall_room(item, front, cfg) -> str:
     """'' or why the open fingers don't fit between a can and the fridge's side wall: its grasp
     axis (can_point) must be CAN_OPEN_REACH_M + PRE_CLEAR_M from the wall's inside face, or
     cuRobo refuses every pre-grasp (twin cp2: 4.2 cm, right_wall 65 mm in)."""
+    if cfg.get("_confirm_walls"):
+        return ""
     _, a, _ = front_axes(front)
     # the can as measured, without grab_can_lateral_m: that offset corrects the camera's error,
     # which the wall measured by the same camera shares (snorlax 12-09 run 20: the 2.3 cm offset
@@ -762,22 +766,81 @@ def shelf_boxes(item, front, cfg, above=None, clear=0.0) -> list:
     return out
 
 
+FLOOR_BOX_NAMES = (
+    "fridge_peering_bottom",
+    "fridge_peering_cabinet_floor",
+)
+CEILING_BOX_NAMES = (
+    "fridge_peering_top",
+    "fridge_peering_cabinet_top",
+    "fridge_peering_shelf_over",
+    "fridge_peering_shelf_above",
+)
+WALL_BOX_NAMES = (
+    "fridge_peering_left_wall",
+    "fridge_peering_right_wall",
+    "fridge_peering_back",
+    "fridge_peering_door",
+    "fridge_peering_cabinet_left",
+    "fridge_peering_cabinet_right",
+)
+
+
+def clamp_floor_to_item(boxes, item, front, clear_m: float = 0.015) -> list:
+    """An object detected inside the fridge sits ON a shelf/floor, never embedded inside it.
+    Lower any fridge/cabinet floor slab whose top face rises above `item.bottom - clear_m` so
+    fridge-model Z error never creates an impossible floor collision with the target object."""
+    if item is None or front is None:
+        return list(boxes)
+    _, _, up = front_axes(front)
+    o = np.asarray(front["origin"], dtype=float)
+    floor_top_max = float(item.bottom) - float(clear_m)
+    out = []
+    for b in boxes:
+        if b.get("name") in FLOOR_BOX_NAMES:
+            pos = np.asarray(b["position"], dtype=float)
+            hz = float(b["dims"][2]) / 2.0
+            cz = float((pos - o) @ up)
+            if cz + hz > floor_top_max:
+                shift_z = (floor_top_max - hz) - cz
+                new_pos = pos + shift_z * up
+                b = {**b, "position": [round(float(x), 5) for x in new_pos]}
+        out.append(b)
+    return out
+
+
+def filter_confirmed_boxes(boxes, cfg) -> list:
+    """Drop ceiling or wall boxes the user explicitly confirmed safe to continue past."""
+    out = list(boxes)
+    if cfg.get("_confirm_ceiling"):
+        out = [b for b in out if b.get("name") not in CEILING_BOX_NAMES]
+    walls = cfg.get("_confirm_walls")
+    if walls:
+        skip = WALL_BOX_NAMES if walls is True else tuple(walls)
+        out = [b for b in out if b.get("name") not in skip]
+    return out
+
+
+def path_boxes(item, front, cfg, above=None) -> list:
+    """True-size boxes for streamed push/raise checks: floor clamped under `item.bottom` and a
+    1.5 cm depth-noise margin under `shelf_under` so sitting on a shelf never false-flags."""
+    from .obstacles import fridge_boxes
+
+    boxes = fridge_boxes(front, cfg) + shelf_boxes(item, front, cfg, above, 0.015)
+    boxes = clamp_floor_to_item(boxes, item, front, clear_m=0.020)
+    return filter_confirmed_boxes(boxes, cfg)
+
+
 def curobo_boxes(item, front, cfg, above=None) -> list:
     """The boxes the grab gives cuRobo (unpadded: the planner pads them): the fridge's and the
-    shelves', each shelf moved grab_curobo_shelf_clear_m away from the item."""
+    shelves', with the floor clamped below `item.bottom` and each shelf moved
+    `grab_curobo_shelf_clear_m` away from the item."""
     from .obstacles import fridge_boxes
 
     clear = float(cfg["grab_curobo_shelf_clear_m"])
     boxes = fridge_boxes(front, cfg) + shelf_boxes(item, front, cfg, above, clear)
-    if cfg.get("_confirm_ceiling"):
-        skip = (
-            "fridge_peering_top",
-            "fridge_peering_cabinet_top",
-            "fridge_peering_shelf_over",
-            "fridge_peering_shelf_above",
-        )
-        boxes = [b for b in boxes if b.get("name") not in skip]
-    return boxes
+    boxes = clamp_floor_to_item(boxes, item, front, clear_m=clear + 0.015)
+    return filter_confirmed_boxes(boxes, cfg)
 
 
 @lru_cache(maxsize=2)
@@ -1517,24 +1580,11 @@ def presolve_pres(
 
 
 def pre_scene(item, front, cfg, above) -> dict:
-    """pre_grasp.solve's scene: cuRobo's boxes for the goal (as pushed for the grab: the shelves
-    moved grab_curobo_shelf_clear_m), the true-size ones for the streamed push and raise."""
-    from .obstacles import fridge_boxes
-
-    goal_boxes = curobo_boxes(item, front, cfg, above)
-    path_boxes = fridge_boxes(front, cfg) + shelf_boxes(item, front, cfg, above, 0.0)
-    if cfg.get("_confirm_ceiling"):
-        skip = (
-            "fridge_peering_top",
-            "fridge_peering_cabinet_top",
-            "fridge_peering_shelf_over",
-            "fridge_peering_shelf_above",
-        )
-        goal_boxes = [b for b in goal_boxes if b.get("name") not in skip]
-        path_boxes = [b for b in path_boxes if b.get("name") not in skip]
+    """pre_grasp.solve's scene: cuRobo's boxes for the goal (as pushed for the grab: floor clamped
+    below the item, shelves moved grab_curobo_shelf_clear_m), true-size boxes for push and raise."""
     return {
-        "goal_boxes": goal_boxes,
-        "path_boxes": path_boxes,
+        "goal_boxes": curobo_boxes(item, front, cfg, above),
+        "path_boxes": path_boxes(item, front, cfg, above),
         "path_clear_m": PATH_CLEAR_M,
         "clear_m": PRE_CLEAR_M,
         "keep": PRE_KEEP,

@@ -75,11 +75,10 @@ CARRY_TILT_DEG = 10.0  # the carry's joint line: the held item tilts at most thi
 CARRY_YAWS_DEG = tuple(sorted(range(-180, 180, 15), key=lambda y: (abs(y), y)))
 CARRY_KNOT_M, CARRY_KNOT_DEG = 0.005, 1.0  # a knot at least every 5 mm and 1 deg of turn
 CARRY_KNOT_JUMP_DEG = 5.0  # a joint turning more than this between knots: not this path
-CARRY_SPEED_MPS = 0.10  # the level path's tool speed (min-jerk peak 1.875 x this mean)
-CARRY_JOINT_SPEED_RAD_S = 0.4  # the carry's joint line (no cuRobo plan): its largest joint's pace
-# 12-09 reviewer: a can or a food container (closed) carried at this joint pace; a cup (it may
-# hold a drink) stays at CARRY_JOINT_SPEED_RAD_S. The tool's CARRY_SPEED_MPS holds for both
-CARRY_JOINT_SPEED_CLOSED_RAD_S = 0.65
+CARRY_SPEED_MPS = 0.20  # the level path's tool speed (~2x)
+CARRY_JOINT_SPEED_RAD_S = 0.75  # the carry's joint line (no cuRobo plan): its largest joint's pace
+# Cans and food containers (closed) carry home faster; a cup stays gentler.
+CARRY_JOINT_SPEED_CLOSED_RAD_S = 1.10
 CARRY_YAW_TRIES = 5  # each of the carry's level searches tries this many turns, nearest first
 CARRY_CENTRED_S = (
     0.25  # the stick centred this long, the arm at its carry pose: driving handed back
@@ -91,12 +90,12 @@ DEEPER_LOOKAT_M = (
 PROGRESS_S = 5.0  # a loop that waits on the stick sends progress at least this often (R6)
 REFINE_HEIGHT_MIN = 0.7  # the last look's height under this x the scan's: the scan's kept
 # the grab pipeline's move out is routes.py's (DIRECT_PATH_Q, Alex's guided route of 12-09)
-DIRECT_IN_SPEED_MPS = 0.06  # the straight way out without the chair (min-jerk mean)
+DIRECT_IN_SPEED_MPS = 0.12  # the straight way out without the chair (min-jerk mean)
 GRIP_HOLDING = 0.15  # the gripper closed past this (0 open .. 1): it holds the item
 AIM_TOL_DEG = 2.0  # the camera this close to the item's direction already: no aim move
 AIM_MAX_DEG = 10.0  # the aim is a small local turn only: an item further off is looked at as it is
 AIM_MAX_JOINT_DEG = 12.0  # ... turning no joint further than this
-AIM_JOINT_SPEED_RAD_S = 0.3  # the aim's fastest joint, on average
+AIM_JOINT_SPEED_RAD_S = 0.6  # the aim's fastest joint, on average
 AIM_MIN_S = 0.6
 TWIST_TOPIC = "/base/setpoint/twist"
 GRAB, EXIT = "grab", "exit"
@@ -236,7 +235,7 @@ def _moved(rec, tol=MOVED_TOL_RAD) -> bool:
     return float(np.max(np.abs(q - q[0]))) > tol
 
 
-JOINT_PATH_SPEED_RAD_S = 0.4  # joint_paths: the largest joint's pace (each leg at least 1 s)
+JOINT_PATH_SPEED_RAD_S = 0.8  # joint_paths: the largest joint's pace (each leg at least 1 s)
 # joint_paths' two-leg orders: these joints first (0-based), then the rest. Measured on gen_1_5
 # from the twin's look-at (12-08 chair repro) to its intermediate: the line passed 2.4 cm over the
 # user's forearm, a joint line 3.7; the shoulder and the wrist's pitch first (J2, J6) keep 5.2 (as

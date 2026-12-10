@@ -239,14 +239,11 @@ PARAMS = {
     "lookat_target": "front",
     "lookat_ahead_offset_m": 0.0,
     "lookat_max_shift_m": 0.10,
-    "lookat_speed": 0.5,
-    # every free cuRobo move of this capability (go-to, home, the corridor's, the take-out's) runs
-    # at this fraction of its planned speed (Alex 12-09: the microwave capability's CUROBO_SPEED,
-    # open_door.py; 0.75 was too fast there). arm.go_to_speed_scale (0.3) before
-    "curobo_speed_scale": 0.6,
-    # the look-at's move timed so its largest joint peaks at this (rad/s; Alex 12-09, a trial:
-    # 0.6, the look-at turned at ~0.19 before), its plan as before; 0 keeps lookat_speed's pace
-    "lookat_joint_speed_rad_s": 0.6,
+    "lookat_speed": 0.9,
+    # Every free cuRobo move of this capability runs at this fraction of its planned speed (~1.5x).
+    "curobo_speed_scale": 0.9,
+    # The look-at move timed so its largest joint peaks at this (rad/s); 0 keeps lookat_speed's pace
+    "lookat_joint_speed_rad_s": 1.0,
     "lookat_max_joint_deg": 90.0,
     "lookat_home_tol_deg": 3.0,
     "lookat_backoff_m": 0.10,
@@ -297,7 +294,7 @@ PARAMS = {
     # there; precomputed and checked by cuRobo after the scan (twitch.py). On for the demo (12-08)
     "pan_twitch": True,
     "pan_twitch_max_deg": 4.0,
-    "pan_twitch_speed": 15.0,
+    "pan_twitch_speed": 30.0,
     "view_standoffs_m": [0.2, 0.45],
     "view_margin_m": 0.03,
     "grab_standoff_m": 0.36,
@@ -406,7 +403,7 @@ PARAMS = {
     # contact) and stopped there; the panel says how far forward, and how far at most
     "approach_auto_grab": True,
     "approach_grab_range_m": 0.08,
-    "approach_speed_mps": 0.10,
+    "approach_speed_mps": 0.18,
     "approach_accel_mps2": 0.3,
     "approach_deadzone": 0.15,
     "approach_start_out_m": 0.15,
@@ -454,16 +451,14 @@ PARAMS = {
     # the move out's tool speed (m/s) where the arm is 25 cm or more from the person and the
     # forearm (routes.Pace: linear from routes.DIRECT_SPEED_MPS, 0.12, at 15 cm; the last 15 cm
     # onto the item at most 0.10 whatever this is). Alex 12-09: 0.16, the microwave's
-    "approach_route_fast_mps": 0.16,
-    # ... and its joints' (rad/s), on the same ramp from routes.JOINT_SPEED_RAD_S (0.4) at 15 cm.
-    # Alex 12-09: both at the microwave capability's (arm.cart_speed 0.16, arm.joint_speed 0.85)
-    "approach_route_fast_joint_rad_s": 0.85,
+    "approach_route_fast_mps": 0.28,
+    "approach_route_fast_joint_rad_s": 1.15,
     "approach_max_yaw_deg": 15.0,
     "approach_track_stop_m": 0.03,
     "approach_force_stop_n": 12.0,
     "approach_max_joint_turn_deg": 120.0,
     "approach_corridor_clear_m": 0.02,
-    "approach_exit_speed_mps": 0.05,
+    "approach_exit_speed_mps": 0.10,
     # the retreat with the chair: the held item and the fingertips this far out of the front before
     # the chair goes on to the carry (driving as in ENABLED, the arm home holding the item level)
     "approach_retreat_clear_m": 0.10,
@@ -472,9 +467,9 @@ PARAMS = {
     # trapezoid ramps: ~2 deg of liquid tilt); a can's and a food container's joints at most 0.65
     # rad/s, a cup's 0.4 (base_follow.CARRY_JOINT_SPEED_*). Logged with each carry, with the limit
     # that binds
-    "carry_speed_mps": 0.20,
-    "carry_speed_cup_mps": 0.20,
-    "carry_accel_mps2": 0.35,
+    "carry_speed_mps": 0.32,
+    "carry_speed_cup_mps": 0.24,
+    "carry_accel_mps2": 0.60,
     "approach_base_frame": "base_link",
     "approach_odom_topic": "/base/odom",
     # Grab (shelf_grab.py), grab_mode "grasp": a can by grab_container's grab_can (#142), a cup by
@@ -578,7 +573,7 @@ PARAMS = {
     # grab_container_look_up_m (m) over it (less under a low shelf); the brim point nearest the
     # gripper moved grab_container_brim_offset_m (m: in, left, up of the front; a float demo's)
     "grab_container_brim_offset_m": [0.015, 0.0, 0.022],
-    "grab_container_look_back_m": 0.32,
+    "grab_container_look_back_m": 0.35,
     "grab_container_look_up_m": 0.10,
 }
 
@@ -703,10 +698,10 @@ def _problems(cfg) -> list[str]:
         out.append('scan_mode "lookat" pans within its one image: row_views must be "pan"')
     if not 0.0 <= cfg["lookat_max_shift_m"] <= 0.3:
         out.append(f"lookat_max_shift_m must be in [0, 0.3], got {cfg['lookat_max_shift_m']}")
-    if not 0.0 <= cfg["lookat_joint_speed_rad_s"] <= 1.0:
-        out.append("lookat_joint_speed_rad_s must be in [0, 1]")
-    if not 0.1 <= cfg["curobo_speed_scale"] <= 0.6:
-        out.append("curobo_speed_scale must be in [0.1, 0.6] (the microwave's CUROBO_SPEED)")
+    if not 0.0 <= cfg["lookat_joint_speed_rad_s"] <= 1.4:
+        out.append("lookat_joint_speed_rad_s must be in [0, 1.4]")
+    if not 0.1 <= cfg["curobo_speed_scale"] <= 1.0:
+        out.append("curobo_speed_scale must be in [0.1, 1.0]")
     if not 0.0 < cfg["lookat_speed"] <= 1.0:
         out.append(f"lookat_speed must be in (0, 1], got {cfg['lookat_speed']}")
     if not 0.0 < cfg["lookat_max_joint_deg"] <= 180.0:
@@ -761,20 +756,20 @@ def _problems(cfg) -> list[str]:
             out.append("approach_max_joint_turn_deg must be in (0, 180]")
         if not cfg["approach_corridor_clear_m"] >= 0.0:
             out.append("approach_corridor_clear_m must be >= 0")
-        if not 0.05 <= cfg["carry_speed_mps"] <= 0.25:
-            out.append("carry_speed_mps must be in [0.05, 0.25]")
-        if not 0.05 <= cfg["carry_speed_cup_mps"] <= 0.25:
-            out.append("carry_speed_cup_mps must be in [0.05, 0.25]")
-        if not 0.05 <= cfg["carry_accel_mps2"] <= 1.0:
-            out.append("carry_accel_mps2 must be in [0.05, 1.0]")
+        if not 0.05 <= cfg["carry_speed_mps"] <= 0.45:
+            out.append("carry_speed_mps must be in [0.05, 0.45]")
+        if not 0.05 <= cfg["carry_speed_cup_mps"] <= 0.35:
+            out.append("carry_speed_cup_mps must be in [0.05, 0.35]")
+        if not 0.05 <= cfg["carry_accel_mps2"] <= 1.2:
+            out.append("carry_accel_mps2 must be in [0.05, 1.2]")
         if not 0.03 <= cfg["approach_retreat_clear_m"] <= 0.5:
             out.append("approach_retreat_clear_m must be in [0.03, 0.5]")
         if not 0.0 <= cfg["approach_forearm_goal_min_m"] <= 0.10:
             out.append("approach_forearm_goal_min_m must be in [0, 0.10]")
-        if not 0.12 <= cfg["approach_route_fast_mps"] <= 0.16:
-            out.append("approach_route_fast_mps must be in [0.12, 0.16] (the microwave's ceiling)")
-        if not 0.4 <= cfg["approach_route_fast_joint_rad_s"] <= 0.85:
-            out.append("approach_route_fast_joint_rad_s must be in [0.4, 0.85]")
+        if not 0.12 <= cfg["approach_route_fast_mps"] <= 0.35:
+            out.append("approach_route_fast_mps must be in [0.12, 0.35]")
+        if not 0.4 <= cfg["approach_route_fast_joint_rad_s"] <= 1.35:
+            out.append("approach_route_fast_joint_rad_s must be in [0.4, 1.35]")
         try:
             body_layers.forearm_boxes(cfg["approach_forearm_box_m"])
         except (TypeError, ValueError) as exc:

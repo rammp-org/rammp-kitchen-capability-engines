@@ -124,10 +124,13 @@ def step_back_ee(
     ctx=None,
     log=lambda s: None,
     urdf: str | None = None,
+    duration_s: float | None = None,
+    label: str | None = None,
+    settle: bool = True,
 ) -> bool:
-    """Move the EE straight back `step_m` out of the fridge (-front normal), body-checked via
-    GuardedArm.execute_joint_trajectory. Returns True if moved, False if refused/unavailable.
-    Always propagates Cancelled / ArmError / EngineError and driver aborts."""
+    """Move the EE straight along -front normal by `step_m` (negative = creep forward toward item),
+    body-checked via GuardedArm.execute_joint_trajectory. Returns True if moved, False if
+    refused/unavailable. Always propagates Cancelled / ArmError / EngineError and driver aborts."""
     if ctx is not None:
         ctx.checkpoint()
     critical = _critical_exceptions()
@@ -148,7 +151,8 @@ def step_back_ee(
             q_knots = _local_backoff_knots(urdf, q0, shift)
             if q_knots is not None:
                 max_dq = float(np.max(np.abs(q_knots[-1] - q_knots[0])))
-                dur = max(BACKOFF_DURATION_S, 1.875 * max_dq / BACKOFF_MAX_JOINT_RAD_S)
+                base_dur = BACKOFF_DURATION_S if duration_s is None else float(duration_s)
+                dur = max(base_dur, 1.875 * max_dq / BACKOFF_MAX_JOINT_RAD_S)
                 pts = _min_jerk_points(q_knots, dur)
         except Exception as exc:  # noqa: BLE001
             if critical and isinstance(exc, critical):
@@ -184,7 +188,12 @@ def step_back_ee(
         return False
 
     names = _joint_names(arm)
-    label = f"grab: back EE {step_m * 100:.0f} cm (unclip mask)"
+    if label is None:
+        label = (
+            f"grab: back EE {step_m * 100:.0f} cm (unclip mask)"
+            if step_m >= 0.0
+            else f"grab: creep in {-step_m * 100:.0f} cm (live YOLO)"
+        )
     kw = {"speed_scale": speed_scale} if speed_scale != 1.0 else {}
     try:
         if hasattr(arm, "labelled"):
@@ -208,10 +217,34 @@ def step_back_ee(
             return False
         raise RuntimeError(f"backoff trajectory aborted ({code}: {msg})")
 
-    # Brief settle so the wrist camera delivers a fresh stationary frame
-    t_end = time.monotonic() + BACKOFF_SETTLE_S
-    while time.monotonic() < t_end:
-        if ctx is not None:
-            ctx.checkpoint()
-        time.sleep(0.02)
+    # Brief settle so the wrist camera delivers a fresh stationary frame (skip on creep-in)
+    if settle:
+        t_end = time.monotonic() + BACKOFF_SETTLE_S
+        while time.monotonic() < t_end:
+            if ctx is not None:
+                ctx.checkpoint()
+            time.sleep(0.02)
     return True
+
+
+def step_in_ee(
+    arm,
+    front,
+    step_m: float = 0.05,
+    duration_s: float = 1.2,
+    ctx=None,
+    log=lambda s: None,
+    urdf: str | None = None,
+) -> bool:
+    """Slowly creep the EE forward `step_m` along +front normal while continuous YOLO watches."""
+    return step_back_ee(
+        arm,
+        front,
+        -abs(float(step_m)),
+        ctx=ctx,
+        log=log,
+        urdf=urdf,
+        duration_s=duration_s,
+        label=f"grab: creep in {abs(float(step_m)) * 100:.0f} cm (live YOLO)",
+        settle=False,
+    )

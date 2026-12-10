@@ -66,6 +66,7 @@ from .shelf_view import (
     BACK_OUT,
     CARRY,
     CHOOSING,
+    CONTINUE,
     EXIT,
     EXITING,
     GRAB,
@@ -83,6 +84,7 @@ BUTTONS = {
     GRAB: {"button_id": GRAB, "label": "Grab"},
     EXIT: {"button_id": EXIT, "label": "Exit"},
     RETRY: {"button_id": RETRY, "label": "Retry"},
+    CONTINUE: {"button_id": CONTINUE, "label": "Continue anyway"},
     ADJUST: {"button_id": ADJUST, "label": "Adjust"},
     BACK_OUT: {"button_id": BACK_OUT, "label": "Back out"},
     PICK: {"button_id": PICK, "label": "Pick on screen"},
@@ -334,6 +336,10 @@ class RosIo:
     def grab_mask(self, mask_bool, label: str = "", clipped: bool = False, hold_s: float = 6.0) -> None:
         """Show the generated segmentation mask on the user's live feed (GrabTracker.mask)."""
         self.grab.mask(mask_bool, label=label, clipped=clipped, hold_s=hold_s)
+
+    def grab_risk(self, T_tool_S, risk_boxes=(), label: str = "") -> None:
+        """Show (or clear) the 3D gripper collision-risk composite overlay on the live feed."""
+        self.grab.set_risk(T_tool_S, risk_boxes=risk_boxes, label=label)
 
     def route_badge(self, item_id=None, text: str = "") -> None:
         """A badge on an item's label before Grab ("drive +12 cm"); item_id None: none left."""
@@ -860,7 +866,8 @@ class ShelfFeed:
         out = list(hud.layers(eta=guide is None))
         item = None if g.current == gp.CARRY else g.item
         paths = hud.path is not None or hud.ghost is not None
-        if (item is not None and self._front is not None or paths) and image is not None:
+        has_risk = hud.risk is not None
+        if (item is not None and self._front is not None or paths or has_risk) and image is not None:
             if T is None and info is not None:
                 T, K = self._T_at(image), _K(image, info)
                 if T is None:
@@ -879,6 +886,10 @@ class ShelfFeed:
                     runs = gp.project_path(hud.path[0], T, K)
                     if runs:
                         out.insert(0, gp.PathPreview(runs, hud.path[1], hud.path[2]))
+                if has_risk:
+                    rl = gp.gripper_risk_layer(hud.risk[0], hud.risk[1], T, K, hud.risk[2])
+                    if rl is not None:
+                        out.append(rl)
         self._sweep = hud.sweep
         return tuple(out)
 

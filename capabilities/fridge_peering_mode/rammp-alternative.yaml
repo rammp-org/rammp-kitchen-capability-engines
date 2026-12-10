@@ -141,9 +141,9 @@ params:
   lookat_target: "front"
   lookat_ahead_offset_m: 0.0
   lookat_max_shift_m: 0.1
-  lookat_speed: 0.5
-  lookat_joint_speed_rad_s: 0.6
-  curobo_speed_scale: 0.6
+  lookat_speed: 0.9
+  lookat_joint_speed_rad_s: 1.0
+  curobo_speed_scale: 0.9
   lookat_max_joint_deg: 90.0
   lookat_home_tol_deg: 3.0
   lookat_backoff_m: 0.1
@@ -169,7 +169,7 @@ params:
   feed_live_max_age_s: 1.0
   pan_twitch: true
   pan_twitch_max_deg: 4.0
-  pan_twitch_speed: 15.0
+  pan_twitch_speed: 30.0
   view_standoffs_m: [0.2, 0.45]
   view_margin_m: 0.03
   grab_standoff_m: 0.36
@@ -209,7 +209,7 @@ params:
   door_pin_behind_face_m: 0.019
   approach_enabled: true
   approach_chair: true
-  approach_speed_mps: 0.1
+  approach_speed_mps: 0.18
   approach_accel_mps2: 0.3
   approach_deadzone: 0.15
   approach_start_out_m: 0.15
@@ -234,15 +234,15 @@ params:
   approach_force_stop_n: 12.0
   approach_max_joint_turn_deg: 120.0
   approach_corridor_clear_m: 0.02
-  approach_exit_speed_mps: 0.05
+  approach_exit_speed_mps: 0.10
   approach_retreat_clear_m: 0.1
-  carry_speed_mps: 0.2
-  carry_speed_cup_mps: 0.2
-  carry_accel_mps2: 0.35
+  carry_speed_mps: 0.32
+  carry_speed_cup_mps: 0.24
+  carry_accel_mps2: 0.60
   approach_forearm_box_m: [-0.327, -0.0175, 0.388, 0.37, 0.09, 0.08]
   approach_forearm_goal_min_m: 0.045
-  approach_route_fast_mps: 0.16
-  approach_route_fast_joint_rad_s: 0.85
+  approach_route_fast_mps: 0.28
+  approach_route_fast_joint_rad_s: 1.15
   approach_base_frame: "base_link"
   approach_odom_topic: "/base/odom"
   grab_mode: grasp
@@ -285,7 +285,7 @@ params:
   grab_cup_look_back_m: 0.1
   grab_cup_as_can_extra_m: 0.01
   grab_container_brim_offset_m: [0.015, 0.0, 0.022]
-  grab_container_look_back_m: 0.32
+  grab_container_look_back_m: 0.35
   grab_container_look_up_m: 0.10
 publishes:
   - /base/setpoint/twist

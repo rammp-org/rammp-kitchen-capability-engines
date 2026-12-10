@@ -58,6 +58,7 @@ GRAB, EXIT = "grab", "exit"  # the panel's buttons (with Stop, which cancels)
 # after a grab refused or failed at the item's pre-look, the arm holding there (pipeline.py); PICK:
 # several of the item's class where it should be, numbered on the live feed (recovery.py)
 RETRY, ADJUST, BACK_OUT, PICK = "retry", "adjust", "back_out", "pick"
+CONTINUE = "continue"  # user confirmed wall/ceiling risk is safe to continue anyway (pipeline.py)
 CARRY = "carry"  # an item in the fingers after a failure: carry it home (pipeline.py)
 # nothing found: the arm holds at the look (reviewer 12-09: going home lost the look); TILT is
 # offered when the views can tilt the camera (Views.tilt, optional)

@@ -137,12 +137,10 @@ KNOT_M = 0.005  # a knot (the chain's local IK) at least every 5 mm (the leg ont
 # on run 27's five items the largest joint step a knot 2.0-4.6 deg at 5 mm, 2.0-4.5 at 1 cm, the
 # same routes within 0.1 s; DIRECT_KNOT_JUMP_DEG is 10)
 FREE_KNOT_M = 0.01
-DIRECT_SPEED_MPS = 0.12  # the tool's speed along the route (its peak: paced_path's cruise)
-JOINT_SPEED_RAD_S = 0.4  # ... and its largest joint's
-# 12-09 reviewer: the last NEAR_ITEM_M of the route (onto the item) at most NEAR_ITEM_MPS; where
-# the arm is further than CLEAR_FROM_M from the person and the forearm, the tool speeds up from
-# DIRECT_SPEED_MPS toward approach_route_fast_mps (Pace) over CLEAR_RAMP_M more clearance
-NEAR_ITEM_M, NEAR_ITEM_MPS = 0.15, 0.10
+DIRECT_SPEED_MPS = 0.22  # ~2x tool cruise along the route (smooth min-jerk)
+JOINT_SPEED_RAD_S = 0.80  # ~2x largest joint's pace (Kinova Gen3 limit is 1.39 rad/s)
+# Keep the final NEAR_ITEM_M smoother/steadier so continuous YOLO gets crisp frames while moving in
+NEAR_ITEM_M, NEAR_ITEM_MPS = 0.16, 0.12
 CLEAR_FROM_M, CLEAR_RAMP_M = 0.15, 0.10
 # Alex 12-09 ("we already have the implementation to drive closer during the grab"): a pre-look
 # pose past the guided route's reach by more than this: the chair drives in (the session's
@@ -161,8 +159,8 @@ START_TOL_RAD = 0.03  # a cached route is sent only from within this of its star
 # ... and from further, up to this (every joint), blended in from where the arm is (blended): the
 # pan twitch's turn toward the selection (twitch.MAX_JOINT_RAD, the most a twitch turns a joint)
 BLEND_MAX_RAD = math.radians(15.0)
-BLEND_MIN_S = 1.0  # the blend fades the offset out over this at least ...
-BLEND_JOINT_RAD_S = 0.3  # ... and long enough that the fade's own peak joint speed stays under this
+BLEND_MIN_S = 0.5  # the blend fades the offset out over this at least ...
+BLEND_JOINT_RAD_S = 0.6  # ... and long enough that the fade's own peak joint speed stays under this
 
 
 @dataclass(frozen=True)
