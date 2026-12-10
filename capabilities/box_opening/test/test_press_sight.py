@@ -17,7 +17,14 @@ from box_opening.constants import FINGERS_PAST_MODEL_M
 from box_opening.tasks import depth_press as dp
 from box_opening.tasks import reach_press as rp
 
-pytestmark = pytest.mark.usefixtures("home_20261021")
+pytestmark = pytest.mark.usefixtures("home_20261021", "sight_on")
+
+
+@pytest.fixture
+def sight_on(monkeypatch):
+    """The sight is off in the box opening since 2026-12-09; these tests keep it working for its switch."""
+    monkeypatch.setattr(rp, "SIGHT_BEFORE_PRESS", True)
+
 
 LENS = (0.0, 0.065, -0.105)  # flatbot's OAK in the hand (config/camera_oak_wrist.yaml wrist_lens_in_hand_m)
 # A button 0.62 m out, 20 deg right: pressed straight down, and the level line from the sight flies to 25 mm

@@ -108,6 +108,7 @@ def front_truth(f, yaw_deg, w=sf.FRONT_W_M):
     ex = np.cross(UP, n)
     corner = f + w / 2 * ex
     dx, dy = np.asarray(sf.FACE_CORNER_TO_START_MM) / 1000.0
+    dy += sf.SCENE_START_HEIGHT_CORRECTION_MM / 1000.0
     return n, corner + dx * ex + dy * UP
 
 
@@ -429,3 +430,17 @@ def test_recorded_button_height_matches_the_ruler(rec):
         fit, why = sf.find_microwave(**fr)
         assert fit is not None, why
         assert abs(fit.button[2] - want) < 0.025, (fit.button, want)
+
+
+def test_scene_height_correction_preserves_the_collision_datum(monkeypatch):
+    f = at(0.75, -0.05)
+    inputs = scene(microwaves=[(f, 5.0, {})])
+    corrected, reason = sf.find_microwave(**inputs)
+    assert corrected is not None, reason
+
+    monkeypatch.setattr(sf, "SCENE_START_HEIGHT_CORRECTION_MM", 0.0)
+    nominal, reason = sf.find_microwave(**inputs)
+    assert nominal is not None, reason
+    np.testing.assert_allclose(corrected.button - nominal.button, -0.060 * nominal.ey)
+    np.testing.assert_allclose(corrected.corner_br, nominal.corner_br)
+    assert sf.FACE_CORNER_TO_START_MM == (-26.0, 112.0)

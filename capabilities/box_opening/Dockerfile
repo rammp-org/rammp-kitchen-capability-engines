@@ -10,9 +10,8 @@
 # arm driver's (since 73e7ed1716bf, the nightly driver's, only SetContactThresholds
 # and CONTACT_STOP were added), so self.arm speaks them exactly.
 # rammp_curobo_interfaces it does not carry.
-# Nothing in it uses the GPU since the OWL detectors went (the box comes from the
-# scene segmenter); the base is still rammp-cuda's, as built and tested so far, and
-# may move to rammp-base. arm64 only.
+# The GPU runs one model, the look's lid net (perception/lid_net); the box itself comes
+# from the scene segmenter. arm64 only.
 FROM ghcr.io/rammp-org/rammp-cuda:2.4.0-jp6
 
 WORKDIR /module_ws
@@ -27,6 +26,21 @@ RUN pip install --no-cache-dir pybullet==3.2.7
 # self.arm.set_obstacles need its UpdateScene) alongside the packages below.
 ADD https://github.com/rammp-org/RAMMP-CuRobo/archive/refs/tags/v2.1.0.tar.gz /tmp/curobo.tar.gz
 RUN mkdir -p src && tar -xzf /tmp/curobo.tar.gz -C src --strip-components=1 --wildcards '*/rammp_curobo_interfaces' && rm /tmp/curobo.tar.gz
+
+# The look's lid (perception/lid_net): grab_container's segmentation net and the ultralytics it runs with, pinned
+# as there; the base's torch, torchvision and numpy held where they are (a constraints file of their installed
+# versions), so ultralytics can't swap the Jetson CUDA torch for a PyPI one. The net needs the GPU (the node's
+# runtime: nvidia); without it the run uses the geometry finder. The PyPI OpenCV ultralytics brings (4.11) is taken
+# out again: the button's circle finder (perception/button_aim) is tuned on the system's 4.5.4 (rosdep's, below),
+# which the net runs on.
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+RUN pip freeze | grep -iE '^(torch|torchvision|numpy)==' > /tmp/keep.txt \
+    && pip install --no-cache-dir -c /tmp/keep.txt ultralytics==8.4.174 \
+    && pip uninstall -y opencv-python \
+    && rm /tmp/keep.txt
+# Never pip-install or download at run time: what the image has is what runs.
+ENV YOLO_AUTOINSTALL=false YOLO_OFFLINE=true YOLO_CONFIG_DIR=/tmp/ultralytics
+COPY capabilities/grab_container/models/food_container_brim_seg.pt /module_ws/models/food_container_brim_seg.pt
 
 COPY capability_engine/ src/capability_engine/
 # capability_ui: the run's final notices (RunUI: Done, failed, Stopped; bounded waits) and the UI's line wrap,
@@ -51,6 +65,9 @@ RUN . /opt/ros/humble/setup.sh \
 # on docker/test.Dockerfile's image).
 RUN . /opt/ros/humble/setup.sh && . /ros2_ws/install/setup.sh && . /module_ws/install/setup.sh \
     && python3 -c "from rammp_orchestrator_interfaces.action import ExecuteAction; g = ExecuteAction.Goal(); assert hasattr(g, 'token') and len(g.token) == 16, g.get_fields_and_field_types()"
+
+# The system's OpenCV, not ultralytics' (above)
+RUN python3 -c "import cv2; assert cv2.__version__ == '4.5.4', cv2.__version__"
 
 # The run's point-cloud work is numpy on one core at a time; one BLAS thread
 # keeps it from spreading over the Jetson's cores, the arm driver's included.

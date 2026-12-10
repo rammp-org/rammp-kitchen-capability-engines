@@ -11,15 +11,28 @@ wrist camera (the scene camera's door → door-plane fit → the vertical bar st
 edge), grasps the handle squared to the door, swings the door open (the largest swing, 75 down
 to 45°, whose whole arc passes the sim gates), lets go and pushes the door further open by
 replaying the user's push-open demo relative to the door. Every leg is planned and sim-gated
-before anything moves; a failed check stops the run with the arm holding where it is. Without
-it, no kitchen task can put anything in the microwave.
+before anything moves; a failed check stops the run with the arm holding where it is. One check
+runs later, to save the wait: cuRobo's plans for the push-open are asked while the arm goes to the
+line-up point in front of the handle. If they fail, the arm stops there, the gripper open and off
+the handle, and the open is planned again from there with every check done before it moves on. A
+closed gripper opens during the move to the view pose. Without it, no kitchen task can put anything
+in the microwave.
 
 **The arm moves only if the node runs with `allow_execute: true` and the goal sets
 `execute`.** Otherwise every goal is a dry run: detect, plan and gate, nothing commanded.
 
-The open saves the door's geometry (`<data_dir>/door.json`) for the close; every run is logged
-to `<data_dir>/runs/<time>_open/` (events, every trajectory sent, arm state at 25 Hz, camera
-frames) and every detection frame to `<data_dir>/detections/`.
+The open saves the door's geometry (`<data_dir>/door.json`) for the close. That is the only
+file a run writes unless `debug_files` is `true`: then every run is logged to
+`<data_dir>/runs/<time>_open/` (events, every trajectory sent, arm state at 25 Hz, camera
+frames, the node's `console.log`, a dry run's `plan.json`) and every detection frame to
+`<data_dir>/detections/`.
+Every open and close also logs where the chair stood relative to the microwave, and with
+`debug_files` appends it to `<data_dir>/placements.jsonl`, with the run's name and outcome
+(`microwave/placement.py`):
+the arm base's distance out from the door at the handle, how far to the right of the handle
+(seen facing the microwave), its height and its turn from square. The open takes it from its
+detection, the close from the door file. A later step can guide the user back to a placement
+that worked.
 
 ## Contact thresholds
 
@@ -31,15 +44,19 @@ again when the contact ends and when the action ends, whether that finished, fai
 cancelled. If the default does not come back, the node logs an error and asks again when the
 next action starts. Every other move runs on the default.
 
-| Action  | Raised                                                                                                | Thresholds (N·m)                                        | Chosen from                                                                                                                                                                                                 |
-| ------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `open`  | From just before the gripper closes on the handle until it lets go. The push-open runs on the default | `open_contact_thresholds`: `[16, 16, 12, 12, 7, 7, 4]`  | Six opens on 2026-11-19. Joint 6 peaked at 5.8 as the gripper closed and 3.4 from then until it let go, joint 5 at 3.3, joints 1–4 at 3.6, 8.6, 6.7 and 5.2, joint 7 at 0.8                                 |
-| `close` | The streamed push: down, sweep, seat and back-off                                                     | `close_contact_thresholds`: `[16, 16, 12, 12, 7, 7, 4]` | No close has been recorded. On the planned joints, the seat's 20 N (`push_force_n`) on the tool along the door's normal is 5.0 on joint 6 and 6.7 on joint 4; the 25 N stop (`force_stop_n`) is 6.2 and 8.4 |
+| Action  | Raised                                                                                                | Thresholds (N·m)                                        | Chosen from                                                                                                                                                                                                                                                                                        |
+| ------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `open`  | From just before the gripper closes on the handle until it lets go. The push-open runs on the default | `open_contact_thresholds`: `[16, 16, 12, 12, 7, 7, 4]`  | Six opens on 2026-11-19. Joint 6 peaked at 5.8 as the gripper closed and 3.4 from then until it let go, joint 5 at 3.3, joints 1–4 at 3.6, 8.6, 6.7 and 5.2, joint 7 at 0.8                                                                                                                        |
+| `close` | The streamed push: down, sweep, seat and back-off                                                     | `close_contact_thresholds`: `[16, 16, 12, 12, 7, 8, 4]` | One close on 2026-12-08, which the driver stopped in the seat with joint 6 at 7. At the stop joint 6 was at 7.7 and joint 4 at 8.6, the other joints under half their thresholds. Joint 6's motor was at 8.5 of the stream's 9 N·m torque limit, so the seat can load joint 6 to about 7.8 at most |
 
 The measured peaks are the driver's observer replayed over each run's joint states at about
-23 Hz; the driver's own 1 kHz monitor can see higher ones. Joints 5 and 6 are at the driver's
-`contact_thresholds_ceiling` of 7. The driver refuses a value above its ceiling, and one it
-refuses or doesn't answer never stops the action: it runs on the thresholds the driver has.
+23 Hz; the driver's own 1 kHz monitor can see higher ones. The driver's
+`contact_thresholds_ceiling` is 7 on joints 5 and 6 by default. The open's joints 5 and 6 and
+the close's joint 5 are at it. The close's joint 6 is over it, so the arm driver has to be
+started with its ceiling at 8 or more on joint 6 (`contact_thresholds_ceiling`, in the
+deployment's manifest). The driver refuses all seven values when one is above its ceiling, and
+a request it refuses or doesn't answer never stops the action: it runs on the thresholds the
+driver has, which for a refused close is the default.
 An open that ends with the hand on the handle (one that failed there, or one with `push_open`
 false) has the default back while the door still loads the wrist. The driver's contact stop
 also watches a still arm: if that load is over the default, the arm stops on contact and
@@ -64,7 +81,8 @@ needs `/clear_faults` before the gripper can open.
 | `/perception/object_detections`      | `rammp_perception_interfaces/ObjectDetections` | without boxer | The scene segmenter's (RF-DETR's) 2D `box_class` box on the scene camera (`scene_detections_topic`) |
 | `/tf`, `/tf_static`                  | `tf2_msgs/TFMessage`                           | yes           | Camera pose in `arm.frame` (hand-eye calib)                                                         |
 
-The camera subscriptions (and boxer's `box_topic`, when set) exist only while an action runs;
+The camera subscriptions (and boxer's `box_topic`, when set) exist only while an `open` runs (the
+`close` plans from the door file and has none, so its run log has no camera frames);
 the engine destroys them when it ends. `self.arm` subscribes to the arm driver's state topics
 the same way.
 
@@ -82,7 +100,7 @@ Served under `/microwave/`, types from `rammp_orchestrator_interfaces`:
 | Action  | Params                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Result payload                                                             |
 | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
 | `open`  | `execute` (bool, default false), `swing_deg` (45–75; default 50 with the push-open, else 75), `push_open` (bool, default true), `speed` ((0, 1\], default 1.0: scales every arm motion), `view_only` (bool, default false: stop at the view pose). The open always goes to the view pose in front of the microwave first -- placed by boxer's box, or without boxer by the scene camera's view of the door -- and detects the handle from there; a dry run stops before it unless the arm is already there (`view_only` with `execute` first) | `{"executed": bool, "note": str, "runs_dir": str, "holding_handle": bool}` |
-| `close` | `execute`, `speed` as above, plus the close's settings in `close_door.CLOSE_DEFAULTS` (below)                                                                                                                                                                                                                                                                                                                                                                                                                                                 | `{"executed": bool, "note": str, "runs_dir": str, "holding_handle": bool}` |
+| `close` | `execute`, `speed` as above, `from_view_pose` (bool, default false: to the open's view pose first), plus the close's settings in `close_door.CLOSE_DEFAULTS` (below)                                                                                                                                                                                                                                                                                                                                                                          | `{"executed": bool, "note": str, "runs_dir": str, "holding_handle": bool}` |
 
 From the moment `open` closes the gripper on the handle until the push-open lets go of it, its progress is
 reported `pausable: false`: a pause or cancel there would leave the hand holding the door. If the open stops in
@@ -90,17 +108,19 @@ that stretch, the error says the hand is still on the handle and `holding_handle
 move the arm, so the node logs it); release it with `python3 -m microwave.open_door --release --execute`. An open
 with `push_open: false` ends holding the handle by design.
 
-`close` reaches over the open door's top to its outer side, the gripper closed and pointing down (tilted so the
+`close` reaches over the open door's top to its outer side, the gripper closing on the way and pointing down (tilted so the
 wrist leans back), and pushes the door shut: down beside the door, a sweep that carries it nearly shut, then a slow
-seat straight into the closed face that ends on force. The lines are tracked on a joint-velocity impedance stream
-(as the fridge's `close_base`); the move above the door is one blended cuRobo joint motion. The whole plan is checked
-on the arm's model before anything moves (`close_door.py`). It needs the door file the open saved, and the door not
+seat straight into the closed face that ends on force, then back off and to the driver's `home` preset (the
+shut door and the body in cuRobo's world). The lines are tracked on a joint-velocity impedance stream
+(as the fridge's `close_base`); the move above the door is one cuRobo joint move, planned with the open door in its world
+(through three points of the checked way where cuRobo has no such move). The whole plan is checked
+on the arm's model before anything moves (`close_door.py`), in a forked process of its own, as the open's plan
+search. It needs the door file the open saved, and the door not
 moved since. Its settings:
 
 | Setting        | Default  | Meaning                                                                          |
 | -------------- | -------- | -------------------------------------------------------------------------------- |
 | `push_force_n` | `20.0`   | The seat ends once the hand's force rises past this (the door against its frame) |
-| `force_stop_n` | `25.0`   | Any line stops at once past this                                                 |
 | `push_z`       | searched | Height of the push (m, arm_mount)                                                |
 | `door_deg`     | the file | How far the door is open now (deg)                                               |
 
@@ -108,10 +128,11 @@ Failures: `refused` (a check failed; the message says which and the arm holds), 
 (a motion stopped short), `bad_params`. On an executed success it marks the object `opened`
 (true after `open`, false after `close`). Nothing measures whether the door latched: watch it.
 
-`open_door_ui` and `close_door_ui` are the UI actions **Open Microwave Door** and **Close Microwave Door**.
+`open_door` and `close_door` are the UI actions **Open Microwave Door** and **Close Microwave Door**.
 Each runs the whole `open` or `close` from one press, with no params and no intermediate prompts: `open` with
 `execute` and `push_open` (set explicitly: the direct `open` defaults it off; the open ends at the view pose); `close`
-with `execute` (the node's `UI_ACTIONS`), starting from the view pose. It requests execution;
+with `execute` (the node's `UI_ACTIONS`), starting from where the arm is (home, after an open; `from_view_pose`
+true goes to the view pose first). It requests execution;
 `allow_execute` must be true on hardware. Panels come from the shared `capability_ui.RunUI`, their wording from
 `microwave/ui_text.py`. While the arm moves the panel has **Stop**; during an open its text follows the hand: "the arm
 is moving", then "the hand has the handle and is swinging the door open" once the gripper has closed on the handle,
@@ -120,7 +141,8 @@ Stop cancels the run as the orchestrator's cancel does (the motion stops, the ar
 "Stopped" notice with **Done** says whether the hand may be on the handle (during an open after the grasp: it is; let
 go of it before anything else). A recoverable failure before the hand is on the handle (a check refused, nothing past
 it moved) shows its reason with the same button and **Stop**; retry waits for an explicit tap. A failure with the hand
-still on the handle, or an unrecoverable one, is shown with Done only and not retried. Every wait is bounded: Done at
+still on the handle, or an unrecoverable one, is shown with Done only and not retried. A success shows its message
+and the action ends at once, without waiting for Done. Every wait is bounded: Done at
 most `NOTICE_TIMEOUT_S` (60 s; the result stands either way), a retry question at most `PROMPT_TIMEOUT_S` (600 s; then
 the refusal is returned as it is). An orchestrator cancel shows nothing more, whatever the run raises: the
 orchestrator has taken the UI back. A panel is re-sent only if the bridge dropped it. The UI is offered only the UI
@@ -146,6 +168,7 @@ passes them as a params file.
 | `allow_execute`           | `false`                              | `true` lets execute goals move the arm. Attended runs only                                                                                                                  |
 | `ui_bridge_node_name`     | `ui_bridge_node`                     | The UI bridge the UI buttons' panels go to (`/<name>/request_user_input`)                                                                                                   |
 | `data_dir`                | `/microwave_data`                    | Door file, grasp record, run logs, detection frames (a host volume)                                                                                                         |
+| `debug_files`             | `false`                              | Write the run logs, detection frames, `console.log`, dry-run `plan.json` and `placements.jsonl`. Off: only `door.json`                                                      |
 | `color_topic`             | `/wrist_camera/color/image_raw`      | Wrist colour image                                                                                                                                                          |
 | `camera_info_topic`       | `/wrist_camera/color/camera_info`    | Wrist camera intrinsics                                                                                                                                                     |
 | `depth_topic`             | `/wrist_camera/depth/image_rect_raw` | Wrist depth, aligned to colour (D405, OAK); the D435i needs `/wrist_camera/aligned_depth_to_color/image_raw`                                                                |
@@ -162,11 +185,11 @@ passes them as a params file.
 | `max_reach_m`             | `0.90`                               | How far out (m, arm base to the tool point, 12 cm past the flange) any goal and the swing may reach; the Gen3 is rated to 902 mm, and past ~0.90 the arm nears full stretch |
 | `grasp_max_reach_m`       | `0.915`                              | How far out (m, arm base to the grasp point) the grasp may be: the farthest point of the open, since the handle swings toward the arm. Raise it together with `max_reach_m` |
 | `plan_workers`            | `8`                                  | Forked processes the open's plan search (grasp tilts, arm configurations, swings) runs in; `1` searches in the node's own process. The plan picked is the same              |
-| `record_bag`              | `true`                               | Record a rosbag into each run's folder (skipped with under 5 GB free)                                                                                                       |
+| `record_bag`              | `false`                              | Record a rosbag into each run's folder (skipped with under 5 GB free)                                                                                                       |
 | `bag_frame_hz`            | `0.5`                                | Camera frames a second in the bag, both cameras (~75 MB a minute)                                                                                                           |
 | `bag_max_mb`              | `300.0`                              | Past this the bag takes no more frames (TF still)                                                                                                                           |
 | `wrist_infra*_topic`      | `""`                                 | The wrist stereo pair (infra1/2 image + info) in the bag; any `""`: not recorded                                                                                            |
-| `*_contact_thresholds`    | `[16, 16, 12, 12, 7, 7, 4]`          | The arm driver's contact thresholds (N·m, joints 1..7) for `open_` and `close_` (see Contact thresholds)                                                                    |
+| `*_contact_thresholds`    | `[16, 16, 12, 12, 7, 7, 4]`          | The arm driver's contact thresholds (N·m, joints 1..7) for `open_` and `close_`; `close_` has 8 on joint 6 (see Contact thresholds)                                         |
 
 Per-rig constants that are not parameters yet, in `microwave/constants.py`: the park pose
 (`PARK_JOINTS`, hand-placed on the Jetson rig 2026-10-07), the grasp corrections (`GRIP_EXT`,

@@ -986,3 +986,25 @@ def test_a_close_goal_with_no_speed_runs_at_the_deployments_close_speed():
     f.node.cfg["close_speed"] = 1.0
     f.node.execute("close", {"execute": True, "drive_base": True}, f.ctx)
     assert speeds == [0.7, 1.0]
+
+
+@pytest.mark.parametrize(
+    "button, session, on, armed",
+    [
+        ("open_door", True, True, True),  # the line-up waits at the start pose for this press
+        ("open_door", False, True, False),  # no UI session: no one could press Open the door
+        ("open_door", True, False, False),  # ui_line_up off (the default)
+    ],
+)
+def test_the_line_up_is_armed_only_for_a_ui_open_someone_can_answer(button, session, on, armed):
+    f = Flow(session=session)
+    f.node.cfg["ui_line_up"] = on
+    seen = []
+
+    def opening(action_id, params):
+        seen.append(getattr(f.node, "_line_up_ui", None) is not None)
+        return OK
+
+    _with_outcomes(f, OK, opening)
+    f.press(button)
+    assert seen == [armed]

@@ -22,6 +22,55 @@ make action CAP=microwave_grab ACTION=take_out PARAMS='{"execute": false}'
 
 The copied implementation and configuration are documented below.
 
+## Gen 1.5 retrieval configuration (2026-12-08)
+
+The real and mock fragments now carry the settings used in attended retrieval tests:
+YOLO brim segmentation through TensorRT, a 60 mm grasp height over the fitted glass,
+a -21 mm cavity-height correction, and position-only insertion. The grasp target is
+25 mm short of the detected brim front (`cavity_grasp_depth: -0.025`), 10 mm shallower
+than the earlier -15 mm setting.
+
+The wrist viewing pose is fixed to the tested Gen 1.5 configuration; `take_home_dock_m`
+is unset. Cavity detection and the grasp plan remain live on each run. Docking is a
+one-shot check with the opening 0.85-0.95 m ahead, 0.05-0.30 m right, and within 5 degrees
+of square. The cavity-fit timeout is 45 s. See [interface.md](docs/interface.md#validated-gen-15-test-settings)
+for the settings and hardware results.
+
+These are capability-fragment defaults, not an update to `rammp-deployments`. The real
+fragment keeps `allow_execute: false`; attended tests must explicitly enable it and
+send an executing goal. The hardware tests ran standalone. A native launch without
+these fragment parameters still uses the node's own defaults.
+
+## Docking for microwave take-out
+
+With the cavity model and dock check enabled, take-out checks the scene-camera
+fit before asking the arm to move or sending obstacles to the planner. If the
+chair starts outside the zone, the panel updates its instruction while you
+drive, for example “Move the chair to the right, about 50 cm.” Once the dock is
+steady it asks “Ready. Take out the container?” Press **Take out** and hold
+still for a fresh fit, or press **Stop** to cancel. A chair already inside the
+zone on the first steady fit proceeds directly. Live line-up reads
+`/base/odom` to confirm the chair has stopped, including during the final fit.
+If odometry is missing or stale, the guide checks at least three consecutive
+camera fits over at least six seconds for motion. Fit deadlines and readiness
+freshness follow the observed detector cadence.
+
+For a lateral miss over 15 cm, the deployment guide asks the operator to
+back up 17 cm beyond the far depth bound before turning or moving sideways.
+Stop after each instruction so the guide can use a fresh fit. Set
+`dock_back_up_m` to zero to disable the retreat instruction.
+
+A standalone goal logs the same instructions and proceeds automatically after
+the dock is inside and steady, followed by a fresh fit. The
+node default line-up budget is 20 seconds; the tested fragments use a one-shot check. Set `dock_line_up_s` to `0.0` for a
+recoverable one-shot refusal, or set `dock_check` to `false` to record the
+pose and advice and continue. The deployment fragments supply the three bounds.
+Set them as double arrays for a standalone real run.
+
+The capability records the pose, signed margins and guidance in the log,
+`last_dock.json` (with `debug_files`) and the run record (with `record_bag`). A planner refusal inside the zone says
+“The chair is in the zone; the planner refused” and includes the cause.
+
 ## Copied capability reference
 
 Put the tupperware the gripper is already holding (after `grab_container`) into the open microwave
@@ -78,9 +127,10 @@ used for the obstacle. Then it detects continuously: each round it asks SAM3
 (`/perception/sam3/detect`) for the cavity on the next color frame, pairs the mask with the depth
 frame of the same stamp, and fits it with the camera pose from TF at that stamp; the next call is sent
 before the current frame is fitted. Frames that are not detected are skipped. It stops at the first
-`frames` consecutive detected frames whose points all lie within `agree_m` of their median and whose
-insertion axes all lie within `agree_deg` of their median heading, and uses the fit of the one nearest
-the median point. None within `timeout_s`: it raises `NotLocated` with the reasons.
+`frames` consecutive detected frames of which most lie within `agree_m` of their median point and
+`agree_deg` of their median heading. The others are dropped as outliers, and it uses the fit of the
+remaining frame nearest the median heading. During the live line-up, where the chair may be moving, every
+frame must agree. None within `timeout_s`: it raises `NotLocated` with the reasons.
 
 | Input                             | Where it comes from                                                                           |
 | --------------------------------- | --------------------------------------------------------------------------------------------- |
@@ -140,7 +190,7 @@ tilt it has at the start until the release.
    x, y at that height, the hand's orientation kept (only that it stays on its line is checked); none
    of it is collision-checked. A **dry run** stops here and returns the plan (target, pre-insert, side
    shift, heading, the transit's clearance, tilt, joint changes and travel, the approach's duration,
-   the line down, attempts); it is written to `state_dir/plans/` and `state_dir/last_plan.json`.
+   the line down, attempts); with `debug_files` it is written to `state_dir/plans/` and `state_dir/last_plan.json`.
 1. **Execute** (only with `execute`): the arm must be ready to command (`not_ready()`) and within 1 deg
    of the plan's start. The side shift, cuRobo's transit and the line in run as planned and checked in
    **one** position-control motion (`approach_knots`), with no stop or check between them. It is timed
@@ -153,7 +203,7 @@ tilt it has at the start until the release.
    touches about 1.3 cm before the box does), hold `hold_press` below the contact. The descent passes
    where the glass should be at about `lower_speed`, and contact counts only while the commanded speed
    is at least 0.75 x the smaller of `lower_speed` and the descent's own peak speed; the descent is
-   recorded to `state_dir/descents/`. Then the release: the gripper opened to `RELEASE_OPEN` (0.5) in
+   recorded to `state_dir/descents/` (with `debug_files`). Then the release: the gripper opened to `RELEASE_OPEN` (0.5) in
    place, still in impedance; the hand pitched `RELEASE_TILT_DEG` nose-down about the tool frame in
    impedance (planned from the measured joints, at `TILT_SPEED_SCALE` of the arm's joint speed) so the
    container slides off the fingers; a stop; out of impedance; and, in position control, the level line
@@ -171,13 +221,14 @@ clear the fault and re-run.
 
 `take_out` starts from the take-out start pose: the arm in front of the open oven, the hand pointing into
 it, the wrist camera looking at the tupperware from about 0.4-0.5 m, the gripper open. It uses neither the
-scene camera nor a model of the oven: the grasp comes from the whole-container mask and filtered wrist depth, the line in
+scene camera nor a model of the oven: the grasp comes from the detected mask and filtered wrist depth, the line in
 from the hand's own heading.
 
-1. **Detect** (`rim_detection.detect_container`; the filename is historical). SAM3 queries
-   `container_prompt` once on the wrist color image and selects the highest-scoring container mask.
-   There is no rim query or rim-shape filter. The existing `rim_frames` (default 3), `rim_mask_iou`
-   (0.85) and `rim_timeout_s` (60 s) parameter names are retained for deployment compatibility.
+1. **Detect** (`rim_detection.detect_container`; the filename is historical). The default `sam3`
+   detector queries `container_prompt` and selects the highest-scoring container mask.
+   Set `container_detector: brim_yolo` to use grab_container's fine-tuned YOLO segmentation
+   weights. YOLO runs on upright RGB-D pairs and selects the highest-scoring brim above
+   the 0.50 cutoff. `rim_frames` (3), `rim_mask_iou` (0.85) and `rim_timeout_s` (60 s) apply to both.
    Every container mask must agree with every earlier mask in the consecutive-frame streak.
    Disagreement or a failed detection resets that streak. Within each mask, average the 50
    nearest locally consistent valid depth pixels (finite and strictly between 0.2 and 2 m), transformed into
@@ -195,18 +246,24 @@ from the hand's own heading.
    From its endpoint, local IK plans the straight insertion and lift. cuRobo then preplans
    the exit from that nominal lifted configuration before any motion is allowed.
    A **dry run** stops here and saves the cuRobo samples, timing and velocities alongside those
-   Cartesian paths in `state_dir/plans/take_out_*.json`. A planner failure refuses without a local
+   Cartesian paths in `state_dir/plans/take_out_*.json` (with `debug_files`). A planner failure refuses without a local
    IK fallback.
-1. **Execute**. Set the gripper to `grip_open`, execute the exact cuRobo trajectory through the
-   driver's `execute_joint_trajectory` in position control, at `take_approach_speed_scale` (default
-   0.3 of planned speed), and stop at pre-grasp. Check the measured pre-grasp position and full
-   orientation (1 cm / 2 deg), then rebuild the Cartesian paths from the measured joints. The
+1. **Execute**. Send the gripper to `grip_open` and, while it opens, execute the exact cuRobo
+   trajectory through the driver's `execute_joint_trajectory` in position control, at
+   `take_approach_speed_scale` (default 0.3 of planned speed; this deployment sets 0.6), and stop at
+   pre-grasp. The opening is measured there, and the line in, lift and withdrawal are checked again at
+   it before anything enters the oven. The gripper opens before the approach instead when the approach
+   does not clear with the fingers at their widest on the way. When the arm stops within 0.1 deg of the
+   approach plan's last joints, the Cartesian paths planned and checked from them run as they are.
+   Otherwise the measured pre-grasp position and full orientation are checked (1 cm / 2 deg) and the
+   paths are rebuilt from the measured joints. The
    insertion up to `impedance_in` short of grasp uses the existing local IK and position control,
-   timed at `insert_speed`; the arm then settles in joint impedance (`take_impedance_kq`,
-   `take_impedance_zeta`, `impedance_torque_limit`) for `settle_s` and does the rest of the line in
-   at `impedance_speed` peak.
+   timed at `insert_speed`; the arm then does the rest of the line in in joint impedance
+   (`take_impedance_kq`, `take_impedance_zeta`, `impedance_torque_limit`) at `impedance_speed` peak:
+   that goal switches the mode, with no hold before it.
    It must end within 3 cm of the target. Impedance is switched off (`exit_impedance`: the position
    setpoint on the measured joints, so nothing jumps) before the gripper closes, whatever happened.
+   If the driver does not take that position goal the take-out stops there with the gripper open.
    Then, in position control: the gripper closes with `grab_container`'s force and is checked (the
    fingers stopped, closed past 0.6, not to 1.0 = on nothing; otherwise it stops in the oven without
    lifting), and the hand goes straight up `take_lift`. The exit is replanned with cuRobo
@@ -225,7 +282,7 @@ view of the container and enough locally consistent depth samples inside its mas
 The UI is offered one action, running the whole grab with fixed params (details in
 [docs/interface.md](docs/interface.md), "Orchestrator interface"):
 
-- `retrieve`, **Grab Tupperware** (on a tap of the tupperware, class `food_container` or `food container`):
+- `retrieve`, **Grab Tupperware** (on a tap of the microwave, class `microwave`):
   `take_out` from `take_home_joints`, executing.
 
 A microwave or fridge tap offers nothing from this capability. `take_out` with `"site": "fridge"` (the fridge's viewing pose,
@@ -251,14 +308,14 @@ make action CAP=microwave_grab ACTION=retrieve
 ```
 
 For the four-terminal Unreal panel demo, keep the UI bridge and orchestrator
-commands. In interactive perception enter `add food_container_1 food_container`, and
+commands. In interactive perception enter `add microwave_1 microwave`, and
 replace the counter launch with:
 
 ```bash
 ros2 launch microwave_grab microwave_grab.launch.py mock:=true state_dir:="$HOME/.microwave_grab"
 ```
 
-Select **food_container_1 → Grab Tupperware** in Unreal. Mock mode
+Select **microwave_1 → Grab Tupperware** in Unreal. Mock mode
 shows completion without planning or moving the arm; it does not simulate HOME
 planning failure. Real retrieval requires the arm driver, cuRobo, wrist camera,
 TF and SAM3 stack in addition to these four demo terminals.
@@ -299,46 +356,76 @@ make action CAP=microwave_grab ACTION=take_out PARAMS='{"execute": true}'   # fr
 
 All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 
-| Parameter                                                  | Default                                     | Meaning                                                                                                      |
-| ---------------------------------------------------------- | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `allow_execute`                                            | false                                       | true lets `execute` goals move the arm (attended runs only)                                                  |
-| `frames`                                                   | 3                                           | locate: this many consecutive detected frames must agree                                                     |
-| `agree_m`, `agree_deg`                                     | 0.01, 2.0                                   | ... within this of their median                                                                              |
-| `timeout_s`                                                | 20.0                                        | locate (with the "microwave" frame): give up after this                                                      |
-| `microwave_prompt`                                         | "microwave"                                 | SAM3's prompt for the oven's outside                                                                         |
-| `depth_topic`, `camera_info_topic`, `detections_topic`     | the scene camera's                          | locate's topics (the 3D detections are not used)                                                             |
-| `above`                                                    | 0.055                                       | m, the tool over the glass at the end of the line in                                                         |
-| `closer`                                                   | 0.02                                        | m, the spot this far back from the turntable's middle toward the opening (the pre-insert pose moves with it) |
-| `side_shifts_cm`                                           | 3, -3, 6, -6, 9, -9                         | the hand moved this far level to its left before the transit, tried in order                                 |
-| `heading_offsets_deg`                                      | 0                                           | the hand's headings off the oven's axis (+ = left), tried with each side shift                               |
-| `clear_min`                                                | 0.01                                        | m, every arm and gripper link from the microwave box (side shift, transit)                                   |
-| `tilt_max_deg`                                             | 2.0                                         | the hand's tilt vs the start (side shift, transit, line in, line down)                                       |
-| `insert_speed`                                             | 0.16                                        | m/s, the peak speed of the approach (side shift + transit + line in, one motion) and the back-out            |
-| `lower_speed`                                              | 0.12                                        | m/s, the lowering where the glass should be (contact tuned at it)                                            |
-| `vz_stop`, `hold_press`, `settle_s`, `early_stop`          | -0.01, 0.003, 0.2, 0.03                     | the lowering's contact test and hold                                                                         |
-| `impedance_kq`, `impedance_zeta`, `impedance_torque_limit` | the driver's `rammp_arm.IMPEDANCE`          | joint impedance for the lowering, the gripper opening and the release tilt                                   |
-| `flange_to_tip`                                            | 0.17955                                     | flange face to the closed fingertips (m)                                                                     |
-| `state_dir`                                                | /config/microwave_grab                      | plans, the descent recordings and each action's run record (`runs/`, Per-run recording)                      |
-| `take_approach_speed_scale`                                | `0.3`                                       | take_out: fraction of cuRobo approach speed, finite and in (0, 1\]                                           |
-| `wrist_topics`                                             | the wrist camera's colour, depth, info      | take_out: the camera the rim is found on                                                                     |
-| `container_prompt`, `rim_prompt`                           | the container with its blue sleeve; its rim | take_out: SAM3's prompts                                                                                     |
-| `sam3_threshold`                                           | 0.5                                         | take_out: SAM3's score threshold                                                                             |
-| `rim_frames`, `rim_mask_iou`, `rim_timeout_s`              | 3, 0.85, 60.0                               | take_out: consecutive frames whose masks overlap this much, at most this long                                |
-| `grasp_depth`, `grasp_up`                                  | -0.05, 0.035                                | take_out: the tool frame this far (m) along the heading (- = short of it) and above the rim point            |
-| `reach_in`                                                 | 0.25                                        | take_out: the pre-grasp pose this far back (m): the line in's length                                         |
-| `grip_open`                                                | 0.0                                         | take_out: the gripper's opening for the reach in (0 = fully open)                                            |
-| `impedance_in`, `impedance_speed`                          | 0.10, 0.08                                  | take_out: the last this far (m) of the line in in joint impedance, at this peak speed (m/s)                  |
-| `take_impedance_kq`, `take_impedance_zeta`                 | 400 x 4, 200 x 3; 0.7                       | take_out: that joint impedance (the driver caps kq at 400)                                                   |
-| `take_lift`                                                | 0.03                                        | take_out: straight up this far (m) after the close                                                           |
+| Parameter                                                  | Default                                      | Meaning                                                                                                                                                                            |
+| ---------------------------------------------------------- | -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `allow_execute`                                            | false                                        | true lets `execute` goals move the arm (attended runs only)                                                                                                                        |
+| `dock_check`                                               | `true`                                       | Refuse take-out outside the zone. Disable to record guidance and continue.                                                                                                         |
+| `dock_line_up_s`                                           | `20.0`                                       | Time budget in seconds for live docking. Set to zero for a one-shot refusal.                                                                                                       |
+| `dock_back_up_m`                                           | `0.17` (fragment)                            | Extra depth beyond the far bound before moving sideways if over 15 cm out. Zero disables.                                                                                          |
+| `dock_depth_m`                                             | deployment fragment                          | Inclusive \[min, max\] for opening centre x in arm_mount (m).                                                                                                                      |
+| `dock_lateral_m`                                           | deployment fragment                          | Inclusive \[min, max\] for opening centre y in arm_mount (m), positive to the left.                                                                                                |
+| `dock_yaw_deg`                                             | deployment fragment                          | Inclusive \[min, max\] for the inward axis heading in arm_mount (deg), positive toward +y.                                                                                         |
+| `frames`                                                   | 3                                            | locate: most of this many consecutive detected frames must agree                                                                                                                   |
+| `agree_m`, `agree_deg`                                     | 0.01, 2.0                                    | ... within this of their median                                                                                                                                                    |
+| `timeout_s`                                                | 20.0                                         | locate (with the "microwave" frame): give up after this                                                                                                                            |
+| `microwave_prompt`                                         | "microwave"                                  | SAM3's prompt for the oven's outside                                                                                                                                               |
+| `depth_topic`, `camera_info_topic`, `detections_topic`     | the scene camera's                           | locate's topics (the 3D detections are not used)                                                                                                                                   |
+| `above`                                                    | 0.055                                        | m, the tool over the glass at the end of the line in                                                                                                                               |
+| `closer`                                                   | 0.02                                         | m, the spot this far back from the turntable's middle toward the opening (the pre-insert pose moves with it)                                                                       |
+| `side_shifts_cm`                                           | 3, -3, 6, -6, 9, -9                          | the hand moved this far level to its left before the transit, tried in order                                                                                                       |
+| `heading_offsets_deg`                                      | 0                                            | the hand's headings off the oven's axis (+ = left), tried with each side shift                                                                                                     |
+| `clear_min`                                                | 0.01                                         | m, every arm and gripper link from the microwave box (side shift, transit)                                                                                                         |
+| `tilt_max_deg`                                             | 2.0                                          | the hand's tilt vs the start (side shift, transit, line in, line down)                                                                                                             |
+| `insert_speed`                                             | 0.16                                         | m/s, the peak speed of the approach (side shift + transit + line in, one motion) and the back-out                                                                                  |
+| `lower_speed`                                              | 0.12                                         | m/s, the lowering where the glass should be (contact tuned at it)                                                                                                                  |
+| `vz_stop`, `hold_press`, `settle_s`, `early_stop`          | -0.01, 0.003, 0.2, 0.03                      | the lowering's contact test and hold                                                                                                                                               |
+| `impedance_kq`, `impedance_zeta`, `impedance_torque_limit` | the driver's `rammp_arm.IMPEDANCE`           | joint impedance for the lowering, the gripper opening and the release tilt                                                                                                         |
+| `flange_to_tip`                                            | 0.17955                                      | flange face to the closed fingertips (m)                                                                                                                                           |
+| `state_dir`                                                | /config/microwave_grab                       | plans, the descent recordings and each action's run record (`runs/`, Per-run recording)                                                                                            |
+| `debug_files`                                              | false                                        | true: the diagnostic files (`plans/`, `last_*.json`, `descents/`); false: only those an action reads back                                                                          |
+| `take_approach_speed_scale`                                | `0.3`                                        | take_out: fraction of cuRobo approach speed, finite and in (0, 1\]                                                                                                                 |
+| `wrist_topics`                                             | the wrist camera's colour, depth, info       | take_out: the camera the rim is found on                                                                                                                                           |
+| `container_detector`, `brim_model_path`                    | `sam3`, empty                                | take-out detector (`sam3` or `brim_yolo`) and optional path to its weights                                                                                                         |
+| `brim_engine_dir`                                          | `/config/microwave_grab/engines`             | `brim_yolo` runs the TensorRT engine built from the weights into this directory (see below), else the weights on torch; empty: torch                                               |
+| `container_prompt`                                         | food container together with its blue sleeve | take_out: SAM3 prompt                                                                                                                                                              |
+| `sam3_threshold`                                           | 0.5                                          | take_out: SAM3's score threshold                                                                                                                                                   |
+| `rim_frames`, `rim_mask_iou`, `rim_timeout_s`              | 3, 0.85, 60.0                                | take_out: consecutive frames whose masks overlap this much, at most this long                                                                                                      |
+| `grasp_depth`, `grasp_up`                                  | -0.05, 0.035                                 | take_out: the tool frame this far (m) along the heading (- = short of it) and above the rim point                                                                                  |
+| `reach_in`                                                 | 0.25                                         | take_out: the pre-grasp pose this far back (m): the line in's length                                                                                                               |
+| `grip_open`                                                | 0.0                                          | take_out: the gripper's opening for the reach in (0 = fully open)                                                                                                                  |
+| `impedance_in`, `impedance_speed`                          | 0.10, 0.08                                   | take_out: the last this far (m) of the line in in joint impedance, at this peak speed (m/s); `impedance_in` 0: one line all the way to the grasp in position control, no impedance |
+| `take_impedance_kq`, `take_impedance_zeta`                 | 400 x 7; 0.7                                 | take_out: that joint impedance (the driver caps kq at 400)                                                                                                                         |
+| `take_lift`                                                | 0.03                                         | take_out: straight up this far (m) after the close                                                                                                                                 |
+| `take_lift_speed`                                          | 0.05                                         | take_out: that raise's peak speed (m/s); its nose-up turn is timed with it                                                                                                         |
 
-## SAM3 debug view
+## Brim detector TensorRT engine
+
+`brim_yolo` runs a TensorRT FP16 engine of the brim weights when one is in `brim_engine_dir`, and the weights
+on torch when there is none (the log says which). An engine is specific to the machine's GPU and the TensorRT
+version, so it is not in the image: build it once per robot, with the node's container running and
+`brim_engine_dir` on a mounted directory (the default is under `state_dir`):
+
+```bash
+docker exec <container> bash -c 'source /module_ws/install/setup.bash && ros2 run microwave_grab build_brim_engine'
+```
+
+It takes about 6 minutes on an AGX Orin and loads the GPU while it runs, so do it ahead of a session, not during
+one. The file name carries the weights' hash and the TensorRT and Ultralytics versions: after new weights or a
+new image the node runs on torch again until the engine is rebuilt. The container needs the NVIDIA runtime for
+either path; without it the weights run on the CPU (seconds per frame on the robot).
+
+With `brim_yolo` the node loads the model and runs one image through it when it starts (not in mock), and logs
+`brim YOLO: loaded, and one image through it, in N s`: about 40 s on an AGX Orin, which the first take-out after
+a start otherwise spends waiting at the view. A take-out that starts meanwhile waits for it.
+
+## Wrist detection debug view
 
 In Foxglove, add an Image panel on `/microwave_grab/sam3_overlay` during a planning-only
-`take_out` goal (`execute: false`, `allow_execute: false`). Cyan shows the whole container mask;
+`take_out` goal (`execute: false`, `allow_execute: false`). Cyan shows the container or brim mask;
 yellow dots mark its 50 nearest locally consistent depth samples. The banner shows the score and sample count.
 The image preserves the source color header. The topic stays advertised while idle, retaining
 the latest image with transient-local durability. In Foxglove use automatic or transient-local
-durability to receive the retained image after detection finishes. No rim query or frozen-query topic is used.
+durability to receive the retained image after detection finishes.
 
 The take-out grasp target is 5 cm deeper along the approach heading than before
 (`grasp_depth: 0.0`). `reach_in: 0.30` keeps the pre-grasp pose unchanged and
@@ -350,19 +437,63 @@ Then average the nearest 50 surviving samples per frame, refusing fewer than 50.
 The existing three-frame pairwise mask-IoU agreement and frame-point averaging remain unchanged.
 The overlay displays exactly the filtered samples used by the estimator.
 
+## Fitted-cavity grasp and lift
+
+For take-out with the fitted cavity, `cavity_brim_height_m` sets the tool's
+height above the fitted glass. The wrist point provides the horizontal grasp
+location and must agree with that height within `cavity_brim_tol`. The
+`cavity_pitch_deg` parameter sets nose-down insertion pitch. After close,
+`cavity_lift_pitch_deg` sets the relative nose-up turn during the rise. The
+lift is planned again from the measured joints where the reach in stopped,
+and checked against the cavity, while the fingers close (with them at the
+reach in's opening and closed); if the close moved the arm more than 0.1 deg,
+or that plan was refused, it is planned again after the close. The deployment fragments use 16°
+nose-down for insertion, a 64 mm target height and a 22° nose-up lift
+rotation.
+
 ## Take-out starting home
 
-`take_home_joints` stores seven joint angles in radians in arm_joint_1..7 order,
-captured from the viewing pose on 2026-11-11. Executing take-out first uses cuRobo
-to reach this configuration before starting wrist detection (unless already within
-1 degree per joint). It uses `take_approach_speed_scale` and the confirmed flatbot
-collision world. This home step leaves the gripper unchanged. A dry run refuses
-when off-home because it cannot observe the future camera view without moving.
-The explicit `allow_execute` and goal `execute` gates apply to this move too.
+`take_home_joints` stores seven joint angles in radians in arm_joint_1..7 order.
+The deployment fragments set this wrist view at the reference dock (0.85 m,
++0.35 m, 0°). The near brim of a centred holder is about 0.74 m along the
+calibrated wrist camera's optical axis there.
+
+When `take_home_dock_m` is set and a live cavity fit is available, take-out
+uses the fitted mouth's horizontal offset from the reference dock to translate
+the view in arm_mount. The camera keeps its reference height and orientation.
+The reference joints are used for offsets over 15 cm or when the translated
+goal fails local IK, the joint-limit margin, or the true-size cavity and door
+clearance check.
+
+Executing take-out uses cuRobo to reach the selected configuration before wrist
+detection when the arm is more than 1° per joint from it. The move uses
+`take_approach_speed_scale` and the configured planner collision world and
+leaves the gripper position unchanged. A dry run refuses off-home because
+it needs the wrist observation from the viewing configuration. The
+`allow_execute` and goal `execute` gates apply to the home move.
+
+## Back out after a refused lift
+
+`release_and_back_out` is a direct action for an operator when a fitted-cavity
+take-out stops with the hand still inside. Keep the chair, door and oven where
+they were at the take-out. If the hand is holding the container, confirm that
+the glass supports it. An interrupted insertion with the hand open uses the
+same checked reverse line with its measured aperture. It requires the driver
+to accept a position hold at the current joints before starting the return. The check uses that
+run's recorded obstacle geometry and insertion path. Run the action with
+`execute: false` to inspect the reverse route and modeled clearances. With
+`execute: true` and `allow_execute` enabled, it checks the opening sweep,
+makes a checked small opening to free the brim, waits for the arm to settle,
+and measures the joints again. From there it checks opening to the recorded
+insertion aperture and the reverse route. It re-plans from the measured
+open-hand pose before driving to the saved pre-grasp. The stopped state is
+held for the lifetime of the node and is consumed when recovery starts opening
+the hand or driving the reverse route. For a closed grasp, the dry route uses
+the recorded pre-close joints to predict the unloaded pose.
 
 ## Per-run recording
 
-`record_bag` defaults to `true` for place, take-out, dry runs and mock runs. Each
+`record_bag` defaults to `false` (both fragments too: no recording on the robot's disk in a demo). With `true`, for place, take-out, dry runs and mock runs, each
 accepted action (each press of the UI's Grab Tupperware too) creates
 `state_dir/runs/<action>_<UTC timestamp>_<unique id>/`. The existing `state_dir` volume
 keeps it across container restarts. A successful result includes `bag_path` and
@@ -385,7 +516,7 @@ clearance records as `_save` writes them. A refusal keeps everything saved up to
 
 | Parameter      | Default | Meaning                                                                  |
 | -------------- | ------- | ------------------------------------------------------------------------ |
-| `record_bag`   | `true`  | Record each action; startup failure refuses before motion                |
+| `record_bag`   | `false` | Record each action; startup failure refuses before motion                |
 | `bag_frame_hz` | `1.0`   | Maximum synchronized camera sets per second, per camera                  |
 | `bag_state_hz` | `25.0`  | Maximum joint, tool, gripper and gripper-command messages per second     |
 | `bag_max_mb`   | `500.0` | Camera sets and overlays stop at this bag size; state, TF and logs don't |
@@ -425,18 +556,37 @@ Inspect using `ros2 bag info <bag_path>` or open the bag directory in Foxglove.
 
 ## Take-out withdrawal
 
-After the 3 cm vertical lift, local IK generates a fixed-heading, level straight
-retreat to pre-grasp x/y at the measured lifted height, then stops. The local
-path is previewed before approach, insertion and lift, and regenerated from
-measured joints before retreat. This preserves the tested insertion/lift/retreat
-geometry. These local paths are not collision-checked against the cuRobo world;
-HOME and approach still use cuRobo with the configured collision layers.
+After the lift, local IK generates a fixed-heading, level withdrawal.
+With a fitted cavity, the wrist pitches 14° nose-up over a nominal 24 mm rise
+to lift the far edge of a container held by its front brim. The rise shortens
+to as little as 10 mm if the measured grasp starts above the planned grasp.
+The withdrawal travels
+at least far enough for the measured brim's entire diameter to clear the mouth.
+The path is checked before approach,
+insertion and lift. The one checked from the end of the measured-start lift runs
+when the arm stops there (0.1 deg); otherwise it is regenerated from the measured
+joints before retreat. The
+local clearance gate uses true-size microwave boxes. HOME and approach use
+cuRobo with the configured collision layers.
+
+With `take_return_joints` set (the driver's home preset, in joints), the
+microwave take-out then carries the container to near home: `go_to_ee_pose`
+with `HOLD_LEVEL`, so the hand keeps the tilt it left the oven with, planned
+by cuRobo with the oven and its open door still in the planner's world. The
+held container is not in that world. The goal is the arm in the preset's
+joints 1-4 with the wrist turned to that tilt, the hand pointing where the
+preset's does (on gen_1_5 the tool ends 10 cm above the preset's). `go_to_preset("home")` with
+`HOLD_LEVEL` is refused from the take-out's end (`PRESET_SHAPE`): the hand
+holds the brim on edge and nearly level, the preset's hand points down, and
+the preset's tool position at the held tilt needs another arm shape. A
+refused return is not a failure: the arm holds the container where the
+withdrawal left it and the result carries `returned: false`.
 
 A fully closed gripper reading does not establish an empty grasp and does not
 block lifting or retreat. Finger motion and insufficient closure still refuse.
-Run results report `exit_collision_checked: false` and record the actual arm
-states. The experimental cuRobo exit helpers and `take_exit_speed_scale` /
-`take_pullback_m` settings are retained but are not used for removal.
+Run results record the actual arm states and whether local exit clearance was
+checked. The local gate checks the arm and fingers. The brim estimate sets the
+withdrawal distance.
 
 ## Microwave retrieval collision model
 
@@ -464,7 +614,7 @@ host `/tmp/microwave_data` there. The grab real fragment mounts that same direct
 read-only. Override these mappings together if the deployment uses another path.
 Native launch also accepts `door_geometry_file:=...`.
 
-The node saves the geometry locally in `state_dir/last_microwave_scene.json` and sends
+With `debug_files` the node saves the geometry in `state_dir/last_microwave_scene.json`. It sends
 the shell and door boxes to cuRobo before HOME. The planner retains the robot
 collision scene. The boxes stay in place for the take-out, with bounded cleanup
 on success, failure or cancellation. The orchestrator also resets cuRobo on exit.
@@ -473,7 +623,10 @@ HOME and approach are cuRobo-planned against the model. Local insertion, lift,
 and withdrawal keep their existing IK geometry and impedance behavior, with
 additional dense PyBullet checks of the arm and both gripper extremes against
 the same boxes. Checks run during initial planning and on measured-state
-replans. They check nominal trajectories; they do not guarantee clearance under
+replans. A check measures only the links within 5 cm of a box (the same
+smallest distance as the full 0.5 m query wherever anything is nearer, in a
+third of the time), and logs "nothing within 50 mm" for a path that stays
+farther. They check nominal trajectories; they do not guarantee clearance under
 tracking error or impedance deflection. **The held container is not modelled.**
 Direct fridge goals retain their earlier behavior and do not use this scene.
 Mock mode skips geometry acquisition and arm access.
@@ -523,7 +676,7 @@ placement change, not a reduction in collision checking.
 
 Each path check records millimetre clearance to three decimal places, the sampled
 joints, gripper extreme, link/obstacle pair and the closest surface points in
-`arm_mount`. `state_dir/last_clearance.json` stores the most recent checked path
+`arm_mount`. With `debug_files`, `state_dir/last_clearance.json` stores the most recent checked path
 minimum (or the first threshold violation); `last_clearance_refusal.json` retains
 the most recent clearance refusal. The surface
 points can be projected onto the camera image or inspected as a 3D segment. They
@@ -545,15 +698,16 @@ The surrounding frame median depth may disagree with the fitted opening plane by
 up to 0.05 m (5 cm). Mask overlap, interior depth and multi-frame agreement checks
 remain unchanged. This changes model acceptance, not a motion clearance margin.
 
-### cuRobo insertion
+### Cavity insertion
 
-Insertion now requests two fixed-orientation cuRobo plans: pre-grasp to the
-impedance transition, then to the grasp. Both are planned before approach and
-replanned from measured pre-grasp joints before insertion. Every path retains
-the straight-line, endpoint and local microwave-clearance gates; no local IK
-fallback is used for insertion. Execution preserves cuRobo samples, timing and
-velocities, slowed for the configured speed, with the final segment in impedance.
-Lift and withdrawal retain their existing locally generated, checked paths.
+With a fitted cavity, take-out tries the configured stand-off and the shorter
+25, 20 and 15 cm stand-offs in descending order. It selects the first complete
+approach, insertion, lift and withdrawal that passes planning and clearance.
+The two insertion segments use local straight-line IK by default. They run as
+planned when the arm stops where the approach plan ends (0.1 deg) and are
+replanned from measured pre-grasp joints otherwise. The final segment runs in impedance.
+Set the goal's `straight_insertion` to false to request fixed-orientation cuRobo
+insertion. Both modes check orientation and true-size microwave clearance.
 
 The retrieval microwave model includes only the top, left side, right/control-panel side and open door. Bottom and back are excluded. The previous hardware run used a planner configuration that exempted four microwave boxes from padding. The new prefixed boxes use the running planner's padding.
 
@@ -573,8 +727,8 @@ ros2 action send_goal --feedback /microwave_grab/execute_action \
 
 These options must be supplied explicitly for the validated sequence. Omit
 `stop_after_first_insertion` for the complete task; set it true for the earlier staged stop.
-The node's take_lift default is now 0.02 m. Normal take_out still defaults to fresh microwave
-modeling and cuRobo insertion unless the explicit options select otherwise.
+The node's take_lift default is 0.02 m. Normal take-out uses fresh microwave
+fitting and the configured collision model.
 
 `use_saved_scene` reads `state_dir/grasp_reached_scene.json`. After verifying a scene, save
 its `last_microwave_scene.json` metadata under that name. Legacy records can still read

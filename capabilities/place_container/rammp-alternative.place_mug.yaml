@@ -1,0 +1,49 @@
+# place_mug's contract: Place Mug, its own engine and button, from place_container's image (docs/interface.md, "Place
+# Mug"). rammp-alternative.yaml is place_container's; keys and rules as there.
+id: place_mug_real
+tier: experimental
+kind: docker
+container:
+  image: ghcr.io/rammp-org/rammp-kitchen-capability-engines/place_container:dev
+  network_mode: host
+  ipc: host
+  # The executable itself: as PID 1, `ros2 run` would not pass `docker stop`'s signal on to it.
+  command: ["/module_ws/install/place_container/lib/place_container/place_mug_node"]
+  # state_dir: the map (maps/<mug_map>/, tools/preplan_mug.py), the start position, the descent recordings.
+  volumes:
+    - /config/place_mug:/config/place_mug
+params:
+  # The arm moves only with this true; otherwise the button is unavailable. Attended runs only, someone on the e-stop.
+  allow_execute: false
+  state_dir: /config/place_mug
+  # The preplanned map: a directory in state_dir/maps/.
+  mug_map: drink_0deg
+  # The drink's radius (m): the picker's outline, which stays spot_edge_margin from the table's edge.
+  mug_radius_m: 0.045
+  spot_edge_margin: 0.03
+  # A tap where the arm can't place goes to the nearest clear spot where it can, at most this far (m); 0 = refuse it.
+  mug_nearest_m: 0.30
+  # ... and so does a spot that won't plan, looked for at most this long (s).
+  mug_nearest_s: 30.0
+  # The carry's speed (x self.arm's). The map's plans are made for this one; another plans each place when it is run.
+  go_to_speed_scale: 0.6
+  # The slow impedance lowering starts this far (m) above where a container's bottom would meet the table: drinks
+  # reach further below the hand. The map's plans are made for this one too.
+  lower_from: 0.12
+  # Contact is ignored until the descent has gone this far down (m): a drink taller than a container meets the table
+  # sooner.
+  contact_ignore_m: 0.05
+  # Contact more than this (m) above where a container's bottom would meet the table is not the table: held, not let go.
+  early_stop: 0.06
+  # The driver's "stiff" profile. At place_container's (half this) the wrist sagged 5-6 deg as the arm went compliant.
+  impedance_kq: [160.0, 160.0, 160.0, 160.0, 60.0, 60.0, 60.0]
+  impedance_zeta: 0.7
+  # Records each run's bag (debugging only).
+  record_bag: false
+publishes: [/place_mug/status]
+subscribes:
+  - /tf
+  - /tf_static
+  - /scene_camera/color/image_raw
+  - /scene_camera/color/camera_info
+  - /scene_camera/depth/image_rect_raw

@@ -33,6 +33,9 @@ params:
   # true only for attended runs, someone on the e-stop.
   allow_execute: false
   data_dir: /fridge_data
+  # Each run's debug files in data_dir: run logs (runs/, with console.log; close_base's plan.json and close.csv)
+  # and detection frames (detections/). Off: only the door files the next action reads back are written.
+  debug_files: false
   # The arm's forward lean in its mount (deg): 0 (dojo) or 30 (flatbot, gen_1_5).
   mount_tilt_deg: 0
   # The open's grasp: side (in along the door from the hinge side, one finger behind the bar, tilted
@@ -78,13 +81,13 @@ params:
   # mask on the depth, as the side grasp's estimator), handle (the bar and its plate), plane (a door-plane
   # fit over the whole image) or square (TESTING ONLY: the door taken as square to the arm).
   door_normal: handle_model
-  # Every run also records a rosbag into its run folder: the wrist and scene cameras bag_frame_hz times a second,
+  # Each run records a rosbag into its run folder (off for the demo): the wrist and scene cameras bag_frame_hz times a second,
   # boxer's 3D boxes and TF (~150 MB a minute at 1). "" for any scene topic: no scene camera; for boxes_topic: no boxes.
   # wrist_infra*: the wrist camera's rectified stereo pair with its camera_infos, for running FoundationStereo on later
   # (~30 MB a minute more at 1; any "": not recorded). The wrist OAK publishes them only with
   # depth.i_left_rect_publish_topic and depth.i_right_rect_publish_topic true (docs/TESTING.md: its 100 Mbit/s link
   # needs them compressed). It names its left mono infra2: the camera_infos' projections say which is left.
-  record_bag: true
+  record_bag: false
   bag_frame_hz: 1.0
   scene_color_topic: /scene_camera/color/image_raw
   scene_camera_info_topic: /scene_camera/color/camera_info

@@ -81,21 +81,21 @@ def _world(opened=None):
 def test_a_never_touched_microwave_offers_only_open(scope):
     node = _node(scope)
     offered = {a.action_id: a.available for a in node.availability("obj", {"objects": {}})}
-    assert offered == {"open_door_ui": True, "close_door_ui": False}
+    assert offered == {"open_door": True, "close_door": False}
 
 
 def test_once_opened_close_is_offered_and_open_is_refused(scope):
     node = _node(scope)
     offered = {a.action_id: (a.available, a.reason) for a in node.availability("obj", _world(opened=True))}
-    assert offered["open_door_ui"] == (False, "the microwave door is already open")
-    assert offered["close_door_ui"][0] is True and offered["close_door_ui"][1] == ""
+    assert offered["open_door"] == (False, "the microwave door is already open")
+    assert offered["close_door"][0] is True and offered["close_door"][1] == ""
 
 
 def test_once_closed_again_open_is_offered_and_close_is_refused(scope):
     node = _node(scope)
     offered = {a.action_id: (a.available, a.reason) for a in node.availability("obj", _world(opened=False))}
-    assert offered["open_door_ui"] == (True, "")
-    assert offered["close_door_ui"] == (False, "the microwave door is already closed")
+    assert offered["open_door"] == (True, "")
+    assert offered["close_door"] == (False, "the microwave door is already closed")
 
 
 def test_both_actions_are_still_offered_not_omitted(scope):
@@ -103,4 +103,4 @@ def test_both_actions_are_still_offered_not_omitted(scope):
     object, box_opening's own pattern (the UI shows the button, greyed out, not hidden)."""
     node = _node(scope)
     offered = node.availability("obj", _world(opened=True))
-    assert {a.action_id for a in offered} == {"open_door_ui", "close_door_ui"}
+    assert {a.action_id for a in offered} == {"open_door", "close_door"}

@@ -10,6 +10,9 @@ from capability_ui import wording as W
 from .guide import K_FAULT, K_NOT_CHOSEN, K_SEVERAL
 
 TITLE = "Opening the container"
+# --hand-carry (tasks/hand_carry): the lid is lifted and the user carries it with the joystick
+HAND_CARRY = "Move the lid with the joystick, then press Place here."
+PLACE_HERE = "Place here"
 
 DONE = "The container is open. The lid is on the table beside it."
 # a run that ended its own way (exit 0) with no lid set down and let go in its rows: said, never hidden

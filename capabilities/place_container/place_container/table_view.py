@@ -238,8 +238,8 @@ def fuse(
         if not free.any():
             view.problem = "the arm can't put the container down anywhere it fits on the table from where it is now"
     if feasible_greedy and getattr(view, "ok_spots", None):  # 4. greedy: the spot that planned, exactly
-        x, y = view.ok_spots[0]
-        view.spot = dict(x=round(x, 4), y=round(y, 4), z=float(spots.plane_z(plane, x, y)))
+        x, y = view.ok_spots[0]  # unrounded: the place there takes the plans the filter made for it (_place_level)
+        view.spot = dict(x=x, y=y, z=float(spots.plane_z(plane, x, y)))
     elif free.any():  # 4. the free cell with the most room round it
         room = ndimage.distance_transform_edt(free)
         a, b = np.unravel_index(np.argmax(room), room.shape)
@@ -319,8 +319,8 @@ def tapped(view, event, snap=TAP_SNAP_M):
         d = [np.hypot(x - ox, y - oy) for ox, oy in ok_spots]
         k = int(np.argmin(d))
         if d[k] <= 0.08:
-            ox, oy = ok_spots[k]
-            return dict(x=round(ox, 4), y=round(oy, 4), z=float(spots.plane_z(view.plane, ox, oy))), ""
+            ox, oy = ok_spots[k]  # unrounded, as the offered spot
+            return dict(x=ox, y=oy, z=float(spots.plane_z(view.plane, ox, oy))), ""
         return None, "the arm can only put it down at the green spot (checked from where it is now): tap that"
     ij = np.floor((np.array([x, y]) - view.lo) / view.cell).astype(int)
     inside = (ij >= 0).all() and ij[0] < view.free.shape[0] and ij[1] < view.free.shape[1]

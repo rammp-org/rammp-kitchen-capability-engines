@@ -118,9 +118,38 @@ def test_both_view_steps_may_start_under_the_floor(monkeypatch, step):
     }
     if step is od._view_step:
         assert step(False, False, arm, *sim.make_sim(), True) is False
+        # the open's, a little faster than the other free moves (12-09)
+        assert asked.pop("speed_scale") == pytest.approx(od.rammp_arm.GO_TO_SPEED_SCALE * od.VIEW_MOVE_FASTER)
     else:
         assert step(arm, True) == ""
     assert asked == {"keep_shape": False, "from_under_floor": True}
+
+
+@pytest.mark.parametrize(
+    ("view_only", "gripper_pos", "opens"), [(False, 0.9, True), (False, 0.0, False), (True, 0.9, False)]
+)
+def test_a_closed_gripper_opens_on_the_way_to_the_view_pose(monkeypatch, view_only, gripper_pos, opens):
+    """Not after it, the arm still; a view_only goal only moves the arm."""
+    ran = []
+    monkeypatch.setattr(od, "plan_view", lambda *a, **k: (VIEW, sim.tool_pose(*sim.make_sim(), VIEW)[0]))
+    monkeypatch.setattr(od.time, "sleep", lambda s: None)
+    monkeypatch.setattr(od, "VIEW_STOP", None)  # _view_step sets it: put back afterwards
+    monkeypatch.setattr(od, "say", lambda *a, **k: None)
+    arm = Arm(HOME_LEVEL, straight)
+    arm.get_state = lambda: {
+        "position": HOME_LEVEL,
+        "ee_pos": [*sim.tool_pose(*sim.make_sim(), HOME_LEVEL)[0], 0, 0, 0, 1],
+        "gripper_pos": gripper_pos,
+    }
+    arm.gripper = lambda position, **kw: ran.append(("gripper", position)) or True
+
+    def move(ai, q, label, **kw):
+        ran.append("move")
+        return True
+
+    monkeypatch.setattr(dc, "checked_curobo_move", move)
+    od._view_step(view_only, False, arm, *sim.make_sim(), True)
+    assert sorted(ran, key=str) == ([("gripper", 0.0)] if opens else []) + ["move"]
 
 
 # the door file the chair's open saved on 2026-12-08 (arm_mount)
@@ -215,7 +244,13 @@ def test_run_goes_home_only_after_a_finished_push_open(
     Log.tmp = tmp_path
     monkeypatch.setattr(od, "RunLog", Log)
     monkeypatch.setattr(od, "open_task", lambda *a, **k: True)
-    monkeypatch.setattr(od, "push_open", lambda *a, **k: opened)
+
+    def push_open(ai, execute, on_release=None, on_pushed=None):
+        if opened and execute:
+            on_pushed()  # the door is pushed open: said before the way back
+        return opened
+
+    monkeypatch.setattr(od, "push_open", push_open)
     monkeypatch.setattr(od, "_save_plan", lambda *a, **k: None)
     monkeypatch.setattr(od, "say", lambda *a, **k: None)
     monkeypatch.setattr(od, "RETURNED_HOME", True)  # a run before this one got home

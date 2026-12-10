@@ -2,3 +2,7 @@
 # messages carry the measurements behind each check, and most would otherwise be split by hand.
 extend = "../../ruff.toml"
 line-length = 120
+
+[lint.extend-per-file-ignores]
+# tools/preplan.py builds a place map offline, from the command line: it reports its progress on stdout.
+"tools/*" = ["T20"]

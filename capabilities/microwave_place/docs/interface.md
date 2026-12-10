@@ -208,17 +208,18 @@ The explicit `allow_execute` and goal `execute` gates apply to this move too.
 
 ## Per-run recording
 
-`record_bag` defaults to `true` for place, take-out, dry runs and mock runs. Each
+`record_bag` defaults to `false`. When on, it records place, take-out, dry runs and mock runs. Each
 accepted action creates `state_dir/runs/<action>_<UTC timestamp>_<unique id>/bag`
 (sqlite3 ROS 2 bag) and a sibling `run.json`. The existing `state_dir` volume keeps
 these across container restarts. A successful result includes `bag_path` and
 `recording_errors`; failed runs log their bag path before behavior begins.
 
-| Parameter      | Default | Meaning                                                       |
-| -------------- | ------- | ------------------------------------------------------------- |
-| `record_bag`   | `true`  | Record each action; startup failure refuses before motion     |
-| `bag_frame_hz` | `1.0`   | Maximum synchronized camera sets per second                   |
-| `bag_state_hz` | `25.0`  | Maximum joint, tool and gripper messages per second per topic |
+| Parameter      | Default | Meaning                                                                                                                             |
+| -------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `record_bag`   | `false` | Record each action; startup failure refuses before motion                                                                           |
+| `debug_files`  | `false` | Write the plans (`plans/`, `last_plan.json`) and descent CSVs (`descents/`) to `state_dir`; a failed write is logged, never refuses |
+| `bag_frame_hz` | `1.0`   | Maximum synchronized camera sets per second                                                                                         |
+| `bag_state_hz` | `25.0`  | Maximum joint, tool and gripper messages per second per topic                                                                       |
 
 Take-out records its configured wrist color image, color calibration and aligned
 depth together (timestamps within 50 ms), plus the SAM3 overlay at `bag_frame_hz`.

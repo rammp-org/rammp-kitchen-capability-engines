@@ -4,12 +4,14 @@ import ast
 import importlib.util
 import json
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock, call
 
 import numpy as np
 import pytest
+from capability_engine.driver_state import Refused as ArmRefused
 
 PACKAGE = Path(__file__).parents[1] / "microwave_grab"
 spec = importlib.util.spec_from_file_location("grab_collision_world", PACKAGE / "collision_world.py")
@@ -45,6 +47,15 @@ def door():
         door_z=[-0.03, 0.24],
         door_open_deg=90,
     )
+
+
+def test_minimum_withdrawal_counts_full_brim_and_heading_projection(oven):
+    heading = np.array([0.8, -0.6, 0.0])
+    point = np.array([0.08, 0.02, 0.24])
+    withdrawal = world.minimum_withdrawal(oven, point, heading, 0.015)
+    assert withdrawal * 0.8 == pytest.approx(0.08 + 0.1676 + 0.015)
+    with pytest.raises(world.InvalidGeometry, match="does not withdraw"):
+        world.minimum_withdrawal(oven, point, -heading, 0.015)
 
 
 def inside(box, p):
@@ -98,18 +109,34 @@ def test_geometry_rotates_and_translates_with_the_microwave(oven, door):
 @pytest.mark.parametrize(
     "key,value",
     [
-        ("hinge", [0.5, 0.17, 0.1]),
         ("closed_normal", [0, 1, 0]),
         ("door_z", None),
-        ("door_z", [0.5, 0.8]),
-        ("door_open_deg", 50),
         ("closed_grasp_pos", [np.nan, 0, 0]),
     ],
 )
-def test_stale_or_incomplete_registration_refused(oven, door, key, value):
+def test_invalid_saved_door_dimensions_refused(oven, door, key, value):
     door[key] = value
     with pytest.raises(world.InvalidGeometry):
         world.door_box(oven, door, 90, 0.08, 10, (0.3048, 0.1905), [-0.28, 0.21, -0.04, 0.25], 0.0286)
+
+
+@pytest.mark.parametrize(
+    "key,value,expected_height",
+    [
+        ("hinge", [0.5, 0.17, 0.1], 0.31),
+        ("door_z", [0.5, 0.8], 0.34),
+    ],
+)
+def test_saved_coordinate_offsets_keep_door_anchored_to_live_cavity(oven, door, key, value, expected_height):
+    # Saved hinge depth and absolute heights may belong to an earlier chair pose.
+    # The live cavity sets placement; saved dimensions still set the slab's size.
+    door[key] = value
+    box = world.door_box(oven, door, 90, 0.08, 10, (0.3048, 0.1905), [-0.28, 0.21, -0.04, 0.25], 0.0286)
+    assert box["position"] == pytest.approx([-0.2286, 0.1724, 0.105])
+    assert box["rpy_deg"] == pytest.approx([0, 0, 90])
+    assert box["dims"] == pytest.approx([0.04, 0.40, expected_height])
+    assert inside(box, [-0.2, 0.1724, 0.1])
+    assert not inside(box, [0.2, 0.15, 0.1])  # the slab stays outside the cavity
 
 
 def test_old_door_file_is_accepted_without_changing_timestamp(tmp_path):
@@ -130,7 +157,7 @@ def test_obstacle_update_and_cleanup(fail_at, monkeypatch):
     original = {**box, "name": "top"}
     replies = {
         "refused": (False, "invalid dimensions"),
-        "unanswered": RuntimeError("update unanswered"),
+        "unanswered": ArmRefused("update unanswered"),
     }
     arm = SimpleNamespace(set_obstacles=Mock(side_effect=[replies.get(fail_at, (True, "loaded")), (True, "clear")]))
     entered = []
@@ -143,6 +170,9 @@ def test_obstacle_update_and_cleanup(fail_at, monkeypatch):
 
     if fail_at == "refused":
         with pytest.raises(world.InvalidGeometry, match="invalid dimensions"):
+            plan()
+    elif fail_at == "unanswered":
+        with pytest.raises(world.InvalidGeometry, match="could not set microwave planner obstacles: update unanswered"):
             plan()
     elif fail_at:
         with pytest.raises(RuntimeError):
@@ -384,6 +414,53 @@ def _cavity_world_method():
     return names["_cavity_world"]
 
 
+@pytest.mark.parametrize("brim_height,lift_pitch", [(0.059, -14.0), (0.064, -22.0)])
+def test_cavity_grasp_uses_configured_height_and_lift_pitch(monkeypatch, oven, brim_height, lift_pitch):
+    tree = ast.parse((PACKAGE / "microwave_grab_node.py").read_text())
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Capability")
+    method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_cavity_grasp")
+
+    def grasp_pose(model, q0, point, *_):
+        return dict(target=point, quat=np.array([0.0, 0.0, 0.0, 1.0]))
+
+    names = dict(
+        np=np,
+        json=json,
+        collision_world=world,
+        microwave_detection=SimpleNamespace(OPENING=CAVITY[0]),
+        take_out=SimpleNamespace(grasp_pose=grasp_pose),
+        GRIPPER_FULL_RAD=0.8,
+        CAVITY_OBSTACLES_FILE="last_cavity_obstacles.json",
+    )
+    exec(compile(ast.Module(body=[method], type_ignores=[]), "microwave_grab_node.py", "exec"), names)
+    node = SimpleNamespace(_cavity_world=Mock(return_value="boxes"), _run_save=Mock())
+    model = SimpleNamespace(ik=Mock(return_value=np.zeros(7)))
+    monkeypatch.setattr(world, "hand_extent", lambda *_: (0.04, 0.04, 0.04, 0.04))
+    monkeypatch.setattr(world, "finger_gap", lambda *_: 0.045)
+    scene = dict(cavity=dict(oven=oven, spheres=[]))
+    cfg = dict(
+        cavity_brim_height_m=brim_height,
+        cavity_lift_pitch_deg=lift_pitch,
+        cavity_brim_tol=0.04,
+        cavity_heading="oven",
+        cavity_pitch_deg=16.0,
+        cavity_grasp_depth=-0.015,
+        cavity_grip_open=0.5,
+        cavity_margin=0.005,
+        cavity_lift=0.024,
+        reach_in=0.30,
+    )
+    rim = dict(point=np.array([0.10, 0.0, oven.floor_z + 0.054]))
+
+    grasp, motion, info = names["_cavity_grasp"](node, model, np.zeros(7), rim, scene, cfg, Mock())
+
+    assert grasp["target"][2] == pytest.approx(oven.floor_z + brim_height)
+    assert motion["lift_pitch_deg"] == lift_pitch
+    assert motion["take_lift"] == 0.024
+    assert info["lift_pitch_deg"] == lift_pitch
+    assert info["detected_point_minus_brim_m"] == pytest.approx(0.054 - brim_height)
+
+
 def _cavity_node(oven, reply, no_pad=frozenset()):
     door_box = dict(name="microwave_open_door", position=[0, 0.3, 0.1], rpy_deg=[0, 0, 90], dims=[0.05, 0.4, 0.3])
     node = SimpleNamespace(
@@ -423,10 +500,67 @@ def test_cavity_world_pre_shrinks_by_the_names_the_planner_holds(oven):
         np.testing.assert_allclose(np.asarray(sent["microwave_grab_" + b["name"]]["dims"]) + grown, b["dims"])
 
 
-def test_cavity_world_refusal_is_reported_and_keeps_what_was_asked(oven):
-    node, scene, _ = _cavity_node(oven, (False, "box too thin"))
+@pytest.mark.parametrize(
+    "reply,reason",
+    [
+        ((False, "box too thin"), "cuRobo refused microwave obstacles: box too thin"),
+        (ArmRefused("update unanswered"), "could not set microwave planner obstacles: update unanswered"),
+    ],
+)
+def test_cavity_world_refusal_is_reported_and_keeps_what_was_asked(oven, reply, reason):
+    node, scene, _ = _cavity_node(oven, reply)
+    if isinstance(reply, ArmRefused):
+        node.arm.set_obstacles.side_effect = reply
     node._save.side_effect = lambda *_: node.arm.set_obstacles.assert_not_called()  # saved before it is sent
-    with pytest.raises(world.InvalidGeometry, match="cuRobo refused microwave obstacles: box too thin"):
+    with pytest.raises(world.InvalidGeometry, match=reason):
         _cavity_world_method()(node, scene, 0.0, 0.0, Mock())
     (sent,) = node.arm.set_obstacles.call_args.args
     assert node._save.call_args.args[1]["obstacles"] == sent
+
+
+def test_door_box_does_not_read_the_saved_opening_angle(oven, door):
+    def box():
+        return world.door_box(oven, door, 90, 0.08, 10, (0.3048, 0.1905), [-0.28, 0.21, -0.04, 0.25], 0.0286)
+
+    expected = box()
+    for saved in (0.0, 50, None):
+        door["door_open_deg"] = saved
+        assert box() == expected
+    del door["door_open_deg"]
+    assert box() == expected
+
+
+@pytest.mark.parametrize(
+    ("closed", "angle"), [(True, 0.7), (False, 0.0), (0.4, 0.4)], ids=["closed", "open", "at an angle"]
+)
+def test_a_path_check_asks_only_for_links_near_a_box(monkeypatch, closed, angle):
+    # place_motion imports ROS: its function alone, on a stand-in for PyBullet
+    tree = ast.parse((Path(__file__).parents[1] / "microwave_grab/place_motion.py").read_text())
+    function = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "finger_clearance")
+    scope = dict(
+        sim=SimpleNamespace(
+            ARM=list(range(7)),
+            FINGER_JOINTS=[10, 11],
+            FINGER_CLOSE_SIGN={10: 1.0, 11: -1.0},
+            FINGER_CLOSED_RAD=0.7,
+            FINGERTIP_OPEN_RAD=0.0,
+            CLEARANCE_QUERY_M=0.5,
+        )
+    )
+    exec(compile(ast.Module(body=[function], type_ignores=[]), "finger_clearance", "exec"), scope)
+    joints, asked = {}, []
+    fake = SimpleNamespace(
+        resetJointState=lambda _robot, joint, value, physicsClientId: joints.__setitem__(joint, value),
+        getClosestPoints=lambda _robot, body, within, physicsClientId: (
+            asked.append(within) or ([(0,) * 3 + (2,) + (0,) * 4 + (0.012,)] if body == "glass" else [])
+        ),
+        getJointInfo=lambda _robot, link, physicsClientId: (None,) * 12 + (b"finger",),
+    )
+    monkeypatch.setitem(sys.modules, "pybullet", fake)
+    rb = SimpleNamespace(robot_id=0, physics_client_id=0)
+    boxes = [("top", "top"), ("glass", "glass")]
+
+    assert scope["finger_clearance"](rb, [0.1] * 7, boxes, closed, within=0.05) == (0.012, "finger vs glass")
+    assert asked == [0.05, 0.05]
+    assert joints[10] == pytest.approx(angle) and joints[11] == pytest.approx(-angle)
+    assert scope["finger_clearance"](rb, [0.1] * 7, boxes[:1], closed, within=0.05) == (9.0, "")

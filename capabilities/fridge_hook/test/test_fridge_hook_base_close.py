@@ -107,13 +107,13 @@ def test_close_stops_base_on_force_and_commands_forward_room_motion():
         qd, cmd = close.tick(tick * bc.DT, (x, 0.0, 0.0), 0.0, q, force)
         trace = close.trace[-1]
         room_v = (np.array(trace[-3:]) + [trace[5], 0.0, 0.0]) @ close.u_o
-        assert room_v >= -1e-12
+        assert room_v >= -1e-12 or close.hold  # never back, until the back-off after contact
         vb += (cmd - vb) * bc.DT / (bc.TAU_PLANT + bc.DT)
         x += vb * bc.DT
         q += qd * bc.DT
         commands.append(cmd)
     assert close.moving
-    assert close.why == "force 13.0 N"
+    assert close.why == "contact 13.0 N, then force 13.0 N"  # the hold came first: a seated door, stopped on force
     assert commands[132] > 0.0  # the hold (at the force stop's level by default) stops the base on its 3rd tick
     assert commands[133:] == [0.0] * len(commands[133:])
 
@@ -138,7 +138,8 @@ def test_contact_holds_the_hand_in_the_room_and_stops_the_base():
         if close.why:
             break
     assert close.hold == close.why == "contact 9.0 N"
-    assert close.s_cmd == held  # the target stopped advancing at contact
+    assert close.s_cmd == pytest.approx(held - bc.BACK_OFF_M, abs=1e-3)  # at contact the hand backed off the door
+    assert close.backed_off
     assert commands[132] > 0.0 and commands[133:] == [0.0] * len(commands[133:])  # the base stops at contact
     assert x < 0.25  # short of its planned distance
 
@@ -165,6 +166,120 @@ def test_base_cruises_past_its_distance_until_the_hand_shuts_the_door():
     assert close.base_done
 
 
+def _push(hz, seconds, base_m=0.25, base_cap=None, door=None, goal_dy=0.30):
+    """Close on a simple plant, ticked at `hz` for `seconds`; the arm follows qd exactly, the base lags TAU_PLANT."""
+    fk = Chain(Path("/fixtures/urdf/flatbot.urdf").read_text())
+    q = np.radians((98.8, 10.2, 179.5, -94.7, 98.7, 100.2, 16.1))
+    start, quat = fk.pose(q)
+    goal = start + [0.0, goal_dy, 0.0]
+    close = bc.Close(fk, start, goal, quat, (0.0, 0.0, 0.0), base_m, 0.10, 12.0, base_cap=base_cap, door=door)
+    x = vb = 0.0
+    dt = 1.0 / hz
+    for tick in range(round(seconds * hz)):
+        qd, cmd = close.tick(tick * dt, (x, 0.0, 0.0), 0.0, q, [0.0, 0.0, 0.0])
+        vb += (cmd - vb) * dt / (bc.TAU_PLANT + dt)
+        x += vb * dt
+        q = q + qd * dt
+        if close.why:
+            break
+    return close, x
+
+
+def test_the_hand_keeps_time_with_the_base_at_any_loop_rate():
+    """12-08 close_base: the loop ran at 48 Hz and the hand, stepped DT per tick, went at half its speed while the
+    base kept the clock; the chair came within 1 cm of the door it had not yet shut."""
+    fast, x_fast = _push(100, 2.5)
+    slow, x_slow = _push(50, 2.5)
+    assert fast.s_cmd > 0.1
+    assert slow.s_cmd == pytest.approx(fast.s_cmd, abs=0.01)
+    assert x_slow == pytest.approx(x_fast, abs=0.005)
+
+
+def test_the_base_estimate_holds_the_odometry_speed_at_a_slow_loop():
+    """12-08: at 48 Hz the estimate's speed read 0.20-0.26 m/s with the base at 0.10; the arm backed off for it."""
+    est = bc.BaseEstimate(0.0, 0.0, 0.0)
+    dt, speeds = 0.02, []
+    for tick in range(200):
+        speeds.append(est.step(0.10, (0.10 * tick * dt, 0.0, 0.0), 0.0, dt))
+    assert np.max(np.abs(np.array(speeds[100:]) - 0.10)) < 0.005
+
+
+def test_the_base_stops_where_the_chair_would_meet_the_door_and_the_hand_goes_on(monkeypatch, door):
+    """The chair's clearance from the door, as the hand has it now, is checked on every tick (12-08: the base drove
+    to 42 cm, past the 34 cm the plan had checked, with the door half shut)."""
+    calls = []
+
+    def clear_at(door_, hand, dx):
+        calls.append((hand.copy(), dx))
+        return dx < 0.10
+
+    monkeypatch.setattr(bc, "_chair_clear_at", clear_at)
+    close, x = _push(100, 6.0, base_m=0.25, base_cap=0.40, door=door)
+    assert close.base_done and close.base_stop.startswith("chair clearance")
+    assert 0.03 < x < 0.10  # stopped short of where the check fails, the stop's look-ahead and lag included
+    assert all(c[1] >= 0.0 for c in calls)
+    assert close.trace[-1][12] == 0.0  # the base command is zero
+    assert close.s_cmd > 0.25  # the hand went on along its line
+    assert not close.why or not close.why.startswith("chair")
+
+
+def test_without_a_door_nothing_is_checked(monkeypatch):
+    monkeypatch.setattr(bc, "_chair_clear_at", lambda *a: pytest.fail("checked without a door"))
+    close, x = _push(100, 2.0)
+    assert close.base_stop is None and x > 0.05
+
+
+def test_after_contact_the_hand_backs_off_the_door_in_the_room():
+    """On contact the base stops and the hand backs BACK_OFF_M straight back along its line, in the room, while the
+    base coasts (12-10: the hand held the door at 14-26 N while the base coasted on; once the back-off that followed
+    was halted on unexpected contact)."""
+    fk = Chain(Path("/fixtures/urdf/flatbot.urdf").read_text())
+    q = np.radians((98.8, 10.2, 179.5, -94.7, 98.7, 100.2, 16.1))
+    start, quat = fk.pose(q)
+    goal = start + [0.0, 0.30, 0.0]
+    close = bc.Close(fk, start, goal, quat, (0.0, 0.0, 0.0), 0.25, 0.10, 12.0, hold_force=8.0)
+    x = vb = 0.0
+    s_at_contact, targets = None, []
+    for tick in range(1500):
+        force = [9.0, 0.0, 0.0] if close.hold is None and close.s_cmd > 0.20 else [0.0] * 3  # off the door once back
+        qd, cmd = close.tick(tick * bc.DT, (x, 0.0, 0.0), 0.0, q, force)
+        if close.hold and s_at_contact is None:
+            s_at_contact = close.trace[-1][1]
+        vb += (cmd - vb) * bc.DT / (bc.TAU_PLANT + bc.DT)
+        x += vb * bc.DT
+        q = q + qd * bc.DT
+        if close.hold:
+            targets.append(close.trace[-1][2])
+        if close.why:
+            break
+    assert close.why == close.hold and close.why.startswith("contact")
+    assert close.backed_off
+    assert close.trace[-1][1] == pytest.approx(s_at_contact - bc.BACK_OFF_M, abs=0.01)  # the hand, in the room
+    assert np.all(np.diff(targets) <= 1e-12)  # the target only ever went back after contact
+
+
+def test_the_push_is_planned_with_the_gripper_level(door):
+    """The recorded touch held the tool 12.8 deg nose-down; the push now levels it, heading kept."""
+    fk = Chain(Path("/fixtures/urdf/flatbot.urdf").read_text())
+    q0 = np.radians((98.8, 10.2, 179.5, -94.7, 98.7, 100.2, 16.1))
+    recorded = (door["F"] @ bc.CONTACT_IN_DOOR)[:3, :3]
+    pre = bc.plan_prepush(door, fk, q0, 0.60)
+    assert pre is not None
+    axis = pre["pre"][:3, 2]
+    assert axis[2] == pytest.approx(0.0, abs=1e-6)  # the approach axis is horizontal
+    heading = recorded[:2, 2] / np.linalg.norm(recorded[:2, 2])
+    assert axis[:2] @ heading == pytest.approx(1.0, abs=1e-6)  # pointing the same way
+    np.testing.assert_allclose(bc.R.from_quat(pre["quat"]).as_matrix(), pre["pre"][:3, :3], atol=1e-9)
+
+
+def test_a_push_that_backed_off_itself_goes_straight_home(monkeypatch, tmp_path, door):
+    arm = _Arm()
+    report = _run(monkeypatch, tmp_path, door, arm, backed_off=True)
+    door_in, no_boxes = ("world", ["fridge_hook_door"]), ("world", [])
+    assert arm.events == [door_in, "reach", no_boxes, "push", "home", no_boxes]
+    assert report["backed_off"]
+
+
 def test_holding_the_first_touch_on_the_door_is_not_the_door_seating():
     fk = Chain(Path("/fixtures/urdf/flatbot.urdf").read_text())
     q = np.radians((98.8, 10.2, 179.5, -94.7, 98.7, 100.2, 16.1))
@@ -185,9 +300,9 @@ def test_holding_the_first_touch_on_the_door_is_not_the_door_seating():
         vb += (cmd - vb) * bc.DT / (bc.TAU_PLANT + bc.DT)
         x += vb * bc.DT
         q += qd * bc.DT
-        if close.why:
+        if close.hold:
             break
-    assert close.why == "contact 9.0 N"
+    assert close.hold == "contact 9.0 N"  # the hold (then the back-off) came at the seat
     assert close.s_cmd > 0.22
 
 
@@ -336,7 +451,7 @@ def test_stopped_with_the_base_still_the_hand_holds_still_on_the_arm():
         q = q + qd * bc.DT
         if close.why and abs(vb) < 1e-6:
             break
-    assert close.why.startswith("force")
+    assert "force" in close.why  # the contact hold first, then the force stop
     close.est.x += 0.005  # the estimate 5 mm ahead of odometry as the base stops (the twin's lead, 12-08)
     moved = []
     for k in range(100):  # the base still: the estimate settles back onto odometry
@@ -378,7 +493,7 @@ class _Arm:
         return True
 
 
-def _run(monkeypatch, tmp_path, door, arm, container=False):
+def _run(monkeypatch, tmp_path, door, arm, container=False, backed_off=False):
     """bc.run executed on `door`, its look, planning checks and push replaced; the node's own PlannerWorld."""
     from fridge_hook import base_drive, motion
     from fridge_hook._door import common as dc
@@ -391,6 +506,7 @@ def _run(monkeypatch, tmp_path, door, arm, container=False):
     def push(arm_, base, close, paused):
         arm.events.append("push")
         close.trace.append((0.0,) * 22)
+        close.backed_off = backed_off
         return "line end"
 
     monkeypatch.setattr(dc, "RUNS_DIR", tmp_path)
