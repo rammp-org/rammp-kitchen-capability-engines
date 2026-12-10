@@ -485,6 +485,43 @@ class _PhaseCtx:
         return getattr(self._ctx, name)
 
 
+# `gripper.holding` after a take-out: the button is tapped on the microwave, so the tupperware has no instance id here
+HELD = "tupperware"
+# what a successful mock run leaves in the hand (HELD: _HandCtx's `held`; None: nothing), as the real action would
+MOCK_HAND = {"take_out": HELD, "pick_close": HELD, "finish_grasp": HELD, "place": None, "release_and_back_out": None}
+
+
+class _HandCtx:
+    """The action's ctx, also telling the orchestrator's world state what the hand holds as an executed run's phases
+    say it (`gripper.holding`, which grab_container and box_opening refuse on): `held` from the lift (the gripper has
+    closed on the brim), nothing from the first phase after "open" or from the back-out (the gripper has let go).
+    Written as it happens, not at the end: the base class takes no world-state write once the action is cancelled.
+    `mock_hand` (MOCK_HAND): the mock's one progress call is named after its action and comes only when it succeeds;
+    it says what that action leaves in the hand."""
+
+    def __init__(self, ctx, held, mock_hand=None):
+        self._ctx, self._held, self._last, self._said = ctx, held, "", ...
+        self._mock_hand = mock_hand or {}
+
+    def progress(self, phase, *args, **kwargs):
+        if phase in self._mock_hand:
+            self._say(self._held if self._mock_hand[phase] else None)
+        elif phase == "lift":
+            self._say(self._held)
+        elif phase == "back-out" or (self._last == "open" and phase != "open"):
+            self._say(None)
+        self._last = phase
+        return self._ctx.progress(phase, *args, **kwargs)
+
+    def _say(self, holding):
+        if holding != self._said:
+            self._said = holding
+            self._ctx.write_world_state(gripper={"holding": holding})
+
+    def __getattr__(self, name):
+        return getattr(self._ctx, name)
+
+
 def _json_default(o):
     if isinstance(o, np.ndarray | np.generic):
         return o.tolist()
@@ -567,9 +604,21 @@ class Capability(CapabilityEngine):
         except Exception as error:  # noqa: BLE001 -- the take-out loads it itself and says why it cannot
             log.warning(f"brim YOLO not loaded at start: {type(error).__name__}: {error}")
 
+    def _hand_ctx(self, params, ctx):
+        """`ctx` for a run that can change what the hand holds (an executed one, or the mock's): it also tells the
+        world state (_HandCtx)."""
+        if not self.orchestrated:
+            return ctx
+        if self.mock:
+            return _HandCtx(ctx, HELD, MOCK_HAND)
+        if params.get("execute", False) is True and self.cfg["allow_execute"]:
+            return _HandCtx(ctx, HELD)
+        return ctx
+
     def execute(self, action_id, params, ctx):
         if action_id in UI_ACTIONS:
             return self._ui_goal(action_id, ctx)
+        ctx = self._hand_ctx(params, ctx)
         if not self.cfg["record_bag"]:
             return self._execute_behavior(action_id, params, ctx)
         # Lazy imports keep the pure planning helpers usable without ROS bag tools.

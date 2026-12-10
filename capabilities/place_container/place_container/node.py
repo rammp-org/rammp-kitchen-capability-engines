@@ -1491,11 +1491,22 @@ class Capability(CapabilityEngine):
             time.sleep(ui.MOCK_PHASE_S)
         return {"executed": False, "mock": True}
 
+    def _hand_empty(self, ctx):
+        """The world state's `gripper.holding` cleared as the gripper lets go (grab_container wrote it, and refuses a
+        further grab while it is set; box_opening refuses on it too). Written here, not at the end: a run that
+        stops or is cancelled on its way back has still let go, and the base class takes no world-state write once
+        the action is cancelled."""
+        if self.orchestrated:
+            ctx.write_world_state(gripper={"holding": None})
+
     def _act(self, action_id, params, ctx):
         execute = bool(params.get("execute", False)) and self.cfg["allow_execute"]
         note = "allow_execute is false: ran as a DRY RUN" if params.get("execute") and not execute else ""
         if self.mock:
-            return self._mock(action_id, params, ctx)
+            result = self._mock(action_id, params, ctx)
+            if action_id in ("place", "place_here"):  # the mock let go too: the mock UI offers the next grab
+                self._hand_empty(ctx)
+            return result
         log = self.get_logger().info
         try:
             model = plan.Model(self.cfg["tip_past_tool"], self.cfg["pitch_deg"])
@@ -1687,6 +1698,7 @@ class Capability(CapabilityEngine):
             hold_q = lower.lower(self.arm, model, descent, cfg, rec, log)
             ctx.progress("open", 0.0)
             lower.let_go(self.arm, rec, log)
+            self._hand_empty(ctx)
             drop = self.cfg["release_drop"]
             if up_tool is not None:  # the level place: no sink, no pause, the scripted back-out
                 ctx.progress("retreat", 0.0)

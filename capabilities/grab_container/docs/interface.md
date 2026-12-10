@@ -319,7 +319,9 @@ In `execute()`:
 
 While the brim is in the fingers the world state's gripper says so: `holding`
 is the selected `instance_id` from the grip that closed on it (mock and real
-alike) until some other capability lets it go; a cancel or a stop right after
+alike) until a capability that lets it go clears it (`place_container`,
+`place_mug`, `microwave_place` and `microwave_grab`'s place, each as its gripper
+opens; `go_home`'s Open gripper); a cancel or a stop right after
 leaves it said, since it is written as the grip closes, not at the run's end.
 A standalone/direct goal (never activated by the orchestrator: no selected
 instance) writes nothing.
