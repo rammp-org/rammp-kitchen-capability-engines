@@ -180,6 +180,17 @@ PARAMS = {
     # and only where the arm stands at rest). Without it the SCENE camera alone follows the container, which
     # on flatbot does not see a lid whole in front of the arm: one it cannot see is never asked of
     "line_up": False,
+    # The shared table line-up guide on the UI (box_opening.table_guide over shared/table_line_up): a UI run first
+    # shows it, the person drives until the container sits at line_up_sweet_xy (arm_mount, m) and presses Open,
+    # offered only once lined up; the run's own line-up is then not shown. Off by default; needs odom3d. The sweet
+    # spot is provisional, the middle of the demo reach, to be set from a good open as grab's was from a grab
+    "ui_line_up_table": False,
+    "line_up_sweet_xy": [0.65, 0.0],
+    "line_up_tolerance": [0.06, 0.08, 8.0],  # along m, across m, yaw deg: grab's, loose as the microwave's found
+    "line_up_table_s": 300.0,
+    "scene_color_topic": "/scene_camera/color/image_raw",
+    "scene_depth_topic": "/scene_camera/depth/image_rect_raw",
+    "scene_camera_info_topic": "/scene_camera/color/camera_info",
     # how far from the arm's base (m) the line-up trusts the boundary: a container further out is told to come
     # closer, though the run's proof plans a press for it there. 0 (the default): as far as the proof plans.
     # A deployment's own: on flatbot the proof plans presses to about 0.90 m, and the arm has opened boxes
@@ -2456,6 +2467,29 @@ class Capability(CapabilityEngine):
         name = time.strftime("console-%Y%m%d-%H%M%S.log", time.gmtime())
         return "runs/%s" % name if lines.to_file(Path(runs) / name) else None
 
+    def _table_line_up(self, ctx):
+        """The shared table line-up guide before the run (ui_line_up_table), until the person presses Open, offered
+        only once lined up (or Stop). Refused, nothing moved, where no one lines up within line_up_table_s."""
+        from . import table_guide
+
+        ui = RunUI(ctx, PANEL_TITLE, cancel=lambda: cancel_own_run(self), logger=self.get_logger())
+        topics = [self._param(k) for k in ("scene_color_topic", "scene_depth_topic", "scene_camera_info_topic")]
+        try:
+            table_guide.line_up(
+                self,
+                ctx,
+                ui,
+                topics,
+                self.get_logger().info,
+                self._param("line_up_sweet_xy"),
+                self._param("line_up_tolerance"),
+                self._param("line_up_table_s"),
+            )
+        except TimeoutError as e:
+            raise EngineError("refused", f"{e} -- nothing moved", recoverable=True) from None
+        finally:
+            ui.hide_overlay()
+
     def _execute(self, action_id, params, ctx):
         # (a CANCEL that came before this goal is the base class's: such a goal never gets here, CANCEL_AHEAD_S)
         check_params(params)
@@ -2516,6 +2550,9 @@ class Capability(CapabilityEngine):
         # goal), every write and the run's argv
         instance_id = self.instance_id
         lines_up, carried, refused = self._lines_up(instance_id)
+        if ui and action_id == "open_box" and self._param("ui_line_up_table") and not self.mock:
+            self._table_line_up(ctx)
+            lines_up = False  # lined up with the table on the shared guide: the run's own line-up is not shown
         t0 = time.monotonic()
         ask = Asking(
             ui,

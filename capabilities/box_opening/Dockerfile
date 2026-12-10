@@ -46,6 +46,14 @@ COPY capability_engine/ src/capability_engine/
 # capability_ui: the run's final notices (RunUI: Done, failed, Stopped; bounded waits) and the UI's line wrap,
 # shared with the other capabilities
 COPY shared/capability_ui/ src/capability_ui/
+# table_line_up: the chair's line-up with the table on the UI (ui_line_up_table), shared with grab_container and
+# place_container, and ramms_ui_tools for its frames, pinned as theirs; its dependencies are here already (numpy,
+# OpenCV, Pillow from ultralytics), so none are installed with it (pip's OpenCV would shadow the system cv2)
+COPY shared/table_line_up/ src/table_line_up/
+RUN pip install --no-cache-dir --no-deps \
+    https://github.com/rammp-org/ramms-demo-ui-tools/archive/cb1b46f27f037bdc747d345b491b6af2045950fc.tar.gz
+# glibc's malloc keeps a frame's memory instead of faulting it in again every frame (ramms_ui_tools docs/performance.md)
+ENV MALLOC_MMAP_THRESHOLD_=33554432 MALLOC_TRIM_THRESHOLD_=268435456 MALLOC_TOP_PAD_=67108864
 COPY capabilities/box_opening/ src/box_opening/
 
 # /module_ws is an overlay on the base's /ros2_ws (the RAMMP interfaces); the

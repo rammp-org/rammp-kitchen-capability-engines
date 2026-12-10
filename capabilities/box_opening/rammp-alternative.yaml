@@ -156,6 +156,10 @@ params:
   # The node's own default is 0.0: this line is the deployment saying which orchestrator it runs. All the
   # line-ups of one goal wait 10 minutes at most together (node.UI_LINE_UPS_MAX_S, review of 2026-12-03)
   ui_line_up_s: 300.0
+  # The shared table line-up guide on the UI first (box_opening.table_guide): the person drives until the container
+  # sits at line_up_sweet_xy, then presses Open (offered only once lined up). Needs odom3d running.
+  # ui_line_up_table: false
+  # line_up_sweet_xy: [0.65, 0.0]
   # the mock only (mock: true): every failure box_opening can really report, cycled through once each (in
   # the order the real run would meet them), this many attempts apiece, before the mock always succeeds --
   # so the UI's every wait/fail/retry state can be rehearsed with no arm, no params to set. 1 (the default).
