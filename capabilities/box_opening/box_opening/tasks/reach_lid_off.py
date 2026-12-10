@@ -6087,7 +6087,7 @@ def _hand_set_down(ctx, cfg, runner, path, table_z):
     lines, at = [], q
     for name, z in (
         ("place:down", min(contact_z + SETDOWN_SLOW_M, hover[2] - 0.005)),
-        ("place:touch", contact_z - SETDOWN_PAST_M),
+        ("place:touch", contact_z - hc.SETDOWN_PAST_M),
         ("place:retreat", hover[2]),
     ):
         pts, bad = chain.straight_line(at, [hover[0], hover[1], z], quat)
@@ -6103,10 +6103,10 @@ def _hand_set_down(ctx, cfg, runner, path, table_z):
     down_speed = max(float(cfg.setdown_speed), rp.free_line_speed(ctx))
     legs = [
         dp.compliant_line(ctx, "place:down", lines[0], quat, down_speed, world),
-        dp.compliant_line(ctx, "place:touch", lines[1], quat, PLACE_TOUCH_SPEED, world),
+        dp.compliant_line(ctx, "place:touch", lines[1], quat, PLACE_TOUCH_SPEED * hc.TOUCH_SPEED_SCALE, world),
     ]
     drop = SimpleNamespace(xyz=[hover[0], hover[1], float(table_z)], lean_deg=0.0)
-    carry = Carry(legs, lines[2], quat, drop, over_m=SETDOWN_PAST_M, k_z=k_z)
+    carry = Carry(legs, lines[2], quat, drop, over_m=hc.SETDOWN_PAST_M, k_z=k_z)
     watch_setdown(ctx, legs, carry)
     res = runner.run(legs, execute=True)
     last = res[-1] if res else None

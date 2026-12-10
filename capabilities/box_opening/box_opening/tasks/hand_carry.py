@@ -62,6 +62,12 @@ HAND_MIN_REACH_M = 0.30  # ... and at least this far from the arm's base axis
 HAND_CARRY_MAX_S = 300.0  # no Place here within this: the lid goes back on the box
 PATH_STEP_M = 0.01
 GO_WAIT_S = 15.0  # the engine's go (the chair in SHARED) within this, or no carry
+# The set-down at the user's spot, gentler than the planned one's (SETDOWN_PAST_M 8 mm, PLACE_TOUCH_SPEED): snorlax
+# 12-10 10:36, the lid met the table 9 mm above where the scene camera's table put it, the touch pressed on toward
+# its end 17 mm under it in RIGID, and the driver's contact monitor halted the arm (joint 2) before the set-down's
+# watch let go. Half the touch's speed, half as far past; the gains stay the run's (the watch is tuned on them)
+TOUCH_SPEED_SCALE = 0.5
+SETDOWN_PAST_M = 0.004
 WAY_BACK_SPEED = 0.06  # m/s along the kept path
 WAY_BACK_EVERY = 3  # every this many kept points (PATH_STEP_M apart) on the way back
 
