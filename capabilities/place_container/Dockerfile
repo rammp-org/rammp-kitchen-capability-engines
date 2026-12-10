@@ -31,7 +31,7 @@ WORKDIR /module_ws
 # with it (pip's opencv-python-headless would shadow the system cv2)
 RUN pip install --no-cache-dir pybullet==3.2.7 \
     && pip install --no-cache-dir --no-deps \
-    https://github.com/rammp-org/ramms-demo-ui-tools/archive/cb1b46f27f037bdc747d345b491b6af2045950fc.tar.gz
+    https://github.com/rammp-org/ramms-demo-ui-tools/archive/1f9e6b3b3e69b0be7b936cece005276cb75cd675.tar.gz
 # glibc's malloc keeps a frame's memory instead of faulting it in again every frame (ramms_ui_tools docs/performance.md)
 ENV MALLOC_MMAP_THRESHOLD_=33554432 MALLOC_TRIM_THRESHOLD_=268435456 MALLOC_TOP_PAD_=67108864
 

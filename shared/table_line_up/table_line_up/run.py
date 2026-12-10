@@ -12,7 +12,14 @@ import time
 import numpy as np
 from ramms_ui_tools.parking import PARKED, Pose2D
 
+from . import floor_box as FB
 from . import guide as G
+
+STYLES = (
+    "floor_box",
+    "ghost_top",
+)  # the engines' ui_line_up_style: the floor box (as the microwave's and the fridge's),
+# or #175's ghost of the table's edge and the item with a card from above
 
 FEED_HZ = 15.0
 LOOP_S = 0.05  # the UI poll between looks
@@ -42,10 +49,14 @@ def run(
     spot_arm=None,
     timeout_s=300.0,
     tolerance=G.TOLERANCE,
+    style="floor_box",
 ):
     """Until the person presses task.button (or task.anyway). `topics`: (colour, depth, camera_info) of the scene
     camera. `spot_arm`: the place's spot (x, y, z in arm_mount, now), None for the grab (the container is measured).
+    `style`: STYLES, the picture only (the measurement, the goal and the words' moves are the same).
     Returns (lined up when pressed, the spot in arm_mount now or None). Raises Cancelled on Stop, TimeoutError."""
+    if style not in STYLES:
+        raise ValueError(f"line-up: style {style!r}, not one of {STYLES}")
     from rammp_perception_interfaces.msg import ObjectDetections
     from ramms_ui_tools import ros as uiros
     from rclpy.qos import qos_profile_sensor_data
@@ -103,11 +114,25 @@ def run(
     uiros.subscribe_camera(engine, feed, topics[0])
     lock = threading.Lock()  # the guide is read on the feed's thread every frame and fed looks on this one
 
+    boxes = FB.Boxes(tolerance, G.FOOTPRINT)
+
     def frame(_now):
         src = feed.source  # the Image on screen: the outline drawn for the chair where it was then
         at = odom(_stamp(src)) if g.use_odom and src is not None else None
         with lock:
-            return G.overlay(g.view(at=at) if at is not None else g.view(), task)
+            view = g.view(at=at) if at is not None else g.view()
+            goal = getattr(g, "goal_W", None)
+        if style == "ghost_top":
+            return G.overlay(view, task)
+        T_W_cam = None if src is None else tf("odom", src.header.frame_id, _stamp(src))
+        return FB.overlay(
+            view.parking,
+            boxes.box(goal) if g.use_odom else None,  # without odom there is no fixed box to drive into
+            at,
+            None if T_W_cam is None else np.linalg.inv(T_W_cam),
+            K,
+            task.button,
+        )
 
     feed.set_overlay(frame)
     feed.start()
@@ -165,7 +190,11 @@ def run(
                     g.measured(look, P)
             with lock:
                 view = g.view()
-            text, key = G.sentence(view.parking, task)
+            text, key = (
+                FB.sentence(view.parking, task.button, task.anyway)
+                if style == "floor_box"
+                else G.sentence(view.parking, task)
+            )
             if key != said and time.monotonic() - said_at >= PANEL_MIN_S:
                 label = task.button if view.parking.state == PARKED else task.anyway
                 ui.send(

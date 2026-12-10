@@ -34,6 +34,8 @@ params:
   # A run from the UI first shows a line-up guide (shared/table_line_up): the person drives the chair, guided on the
   # UI by the scene camera, until the tapped spot sits where the place has worked, then they press Place.
   ui_line_up: false
+  # floor_box (a box on the floor and a map from above) or ghost_top
+  ui_line_up_style: floor_box
   # Flange face to the closed fingertips (m): where the container centre lands. Not ruler-measured yet.
   tip_past_tool: 0.05955
   # The hand points this many deg down while placing, so the container touches before the fingers.

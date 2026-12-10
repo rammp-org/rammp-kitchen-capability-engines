@@ -176,3 +176,72 @@ def test_once_the_chair_is_still_the_table_is_taken_again():
     assert not g.wants_looks
     (x, _, _), it = g.fixed
     assert x == pytest.approx(1.4 - 0.03) and it[0] == pytest.approx(1.75 - 0.03)  # the 3 cm, now in the fix
+
+
+# -- the floor-box view (floor_box.py, ui_line_up_style floor_box)
+
+
+def _parked_guide():
+    """A guide that has measured the table and the container, and the chair driven to its goal and held there."""
+    clock, odom = Clock(), {"P": Pose2D(0.0, 0.0, 0.0)}
+    g = G.Guide(G.GRAB, T_BASE_ARM, T_BASE_CAM, K, (640, 400), lambda: odom["P"], clock=clock)
+    face, item = Face(1.4, 0.0, math.pi, 1.6, 0.6, "table"), (1.75, -0.05)
+    for _ in range(G.LOCK_N):
+        g.measured(G.Look(face, TOP_Z, (*item, TOP_Z + 0.03)), odom["P"])
+    g.view()
+    goal = g.goal_W
+    for k in range(40):
+        u = min(1.0, k / 25)
+        odom["P"] = Pose2D(goal.x * u, goal.y * u, goal.yaw * u)
+        clock.t += 0.1
+        v = g.view()
+    return g, v, odom["P"]
+
+
+def test_the_floor_box_is_the_chair_at_the_guides_goal():
+    from table_line_up import floor_box as FB
+
+    g, v, P = _parked_guide()
+    box = FB.Boxes(g.tolerance, G.FOOTPRINT).box(g.goal_W)
+    assert (box.goal.x, box.goal.y, box.goal.yaw) == pytest.approx((g.goal_W.x, g.goal_W.y, g.goal_W.yaw))
+    assert box.contains(g.goal_W, G.FOOTPRINT)  # parked at the goal: inside the box
+    assert not box.contains(Pose2D(g.goal_W.x - 0.5, g.goal_W.y, g.goal_W.yaw), G.FOOTPRINT)  # half a metre short
+
+
+def test_the_box_is_built_once_per_goal():
+    from table_line_up import floor_box as FB
+
+    g, _, _ = _parked_guide()
+    boxes = FB.Boxes(g.tolerance, G.FOOTPRINT)
+    assert boxes.box(g.goal_W) is boxes.box(g.goal_W)
+    assert boxes.box(None) is None
+
+
+def test_the_floor_box_frame_draws_and_pickles_and_says_grab_when_parked():
+    from table_line_up import floor_box as FB
+
+    g, v, P = _parked_guide()
+    assert v.parking.state == PARKED
+    box = FB.Boxes(g.tolerance, G.FOOTPRINT).box(g.goal_W)
+    T_odom_cam = G.pose3(P) @ T_BASE_CAM
+    ov = FB.overlay(v.parking, box, P, np.linalg.inv(T_odom_cam), K, G.GRAB.button)
+    pickle.dumps(ov)  # drawn in the feed's worker process
+    frame = render(np.zeros((400, 640, 3), np.uint8), ov, bgr=True, aspect=1.0, height=720)
+    assert frame.shape == (720, 720, 3)
+    assert FB.sentence(v.parking, G.GRAB.button, G.GRAB.anyway)[0] == "Parked at the table. Press Grab."
+
+
+def test_before_any_look_the_floor_box_view_looks_for_the_table():
+    from table_line_up import floor_box as FB
+
+    g = G.Guide(G.GRAB, T_BASE_ARM, T_BASE_CAM, K, (640, 400), lambda: None, clock=Clock())
+    v = g.view()
+    ov = FB.overlay(v.parking, None, None, None, K, G.GRAB.button)
+    pickle.dumps(ov)
+    assert FB.sentence(v.parking, G.GRAB.button, G.GRAB.anyway)[0].startswith("Looking for the table")
+
+
+def test_the_runner_knows_both_styles():
+    from table_line_up import run
+
+    assert run.STYLES == ("floor_box", "ghost_top")

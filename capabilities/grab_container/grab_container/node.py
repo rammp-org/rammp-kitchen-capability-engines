@@ -87,6 +87,10 @@ PARAMS = {
     # the microwave's guide found on the chair (12-09)
     # (gen_1_5, 2026-12-08 dry run); the chair's outline is ramms_ui_tools' Gen1.5 stand-in
     "ui_line_up": False,
+    # its picture (table_line_up.run.STYLES): floor_box, a box on the floor where the chair has to be with a map from
+    # above (as the microwave's and the fridge's line-ups), or ghost_top, the table's edge and the item where they
+    # have to be with a card from above
+    "ui_line_up_style": "floor_box",
     "line_up_along_m": 0.06,
     "line_up_across_m": 0.08,
     "line_up_yaw_deg": 8.0,
@@ -517,6 +521,7 @@ class Capability(CapabilityEngine):
                 spot_arm=spot_arm,
                 timeout_s=c["line_up_timeout_s"],
                 tolerance=tolerance,
+                style=c["ui_line_up_style"],
             )
         except TimeoutError as error:
             raise EngineError("refused", f"{error} -- nothing moved", recoverable=True) from None

@@ -2,7 +2,8 @@
 extracted from a rosbag2 (frames.json + f_*.jpg: the PR's tools/extract_frames.py), through the guide's own code,
 with the bag's clock. Writes OUT/line_up.mp4 and OUT/stills.jpg (a few states side by side).
 
-    python3 tools/render_bag.py FRAMES_DIR OUT --task grab|place [--spot X Y]  (--spot: the place spot, odom m)
+    python3 tools/render_bag.py FRAMES_DIR OUT --task grab|place [--spot X Y] [--style floor_box|ghost_top]
+    (--spot: the place spot, odom m; --style: the picture, as the engines' ui_line_up_style)
 """
 
 import argparse
@@ -17,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ramms_ui_tools.parking import Pose2D  # noqa: E402
 from ramms_ui_tools.render import render  # noqa: E402
 
+from table_line_up import floor_box as FB  # noqa: E402
 from table_line_up import guide as G  # noqa: E402
 
 
@@ -34,6 +36,7 @@ def main():
     )
     ap.add_argument("--spot", type=float, nargs=2, help="the place spot in odom (x y), m")
     ap.add_argument("--fps", type=float, default=8.0)
+    ap.add_argument("--style", choices=("floor_box", "ghost_top"), default="floor_box")
     a = ap.parse_args()
     F = json.load(open(f"{a.frames}/frames.json"))
     frames = [f for f in F["frames"] if f["odom_T_base"] and f["base_T_cam"] and f["base_T_arm"]]
@@ -50,6 +53,7 @@ def main():
         clock=lambda: clock["t"],
     )
     stamps = np.array([f["stamp"] for f in frames])
+    boxes = FB.Boxes(g.tolerance, G.FOOTPRINT)
 
     def odom_at(t):  # the chair's odom pose at t, between the extracted frames
         i = int(np.clip(np.searchsorted(stamps, t), 1, len(frames) - 1))
@@ -80,7 +84,15 @@ def main():
             g.measured(look, P)
         view = g.view()
         img = cv2.imread(f"{a.frames}/f_{f['i']:04d}.jpg")
-        frame = render(img, G.overlay(view, task), bgr=True, height=720)
+        if a.style == "floor_box":  # the box seen from the camera where this frame was taken
+            T_odom_cam = np.asarray(f["odom_T_base"], float) @ np.asarray(f["base_T_cam"], float)
+            box = boxes.box(getattr(g, "goal_W", None))
+            ov = FB.overlay(
+                view.parking, box, odom_now["P"], np.linalg.inv(T_odom_cam), np.asarray(F["K"]), task.button
+            )
+        else:
+            ov = G.overlay(view, task)
+        frame = render(img, ov, bgr=True, aspect=1.0, height=720)
         if vw is None:
             vw = cv2.VideoWriter(str(out / "line_up.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), a.fps, frame.shape[1::-1])
         vw.write(frame)
@@ -90,7 +102,7 @@ def main():
             dict(
                 t=round(f["stamp"] - frames[0]["stamp"], 2),
                 state=p.state,
-                hints=list(G.overlay(view, task).hints),
+                words=(FB.sentence(p, task.button, task.anyway) if a.style == "floor_box" else G.sentence(p, task))[0],
                 off=None
                 if off is None
                 else [
