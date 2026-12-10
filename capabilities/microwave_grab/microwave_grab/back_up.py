@@ -120,6 +120,10 @@ class Clearance:
         return replace(p, box=self.box.moved(chair.inverse()))
 
 
+class NoUI(RuntimeError):
+    """No touchscreen session to show the floor box on."""
+
+
 def tf_fns(buffer):
     """(tf, odom) on a tf2 buffer: tf(target, source, stamp=None) -> 4x4 or None (at `stamp`, else the newest),
     odom() -> base_link in odom as a Pose2D or None (as microwave.line_up.tf_fns)."""
@@ -146,7 +150,7 @@ def tf_fns(buffer):
 def run(engine, ctx, ui, tf, odom, clearance: Clearance, cfg, color_topic, timeout_s: float, log) -> bool:
     """The floor box on the UI until the person taps Reach out (or Reach out anyway); returns whether the chair was
     clear then. `tf(target, source, stamp=None)` -> 4x4 or None, `odom()` -> base_link's Pose2D in odom or None.
-    Raises Cancelled on Stop (ui), TimeoutError past `timeout_s`."""
+    Raises Cancelled on Stop (ui), TimeoutError past `timeout_s`, NoUI without a UI session."""
     from ramms_ui_tools import ros as uiros
     from rclpy.qos import qos_profile_sensor_data
     from sensor_msgs.msg import CameraInfo
@@ -192,7 +196,11 @@ def run(engine, ctx, ui, tf, odom, clearance: Clearance, cfg, color_topic, timeo
             text, key = box_sentence(p, APPLIANCE, BUTTON, ANYWAY)
             if key != said and now - said_at >= PANEL_MIN_S:
                 label = BUTTON if p.state == PARKED else ANYWAY
-                ui.send(text, [{"button_id": BUTTON_ID, "label": label}, {"button_id": "stop", "label": "Stop"}])
+                shown = ui.send(
+                    text, [{"button_id": BUTTON_ID, "label": label}, {"button_id": "stop", "label": "Stop"}]
+                )
+                if not shown and said is None:  # no UI session: nobody to tap Reach out, refuse now (as _ask does)
+                    raise NoUI("Pick up from microwave needs the touchscreen to back the chair up")
                 said, said_at = key, now
                 short = None if chair is None else clearance.short(chair)
                 log(f"back up: {p.state}" + ("" if short is None else f", {short * 100:+.0f} cm short of clear"))

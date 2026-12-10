@@ -88,3 +88,30 @@ def test_turned_microwave_backs_up_along_its_heading():
 def test_no_odometry_is_no_pose():
     c, _ = _clearance(0.90)
     assert c.update(None).state == NO_POSE
+
+
+def test_no_ui_session_refuses_at_once(monkeypatch):
+    pytest.importorskip("rclpy")
+    from types import SimpleNamespace
+
+    from ramms_ui_tools import ros as uiros
+
+    feed = SimpleNamespace(source=None, set_overlay=lambda f: None, start=lambda: None, stop=lambda: None)
+    monkeypatch.setattr(uiros, "overlay_feed", lambda ctx, **k: feed)
+    monkeypatch.setattr(uiros, "subscribe_camera", lambda engine, feed, topic: None)
+    engine = SimpleNamespace(create_action_subscription=lambda *a: None, get_logger=lambda: None)
+    ui = SimpleNamespace(show_overlay=lambda: False, hide_overlay=lambda: False, send=lambda *a, **k: False)
+    c, _ = _clearance(0.90)
+    with pytest.raises(B.NoUI):
+        B.run(
+            engine,
+            SimpleNamespace(progress=lambda *a, **k: None),
+            ui,
+            lambda *a: None,
+            lambda: Pose2D(0.0, 0.0, 0.0),
+            c,
+            {"camera_info_topic": "/info"},
+            "/color",
+            300.0,
+            print,
+        )

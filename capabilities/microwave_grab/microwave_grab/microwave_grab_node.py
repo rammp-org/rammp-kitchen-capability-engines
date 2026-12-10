@@ -290,6 +290,9 @@ PARAMS = {
     "manual_pick_back_up": True,
     "manual_pick_clear_m": 0.12,
     "manual_pick_back_up_timeout_s": 300.0,
+    # Stow waits until the opening's centre is this far in front of the pick pose's tool (m): manual_pick_clear_m's
+    # empty hand plus the tupperware held ahead of it (its ~18 cm length). Not measured on the robot yet
+    "manual_pick_stow_clear_m": 0.30,
     # the last this far (m) of the line in, in joint impedance (a short stop to switch); position control before it, and
     # from the gripper's close on
     "impedance_in": 0.10,
@@ -395,7 +398,9 @@ def _hand_note(action_id, phase, site="microwave"):
             "lift": "The hand is holding the tupperware in the microwave.",
             "return": "The hand is holding the tupperware, on its way to stow it.",
         }
-        return notes.get(phase, "Nothing has been grasped.")
+        # pick_stow runs holding it: a stop before its "return" phase leaves the hand holding it where it was
+        held = "The hand is holding the tupperware." if action_id == "pick_stow" else "Nothing has been grasped."
+        return notes.get(phase, held)
     where = "fridge" if site == "fridge" else "microwave"
     if action_id == "take_out" and site == "any":  # the UI's one grab: wherever the tupperware is
         notes = {
@@ -618,6 +623,7 @@ class Capability(CapabilityEngine):
             return self._ui_run(ui_id, ctx)
         finally:
             self._goal_cameras = None
+            self._pick_clear = None  # the manual pick's microwave in odom (its tf buffer): this goal's only
 
     def _ui_run(self, ui_id, ctx):
         """One UI press runs the whole action (UI_ACTIONS) with its fixed params, under capability_ui.RunUI: a progress
@@ -692,7 +698,7 @@ class Capability(CapabilityEngine):
         ask = UI_ASK_STOW
         while True:  # the driver backs out, then Stow; with the microwave in odom, not while the hand may be in it
             try:
-                self._ask(ui, ctx, ask, STOW, UI_HOLDING_OUT)
+                self._ask(ui, ctx, ask, STOW, UI_HOLDING_OUT, pct=0.8)  # after the lift's 0.7: not backwards
             except Cancelled:
                 if ui.user_stopped:
                     ui.notice(f"{STOPPED_MESSAGE} {UI_HOLDING_OUT}", title=f"{title}: stopped", style="warning")
@@ -714,7 +720,7 @@ class Capability(CapabilityEngine):
             return None
         clearance, odom = pick
         chair = odom()
-        return None if chair is None else clearance.short(chair)
+        return None if chair is None else float(self.cfg["manual_pick_stow_clear_m"]) - clearance.clear(chair)
 
     def _wrist_feed(self, ui, ctx):
         """pick_view.wrist_feed on the wrist camera; nothing without ramms_ui_tools (or in the mock)."""
@@ -799,6 +805,8 @@ class Capability(CapabilityEngine):
                 c["manual_pick_back_up_timeout_s"],
                 log,
             )
+        except back_up.NoUI as error:
+            raise EngineError("no_ui", f"{error} -- nothing moved", recoverable=True) from None
         except TimeoutError as error:
             ui.error(f"{error}. Nothing moved.")
             raise EngineError("refused", f"{error} -- nothing moved", recoverable=True) from None
@@ -845,14 +853,14 @@ class Capability(CapabilityEngine):
                     ui.error(ui_text.unexpected(error, _hand_note(action_id, run_ctx.phase)))
                 raise
 
-    def _ask(self, ui, ctx, message, button, left):
+    def _ask(self, ui, ctx, message, button, left, pct=0.0):
         """`message` with `button` and Stop, until `button` is tapped. Stop cancels the action (RunUI raises); no UI,
         or no tap in PROMPT_TIMEOUT_S, fails it, saying what the arm was `left` like."""
         if not ui.send(message, [button, STOP]):
             raise EngineError("no_ui", f"Pick up from microwave needs the touchscreen. {left}", recoverable=True)
         start = time.monotonic()
         while time.monotonic() - start < PROMPT_TIMEOUT_S:
-            ctx.progress("wait", 0.0, f"waiting for {button['label']} on the UI", pausable=False)
+            ctx.progress("wait", pct, f"waiting for {button['label']} on the UI", pausable=False)
             if ui._wait({button["button_id"]}, BEAT_S) == button["button_id"]:
                 return
         ui.error(f"No {button['label']} tap in {PROMPT_TIMEOUT_S / 60:.0f} minutes. {left}")

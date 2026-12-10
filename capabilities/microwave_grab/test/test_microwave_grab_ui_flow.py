@@ -73,6 +73,7 @@ METHODS = {
     "_ui_step",
     "_ask",
     "_stow_short",
+    "_ui_goal",
 }
 
 
@@ -156,6 +157,7 @@ class FakeCtx:
         self.taps = list(taps)  # a question's button tapped at once, in order (the manual pick's "clear", "grab")
         self.sent = []
         self.phases = []
+        self.pcts = []
         self._event = None
         self._lock = threading.Lock()
         self._cancelled = threading.Event()
@@ -192,6 +194,7 @@ class FakeCtx:
 
     def progress(self, phase, pct, message="", pausable=True):
         self.phases.append(phase)
+        self.pcts.append((phase, pct))
 
 
 @pytest.fixture(autouse=True)
@@ -717,3 +720,33 @@ def test_stop_before_stow_says_the_hand_holds_it_out_front(scope):
         node._ui_run(PICK, ctx)
     assert [c.args[0] for c in node.execute.call_args_list] == ["pick_ready", "pick_close"]
     assert scope["UI_HOLDING_OUT"] in unwrap(ctx.sent[-1]["message"])
+
+
+def test_a_stopped_stow_says_the_hand_holds_it(scope):
+    note = scope["_hand_note"]
+    assert note("pick_stow", "") == "The hand is holding the tupperware."  # stopped before its "return" phase
+    assert note("pick_stow", "return") == "The hand is holding the tupperware, on its way to stow it."
+    assert note("pick_close", "") == "Nothing has been grasped."
+
+
+def test_the_stow_wait_does_not_go_backwards(scope):
+    ctx = FakeCtx(taps=["clear", "grab", "stow"])
+    node = make_pick(scope, ctx)
+    node._ui_run(PICK, ctx)
+    assert ("wait", 0.8) in ctx.pcts
+
+
+def test_the_stow_needs_the_held_tupperware_clear(scope):
+    node = make_pick(scope, FakeCtx())
+    node.cfg["manual_pick_stow_clear_m"] = 0.30
+    node._pick_clear = (SimpleNamespace(clear=lambda chair: 0.20), lambda: "pose")
+    assert node._stow_short() == pytest.approx(0.10)  # 10 cm more: the empty hand's 12 cm would have passed
+    node._pick_clear = (SimpleNamespace(clear=lambda chair: 0.20), lambda: None)
+    assert node._stow_short() is None  # no odom: the driver judges
+
+
+def test_the_goal_drops_the_pick_clearance(scope):
+    node = make_pick(scope, FakeCtx())
+    node._ui_run = Mock(side_effect=lambda ui_id, ctx: setattr(node, "_pick_clear", ("clearance", "odom")) or {})
+    node._ui_goal(PICK, FakeCtx())
+    assert node._pick_clear is None
