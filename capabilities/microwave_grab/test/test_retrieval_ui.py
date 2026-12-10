@@ -141,7 +141,7 @@ def test_take_out_carry_skips_only_a_failed_plan(outcome):
     cls = load_class(
         ROOT / "capabilities/microwave_grab/microwave_grab/microwave_grab_node.py",
         "Capability",
-        {"_return_home"},
+        {"_return_home", "_plan_level_return", "_run_level_return"},
         HOLD_LEVEL="hold level",
         take_out=take,
         place_motion=SimpleNamespace(wrap_deg=np.degrees, SUCCESSFUL=0),
@@ -193,7 +193,7 @@ def test_no_carry_when_no_wrist_turn_gives_the_tilt():
     cls = load_class(
         ROOT / "capabilities/microwave_grab/microwave_grab/microwave_grab_node.py",
         "Capability",
-        {"_return_home"},
+        {"_return_home", "_plan_level_return", "_run_level_return"},
         take_out=SimpleNamespace(near_home=Mock(return_value=None)),
         place_motion=SimpleNamespace(wrap_deg=np.degrees),
         np=np,
@@ -214,7 +214,7 @@ def test_carry_uses_the_goal_solved_during_the_approach_for_the_same_tilt(tilted
     cls = load_class(
         ROOT / "capabilities/microwave_grab/microwave_grab/microwave_grab_node.py",
         "Capability",
-        {"_return_home"},
+        {"_return_home", "_plan_level_return", "_run_level_return"},
         HOLD_LEVEL="hold level",
         take_out=take,
         place_motion=SimpleNamespace(wrap_deg=np.degrees, SUCCESSFUL=0),

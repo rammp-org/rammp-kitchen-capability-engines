@@ -1306,3 +1306,58 @@ def test_recovery_is_invalidated_only_when_home_commands_arm(motion, outcome):
     else:
         take.prepare_home(arm, home, True, 0.3, Mock(), Mock(), before_command=clear)
     assert clear.call_count == int(outcome == "moving")
+
+
+@pytest.mark.parametrize("chair_drives", [True, False])
+def test_the_drive_out_replaces_the_withdrawal_only_when_the_chair_drives(motion, monkeypatch, chair_drives):
+    """SHARED is asked for just before the lift; after it the drive-out runs from the measured grasp joints, and the
+    arm's own withdrawal runs only when the drive-out says the chair can't be driven (None)."""
+    take, pm = motion
+    q = np.zeros(7)
+    arm = Mock()
+    arm.raw_joints.return_value = q
+    arm.execute_joint_trajectory.return_value = SimpleNamespace(error_code=pm.SUCCESSFUL)
+    arm.gripper_state.return_value = SimpleNamespace(position=1.0)
+    line = [q, q]
+    monkeypatch.setattr(take, "gripper_at", Mock(return_value=0.5))
+    monkeypatch.setattr(take, "close_on_brim", Mock(return_value=0.95))
+    route = dict(out=line, out_speed_scale=1.0, out_target=np.zeros(3), pullback=dict(out_target=np.zeros(3)))
+    monkeypatch.setattr(take, "plan_withdrawal", Mock(return_value=route))
+    monkeypatch.setattr(take, "run_insertion_plan", Mock())
+    order = []
+    monkeypatch.setattr(take, "move_timed", Mock(side_effect=lambda *a, **k: order.append(a[3])))
+    withdraw = Mock(return_value=route)
+    monkeypatch.setattr(take, "execute_withdrawal", withdraw)
+    monkeypatch.setattr(pm, "end_pose_error", Mock(return_value=(0.001, 0.0)), raising=False)
+    monkeypatch.setattr(pm, "plan_line", Mock(return_value=line), raising=False)
+    prepare = Mock(side_effect=lambda: order.append("SHARED asked for"))
+    drive = Mock(return_value={"arm_home": True} if chair_drives else None)
+    cfg = dict(
+        grip_open=0.5,
+        take_approach_speed_scale=0.3,
+        insert_speed=0.08,
+        impedance_in=0.0,
+        take_lift=0.01,
+        drive_out_prepare=prepare,
+        drive_out_run=drive,
+    )
+    legs = dict(
+        approach_t=[0, 1],
+        approach=line,
+        approach_qd=line,
+        line=line,
+        lift=line,
+        out=line,
+        insertion_plans=[SimpleNamespace(q=line)],
+    )
+    cand = dict(pre=np.zeros(3), target=np.zeros(3), heading=[1.0, 0.0, 0.0])
+    result = take.run_take_out(arm, SimpleNamespace(fk=lambda q: np.eye(4)), q, cand, legs, cfg, Mock(), Mock())
+    assert order == ["SHARED asked for", "the raise"]
+    drive.assert_called_once()
+    assert np.allclose(drive.call_args.args[0], q)  # the joints measured at the grasp
+    if chair_drives:
+        withdraw.assert_not_called()
+        assert result["drive_out"] == {"arm_home": True} and result["gripper"] == 0.95
+    else:
+        withdraw.assert_called_once()
+        assert "drive_out" not in result

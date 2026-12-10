@@ -22,6 +22,13 @@ params:
   dock_lateral_m: [-0.3, -0.05]
   dock_yaw_deg: [-5.0, 5.0]
   container_detector: sam3
+  drive_out: true
+  drive_out_clear_m: 0.15
+  drive_out_accel_mps2: 0.5
+  drive_out_disagree_m: 0.10
+  drive_out_person_clear_m: 0.10
+  joystick_topic: /rammp/joystick/xy_twist
+  joystick_timeout_s: 0.25
   brim_model_path: ""  # empty: packaged weights
   take_clear_min: 0.005  # 5 mm for local insertion, lift and withdrawal checks
   cavity_pitch_deg: 16.0
@@ -76,6 +83,11 @@ subscribes:
   - /arm/robot_description
   - /microwave_grab/sam3_overlay
   - /base/odom
+  # the take-out's drive-out, only while it runs: the chair's joystick and the MIB's state (its drive profile).
+  # self.base's /rammp/drive_command and /base/setpoint/twist are opened only during the drive-out, so not declared
+  # (as box_opening's carry)
+  - /rammp/joystick/xy_twist
+  - /rammp/mib/status
   # the run bag (microwave_grab/bag.py): SAM3's scene-camera input, the arm's commands and control state, the
   # driver's motion goals, this engine's status
   - /scene_camera/color/image_raw

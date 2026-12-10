@@ -9,6 +9,15 @@ import re
 
 from capability_ui import wording as W
 
+# the take-out's drive-out (drive_out.py), on its progress panel with Stop
+DRIVE_BACK = "Holding the tupperware. Back up with the joystick."
+DRIVE_HOME = "Bringing the arm home. Keep backing up if you like."
+DRIVE_LET_GO = "The arm is home. Let go of the joystick to drive normally."
+DRIVE_ARM_HELD = (
+    "The arm couldn't find a safe way home, so it is holding the tupperware out in front. Let go of the joystick "
+    "to drive normally, and watch the arm."
+)
+
 
 def _lower(text):
     """`text` with a lower-case first letter, for use mid-sentence; an all-caps word (a code) is left as it is."""
@@ -249,6 +258,13 @@ def reason(raw, where="microwave"):
         (
             r"the back-out ended ([\d.]+) cm from its planned end",
             lambda m: (f"Backing out ended {m[1]} cm from where it should have, so the arm stopped.", None),
+        ),
+        (
+            r"the chair stopped: (.*)",
+            lambda m: (
+                f"The chair was stopped while backing out with the container: {_lower(W.explain(m[1])[0])}",
+                "Back the chair out with the joystick once the arm is clear, or ask an operator to help.",
+            ),
         ),
         (
             r"(?:the tilt|the approach|cuRobo approach|cuRobo exit|[\w -]+) (?:failed|did not complete) \((.*)\)",
