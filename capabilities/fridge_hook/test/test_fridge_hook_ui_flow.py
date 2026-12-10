@@ -863,9 +863,54 @@ def test_a_finished_open_records_the_door_open():
     assert f.writes == [("fridge_1", {"opened": True})]
 
 
+def _record_views(scope, monkeypatch):
+    """door_common.ui_view's hooks in the node's scope, recorded: the planning view is on by default."""
+    views = []
+
+    class View:
+        def __init__(self, *a, **k):
+            views.append(self)
+            self.calls = []
+
+        def tee(self, output):
+            return output
+
+        def on_look(self, *a):
+            pass
+
+        def begin(self, *a):
+            self.calls.append("begin")
+
+        def watch_legs(self, planner):
+            self.calls.append("watch_legs")
+
+        def end(self, failed=False):
+            self.calls.append(("end", failed))
+
+    monkeypatch.setitem(scope, "ui_view", types.SimpleNamespace(view=View))
+    monkeypatch.setattr(scope["constants"], "MEASURED", {}, raising=False)  # the view's door sizes: none here
+    for module, name, value in (
+        ("dc", "camera", lambda: None),
+        ("dc", "set_output", lambda fn: None),
+        ("shared_open", "configure", lambda **k: None),
+    ):  # the rest the view's wiring touches, where the stand-ins lack it
+        if not hasattr(scope[module], name):
+            monkeypatch.setattr(scope[module], name, value, raising=False)
+    if "sys" not in scope:
+        monkeypatch.setitem(scope, "sys", sys)
+    return views
+
+
+def _record_line_ups(node, monkeypatch):
+    """The line-up guide (on by default), recorded: it waits for a press, so it is line_up.py's own tests' job."""
+    line_ups = []
+    monkeypatch.setattr(node, "_line_up", lambda ctx, ui, camera: line_ups.append(ui), raising=False)
+    return line_ups
+
+
 @pytest.mark.parametrize("allow_execute", [False, True])
 @pytest.mark.parametrize("ui", [False, True])
-def test_deployment_default_open_uses_the_stationary_hook(allow_execute, ui):
+def test_deployment_default_open_uses_the_stationary_hook(allow_execute, ui, monkeypatch):
     flow = OpenFlow()
     fragment = NODE.parents[1] / "rammp-alternative.yaml"
     defaults = yaml.safe_load(fragment.read_text())["params"]
@@ -879,6 +924,8 @@ def test_deployment_default_open_uses_the_stationary_hook(allow_execute, ui):
 
     scope = flow.node._execute_action.__func__.__globals__
     scope["open_door"].run = open_run
+    views = _record_views(scope, monkeypatch)
+    line_ups = _record_line_ups(flow.node, monkeypatch)
     if ui and not allow_execute:
         with pytest.raises(EngineError) as failed:
             flow.press("open_door")
@@ -895,6 +942,39 @@ def test_deployment_default_open_uses_the_stationary_hook(allow_execute, ui):
     assert not settings["hook_fallback"] and not settings["base_moves"]
     assert settings["grasp_offset"] == 0.10
     assert settings["drive_chair"] is None
+    assert [v.calls for v in views] == (
+        [["begin", "watch_legs", ("end", False)]] if ui else []
+    )  # a UI open shows plans
+    assert len(line_ups) == (1 if ui else 0)  # a UI open lines the chair up first; a goal without the UI does not
+
+
+@pytest.mark.parametrize(
+    "outcome, failed",
+    [
+        ("done", False),  # opened: the view was already down from the first arm move; the feed stops
+        ("refused", True),  # a failure keeps its last picture up beside the notice until the action ends
+        ("cancelled", False),  # a Stop or cancel takes it down at once
+    ],
+)
+def test_the_planning_view_ends_whatever_way_the_open_ends(outcome, failed, monkeypatch):
+    flow = OpenFlow()
+    flow.node.cfg.update(yaml.safe_load((NODE.parents[1] / "rammp-alternative.yaml").read_text())["params"])
+    flow.node.cfg["allow_execute"] = True
+
+    def open_run(*a, **k):
+        if outcome == "refused":
+            raise EngineError("no_plan", "no hook path to the handle")
+        if outcome == "cancelled":
+            raise Cancelled()
+        return True
+
+    scope = flow.node._execute_action.__func__.__globals__
+    scope["open_door"].run = open_run
+    views = _record_views(scope, monkeypatch)
+    _record_line_ups(flow.node, monkeypatch)
+    with contextlib.suppress(EngineError, Cancelled):
+        flow.press("open_door")
+    assert [v.calls for v in views] == [["begin", "watch_legs", ("end", failed)]]
 
 
 def test_the_close_button_runs_at_the_deployments_close_speed():
@@ -912,7 +992,7 @@ def test_the_close_button_runs_at_the_deployments_close_speed():
     [
         ("open_door", True, True, True),  # the line-up waits at the start pose for this press
         ("open_door", False, True, False),  # no UI session: no one could press Open the door
-        ("open_door", True, False, False),  # ui_line_up off (the default)
+        ("open_door", True, False, False),  # ui_line_up off
     ],
 )
 def test_the_line_up_is_armed_only_for_a_ui_open_someone_can_answer(button, session, on, armed):

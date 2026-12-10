@@ -283,9 +283,11 @@ def test_a_broken_hook_never_stops_the_open():
     assert logged
 
 
-def test_it_is_off_unless_asked_for():
+def test_it_is_on_for_an_open_from_the_ui():
     node = (ROOT / "capabilities/fridge_hook/fridge_hook/node.py").read_text()
-    assert '"ui_planning_view": False,' in node
+    assert '"ui_planning_view": True,' in node
+    fragment = (ROOT / "capabilities/fridge_hook/rammp-alternative.yaml").read_text()
+    assert "\n  ui_planning_view: true\n" in fragment
     on = 'self.cfg.get("ui_planning_view") and getattr(self, "_ui", None) is not None:'
     assert f'if action_id == "open" and {on}' in node  # an open from the UI only
     assert node.count("view.end(failed=") == 1

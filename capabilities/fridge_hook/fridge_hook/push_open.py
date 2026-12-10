@@ -27,6 +27,7 @@ chair_moved then pushes (push_after_chair_move).
 
 import copy
 import threading
+import time
 from contextvars import copy_context
 from dataclasses import replace
 
@@ -75,6 +76,14 @@ HOLD_FRESH_S = 0.1  # ... sent only from a joint reading no older than this
 HOLD_STILL_DEG_S = 3.0  # ... and with no joint faster than this (the twin's arm against a stopped door: 0.12 deg/s)
 HOLD_CONFIRM_DEG = 0.2  # ... and confirmed when the arm ends this close to them (ten times the twin's measured error)
 RELEASE_REPLAN_MODES = ("search", "same")
+# After the jaws let a held bar go the arm keeps moving: the wrist unloads (2026-12-10 03:48: J5 4.7 deg over 1.2 s,
+# still 1.8 deg/s when the back-off was planned from it, and 1.3 deg off by the time it was sent: refused; the other 7
+# back-offs that night moved 0.4-1.2 deg in the 0.4-0.6 s after the release). What is planned after a release starts
+# from the arm once it is still: no joint more than SETTLE_DEG over SETTLE_WINDOW_S ...
+SETTLE_DEG = 0.1
+SETTLE_WINDOW_S = 0.2
+SETTLE_MAX_S = 2.0  # ... or after this long (a plan from an arm still moving is then refused by the start check)
+SETTLE_POLL_S = 0.02
 
 
 def configure_planning(
@@ -921,10 +930,34 @@ def _release(ai, *, early=False, hold=False):
         raise Refused("the gripper did not open -- the hand is still on the handle.")
 
 
+def wait_settled(ai, checkpoint=None, clock=time.monotonic, sleep=time.sleep):
+    """The arm's state once it is still after the jaws opened (SETTLE_DEG over SETTLE_WINDOW_S), or after SETTLE_MAX_S
+    if it is not. Reads only: it commands nothing, the arm holds where it is. `checkpoint` (the planner's: the action's
+    cancel and pause) is called on every read, so a cancel during the wait stops it."""
+    t0 = clock()
+    st = ai.get_state()
+    ref, t_ref = np.asarray(st["position"], float), t0
+    while True:
+        if checkpoint is not None:
+            checkpoint()
+        sleep(SETTLE_POLL_S)
+        st, now = ai.get_state(), clock()
+        q = np.asarray(st["position"], float)
+        if float(np.degrees(np.max(np.abs(pl._short_delta(ref, q))))) > SETTLE_DEG:
+            ref, t_ref = q, now
+        elif now - t_ref >= SETTLE_WINDOW_S:
+            if now - t0 >= 2 * SETTLE_WINDOW_S:
+                say(f"  the arm settled {now - t0:.1f} s after the jaws opened")
+            return st
+        if now - t0 >= SETTLE_MAX_S:
+            say(f"  the arm still moving {SETTLE_MAX_S:g} s after the jaws opened -- planning from where it is now")
+            return st
+
+
 def after_release(after, planner, ai, door, *, reuse=True):
     """Reuse the checked plan if allowed and the arm is at its start. Otherwise replan after release.
     Returns what it did in words or raises Refused with the gripper open and the arm holding."""
-    st = ai.get_state()
+    st = wait_settled(ai, planner.checkpoint)
     checked = dict(after.__dict__)
     first = checked.get("motion")
     # the plan checked before the swing, if the arm is where it starts (as close as any planned motion must be): no new
