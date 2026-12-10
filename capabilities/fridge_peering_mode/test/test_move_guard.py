@@ -825,3 +825,24 @@ def test_go_to_joint_config_to_where_the_arm_stands_plans_and_sends_nothing(fake
     # a goal further than AT_GOAL_RAD on any joint: planned and sent as before
     assert arm.go_to_joint_config(np.array([0.1, 0.12 + 2 * mg.AT_GOAL_RAD, 0, 0, 0, 0, 0]))
     assert len(raw.planned) == 1 and len(raw.sent) == 1
+
+
+def test_knot_clearances_uses_sphere_checker_and_pace_of():
+    from fridge_peering_mode import body_layers as bl
+    from fridge_peering_mode import routes
+
+    sc = object.__new__(bl.SphereBodyChecker)
+    sc._links = ["arm_half_arm_1_link", "arm_spherical_wrist_1_link"]
+    sc._spheres_world = lambda q: (
+        np.broadcast_to(np.array([[0.4, 0.0, 0.5], [0.6, 0.0, 0.6]]), (q.shape[0], 2, 3)).copy(),
+        np.array([0.05, 0.04]),
+    )
+    guard = mg.MoveGuard(Log(), forearm=bl.forearm_boxes([0.3, 0.0, 0.1, 0.2, 0.1, 0.1]))
+    guard._sphere_checker = sc
+    p_arr, f_arr = guard.knot_clearances(np.zeros((5, 7)))
+    assert p_arr.shape == (5,) and f_arr.shape == (5,)
+    pace = routes.Pace.of(
+        {"approach_route_fast_mps": 0.28, "approach_route_fast_joint_rad_s": 1.15}, guard
+    )
+    v, w = pace.limits(np.zeros((5, 7)), np.linspace(0.0, 0.5, 5))
+    assert v.shape == (4,) and w.shape == (4,) and v[0] > pace.v_slow

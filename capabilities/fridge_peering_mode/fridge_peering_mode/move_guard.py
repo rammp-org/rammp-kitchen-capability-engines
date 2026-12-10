@@ -176,10 +176,10 @@ class MoveGuard:
 
     def knot_clearances(self, q_knots):
         """Fast vectorized per-knot (person_m, forearm_m) via SphereBodyChecker (None if unavailable)."""
-        sc = self._sphere_checker()
+        sc = self._spheres()
         if sc is None:
             return None
-        return sc.knot_clearances(q_knots, boxes=self._boxes, forearm=self._forearm)
+        return sc.knot_clearances(q_knots, forearm=self.forearm)
 
     def approve_confirmed(self, q_path, got, note: str = "user confirmed") -> None:
         """Remember `q_path` as approved after an explicit confirmation or carry-margin override.

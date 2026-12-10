@@ -571,22 +571,31 @@ class Scanner:
 
     def add_object_from_box(self, x0: float, y0: float, x1: float, y1: float) -> tuple[list, str]:
         """Identify and 3D-locate a missed object inside user-tapped box [x0, y0, x1, y1] (source
-        px) by checking existing SAM 3 masks, re-running SAM 3 at low threshold (0.15), and falling
-        back to foreground depth clustering inside the box."""
+        colour px) by checking existing SAM 3 masks, re-running SAM 3 at low threshold (0.15), and
+        falling back to foreground depth clustering inside the box."""
         cap = getattr(self, "last_capture", None)
         if cap is None:
             return [], "no scan frame available"
-        depth, K, T_S_cam, labels, dets_all, stamp_ns, _still = cap
-        h, w = depth.shape[:2]
-        bx0 = max(0, min(w - 2, int(round(min(x0, x1)))))
-        bx1 = max(bx0 + 2, min(w, int(round(max(x0, x1)))))
-        by0 = max(0, min(h - 2, int(round(min(y0, y1)))))
-        by1 = max(by0 + 2, min(h, int(round(max(y0, y1)))))
-        box_area = float((bx1 - bx0) * (by1 - by0))
-        box_mask = np.zeros((h, w), dtype=bool)
-        box_mask[by0:by1, bx0:bx1] = True
+        depth, K, T_S_cam, labels, dets_all, stamp_ns, still = cap
+        src_w = float(getattr(still, "width", 0) or labels.shape[1])
+        src_h = float(getattr(still, "height", 0) or labels.shape[0])
+
+        def _box_for(shape):
+            th, tw = int(shape[0]), int(shape[1])
+            sx, sy = tw / max(src_w, 1.0), th / max(src_h, 1.0)
+            ux0 = max(0, min(tw - 2, int(round(min(x0, x1) * sx))))
+            ux1 = max(ux0 + 2, min(tw, int(round(max(x0, x1) * sx))))
+            uy0 = max(0, min(th - 2, int(round(min(y0, y1) * sy))))
+            uy1 = max(uy0 + 2, min(th, int(round(max(y0, y1) * sy))))
+            return ux0, uy0, ux1, uy1
 
         def best_overlap(lbl_img, dets):
+            if lbl_img is None or getattr(lbl_img, "ndim", 0) < 2:
+                return None
+            lx0, ly0, lx1, ly1 = _box_for(lbl_img.shape)
+            l_area = float((lx1 - lx0) * (ly1 - ly0))
+            l_mask = np.zeros(lbl_img.shape[:2], dtype=bool)
+            l_mask[ly0:ly1, lx0:lx1] = True
             best, best_score = None, 0.0
             for d in dets or ():
                 mid = int(d[0])
@@ -594,10 +603,10 @@ class Scanner:
                 m_area = float(np.sum(m))
                 if m_area < 25:
                     continue
-                inter = float(np.sum(m & box_mask))
+                inter = float(np.sum(m & l_mask))
                 if inter <= 0:
                     continue
-                overlap = inter / min(m_area, box_area)
+                overlap = inter / min(m_area, l_area)
                 if overlap > best_score and overlap >= 0.20:
                     best_score, best = overlap, (lbl_img, d, m)
             return best
@@ -645,7 +654,9 @@ class Scanner:
                 return found, f"identified {found[0].cls} via {src_note}"
             self._log.info(f"add_object: {src_note} mask had no 3D fit ({notes}); trying depth box")
 
-        # Fallback: foreground depth cluster inside the user's box
+        # Fallback: foreground depth cluster inside the user's box (scaled to depth image shape)
+        h, w = depth.shape[:2]
+        bx0, by0, bx1, by1 = _box_for(depth.shape)
         roi_d = depth[by0:by1, bx0:bx1]
         valid = np.isfinite(roi_d) & (roi_d >= z_wide[0]) & (roi_d <= z_wide[1])
         if int(np.sum(valid)) < 15:
