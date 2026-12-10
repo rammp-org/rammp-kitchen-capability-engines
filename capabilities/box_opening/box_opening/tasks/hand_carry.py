@@ -41,8 +41,11 @@ from box_opening import LOGGER as log
 
 # the carry's servo
 RATE_HZ = 50.0
-STREAM_TIMEOUT_S = 0.3  # the driver closes the stream when setpoints stop for this long (> 1 / RATE_HZ)
-CONTROLLER = "ee_twist"
+STREAM_TIMEOUT_S = 1.0  # the driver closes the stream when setpoints stop for this long (> 1 / RATE_HZ)
+# A pose stream, not a twist: the hand goes to where it is told to be, so a late setpoint holds it there instead of
+# carrying it on at the last speed. The run's other threads (its cameras' grabbers, the video) held its loop up 404 ms
+# once on snorlax (12-10 09:12), past a twist stream's 0.3 s timeout: the driver closed it
+CONTROLLER = "ee_pose_position"
 MAX_SPEED = 0.06  # m/s: how fast the stick slides the target, full deflection
 EXPO = 2.0  # the stick's magnitude shaped (1 = linear): fine moves near neutral
 DEADZONE = 0.08
@@ -152,6 +155,10 @@ class _Io:
         self.node = rclpy.create_node("box_opening_hand_carry")
         self.joy = _Joy()
         self.stream_open = None  # the driver's /stream_status open, as last heard
+        self.ee = None  # (position, quat xyzw) of /ee_state's frame in arm_mount, as last heard
+        from rammp_arm_interfaces.msg import EeState
+
+        self.node.create_subscription(EeState, "/ee_state", self._on_ee, qos_profile_sensor_data)
         self.node.create_subscription(XYTwist, JOY_TOPIC, self.joy, qos_profile_sensor_data)
         self.node.create_subscription(JointState, "/joint_states", client._js_cb, qos_profile_sensor_data)
         latched = QoSProfile(
@@ -163,6 +170,10 @@ class _Io:
         self._thread = threading.Thread(target=self._spin, name="hand-carry-io", daemon=True)
         self._stop = False
         self._thread.start()
+
+    def _on_ee(self, msg):
+        p, o = msg.pose.position, msg.pose.orientation
+        self.ee = (np.array([p.x, p.y, p.z], float), np.array([o.x, o.y, o.z, o.w], float))
 
     def _on_status(self, msg):
         self.stream_open = bool(msg.open)
@@ -189,15 +200,16 @@ class _Stream:
     has no self.arm): open, send twists, close on the hold (zeros). The node is spun elsewhere (_Io)."""
 
     def __init__(self, node):
-        from rammp_arm_interfaces.msg import TwistSetpoint
+        from rammp_arm_interfaces.msg import PoseSetpoint
         from rammp_arm_interfaces.srv import CloseStream, OpenStream
         from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 
-        self._msg = TwistSetpoint
+        self._msg = PoseSetpoint
         self._open = node.create_client(OpenStream, "/open_stream")
         self._close = node.create_client(CloseStream, "/close_stream")
         qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=1)
-        self._pub = node.create_publisher(TwistSetpoint, "/setpoint/twist", qos)
+        self._pub = node.create_publisher(PoseSetpoint, "/setpoint/pose", qos)
+        self.hold = None  # the pose sent at the open and the close: where the hand stands
         self._OpenReq, self._CloseReq = OpenStream.Request, CloseStream.Request
         self.opened = False
 
@@ -222,20 +234,23 @@ class _Stream:
         if not res.accepted:
             return "/open_stream refused (%s) %s" % (res.error_code, res.message)
         self.opened = True
-        self.send(np.zeros(6))  # at once: the driver's timeout runs from the open
+        if self.hold is not None:
+            self.send(*self.hold)  # at once: the driver's timeout runs from the open
         return None
 
-    def send(self, twist):
+    def send(self, pos, quat):
         m = self._msg()
-        lin, ang = m.twist.linear, m.twist.angular
-        lin.x, lin.y, lin.z, ang.x, ang.y, ang.z = (float(v) for v in twist)
+        p, o = m.pose.position, m.pose.orientation
+        p.x, p.y, p.z = (float(v) for v in pos)
+        o.x, o.y, o.z, o.w = (float(v) for v in quat)
         self._pub.publish(m)
 
-    def close(self):
+    def close(self, hold=None):
         if not self.opened:
             return
         self.opened = False
-        self.send(np.zeros(6))
+        if hold is not None:
+            self.send(*hold)
         res = self._call(self._close, self._CloseReq(), timeout_s=1.0)
         if res is None:
             log.warning("[hand_carry] /close_stream did not answer")
@@ -258,9 +273,20 @@ def carry_by_hand(ctx, ear, out=None):
     chain = approach._chain()
     io = _Io(ctx.client)
     stream = _Stream(io.node)
-    R0, p0 = chain.fk(ctx.client.joints())
-    R0, p0 = np.asarray(R0, float), np.asarray(p0, float)
-    target = p0 + [0.0, 0.0, HAND_RAISE_M]
+    t_ee = time.monotonic()
+    while io.ee is None and time.monotonic() - t_ee < 2.0:
+        time.sleep(0.02)
+    if io.ee is None:
+        io.close()
+        return False, [], "no /ee_state from the driver: the pose stream has nothing to start from"
+    time.sleep(0.1)  # the joint states into the client from this node too
+    p0 = np.asarray(chain.fk(ctx.client.joints())[1], float)
+    # the setpoint is /ee_state's frame: the tool's move, the same move of that frame (the hand is never turned,
+    # and the chain's root is arm_mount)
+    ee0_pos, ee0_quat = io.ee
+    stream.hold = (ee0_pos, ee0_quat)
+    target = p0.copy()  # raised to HAND_RAISE_M at MAX_SPEED: a pose stream goes where it is told at once
+    raise_z = float(p0[2]) + HAND_RAISE_M
     path = [p0.copy()]
     neutral = False  # the stick seen at neutral since the carry began: nothing moves before
     ticks, slow, worst = 0, 0, 0.0
@@ -278,7 +304,7 @@ def carry_by_hand(ctx, ear, out=None):
             if ear.stop:
                 return False, path, "stopped"
             if ear.place:
-                stream.close()
+                stream.close(hold=(ee0_pos + (target - p0), ee0_quat))
                 log.info(
                     "[hand_carry] PLACE HERE after %.1f s, %d ticks (%d over %.0f ms, worst %.0f ms)"
                     % (time.monotonic() - t0, ticks, slow, 1000 * STREAM_TIMEOUT_S / 2, 1000 * worst)
@@ -290,8 +316,8 @@ def carry_by_hand(ctx, ear, out=None):
             if io.stream_open is False and now - t0 > 0.5:
                 stream.opened = False  # the driver closed it: no CloseStream, which would close another's
                 return False, path, "the driver closed the stream (worst tick %.0f ms)" % (1000 * worst)
-            R, p = chain.fk(ctx.client.joints())
-            R, p = np.asarray(R, float), np.asarray(p, float)
+            p = np.asarray(chain.fk(ctx.client.joints())[1], float)
+            target[2] = min(raise_z, float(target[2]) + MAX_SPEED * (now - last))
             s = io.joy.stick()
             if s is not None and not neutral and float(np.linalg.norm(s)) == 0.0:
                 neutral = True
@@ -307,12 +333,12 @@ def carry_by_hand(ctx, ear, out=None):
             ticks, worst = ticks + 1, max(worst, gap if ticks else 0.0)
             slow += gap > STREAM_TIMEOUT_S / 2
             last = now
-            stream.send(servo_twist(target, p, R0, R))
+            stream.send(ee0_pos + (target - p0), ee0_quat)
             if float(np.linalg.norm(p - path[-1])) >= PATH_STEP_M:
                 path.append(p.copy())
             time.sleep(max(0.0, period - (time.monotonic() - now)))
     finally:
-        stream.close()
+        stream.close(hold=None if io.ee is None else io.ee)
         io.close()
 
 
