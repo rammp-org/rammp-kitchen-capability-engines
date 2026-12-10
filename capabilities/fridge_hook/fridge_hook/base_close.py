@@ -972,8 +972,9 @@ class Close:
                 cmd = v_model
         if (self.why or (self.hold is not None and self.backed_off)) and cmd == 0.0 and now - self.still_t >= STILL_S:
             # Stopped (or holding, backed off the seat) with the base still: the mount is the room now, so the hand
-            # holds still on the arm. Holding the room position through the estimate would move it as the estimate settles onto
-            # odometry: in the twin (12-08) its 4-6 mm settling pushed the container 2 mm on into the shut door.
+            # holds still on the arm. Holding the room position through the estimate would move it as the estimate
+            # settles onto odometry: in the twin (12-08) its 4-6 mm settling pushed the container 2 mm on into the
+            # shut door.
             qd = np.zeros(7)
         self.trace.append(
             (now, s, self.s_cmd, fmag, sb, vb, self.est.x, self.est.y, self.est.h, *odom, cmd, *pos, *target, *lin)
