@@ -10,7 +10,8 @@ It runs as a TensorRT FP16 engine when one was built on this robot into engine_d
 GPU when the container has it). An engine is specific to the machine's GPU and the TensorRT version, so it is not in
 the image: it is built once per robot into a mounted directory (about 6 minutes on an AGX Orin) and reused after.
 Its file name carries the weights' hash, the input size and the TensorRT and Ultralytics versions: new weights or a
-new image never load a stale engine. As microwave_grab's brim engine (brim_engine.py). Build it in the container:
+new image never load a stale engine. As microwave_grab's brim engine (brim_engine.py). The node builds it itself
+when it starts without one (start()); by hand, in the container:
     ros2 run button_press build_button_engine
 """
 
@@ -98,12 +99,39 @@ def load(engine_dir, log=print):
                     if engine.is_file():
                         path = engine
                     else:
-                        log(f"button model: no engine {engine}, running the weights on torch (build_button_engine)")
+                        log(f"button model: no engine {engine}, running the weights on torch")
             model = YOLO(str(path), task="pose")  # an engine file does not say what its task is
             model.predict(np.zeros((400, 640, 3), np.uint8), imgsz=list(IMGSZ), verbose=False)  # the slow first call
             log(f"button model: {path.name} ready")
             _MODELS[engine_dir] = model
         return _MODELS[engine_dir]
+
+
+def start(engine_dir, log=print):
+    """The node's start: load the model, and when this robot has no engine for it yet, build one into engine_dir and
+    switch to it. Looks run the weights on torch until the engine is ready (about 6 minutes on an AGX Orin)."""
+    load(engine_dir, log)
+    if not engine_dir:
+        return
+    weights = packaged_weights()
+    try:
+        engine = engine_path(engine_dir, weights)
+    except ImportError:  # no TensorRT in this image: load() said so
+        return
+    if engine.is_file():
+        return
+    try:
+        build(weights, engine_dir, log)
+        from ultralytics import YOLO
+
+        model = YOLO(str(engine), task="pose")
+        model.predict(np.zeros((400, 640, 3), np.uint8), imgsz=list(IMGSZ), verbose=False)
+    except Exception as e:  # no GPU, a full disk, ...: the weights on torch keep working
+        log(f"button model: building the engine failed, staying on torch: {e}")
+        return
+    with LOCK:
+        _MODELS[engine_dir] = model  # loaded outside the lock: a look meanwhile is not held up
+    log(f"button model: switched to {engine.name}")
 
 
 def keypoints(bgr, engine_dir):
