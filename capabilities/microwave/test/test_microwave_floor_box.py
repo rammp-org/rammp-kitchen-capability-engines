@@ -104,3 +104,29 @@ def test_no_odometry_is_no_pose():
 def test_every_state_draws(pose):
     p = _wrist().update(Pose2D(*pose))
     pickle.dumps(floorbox_overlay(p, None, appliance="microwave", button=L.BUTTON_OPEN))  # the feed's worker process
+
+
+def _rendered(state):
+    """The floor box frame for a chair in `state`, rendered on a grey image (RGB)."""
+    from ramms_ui_tools.parking import FloorZone
+    from ramms_ui_tools.render import render
+
+    t = [0.0]
+    target = _wrist()
+    target.clock = lambda: t[0]
+    pose = Pose2D(0.0, 0.0, 0.0) if state == PARKED else Pose2D(-1.0, 0.0, 0.0)
+    for _ in range(20):
+        t[0] += 0.1
+        p = target.update(pose)
+    assert p.state == state
+    zone = FloorZone(outline=((160, 250), (480, 250), (480, 380), (160, 380)), front=((160, 250), (480, 250)))
+    ov = floorbox_overlay(p, F.zone_for(zone, p), appliance="microwave", button=L.BUTTON_OPEN)
+    ov = pickle.loads(pickle.dumps(ov))  # drawn in the feed's worker process
+    return render(np.full((400, 640, 3), 128, np.uint8), ov, bgr=False, aspect=1.0, height=720).astype(int)
+
+
+def test_the_box_turns_green_once_parked():
+    def green(img):  # the style's SUCCESS green: G well above R and B
+        return int(np.sum((img[..., 1] > img[..., 0] + 50) & (img[..., 1] > img[..., 2] + 30)))
+
+    assert green(_rendered(PARKED)) > 20 * green(_rendered(FAR)) + 500
