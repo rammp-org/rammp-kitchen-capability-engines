@@ -109,7 +109,7 @@ def test_invalid_fixed_dimensions_refused(panel, border, left):
 
 
 def test_left_door_opens_outward_and_uses_handle_width(oven, door):
-    box = world.door_box(oven, door, 90, OPENING, [-0.28, 0.21, -0.04, 0.25], RECESS)
+    box = world.door_box(oven, 90, OPENING, [-0.28, 0.21, -0.04, 0.25], RECESS, door=door)
     assert box["dims"] == pytest.approx([0.04, 0.40, 0.31])
     assert box["position"][0] == pytest.approx(-0.2286)
     assert box["position"][1] == pytest.approx(0.1724)
@@ -118,7 +118,7 @@ def test_left_door_opens_outward_and_uses_handle_width(oven, door):
 
 
 def test_open_door_right_surface_is_cavity_left_edge(oven, door):
-    box = world.door_box(oven, door, 90, OPENING, OUTER, RECESS)
+    box = world.door_box(oven, 90, OPENING, OUTER, RECESS, door=door)
     yaw = np.radians(box["rpy_deg"][2])
     normal = np.array([np.cos(yaw), np.sin(yaw), 0])
     along = np.array([-np.sin(yaw), np.cos(yaw), 0])
@@ -129,21 +129,21 @@ def test_open_door_right_surface_is_cavity_left_edge(oven, door):
 
 
 def test_door_follows_the_fit_not_the_saved_pose_or_angle(oven, door):
-    expected = world.door_box(oven, door, 90, OPENING, OUTER, RECESS)
+    expected = world.door_box(oven, 90, OPENING, OUTER, RECESS, door=door)
     moved = dict(door, door_open_deg=0.0)  # as the robot's door.json of 2026-12-06: stale, 17 cm off
     for key in ("hinge", "closed_grasp_pos"):
         moved[key] = (np.asarray(door[key]) + [0.3, -0.17, 0.05]).tolist()
-    assert world.door_box(oven, moved, 90, OPENING, OUTER, RECESS) == expected
+    assert world.door_box(oven, 90, OPENING, OUTER, RECESS, door=moved) == expected
     del moved["door_open_deg"]
-    assert world.door_box(oven, moved, 90, OPENING, OUTER, RECESS) == expected
+    assert world.door_box(oven, 90, OPENING, OUTER, RECESS, door=moved) == expected
 
 
 def test_door_rotates_and_translates_with_the_microwave(oven, door):
-    first = world.door_box(oven, door, 90, OPENING, OUTER, RECESS)
+    first = world.door_box(oven, 90, OPENING, OUTER, RECESS, door=door)
     R = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]])
     shift = np.array([0.7, -0.3, 0.2])
     oven.n, oven.w, oven.b0 = R @ oven.n, R @ oven.w, R @ oven.b0 + shift
-    second = world.door_box(oven, door, 90, OPENING, OUTER, RECESS)
+    second = world.door_box(oven, 90, OPENING, OUTER, RECESS, door=door)
     np.testing.assert_allclose(second["position"], R @ first["position"] + shift, atol=1e-9)
     assert second["dims"] == pytest.approx(first["dims"])
 
@@ -161,7 +161,7 @@ def test_door_rotates_and_translates_with_the_microwave(oven, door):
 def test_unusable_door_record_refused(oven, door, key, value):
     door[key] = value
     with pytest.raises((world.InvalidGeometry, TypeError)):
-        world.door_box(oven, door, 90, OPENING, OUTER, RECESS)
+        world.door_box(oven, 90, OPENING, OUTER, RECESS, door=door)
 
 
 def test_route_check_holds_each_leg_to_the_right_boxes():
@@ -280,7 +280,7 @@ def test_shorter_stand_off_moves_only_the_pre_insert_pose(oven):
 
 
 def test_swept_door_adds_copies_out_of_the_oven_for_the_planner_only(oven, door):
-    box = world.door_box(oven, door, 90, OPENING, OUTER, RECESS)
+    box = world.door_box(oven, 90, OPENING, OUTER, RECESS, door=door)
     assert world.swept_door(oven, box, 0.0) == []
     copies = world.swept_door(oven, box, 0.28)
     assert [c["name"] for c in copies] == [f"microwave_open_door_swept_{i}" for i in (1, 2, 3, 4)]
@@ -329,10 +329,11 @@ def test_node_builds_the_same_hollow_cavity_for_both_checkers(oven, door, tmp_pa
     ]
     assert planner == checked
     assert not any(inside(box, [0.15, 0.0, 0.10]) for box in planner)
-    assert info["door_width_cm"] == pytest.approx(40.0) and info["door_open_deg"] == 90.0
-    record.write_text("{}")
-    with pytest.raises(Refused, match="can't build the microwave's collision model"):
-        scope["_cavity_obstacles"](node, oven)
+    assert info["door_width_cm"] == pytest.approx(39.3) and info["door_open_deg"] == 90.0  # world.DOOR
+    record.write_text("{}")  # a broken door.json, or none: the cavity place reads no door.json
+    assert scope["_cavity_obstacles"](node, oven)[2]["door_width_cm"] == pytest.approx(39.3)
+    record.unlink()
+    assert scope["_cavity_obstacles"](node, oven)[2]["door_width_cm"] == pytest.approx(39.3)
 
 
 def lowering(release_above, stops_at=None):
@@ -463,7 +464,7 @@ def test_carrying_candidate_raises_into_payload_band_and_pushes_hollow_compensat
     monkeypatch.setitem(sys.modules, motion.__name__, motion)
     monkeypatch.setattr(world, "planner_settings", lambda path: (0.02, Path("robot.yaml"), set()))
     monkeypatch.setattr(world, "robot_spheres", lambda path: {})
-    monkeypatch.setattr(world, "read_door", lambda path: door)
+    monkeypatch.setattr(world, "read_door", lambda path: pytest.fail(f"the cavity place read {path}"))
     seen = []
     monkeypatch.setattr(world, "hand_extent", lambda *args: (0.04, 0.03, 0.06, 0.05))
     monkeypatch.setattr(world, "install_obstacles", lambda arm, boxes: seen.append(boxes))
@@ -570,7 +571,7 @@ def test_carry_door_keepout_grows_the_door_toward_the_chair_and_round_the_contai
     (toward the chair, where cuRobo swung the container into it in the twin), taller by the container's hang."""
     scope = production(["CARRY_DOOR_SIDE", "CARRY_DOOR_END", "carry_door_keepout"], {"np": np})
     outer = world.fixed_outer_bounds(OPENING, 0.127, 0.0254, WALL)
-    box = world.door_box(oven, door, 90.0, OPENING, outer, RECESS)
+    box = world.door_box(oven, 90.0, OPENING, outer, RECESS, door=door)
     grown = scope["carry_door_keepout"](box, oven, (0.086, 0.045), 0.01)
     assert grown["name"] == "carry_door"
 
@@ -683,3 +684,26 @@ def test_the_release_tilt_on_the_arm_backs_off_from_the_actual_joints():
     limit[0] = 1.0
     with pytest.raises(Refused, match="STOPPED, gripper open"):
         scope["actual_release_tilt"](None, np.zeros(7), np.zeros(3), cfg, log.append)
+
+
+def test_the_cavity_door_is_this_microwaves_without_door_json(oven):
+    """The cavity place's door box needs no door.json: DOOR's size (the opener's measurement in every recorded
+    door.json of this microwave) gives the same box as such a file, placed by the live fit."""
+    recorded = dict(
+        closed_normal=[0.9, -0.3, 0.0],
+        hinge=[0.4, 0.3, 0.9],
+        closed_grasp_pos=[0.0, 0.0, 0.8],
+        door_z=[0.7, 0.954],
+    )
+    n = np.array(recorded["closed_normal"]) / np.linalg.norm(recorded["closed_normal"])
+    face = np.array(recorded["closed_grasp_pos"]) - 0.067 * n
+    along = np.array(recorded["hinge"]) - face
+    along -= n * (along @ n)
+    along[2] = 0.0  # the opener's hinge and handle at one height
+    recorded["hinge"] = (face + along / np.linalg.norm(along) * world.DOOR_SPAN_M).tolist()
+    box = world.door_box(oven, 90, OPENING, OUTER, RECESS)
+    same = world.door_box(oven, 90, OPENING, OUTER, RECESS, door=recorded)
+    for key in ("position", "dims", "rpy_deg"):
+        assert box[key] == pytest.approx(same[key], abs=1e-9)
+    assert box["dims"][1] == pytest.approx(world.DOOR_SPAN_M + 0.06)
+    assert box["dims"][2] == pytest.approx(world.DOOR_HEIGHT_M + 0.04)

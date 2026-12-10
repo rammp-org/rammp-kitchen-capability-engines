@@ -127,8 +127,9 @@ mouth, the level container 3.1 cm and the sagging one 0.4 cm over the glass).
    instruction; `dock_line_up_s: 0` refuses once with the instruction instead of lining up;
    `dock_check: false` only records the dock (`state_dir/last_dock.json`).
 1. **Obstacles** (`cavity_model`, default): the shell, glass, back and open door
-   are built in the live cavity frame. Saved `door.json` supplies door dimensions
-   only. The shared `microwave_common` package uses PR 146's hollow geometry:
+   are built in the live cavity frame. The door's size is this microwave's
+   (`collision_world.DOOR`: 33.3 cm handle to hinge, 25.4 cm tall); no `door.json`
+   is read. The shared `microwave_common` package uses PR 146's hollow geometry:
    true-size boxes for local checks and a hollow cuRobo world corrected for its
    padding and oversized gripper spheres. `planner_config` must match the active
    planner and robot YAML. The deprecated `door_sweep_m` adds no virtual obstacles

@@ -10,7 +10,7 @@ Puts the container the gripper is already holding (after `grab_container`) into 
 finds the microwave's opening with the scene camera (the known-size opening fitted to SAM3's cavity mask,
 checked with depth), checks that the chair is docked inside the configured zone (outside it, it refuses with
 how to move the chair), and models the oven from that fit: the hollow cavity and the open door at true size
-(`door.json` gives the door's size only). It tries stand-offs, side shifts and hand headings until one passes:
+(the door's size is this microwave's, `collision_world.DOOR`; no `door.json` is read). It tries stand-offs, side shifts and hand headings until one passes:
 a side shift, cuRobo's level transit and a straight line in, with checks and fresh planning
 from measured joints between phases. Every leg, from the side shift to the back-out, is checked on the arm model against
 the cavity and the door with the held container in the hand, level and sagging. It lowers the container onto the turntable glass in impedance until the glass

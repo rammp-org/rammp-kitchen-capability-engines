@@ -69,7 +69,8 @@ params:
   lower_speed: 0.12
   # the plans (plans/, last_plan.json), the start position and the descent recordings (descents/)
   state_dir: /config/microwave_place
-  # Must match the microwave capability's data_dir so door_common reads its door.json.
+  # Must match the microwave capability's data_dir so door_common reads its door.json: only with cavity_model
+  # false (use_door_model). The cavity place reads no door.json.
   door_data_dir: /microwave_data
   # locate: the scene camera's depth and intrinsics (the 3D detections are not used)
   depth_topic: /scene_camera/depth/image_rect_raw

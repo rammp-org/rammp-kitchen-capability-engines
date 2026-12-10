@@ -4,8 +4,25 @@ import numpy as np
 from microwave_common import collision_world as shared
 from microwave_common.collision_world import *  # noqa: F403
 
+# The microwave's door, what is true of this microwave (not read from the opener's door.json, which is going away):
+# its handle-to-hinge span and height as every recorded door.json of it gives them (4,212 of 4,250 files on record,
+# 12-02..12-10, all from the opener's measurement; the twin's door is the same). shared.door_box adds the door past
+# the handle (6 cm, door_past_handle's default: 39.3 cm wide in all) and its 4 cm thickness.
+DOOR_SPAN_M = 0.3329
+DOOR_HEIGHT_M = 0.254
+# The same in the shape shared.door_box reads (a closed door facing +x, its handle at the origin): sizes only; the
+# box's place and heading come from the live cavity fit.
+DOOR = dict(
+    closed_normal=[1.0, 0.0, 0.0],
+    closed_grasp_pos=[0.0, 0.0, 0.0],
+    face_behind_grasp=0.067,
+    hinge=[-0.067, DOOR_SPAN_M, 0.0],
+    door_z=[0.0, DOOR_HEIGHT_M],
+)
 
-def door_box(oven, door, angle_deg, opening, outer, recess):
+
+def door_box(oven, angle_deg, opening, outer, recess, door=DOOR):
+    """The open door's box at angle_deg, registered to the live cavity: DOOR's size (no file is read)."""
     return shared.door_box(oven, door, angle_deg, 0.08, 10.0, opening, outer, recess)
 
 
