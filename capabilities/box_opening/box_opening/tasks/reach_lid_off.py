@@ -6813,7 +6813,11 @@ def _last_go(runner):
     newest 'line_up' row of stage 'go' in its own record, which press_demo.line_up_watch writes as it
     hears one — before the run's first move (--line-up) and after each line-up in the middle of it
     (--guide). None too where the record cannot be read: the clock then counts from the run's
-    start, the earlier."""
+    start, the earlier. A runner that remembers its last go (Runner.last_go: it notes it as it writes
+    the row, record kept or not) is asked first."""
+    go = getattr(runner, "last_go", None)
+    if go is not None:
+        return float(go)
     path = getattr(runner, "_log_path", None)
     if path is None:
         return None
@@ -6900,16 +6904,18 @@ class RunClock:
 
     def _go_since(self):
         """The engine's clock at this run's last go, or None (none heard, or no record to read)."""
-        path = getattr(self.runner, "_log_path", None)
-        try:
-            size = None if path is None else os.path.getsize(path)
-        except OSError:
-            size = None
-        if size is None:
-            return None
-        if size != self._go[0]:  # rows were written since: read again (every reach check asks the clock)
-            self._go = (size, _last_go(self.runner))
-        go = self._go[1]
+        go = getattr(self.runner, "last_go", None)  # the runner's own note of it, record kept or not
+        if go is None:
+            path = getattr(self.runner, "_log_path", None)
+            try:
+                size = None if path is None else os.path.getsize(path)
+            except OSError:
+                size = None
+            if size is None:
+                return None
+            if size != self._go[0]:  # rows were written since: read again (every reach check asks the clock)
+                self._go = (size, _last_go(self.runner))
+            go = self._go[1]
         if go is None:
             return None
         now = float(self._now())

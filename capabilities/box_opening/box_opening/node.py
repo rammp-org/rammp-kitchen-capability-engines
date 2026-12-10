@@ -41,6 +41,7 @@ Neither is offered with a setting its goal refuses (bad_config: Capability._conf
     make action CAP=box_opening ACTION=open_box
 """
 
+import fcntl
 import json
 import logging
 import os
@@ -60,7 +61,7 @@ from rammp_orchestrator_interfaces.msg import ActionAvailability
 from rammp_orchestrator_interfaces.srv import Control
 
 from . import LOGGER, guide, line_up, ui_text
-from .constants import AIR_CONTROL_ENV, CAMERA_CHECK_ENV, state_dir
+from .constants import AIR_CONTROL_ENV, CAMERA_CHECK_ENV, ROWS_FD_ENV, RUN_LOG_ENV, state_dir
 from .flight_view import FAR_SEEN, FlightView, no_press_reason, not_seen_reason
 from .runtime import rest
 from .runtime.abort import EXIT_HALTED, EXIT_LINE_UP_HOLDS, EXIT_NOT_LINED_UP
@@ -80,6 +81,9 @@ PARAMS = {
     # debug: each --execute run keeps its camera frames (~10 MB; the newest 20 kept), and its
     # run record's flight files and room maps
     "mission_frames": False,
+    # Debug: each run also keeps its rows as a file, runs/run-<stamp>.jsonl of the state folder (about 20 KB,
+    # the newest 100 kept). Off: the node reads a run's progress from a pipe and nothing of it is written.
+    "run_log": False,
     "speed_scale": 1.0,
     # the cuRobo planner config whose layers (the chair and its user) and robot spheres every
     # plan-free line is held out of (runtime/body); unreadable, the run stops before it moves;
@@ -512,6 +516,9 @@ LINE_UP_ENDED = "LINE-UP: ended without a go"
 LINE_UP_TURNS = "LINE-UP: the wrist turns to look"
 LINE_UP_NO_LOOK = "LINE-UP: the wrist does not look"
 TAIL_LINES = 40
+# room asked for in the pipe a run sends its rows up (Run.rows): a run's rows are ~20 KB in all, and a
+# line-up before it may leave them unread for as long as its person takes
+ROWS_PIPE_BYTES = 1 << 20
 # How many goals' console files (runs/console-<stamp>.log: Capability._lines_to_file) the runs folder keeps: the
 # newest, as many as it keeps run records (runtime/runner.RUNS_KEPT; its prune_runs removes only run-*). That
 # module is the run's, not imported by the engine: test_node holds the two equal. A goal's file was 5-25 KB on
@@ -570,7 +577,7 @@ MOCK_LID_XYZ = [0.597, -0.071, 0.209]
 # the actions and their first phase, nothing more.
 
 # the mock's canned run log, in the real run's own row shapes (leg/kind/ok, exactly RunLog.rows() would
-# read from a real run's run-*.jsonl): every row LEG_PHASES/Tracker.add() would see on a full, successful
+# read from a real run): every row LEG_PHASES/Tracker.add() would see on a full, successful
 # run, so the mock's progress/phases/percentages and its held/released/opened world-state come from the
 # identical Tracker this capability runs on a real run, not a separate mock-only phase table.
 MOCK_RUN_SCRIPT = (
@@ -834,21 +841,44 @@ class Run:
         # (messages()), and it is answered on its stdin (send())
         self._got, self._lock = [], threading.Lock()
         self._guide = None  # its request to be guided ({"guide": {...}}), until it is taken (take_guide)
+        # its rows (runtime/runner.Runner: a row a leg and a note, the progress and world state read from
+        # them) come up a pipe of their own, never from a file: the write end is the run's (ROWS_FD_ENV), the
+        # read end is read here without waiting (rows()). A run that could be given none runs without progress.
+        self.record = None  # the file it keeps its rows in too, where it keeps one (the node's `run_log`)
+        self._rows_r, self._rows_part, rows_w = None, b"", None
+        try:
+            self._rows_r, rows_w = os.pipe()
+            os.set_blocking(self._rows_r, False)
+            try:
+                fcntl.fcntl(rows_w, fcntl.F_SETPIPE_SZ, ROWS_PIPE_BYTES)
+            except (OSError, AttributeError):
+                pass  # the pipe's own size then: a run's rows are ~20 KB in all
+            env = dict(env, **{ROWS_FD_ENV: str(rows_w)})
+        except OSError:
+            self._close_rows()
+            if rows_w is not None:
+                os.close(rows_w)
+                rows_w = None
         self._carry = None  # its request for the joystick's carry ({"carry": {...}}, --hand-carry): take_carry
         # its own session: a Ctrl+C at this node's terminal reaches it once, from here. Its
         # lines are decoded whatever they hold: a reader that died would leave the run
         # blocked on a full pipe, mid-motion.
-        self.proc = subprocess.Popen(
-            argv,
-            stdin=subprocess.PIPE if talk else None,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            env=env,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            start_new_session=True,
-        )
+        try:
+            self.proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE if talk else None,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                env=env,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                start_new_session=True,
+                pass_fds=() if rows_w is None else (rows_w,),
+            )
+        finally:
+            if rows_w is not None:
+                os.close(rows_w)  # the run's end of it, not this process's
         self._reader = threading.Thread(target=self._read, name="box-opening-run", daemon=True)
         self._reader.start()
 
@@ -881,6 +911,52 @@ class Run:
                 w = VIDEO_WRITER.search(text)
                 self.video_writer = int(w.group(1)) if w else None
             self._log(level, text)
+
+    def rows(self):
+        """The rows it has sent since the last call, oldest first: whatever is in the pipe now, never
+        waited for (a row not yet finished is kept for the next call). All it wrote before it ended is
+        there to read once it has ended."""
+        if self._rows_r is None:
+            return []
+        data = self._rows_part
+        try:
+            while True:
+                chunk = os.read(self._rows_r, 65536)
+                if not chunk:  # every writer has closed its end
+                    self._close_rows()
+                    break
+                data += chunk
+        except BlockingIOError:
+            pass
+        except OSError:
+            self._close_rows()
+        *lines, self._rows_part = data.split(b"\n")
+        out = []
+        for line in lines:
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            if "record" in msg and "leg" not in msg:
+                self.record = msg["record"]
+            else:
+                out.append(msg)
+        return out
+
+    def _close_rows(self):
+        fd, self._rows_r = self._rows_r, None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def __del__(self):
+        # (the pipe's read end outlives the run on purpose: its last rows are read after it has ended)
+        if getattr(self, "_rows_r", None) is not None:
+            self._close_rows()
 
     def messages(self):
         """The line-up's lines it has said since the last call: (when read, message), oldest first."""
@@ -939,41 +1015,21 @@ class Run:
 
 
 class RunLog:
-    """The rows of the run log a run creates in `runs` (the first run-*.jsonl that was not
-    there before it started), as they are written."""
+    """The rows of a run's log as the run sends them (Run.rows: up its own pipe, nothing read from the
+    disk). `started`: it has sent one. `path`: the file it keeps them in too, where it keeps one (the
+    node's `run_log`, a debug switch), else None."""
 
-    def __init__(self, runs, before):
-        self.runs = Path(runs)
-        self.before = before
-        self.path = None
-        self._at = 0
-        self._partial = ""
+    def __init__(self, run):
+        self._run = run
+        self.started = False
 
-    @staticmethod
-    def existing(runs):
-        return set(Path(runs).glob("run-*.jsonl")) if Path(runs).is_dir() else set()
+    @property
+    def path(self):
+        return Path(self._run.record) if self._run.record else None
 
     def rows(self):
-        if self.path is None:
-            new = sorted(self.existing(self.runs) - self.before)
-            if not new:
-                return []
-            self.path = new[0]
-        try:
-            with open(self.path) as f:
-                f.seek(self._at)
-                text = f.read()
-                self._at = f.tell()
-        except OSError:
-            return []
-        lines = (self._partial + text).split("\n")
-        self._partial = lines.pop()  # a row not yet finished
-        out = []
-        for line in lines:
-            try:
-                out.append(json.loads(line))
-            except ValueError:
-                continue
+        out = self._run.rows()
+        self.started = self.started or bool(out)
         return out
 
 
@@ -1062,12 +1118,13 @@ class MockRun:
 
 class MockRunLog:
     """RunLog's interface for a MockRun: its rows, delivered one per `proc` tick (MockProc) instead of
-    read from a run-*.jsonl file. `.path` stays None, as the real log before a run's file exists: the
-    mock's `run_log` result is None, as it always was, and Tracker.up()'s "looking for the container"
+    sent up a run's pipe. `.path` stays None, as a real log's that keeps no file, and `.started` False:
+    the mock's `run_log` result is None, as it always was, and Tracker.up()'s "looking for the container"
     is never said (the mock's own first row, scene_fix, carries that progress instead)."""
 
     def __init__(self, proc, rows):
         self.path = None
+        self.started = False
         self._proc = proc
         self._rows = rows
         self._sent = 0
@@ -2481,7 +2538,6 @@ class Capability(CapabilityEngine):
         if not self.mock:
             env = self._env()  # this goal's params, read once (REVIEW_RULES: none is a start-up copy)
             runs = state_dir(env) / "runs"
-            log = RunLog(runs, RunLog.existing(runs))
         ask.find = not self.mock
         track = Tracker(action_id, instance_id)
         # the flight view (flight_view): the run's lines read as they are logged, one short line a step
@@ -2550,6 +2606,8 @@ class Capability(CapabilityEngine):
                     self._argv(action_id, track.instance_id) + ["--guide"], run_env, view.relay(LOGGER.log), talk=True
                 )
         self._run = run_
+        if log is None:
+            log = RunLog(run_)  # (a run that lined up first has sent its rows since it started: all still there)
         # The run's own time. Under the orchestrator's 120 s: RUN_BUDGET_S from the goal's start, the line-up
         # inside it. A goal sent by hand has no such bound, and the time its person took is none of the run's:
         # RUN_BUDGET_S from the line-up's go, so that a slow line-up never cuts the run it lets go
@@ -2819,8 +2877,8 @@ class Capability(CapabilityEngine):
     def _progress(log, track, ctx, panel):
         """The progress each new row of the run log says (a run cannot pause once started), to the
         orchestrator and on the run's panel."""
-        rows = log.rows()  # finds the run's log once it is there
-        said = [track.up()] if log.path is not None else []
+        rows = log.rows()
+        said = [track.up()] if log.started else []  # (the once: the run's first row says it is up)
         said += [track.add(row) for row in rows]
         for progress in said:
             if progress is not None:
@@ -2874,6 +2932,7 @@ class Capability(CapabilityEngine):
         env["BOX_OPENING_VIDEO"] = "1" if self._param("video") else "0"
         env["BOX_OPENING_VIZ"] = "1" if self._param("viz") else "0"
         env["BOX_OPENING_MISSION_FRAMES"] = "1" if self._param("mission_frames") else "0"
+        env[RUN_LOG_ENV] = "1" if self._param("run_log") else "0"
         if self._param("state_dir"):
             env["BOX_OPENING_STATE"] = self._param("state_dir")
         env[AIR_CONTROL_ENV] = self._air_control()
