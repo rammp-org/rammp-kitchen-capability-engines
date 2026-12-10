@@ -42,8 +42,10 @@ params:
   # the close's arm motion and during close_base's push; the driver's default, [16, 16, 12, 12, 4, 4, 4], comes
   # back afterwards. A value above the driver's contact_thresholds_ceiling ([30, 30, 22, 22, 7, 7, 7]) is refused
   # and the action runs on the thresholds the driver has. The open's are the driver's loose profile: on the
-  # default's 12 N.m, joint 3 stopped a grasp at 12.09 as the jaws closed on the bar (12-08).
-  open_contact_thresholds: [24.0, 24.0, 18.0, 18.0, 6.0, 6.0, 6.0]
+  # default's 12 N.m, joint 3 stopped a grasp at 12.09 as the jaws closed on the bar (12-08). Joints 5-7 at the
+  # ceiling's 7: on 6, joint 5 stopped a hook pull at 6.03 with the door at ~92 deg, as the bar slid out of the
+  # light squeeze at the end of the pull (20261208_235810_open).
+  open_contact_thresholds: [24.0, 24.0, 18.0, 18.0, 7.0, 7.0, 7.0]
   close_contact_thresholds: [16.0, 16.0, 12.0, 12.0, 6.0, 6.0, 4.0]
   close_base_contact_thresholds: [16.0, 16.0, 12.0, 12.0, 6.0, 6.0, 4.0]
   open_grasp_offset_m: 0.10
@@ -52,12 +54,24 @@ params:
   open_execute: true
   open_hook_firm_deg: 8.0
   open_hook_relax_force_n: 13.0
+  # Any failure after the jaws closed on the bar lets go of the handle and backs off before it is reported (a grip
+  # lost in the light pull: as the pull's end, then home; counted at 90-96 deg). 12-09 lost the grip at 82 and 94 deg
+  # (12-08 at 92), each leaving the arm stopped at the handle with the jaws closed. false: stop there.
+  open_hook_let_go: true
   open_hook_force: 0.02
   open_hook_tilt_deg: 5
   open_grasp_deeper_m: 0.02
   open_hook_lineup_m: 0.08
-  open_hook_lags_deg: [65.0, 60.0, 55.0, 45.0]
+  # Tried in this order, the first that plans is used. In the offline sweeps (gen_1_5; bar middle 0.368 and 0.328 m,
+  # 3,248 handle spots each) every hook planned at 55 or 45: 1,360 at 55, 135 at 45 (each after 55 failed), none at 60
+  # or 65. Those two ran only after 55 and 45 had failed, so they only lengthened refusals; on the robot they failed too
+  # (20261208_235810_open, ~2.3 s each).
+  open_hook_lags_deg: [55.0, 45.0]
   open_hook_home_preset: home
+  # true: the way to that preset is planned while the arm backs off the bar (cuRobo is idle then), to the arm
+  # node's presets.home, and runs when the back-off ends: the arm no longer waits there for go_to_preset's plan.
+  # If the arm node gives no joints, the plan fails or the back-off ends off its plan: go_to_preset, as before.
+  open_hook_home_ahead: true
   # Before the hook's jaws open, hold the arm at its measured joints in position control: one 0.1 s
   # trajectory at the joints just measured (no streaming session), sent only when that reading is under
   # 0.1 s old and no joint is over 3 deg/s. A hold the driver accepts and then fails, or that ends over
@@ -66,11 +80,16 @@ params:
   # NOT CLEARED FOR USE ON THE ARM: measured in simulation only, and a driver halt during the hold can
   # command joints cached at the end of the pull while the bar is gripped. Keep false.
   open_hook_hold_before_release: false
-  # Planning speed (all off: as before). open_swing_checks stretch: the swing's per-pose door checks
-  # that share one door world go to cuRobo as the legs of one request (pose: a request each).
+  # Planning speed. open_swing_checks local: the swing's per-pose door checks are made in the node with
+  # the planner's own spheres, padding and collision test (door_checks), not as ~40-60 cuRobo requests
+  # (pose: a request each; stretch: the ones sharing a door world as one request). Offline, on 198 handle
+  # placements, it planned the same open as pose at all but one (a cuRobo approach that varies run to
+  # run), and agreed with cuRobo on 3200 boundary probes. open_hook_library: the plan library
+  # (plan_library) that orders the lags and seeds the approach; "packaged", a path, or "" for none.
   # open_fresh_start_frame true: the run's start frame is the first one captured after the goal, not
   # the camera's last frame of the action before (a 2 s wait for its pose once it is over 10 s old).
-  open_swing_checks: pose
+  open_swing_checks: local
+  open_hook_library: packaged
   open_fresh_start_frame: false
   open_pull_kq: [400.0, 400.0, 400.0, 400.0, 60.0, 60.0, 60.0]
   open_pull_zeta: 1.5
@@ -91,6 +110,21 @@ params:
   open_early_empty_view_switch: false
   open_preflight_s: 72.0
   open_hook_preflight_s: 40.0
+  # The approach's cuRobo plan is abandoned after 4 s and the hook refused, asking cuRobo nothing more (it finishes the
+  # plan anyway). Offline (bar middle 0.368 and 0.328 m, 3,248 handle spots each) every approach of a handle that hooked
+  # planned within 1.59 s (1,495; 4 over 1.4 s), and the 17 that took over 3 s (up to 10.8 s) were handles 60-66 cm out
+  # that refused anyway. The robot's one recorded approach took 0.95 s (the same
+  # handle offline: 0.40-0.69 s); 4 s leaves room for that factor. 0: no limit but open_hook_preflight_s.
+  open_hook_approach_plan_s: 4.0
+  # true: refuse before planning when the plan library planned 4 or more handles within 4 cm of this one and none
+  # hooked, naming the nearest that did. Offline (0.368 m sweep, each handle left out in turn) it refused 895 of the
+  # 1,490 handles cuRobo refused, and 2 of the 840 that hooked. Off until a robot run agrees with it.
+  open_hook_library_refuse: false
+  # true: closed jaws open while the approach runs, not before it with the arm still (12-08: 3 s still). They must
+  # read open (<= 0.2) with the tool 6 cm from the grasp, the fingertips still short of the bar, or the arm stops
+  # there and the open refuses. On 12-08 they took 1.35 s from 0.96 to 0.2 once moving, and the approach reached
+  # 6 cm out ~3.0 s after the gripper's order (the jaws open by ~2.2 s). false: they open first.
+  open_jaws_on_approach: true
   open_grip_check: report
   open_door_angle_check: report
   open_push_first: [0.0]
@@ -107,6 +141,15 @@ params:
   # false: every goal is a dry run (detect, plan, gate; nothing moves), whatever it asks.
   # true only for attended runs, someone on the e-stop.
   allow_execute: false
+  # An open from the UI first waits at the start pose while the person lines the chair up with the fridge, guided on
+  # the UI by the wrist camera (style: ghost_top, ghost, top, gauges or arrow), until they press Open the door.
+  ui_line_up: false
+  ui_line_up_style: ghost_top
+  # ... lined up within these of where the 2026-12-09 20:08 open stood (line_up.REF); provisional
+  line_up_along_m: 0.05
+  line_up_across_m: 0.08
+  line_up_yaw_deg: 6.0
+  line_up_timeout_s: 300.0
   open_step_through: false
   data_dir: /fridge_data
   # The arm's forward lean in its mount (deg): 0 (dojo) or 30 (flatbot, gen_1_5).
@@ -169,6 +212,18 @@ params:
   # planner_poll_s: how often a request to the planner polls for its answer, in seconds (0.002 on the
   # chair's replay); 0 = arm.poll_s, as before. Motions keep arm.poll_s.
   planner_poll_s: 0.0
+  # planner_fork_local_legs: the legs the node solves itself (the IK along the straight-in, the pulls and
+  # the back-off, and the swing's door checks) run in a child process forked for each, which shares no
+  # interpreter lock with the node's camera, rosbag and UI threads. Offline, a hook pull's IK and checks:
+  # 0.06 s alone, 2.6 s beside 8 busy callback threads, 0.09 s forked. A fork costs ~16 ms in a
+  # process of the node's size (about 10 a hook preflight); far more beside cuRobo's CUDA in one process
+  # (145 ms: the offline benches, not the robot). false: in the planning thread.
+  planner_fork_local_legs: true
+  # detect_fork_fit: each look's handle fit (open3d and numpy on the wrist frame) runs in a child process
+  # forked for it, clear of the node's other threads, as the legs above. Offline, on 12-08's 7 wrist frames
+  # (median per look): 0.34 s alone, 0.46 s beside 2 busy threads, 15.6 s beside 8; forked 0.37-0.38 s
+  # beside any of them, the same handles. On the robot each look took ~2 s. false: in the action's thread.
+  detect_fork_fit: true
   # How each look measures the door's direction: handle_model (the printed handle's model fit to SAM 3's
   # mask on the depth, as the side grasp's estimator), handle (the bar and its plate), plane (a door-plane
   # fit over the whole image) or square (TESTING ONLY: the door taken as square to the arm).
@@ -246,6 +301,14 @@ params:
   open_wrist_relook_enabled: false
   docking_target_handle_xy: [0.825, -0.235]
   docking_target_yaw_deg: -14.0
+  # Guided docking (with guided_docking_enabled): the last look carried by odometry between steps, the
+  # wrist camera's looks first, parked where the plan library hooked every planned handle within
+  # guided_ready_radius_m, and a ghost handle on the camera overlay. Not yet run on the chair.
+  guided_carry_estimates: true
+  guided_wrist_looks: true
+  guided_ready_radius_m: 0.04
+  guided_ready_min_planned: 4
+  guided_overlay: true
   docking_max_linear_speed: 0.05
   docking_max_yaw_speed: 0.12
   docking_axle_to_mount_xy: [0.11595, 0.284325]

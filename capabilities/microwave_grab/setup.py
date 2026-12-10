@@ -10,9 +10,15 @@ setup(
         ("share/ament_index/resource_index/packages", [f"resource/{package_name}"]),
         (f"share/{package_name}", ["package.xml"]),
         (f"share/{package_name}/launch", [f"launch/{package_name}.launch.py"]),
+        (f"share/{package_name}/models", ["models/food_container_brim_seg.pt"]),
     ],
     install_requires=["setuptools"],
     zip_safe=True,
     description="Grab the container from the open microwave (CapabilityEngine + self.arm).",
-    entry_points={"console_scripts": [f"{package_name}_node = {package_name}.{package_name}_node:main"]},
+    entry_points={
+        "console_scripts": [
+            f"{package_name}_node = {package_name}.{package_name}_node:main",
+            f"build_brim_engine = {package_name}.brim_engine:main",
+        ]
+    },
 )

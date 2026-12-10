@@ -6,6 +6,7 @@ import ast
 import importlib.util
 import sys
 import threading
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -40,7 +41,7 @@ GLOBALS = {
     "FRIDGE_TAKE",
     "SITES",
     "FRIDGE_DOOR_GAP",
-    "CONTAINER_CLASSES",
+    "MICROWAVE_CLASSES",
     "UI_ACTIONS",
     "UI_TITLE",
     "UI_MOVING",
@@ -49,7 +50,7 @@ GLOBALS = {
     "UI_RETRYABLE",
 }
 FUNCTIONS = {"_site_words", "_hand_note", "_started", "_PhaseCtx"}
-METHODS = {"_ui_run", "availability", "_take_out"}
+METHODS = {"_clear_stopped_grasp", "_ui_run", "_live_dock", "availability", "_take_out"}
 
 
 class Cancelled(Exception):
@@ -106,6 +107,8 @@ def load(**extra):
         "Action": Action,
         "EngineError": EngineError,
         "RunUI": RunUI,
+        "dock_guide": SimpleNamespace(CONFIRM="take_out", LOOKING="Looking for the open microwave"),
+        "time": time,
         "cancel_own_run": lambda engine: engine.fake_ctx.cancel(),  # the engine's cancel: sets the run's flag
         "place_motion": SimpleNamespace(Refused=Refused),
         "ArmRefused": type("ArmRefused", (Exception,), {}),
@@ -250,6 +253,7 @@ def test_stop_during_motion_cancels_and_says_what_the_hand_holds(scope, ui_id, p
     [
         ("retrieve", EngineError("home_failed", "take-out home failed: PLANNING_FAILED", True)),
         ("retrieve", EngineError("refused", "no container found in 60 s", True)),
+        ("retrieve", EngineError("refused", "Move the chair back, about 10 cm", True)),
         ("retrieve", EngineError("refused", "take-out approach: cuRobo refused: no plan", True)),
     ],
 )
@@ -410,9 +414,9 @@ def test_mock_says_nothing_moved(scope):
 @pytest.mark.parametrize(
     "tapped, offered",
     [
-        ("food_container", {"retrieve"}),
-        ("food container", {"retrieve"}),  # the scene segmenter's class, with its space
-        ("microwave", set()),
+        ("microwave", {"retrieve"}),
+        ("food_container", set()),  # the grab is offered on the microwave, not on the tupperware
+        ("food container", set()),
         ("fridge", set()),  # no fridge grab on the UI
         ("table", set()),
         (None, {"retrieve"}),  # class unknown: every UI action
@@ -425,12 +429,21 @@ def test_availability_offers_only_the_ui_actions_on_their_class(scope, tapped, o
     assert got == offered
 
 
-def test_direct_actions_stay_declared_and_the_tupperware_activates_the_engine(scope):
+def test_direct_actions_stay_declared_and_the_microwave_activates_the_engine(scope):
     cap = scope["Capability"]
     ids = {a.action_id for a in cap.actions}
-    assert ids == {"place", "take_out", "retrieve"}
+    assert ids == {
+        "place",
+        "compare_alignment",
+        "diagnose_grasp",
+        "finish_grasp",
+        "move_to_grasp",
+        "release_and_back_out",
+        "take_out",
+        "retrieve",
+    }
     assert set(scope["UI_ACTIONS"]) == {"retrieve"}
-    assert set(cap.perception_classes) == {"food_container", "food container"}
+    assert set(cap.perception_classes) == {"microwave"}
     labels = {a.action_id: a.label for a in cap.actions}
     assert labels["retrieve"] == "Grab Tupperware"
     assert "Place Tupperware in Microwave" not in labels.values()
@@ -535,3 +548,13 @@ def test_the_ui_grab_names_no_place(scope):
         "STOPPED at the tupperware: the gripper only closed to 0.400"
     )
     assert "fridge" in scope["_hand_note"]("take_out", "lift", "fridge")  # direct goals keep their place
+
+
+def test_dock_confirmation_reaches_the_line_up_and_stop_reaches_run_ui(scope):
+    ctx = FakeCtx()
+    wrapped = scope["_PhaseCtx"](ctx)
+    ctx.tap("take_out")
+    assert wrapped.poll_ui_event() is None
+    assert wrapped.dock_press is not None
+    ctx.tap("stop")
+    assert wrapped.poll_ui_event()["button_id"] == "stop"

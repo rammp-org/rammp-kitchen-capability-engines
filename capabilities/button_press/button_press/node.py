@@ -1,5 +1,5 @@
-"""The button press capability: `press_button`, that presses a microwave button, and the UI's five
-one-button actions (UI_ACTIONS: `press_start`, `press_power`, ...) that run it for one button each.
+"""The button press capability: `press_button`, that presses a microwave button, and the UI's
+one-button actions (UI_ACTIONS; only `press_start` is registered, UI_OFFERED) that run it for one button.
 
 It finds the button (scene camera, then the wrist camera's dome detector), plans and gates every
 leg in its sim, goes to the pre-press spot, presses by touch and comes back: press_button.py.
@@ -17,13 +17,15 @@ whenever allow_execute is on.
     make action CAP=button_press ACTION=press_button PARAMS='{"target": "start_30s"}'
 """
 
+import threading
+
 from capability_engine import Action, ArmError, Cancelled, CapabilityEngine, EngineError, run
 from capability_ui import RunUI, cancel_own_run
 from geometry_msgs.msg import PoseStamped
 from rcl_interfaces.msg import SetParametersResult
 
 import button_press
-from button_press import Abort, MotionFailed, dome_pattern
+from button_press import Abort, MotionFailed, button_model, dome_pattern
 from button_press.kinematics import Kinematics
 from button_press.press_button import Args, Run, press_button
 from button_press.ui_panel import TEXT, Panel
@@ -47,6 +49,9 @@ UI_ACTIONS = {
     "press_defrost": ("wgt_time_defrost", "Defrost"),
     "press_stop_eco": ("stop_eco", "Stop/Eco"),
 }
+# The ones registered and offered to the UI. Only Start for now (2026-12-08): the pitched press and the aim
+# (prepress_aim_mm) are set up for START, and a Stop/Eco press that day was refused before the approach.
+UI_OFFERED = ("press_start",)
 UI_MAX_PRESSES = 5
 MOCK_RESULT = {"dry_run": True, "pressed": 0, "returned": False, "moved": False, "log_file": ""}
 # ROS parameter -> its default (the run's settings that are not per action)
@@ -61,6 +66,7 @@ PARAMS = {
     "scene_depth_topic": DEFAULTS.scene_depth_topic,
     "detections": DEFAULTS.detections,
     "log_dir": DEFAULTS.log_dir,
+    "button_engine_dir": DEFAULTS.button_engine_dir,
     "prepress_aim_mm": list(DEFAULTS.prepress_aim_mm),
     "record_bag": DEFAULTS.record_bag,
     "bag_frame_hz": DEFAULTS.bag_frame_hz,
@@ -103,7 +109,7 @@ class Capability(CapabilityEngine):
             },
         ),
         # the UI's buttons: each asks the count, then presses that button (UI_ACTIONS, _ui_run)
-        *(Action(ui_id, f"Press {name}") for ui_id, (_, name) in UI_ACTIONS.items()),
+        *(Action(ui_id, f"Press {UI_ACTIONS[ui_id][1]}") for ui_id in UI_OFFERED),
     ]
 
     def __init__(self):
@@ -117,6 +123,10 @@ class Capability(CapabilityEngine):
         button_press.set_output(_LogLines(self.get_logger()))
         moves = "the arm WILL move" if self.settings["allow_execute"] and not self.mock else "nothing moves"
         self.get_logger().info(f"button_press: {moves}")
+        if not self.mock:  # load the button model now, not in the first press's wrist look
+            threading.Thread(
+                target=button_model.load, args=(self.settings["button_engine_dir"], self.get_logger().info), daemon=True
+            ).start()
 
     @staticmethod
     def _refuse_setting_changes(params):
@@ -145,6 +155,7 @@ class Capability(CapabilityEngine):
             no_return=no_return,
             execute=bool(s["allow_execute"]),
             log_dir=s["log_dir"],
+            button_engine_dir=s["button_engine_dir"],
             prepress_aim_mm=tuple(float(v) for v in s["prepress_aim_mm"]),
             record_bag=bool(s["record_bag"]),
             bag_frame_hz=float(s["bag_frame_hz"]),
@@ -159,9 +170,9 @@ class Capability(CapabilityEngine):
         )
 
     def availability(self, instance_id, world_state):
-        """The UI is offered only the one-button actions (UI_ACTIONS): `press_button` stays callable directly
-        (from the UI, with no params, it would press start_30s once with no way to pick)."""
-        return [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
+        """The UI is offered only the registered one-button actions (UI_OFFERED): `press_button` stays callable
+        directly (from the UI, with no params, it would press start_30s once with no way to pick)."""
+        return [a for a in super().availability(instance_id, world_state) if a.action_id in UI_OFFERED]
 
     def execute(self, action_id, params, ctx):
         if action_id in UI_ACTIONS:

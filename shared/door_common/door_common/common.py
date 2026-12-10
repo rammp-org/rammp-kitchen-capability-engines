@@ -466,6 +466,9 @@ CUROBO_DETOUR_FLOOR_DEG = 5.0  # legs shorter than this are measured against thi
 FREE_MOVE_MIN_Z = None  # m (arm base frame): no arm link or the tool lower than this on a cuRobo path (the table:
 # cuRobo's world has none). None: no floor. 11-10: an unchecked cuRobo move took the fingertips to z 0.03, under the
 # microwave's table (top ~0.19), and hit it
+FREE_MOVE_START_DIP_M = 0.005  # ... but a move asked for `from_under_floor` may start under it and leave it: until it
+# is over the floor it may not go this far under where it started. 12-08: home with a container held level left the
+# chair's forearm at z 0.239, 1 mm under the microwave's 0.24, and the open's move to its view pose was refused
 FREE_MOVE_MAX_SWING_RAD = np.radians(25.0)  # ... and no joint further than this past the straight start -> goal range
 FREE_MOVE_END_DEG = 2.0  # ... and the plan ends within this of the joints asked (cuRobo's pose fallback ends elsewhere)
 
@@ -527,15 +530,26 @@ def _lowest(rb, q):
     return best
 
 
-def path_below_floor(qs):
-    """Why a cuRobo path's joints `qs` take the arm below FREE_MOVE_MIN_Z, or "" (also with no floor set)."""
+def path_below_floor(qs, from_under_floor=False):
+    """Why a cuRobo path's joints `qs` take the arm below FREE_MOVE_MIN_Z, or "" (also with no floor set).
+    `from_under_floor`: a path that starts under the floor may leave it -- until it is over the floor it is held to
+    where it started, less FREE_MOVE_START_DIP_M, and to the floor from then on; it must get over it."""
     if FREE_MOVE_MIN_Z is None or len(qs) == 0:
         return ""
     rb = make_sim()[1]
+    start = None  # the lowest point of a start under the floor, until the path is over the floor
     for i, q in enumerate(qs):
         z, link = _lowest(rb, q)
-        if z < FREE_MOVE_MIN_Z:
+        if z >= FREE_MOVE_MIN_Z:
+            start = None
+        elif from_under_floor and i == 0:
+            start = z
+        elif start is None:
             return f"{link} down to z {z:.3f} at sample {i}/{len(qs)}, under the floor {FREE_MOVE_MIN_Z:.2f}"
+        elif z < start - FREE_MOVE_START_DIP_M:
+            return f"{link} down to z {z:.3f} at sample {i}/{len(qs)}, under where it started ({start:.3f})"
+    if start is not None:
+        return f"{link} still at z {z:.3f} at the end, under the floor {FREE_MOVE_MIN_Z:.2f}"
     return ""
 
 
@@ -555,17 +569,20 @@ def path_not_in_front(qs, in_front):
     return ""
 
 
-def free_move_problem(ai, start, q_goal, in_front=None, end_tool_tol=None, keep_shape=True):
+def free_move_problem(
+    ai, start, q_goal, in_front=None, end_tool_tol=None, keep_shape=True, from_under_floor=False, asked=None
+):
     """cuRobo's plan to joints `q_goal` from joints `start` (plan_to_joints, nothing moves) and why it can't be run as
     it is, "" when it can: the floor (path_below_floor), the tool in front (path_not_in_front), no joint swinging
     FREE_MOVE_MAX_SWING_RAD past its straight range, the end within FREE_MOVE_END_DEG of `q_goal` (or, with
     `end_tool_tol` (m, deg), the tool there). A plan refused only for a full-speed limit is asked again
-    (CUROBO_RETRIES). Returns (plan, why)."""
+    (CUROBO_RETRIES). `from_under_floor`: as path_below_floor's. `asked`: that plan, asked already (from `start`, to
+    `q_goal`). Returns (plan, why)."""
     start = np.asarray(start, dtype=float)
     big = reconfiguration(start, q_goal) if keep_shape else ""
     if big:
         return None, big
-    pl = ai.plan_to_joints(q_goal, start)
+    pl = ai.plan_to_joints(q_goal, start) if asked is None else asked
     for _ in range(CUROBO_RETRIES):
         if pl.success or _over_limit(pl.message) is None:
             break
@@ -573,7 +590,7 @@ def free_move_problem(ai, start, q_goal, in_front=None, end_tool_tol=None, keep_
     if not pl.success or len(pl.q) == 0:
         return pl, f"cuRobo can't plan it ({pl.message})"
     qs = np.asarray(pl.q, dtype=float)
-    low = path_below_floor(qs) or path_not_in_front(qs, in_front)
+    low = path_below_floor(qs, from_under_floor) or path_not_in_front(qs, in_front)
     if low:
         return pl, f"cuRobo's path takes the {low}"
     off = np.abs(np.array([short_delta(start, q) for q in qs]))
@@ -615,10 +632,10 @@ def reconfiguration(start, q_goal, max_deg=None):
 FREE_MOVE_DIRECT_STEPS = 40  # the direct joint path (direct_move_problem) is checked at this many points
 
 
-def direct_move_problem(start, q_goal, keep_shape=True):
+def direct_move_problem(start, q_goal, keep_shape=True, from_under_floor=False):
     """Why the direct joint path `start` -> `q_goal` (every joint the short way, together) can't be run, or "": the
-    chair and user (keep_out_message, with CHAIR_SIM_MARGIN_M) and the floor (path_below_floor), at
-    FREE_MOVE_DIRECT_STEPS points along it."""
+    chair and user (keep_out_message, with CHAIR_SIM_MARGIN_M) and the floor (path_below_floor, `from_under_floor`
+    as its), at FREE_MOVE_DIRECT_STEPS points along it."""
     start = np.asarray(start, dtype=float)
     big = reconfiguration(start, q_goal) if keep_shape else ""
     if big:
@@ -630,20 +647,23 @@ def direct_move_problem(start, q_goal, keep_shape=True):
         ko = keep_out_message(rb, q)
         if ko is not None:
             return f"the direct joint path, {k}/{FREE_MOVE_DIRECT_STEPS} of the way: {ko}"
-    low = path_below_floor(qs)
+    low = path_below_floor(qs, from_under_floor)
     return f"the direct joint path: {low}" if low else ""
 
 
-def checked_curobo_move(ai, q_goal, label, speed_scale=None, in_front=None, end_tool_tol=None, keep_shape=True):
+def checked_curobo_move(
+    ai, q_goal, label, speed_scale=None, in_front=None, end_tool_tol=None, keep_shape=True, from_under_floor=False
+):
     """cuRobo's plan to joints `q_goal` from where the arm is, checked (free_move_problem), then run EXACTLY
-    (execute_joint_trajectory), not planned again. Raises Refused before anything moves when a check fails; returns
-    whether the motion succeeded."""
-    pl, why = free_move_problem(ai, ai.raw_joints(), q_goal, in_front, end_tool_tol, keep_shape)
+    (execute_joint_trajectory), not planned again. `from_under_floor`: the arm may be under the floor now and leave
+    it (path_below_floor). Raises Refused before anything moves when a check fails; returns whether the motion
+    succeeded."""
+    pl, why = free_move_problem(ai, ai.raw_joints(), q_goal, in_front, end_tool_tol, keep_shape, from_under_floor)
     if why:  # cuRobo's path refused: the direct joint path, if it is clear (move_joints checks the keep-out again)
         direct = (
             "no in_front check for it"
             if in_front is not None
-            else direct_move_problem(ai.raw_joints(), q_goal, keep_shape)
+            else direct_move_problem(ai.raw_joints(), q_goal, keep_shape, from_under_floor)
         )
         if direct:
             raise Refused(f"{label}: {why}; {direct} -- nothing moved.")
@@ -703,13 +723,22 @@ def pose_plan_problem(ai, start, pos, quat, hold=0, keep_shape=True, tries=1, ma
     start = np.asarray(start, dtype=float)
     pl, why = None, ""
     for _ in range(max(1, int(tries))):
-        pl = ai.plan_to_pose(pos, quat, start, hold)
+        pl, repeat = ai.plan_to_pose(pos, quat, start, hold), False
         for _ in range(CUROBO_RETRIES):
             if pl.success or _over_limit(pl.message) is None:
                 break
-            pl = ai.plan_to_pose(pos, quat, start, hold)
+            again = ai.plan_to_pose(pos, quat, start, hold)
+            repeat = not again.success and again.message == pl.message
+            pl = again
+            if repeat:  # the same refusal, number for number (11-19: six in a row): asking again won't change it
+                break
         if not pl.success or len(pl.q) == 0:
-            why = f"cuRobo can't plan it ({pl.message})"
+            failed = f"cuRobo can't plan it ({pl.message})"
+            if repeat or failed == why or "IK_FAIL" in str(pl.message):
+                # IK_FAIL: no collision-free joints at the goal from any of cuRobo's IK seeds; 11-19 none of the
+                # re-asks passed (a run asked 10, each ~0.2 s). The same refusal twice: the same answer again.
+                return pl, failed
+            why = failed
             continue
         qs = np.asarray(pl.q, dtype=float)
         why = (reconfiguration(start, qs[-1], max_joint_deg) if keep_shape else "") or path_below_floor(qs)
@@ -781,10 +810,16 @@ def through_curobo_knots(ai, knots, label, speed_scale=None, gains=None, speeds=
     return ai.go_to_joint_configs(targets, label, **go_to)
 
 
+GRIPPER_ON_THE_MOVE_SPEED = 0.2  # the fingers' speed (0..1 of the closing speed) while the arm moves (12-08, the user:
+#   slower; self.arm's default is rammp_arm.GRIPPER_SPEED, 0.5)
+
+
 def gripper_on_the_move(ai, position, label, **kw):
     """Start ai.gripper(position, **kw) in a thread so the arm can move meanwhile (self.arm may be called from any
-    thread during an action; the gripper is its own setpoint stream). Returns wait(): blocks until the gripper call
-    has ended, re-raises what it raised (Cancelled, Refused), returns its result."""
+    thread during an action; the gripper is its own setpoint stream), at GRIPPER_ON_THE_MOVE_SPEED unless `speed` is
+    given. Returns wait(): blocks until the gripper call has ended, re-raises what it raised (Cancelled, Refused),
+    returns its result."""
+    kw.setdefault("speed", GRIPPER_ON_THE_MOVE_SPEED)
     out = {}
 
     def run():

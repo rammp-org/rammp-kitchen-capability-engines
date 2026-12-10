@@ -7,11 +7,11 @@
 ## What it does
 
 Presses one button on the microwave's control panel with the Kinova arm. Its action
-`press_button` finds the microwave (scene camera first, then the wrist camera's dome detector),
+`press_button` finds the microwave (scene camera first, then the wrist camera's button model),
 stages in front of the panel with a cuRobo move, re-detects the button from about 25 cm, plans and
 gates every straight leg in a kinematic sim, then goes to a pre-press spot, presses by touch (the
 driver's `ee_twist` stream, stopped by the wrist torques), and returns to where the arm started.
-The UI runs it through five one-button actions (below). It is activated when the user selects a
+The UI is offered one one-button action, Start (below). It is activated when the user selects a
 `microwave`. Without it, no kitchen task can start the
 microwave.
 
@@ -59,10 +59,10 @@ Served under `/button_press/`, types from `rammp_orchestrator_interfaces`:
 | `/button_press/control`        | `srv/Control`          | Pause, resume, cancel the running action      |
 | `/button_press/hibernate`      | `srv/Hibernate`        | Drop the selection                            |
 
-| Action                                                                               | Params                                                                                                                                                                              | Result payload                                            |
-| ------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
-| `press_button`                                                                       | `target` (`start_30s` default, `timer_clock`, `stop_eco`, `power_level`, `wgt_time_defrost`), `presses` (0–10, default 1; 0 = go to the spot and back), `no_return` (default false) | `{"dry_run", "pressed", "returned", "moved", "log_file"}` |
-| `press_start`, `press_power`, `press_timer_clock`, `press_defrost`, `press_stop_eco` | none from the UI (the count is asked on the panel); standalone, `presses` (default 1)                                                                                               | the same                                                  |
+| Action         | Params                                                                                                                                                                              | Result payload                                            |
+| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| `press_button` | `target` (`start_30s` default, `timer_clock`, `stop_eco`, `power_level`, `wgt_time_defrost`), `presses` (0–10, default 1; 0 = go to the spot and back), `no_return` (default false) | `{"dry_run", "pressed", "returned", "moved", "log_file"}` |
+| `press_start`  | none from the UI (the count is asked on the panel); standalone, `presses` (default 1)                                                                                               | the same                                                  |
 
 A failed action's `error_code` is `<step>_failed`, the step being `preflight`, `detect`, `stage`,
 `redetect`, `plan`, `approach`, `press` or `return`; the node's log says why ("HOLDING HERE": the
@@ -76,12 +76,14 @@ cancel during those steps. Move the arm clear by hand before the next action.
 make action CAP=button_press ACTION=press_button PARAMS='{"target": "start_30s"}'
 ```
 
-`availability()` offers the UI only the five one-button actions; `press_button` stays callable
+`availability()` offers the UI only the registered one-button action; `press_button` stays callable
 directly (`make action`, a goal), unchanged.
 
 ### The UI's one-button actions
 
-Each presses one button, then returns the arm to where it started (`node.py` `UI_ACTIONS`):
+Each presses one button, then returns the arm to where it started (`node.py` `UI_ACTIONS`). Only
+`press_start` is registered for now (`UI_OFFERED`, 2026-12-08): the pitched press and its aim are set up
+for START. The others are a line in `UI_OFFERED` away:
 
 | Action              | `target`           | Panel name  |
 | ------------------- | ------------------ | ----------- |
@@ -139,24 +141,25 @@ ROS parameters, declared with defaults under `params:` in the real fragment (fla
 deployment sets one per robot with an `overrides:` entry in its profile; sheppy passes them as a
 params file.
 
-| Name                  | Default (fragment)     | Meaning                                                                                                                                            |
-| --------------------- | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `use_orchestrator`    | `true`                 | `false` runs standalone: no registration, drive it by CLI                                                                                          |
-| `mock`                | `false`                | `true` skips hardware (the mock alternative sets it)                                                                                               |
-| `ui_bridge_node_name` | `ui_bridge_node`       | The UI bridge node the panels go to (`/<name>/request_user_input`)                                                                                 |
-| `allow_execute`       | `false`                | `true` lets the action move the arm. Attended runs only                                                                                            |
-| `mount_rpy_deg`       | `[0.0, 30.0, 0.0]`     | The arm base's orientation in `arm_mount` (the robot's `mount.yaml`)                                                                               |
-| `camera_frame`        | `""`                   | Wrist camera optical frame; `""` = the colour image's own `frame_id`                                                                               |
-| `camera_ns`           | `/wrist_camera`        | Wrist camera namespace                                                                                                                             |
-| `depth_topic`         | `depth/image_rect_raw` | Wrist depth under `camera_ns`, aligned to colour                                                                                                   |
-| `far`                 | `scene`                | First look: `scene` (scene camera, falls back to wrist) or `wrist`                                                                                 |
-| `scene_ns`            | `/scene_camera`        | Scene camera namespace                                                                                                                             |
-| `scene_depth_topic`   | `depth/image_rect_raw` | Scene depth under `scene_ns`                                                                                                                       |
-| `detections`          | `true`                 | Narrow the scene search to the segmenter's microwave box                                                                                           |
-| `prepress_aim_mm`     | `[0.0, 0.0]`           | The pre-press spot this far off the button's detected centre, x right / y up (mm): the per-rig sideways correction                                 |
-| `log_dir`             | `/button_press_data`   | A folder per action here: `run.jsonl`, `console.log`, `bag/`; `""` = none                                                                          |
-| `record_bag`          | `true`                 | A rosbag of every run in its folder (`bag.py`): cameras at `bag_frame_hz`, arm state at 10 Hz, every node's WARN+ log, tf. Skipped under 2 GB free |
-| `bag_frame_hz`        | `1.0`                  | Camera frames a second in the rosbag                                                                                                               |
+| Name                  | Default (fragment)             | Meaning                                                                                                                                            |
+| --------------------- | ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `use_orchestrator`    | `true`                         | `false` runs standalone: no registration, drive it by CLI                                                                                          |
+| `mock`                | `false`                        | `true` skips hardware (the mock alternative sets it)                                                                                               |
+| `ui_bridge_node_name` | `ui_bridge_node`               | The UI bridge node the panels go to (`/<name>/request_user_input`)                                                                                 |
+| `allow_execute`       | `false`                        | `true` lets the action move the arm. Attended runs only                                                                                            |
+| `mount_rpy_deg`       | `[0.0, 30.0, 0.0]`             | The arm base's orientation in `arm_mount` (the robot's `mount.yaml`)                                                                               |
+| `camera_frame`        | `""`                           | Wrist camera optical frame; `""` = the colour image's own `frame_id`                                                                               |
+| `camera_ns`           | `/wrist_camera`                | Wrist camera namespace                                                                                                                             |
+| `depth_topic`         | `depth/image_rect_raw`         | Wrist depth under `camera_ns`, aligned to colour                                                                                                   |
+| `far`                 | `scene`                        | First look: `scene` (scene camera, falls back to wrist) or `wrist`                                                                                 |
+| `scene_ns`            | `/scene_camera`                | Scene camera namespace                                                                                                                             |
+| `scene_depth_topic`   | `depth/image_rect_raw`         | Scene depth under `scene_ns`                                                                                                                       |
+| `detections`          | `true`                         | Narrow the scene search to the segmenter's microwave box                                                                                           |
+| `prepress_aim_mm`     | `[7.0, -11.0]`                 | The pre-press spot this far off the button's detected centre, x right / y up (mm): gen_1_5's, one fingertip's top edge on the button (README)      |
+| `log_dir`             | `/button_press_data`           | A folder per action here: `run.jsonl`, `console.log`, `bag/`; `""` = none                                                                          |
+| `button_engine_dir`   | `/config/button_press/engines` | The button model's TensorRT engine is built into and read from here (`build_button_engine`); none there or `""` = the weights on torch             |
+| `record_bag`          | `true`                         | A rosbag of every run in its folder (`bag.py`): cameras at `bag_frame_hz`, arm state at 10 Hz, every node's WARN+ log, tf. Skipped under 2 GB free |
+| `bag_frame_hz`        | `1.0`                          | Camera frames a second in the rosbag                                                                                                               |
 
 **Collision checking** (`collision.py`): every panel estimate (the first look, the re-detect at
 staging) models the microwave and its counter as boxes. Execute runs load them into cuRobo's world

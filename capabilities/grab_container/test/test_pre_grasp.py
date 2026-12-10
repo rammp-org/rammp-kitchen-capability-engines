@@ -71,3 +71,43 @@ def test_a_shoulder_forward_view_is_resolved_and_its_pre_grasp_keeps_the_shoulde
 def test_out_of_reach_refuses(model):
     with pytest.raises(grasp.Abort, match="no pre-grasp within"):
         grasp.nearest_pre(model, *target([1.4, 0.0, 0.2], [1.0, 0.0], 0.0), VIEW_Q)
+
+
+def test_fk_many_is_fk(model):
+    qs = np.random.default_rng(3).uniform(-3.0, 3.0, (50, 7))
+    positions, rotations, linear, angular = model.fk_many(qs)
+    for i, q in enumerate(qs):
+        p, R, lin, ang = model.fk(q)
+        assert np.allclose(positions[i], p, atol=1e-12) and np.allclose(rotations[i], R.as_matrix(), atol=1e-12)
+        assert np.allclose(linear[i], lin, atol=1e-12) and np.allclose(angular[i], ang, atol=1e-12)
+
+
+def test_the_attended_grab_of_2026_12_08_gets_its_pre_grasp_back(model):
+    """gen_1_5 2026-12-08 16:17 (hybrid, succeeded): from the view [120, -52, 165, -75, -84, -112, 9] deg the pre-grasp
+    8 cm back was [127, -93, 155, -127, -124, -63, 28] deg (both logged to the degree). The batched search finds that
+    pre-grasp again, as near the view."""
+    view = np.radians([120, -52, 165, -75, -84, -112, 9])
+    logged = np.radians([127, -93, 155, -127, -124, -63, 28])
+    p, R, _, _ = model.fk(logged)
+    q, change = grasp.nearest_pre(model, p, R.as_quat(), view)
+    assert np.degrees(np.max(np.abs(grasp._wrap(np.asarray(q) - logged)))) < 4
+    assert np.degrees(change) <= np.degrees(np.max(np.abs(grasp._wrap(logged - view)))) + 1
+
+
+def test_ik_near_solutions_reach_the_goal_inside_the_limits(model):
+    rng = np.random.default_rng(5)
+    hi = np.radians(grasp.PRE_LIMIT_DEG)
+    solved = 0
+    for _ in range(20):
+        grasp_point = [rng.uniform(0.65, 0.95), rng.uniform(-0.3, 0.3), rng.uniform(0.2, 0.3)]
+        pre, quat = target(grasp_point, [np.cos(np.radians(-25)), np.sin(np.radians(-25))], 0.06)
+        found = grasp.ik_near(model, pre, quat, VIEW_Q, j2_max_deg=grasp.PRE_J2_MAX_DEG)
+        if found is None:
+            continue
+        solved += 1
+        q = grasp._wrap(np.asarray(found[0]))
+        p, R, _, _ = model.fk(q)
+        assert np.linalg.norm(p - pre) <= grasp.IK_POSITION_TOL_M
+        assert (R * Rotation.from_quat(quat).inv()).magnitude() <= grasp.IK_ROTATION_TOL_RAD + 1e-9
+        assert np.all(np.abs(q) <= hi + 1e-9) and np.degrees(q[1]) <= grasp.PRE_J2_MAX_DEG + 1e-9
+    assert solved >= 10

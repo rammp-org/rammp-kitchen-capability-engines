@@ -13,9 +13,15 @@ setup(
         (f"share/{package_name}", ["package.xml"]),
         (f"share/{package_name}/launch", [f"launch/{package_name}.launch.py"]),
         (f"share/{package_name}/urdf", glob("urdf/*.urdf")),
+        (f"share/{package_name}/models", glob("models/*.pt")),
     ],
     install_requires=["setuptools"],
     zip_safe=True,
     tests_require=["pytest"],
-    entry_points={"console_scripts": [f"{package_name}_node = {package_name}.node:main"]},
+    entry_points={
+        "console_scripts": [
+            f"{package_name}_node = {package_name}.node:main",
+            f"build_button_engine = {package_name}.button_model:main",
+        ]
+    },
 )

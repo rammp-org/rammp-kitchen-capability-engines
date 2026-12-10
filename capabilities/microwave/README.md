@@ -63,7 +63,7 @@ mw ros2 action send_goal --feedback /microwave/execute_action rammp_orchestrator
 
 ## UI
 
-The UI actions **Open Microwave Door** (`open_door_ui`) and **Close Microwave Door** (`close_door_ui`) run the
+The UI actions **Open Microwave Door** (`open_door`) and **Close Microwave Door** (`close_door`) run the
 whole open or close from one press, executing (the node still
 needs `allow_execute: true` and, for the UI, `use_orchestrator: true` in the profile's microwave overrides). A refused
 check before the grasp offers the same button again; a stop with the hand on the handle says so and is not retried.
@@ -102,8 +102,8 @@ From the command line, through the orchestrator (panels still show):
 
 ```bash
 mw ros2 service call /rammp_orchestrator/select_object rammp_orchestrator_interfaces/srv/SelectObject "{instance_id: 'microwave_1', perception_class: 'microwave'}"
-mw ros2 action send_goal --feedback /rammp_orchestrator/execute_action rammp_orchestrator_interfaces/action/ExecuteAction '{engine_id: microwave, action_id: open_door_ui, params_json: "{}"}'
-mw ros2 action send_goal --feedback /rammp_orchestrator/execute_action rammp_orchestrator_interfaces/action/ExecuteAction '{engine_id: microwave, action_id: close_door_ui, params_json: "{}"}'
+mw ros2 action send_goal --feedback /rammp_orchestrator/execute_action rammp_orchestrator_interfaces/action/ExecuteAction '{engine_id: microwave, action_id: open_door, params_json: "{}"}'
+mw ros2 action send_goal --feedback /rammp_orchestrator/execute_action rammp_orchestrator_interfaces/action/ExecuteAction '{engine_id: microwave, action_id: close_door, params_json: "{}"}'
 ```
 
 Under sheppy the microwave container bind-mounts this checkout's `capabilities/microwave/microwave` and

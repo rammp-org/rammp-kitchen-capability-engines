@@ -379,6 +379,7 @@ class WristCamera:
             "K": np.asarray(info.k, dtype=float).reshape(3, 3),
             "base_T_cam": self.base_T_cam(color.header.frame_id, color.header.stamp),
             "time": time.time(),
+            "stamp": color.header.stamp,  # the colour image's (the line-up's odom pose at the frame)
             "frame_id": self.camera_frame or color.header.frame_id,
             "box": self.appliance_box() if self.box_topic else self.fixed_box,
             "box2d": self.appliance_box_2d() if self.box2d_topic else None,

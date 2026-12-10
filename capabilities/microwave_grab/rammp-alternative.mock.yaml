@@ -10,7 +10,23 @@ container:
   ipc: host
   command: ["/module_ws/install/microwave_grab/lib/microwave_grab/microwave_grab_node"]
 params:
+  timeout_s: 45.0
+  impedance_in: 0.0
+  cavity_grasp_depth: -0.025
+  cavity_height_offset_m: -0.021
+  dock_check: true
+  dock_line_up_s: 0.0
+  dock_back_up_m: 0.17
+  # Gen 1.5 dock validated on 2026-12-08: mouth 5-30 cm right of the arm in arm_mount.
+  dock_depth_m: [0.85, 0.95]
+  dock_lateral_m: [-0.3, -0.05]
+  dock_yaw_deg: [-5.0, 5.0]
+  container_detector: sam3
+  brim_model_path: ""  # empty: packaged weights
   take_clear_min: 0.005  # 5 mm for local insertion, lift and withdrawal checks
+  cavity_pitch_deg: 16.0
+  cavity_brim_height_m: 0.06
+  cavity_lift_pitch_deg: -22.0
   door_geometry_file: /microwave_data/door.json
   planner_config: /config/robot/curobo/planner.yaml
   door_open_angle_deg: 90.0
@@ -24,12 +40,16 @@ params:
   record_bag: true
   bag_frame_hz: 1.0
   bag_state_hz: 25.0
+  # the run bag stops taking camera sets and SAM3 overlays at this size (MB; ~2.6 MB/s with both cameras at 1 Hz);
+  # state, TF and logs still go in
+  bag_max_mb: 500.0
   mock: true
-  take_approach_speed_scale: 0.3
-  take_exit_speed_scale: 0.3
+  take_approach_speed_scale: 0.6
+  take_exit_speed_scale: 0.6
   take_pullback_m: 0.05
-  # Measured successful tupperware-detection pose, 2026-11-18.
-  take_home_joints: [0.5830700922169674, -0.746675268515478, -1.6893474753519921, -2.0094160288537477, -1.0276813740962787, -1.7364811655886498, -3.0368779584762042]
+  # Fixed Gen 1.5 viewing pose from the attended 2026-12-08 retrieval tests.
+  # take_home_dock_m is unset so cavity-fit jitter does not shift this pose.
+  take_home_joints: [1.0097753127942104, -0.8058890118003784, -1.9679719638363122, -2.132933528036511, -1.0633739398539523, -1.8560778317599416, 3.104728829056719]
   # take_out with site fridge (direct goals, no UI button): its viewing pose (rad; default the fridge capability's start
   # pose, untried for a take-out), approach world, grasp height and line-in length. An executing fridge take-out is
   # refused unless fridge_accept_unmodeled_door: its world has no fridge, shelves or open door
@@ -54,3 +74,14 @@ subscribes:
   - /rosout
   - /arm/robot_description
   - /microwave_grab/sam3_overlay
+  - /base/odom
+  # the run bag (microwave_grab/bag.py): SAM3's scene-camera input, the arm's commands and control state, the
+  # driver's motion goals, this engine's status
+  - /scene_camera/color/image_raw
+  - /setpoint/gripper
+  - /control_status
+  - /stream_status
+  - /execute_joint_trajectory/_action/status
+  - /go_to_joint_config/_action/status
+  - /go_to_joint_configs/_action/status
+  - /microwave_grab/status

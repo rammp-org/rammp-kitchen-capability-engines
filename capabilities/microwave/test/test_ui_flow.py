@@ -19,7 +19,7 @@ NODE = ROOT / "capabilities/microwave/microwave/node.py"
 sys.path.insert(0, str(ROOT / "shared/capability_ui"))
 
 from capability_ui import panels  # noqa: E402
-from capability_ui.panels import DONE, NOTICE_TIMEOUT_S, PROMPT_TIMEOUT_S, STOP, STOPPED_MESSAGE, RunUI  # noqa: E402
+from capability_ui.panels import DONE, PROMPT_TIMEOUT_S, STOP, STOPPED_MESSAGE, RunUI  # noqa: E402
 
 
 def load(path, names, methods=None, **scope):
@@ -138,7 +138,7 @@ def flow():
 
     scope = load(
         NODE,
-        {"UI_ACTIONS", "UI_TITLE", "UI_DONE", "_PanelCtx"},
+        {"UI_ACTIONS", "UI_TITLE", "UI_DONE", "UI_NOT_HOME", "_PanelCtx"},
         {"_ui_run", "_ui_stopped_note"},
         EngineError=EngineError,
         Cancelled=Cancelled,
@@ -179,7 +179,7 @@ def until_stopped(ctx, holding=None, node=None):
 
 def test_one_press_open_runs_the_open_executing(flow):
     node, ctx, _, _ = flow
-    assert node._ui_run("open_door_ui", ctx) == {"executed": True}
+    assert node._ui_run("open_door", ctx) == {"executed": True}
     node.execute.assert_called_once()
     action, params, run_ctx = node.execute.call_args.args
     assert (action, params) == ("open", {"execute": True, "push_open": True})
@@ -191,12 +191,22 @@ def test_one_press_open_runs_the_open_executing(flow):
     assert ctx.sent[-1]["buttons"] == [DONE]
 
 
+def test_an_open_that_did_not_return_home_is_done_and_says_so(flow):
+    node, ctx, _, _ = flow
+    node.execute.return_value = {"executed": True, "returned_home": False}
+    assert node._ui_run("open_door", ctx)["returned_home"] is False
+    assert ctx.sent[-1]["message"] == (
+        "Microwave door opened. The arm didn't return home: it is holding where it stopped."
+    )
+    assert ctx.sent[-1]["buttons"] == [DONE]
+
+
 def test_one_press_close_uses_the_settings_that_closed_it(flow):
     node, ctx, scope, _ = flow
-    node._ui_run("close_door_ui", ctx)
+    node._ui_run("close_door", ctx)
     action, params, _ = node.execute.call_args.args
     assert action == "close"
-    assert params == scope["UI_ACTIONS"]["close_door_ui"][2]
+    assert params == scope["UI_ACTIONS"]["close_door"][2]
     assert params["execute"]
 
 
@@ -204,7 +214,7 @@ def test_stop_while_opening_with_the_hand_on_the_handle(flow):
     node, ctx, _, _ = flow
     node.execute.side_effect = until_stopped(ctx, holding=True, node=node)
     with pytest.raises(Cancelled):
-        node._ui_run("open_door_ui", ctx)
+        node._ui_run("open_door", ctx)
     stopped = ctx.sent[-1]
     assert stopped["title"] == "Open microwave: stopped"
     assert stopped["message"].startswith(STOPPED_MESSAGE)
@@ -217,7 +227,7 @@ def test_stop_before_the_grasp_says_nothing_about_the_handle(flow):
     node, ctx, _, _ = flow
     node.execute.side_effect = until_stopped(ctx, holding=False, node=node)
     with pytest.raises(Cancelled):
-        node._ui_run("open_door_ui", ctx)
+        node._ui_run("open_door", ctx)
     assert ctx.sent[-1]["message"] == STOPPED_MESSAGE
 
 
@@ -225,7 +235,7 @@ def test_stop_when_holding_is_unknown_says_to_let_go_if_holding(flow):
     node, ctx, _, _ = flow
     node.execute.side_effect = until_stopped(ctx)  # never says (holding stays None)
     with pytest.raises(Cancelled):
-        node._ui_run("open_door_ui", ctx)
+        node._ui_run("open_door", ctx)
     assert ctx.sent[-1]["message"].endswith("If the hand is on the handle, let go of it before anything else.")
 
 
@@ -233,7 +243,7 @@ def test_stop_during_the_close_has_no_handle_note(flow):
     node, ctx, _, _ = flow
     node.execute.side_effect = until_stopped(ctx)
     with pytest.raises(Cancelled):
-        node._ui_run("close_door_ui", ctx)
+        node._ui_run("close_door", ctx)
     assert ctx.sent[-1]["message"] == STOPPED_MESSAGE
     assert ctx.sent[-1]["title"] == "Close microwave: stopped"
 
@@ -249,7 +259,7 @@ def test_a_stop_that_ends_as_an_engine_error_is_not_retried_or_reported_twice(fl
 
     node.execute.side_effect = run
     with pytest.raises(EngineError, match="stopped short"):
-        node._ui_run("open_door_ui", ctx)
+        node._ui_run("open_door", ctx)
     assert node.execute.call_count == 1
     assert [p["title"] for p in ctx.sent] == ["Open microwave", "Open microwave: stopped"]
 
@@ -263,7 +273,7 @@ def test_orchestrator_cancel_shows_no_stopped_notice(flow):
 
     node.execute.side_effect = run
     with pytest.raises(Cancelled):
-        node._ui_run("open_door_ui", ctx)
+        node._ui_run("open_door", ctx)
     assert [p["buttons"] for p in ctx.sent] == [[STOP]]
 
 
@@ -271,7 +281,7 @@ def test_recoverable_refusal_waits_for_explicit_retry_then_runs_again(flow):
     node, ctx, _, _ = flow
     ctx.answers = ["retry", "done"]
     node.execute.side_effect = [EngineError("refused", "no grasp passes the checks", True), {"executed": True}]
-    assert node._ui_run("open_door_ui", ctx)["executed"]
+    assert node._ui_run("open_door", ctx)["executed"]
     assert node.execute.call_count == 2
     retry = ctx.sent[1]
     assert retry["title"] == "Unable to open microwave"
@@ -287,7 +297,7 @@ def test_stop_at_the_retry_question_cancels_and_does_not_move_again(flow):
     ctx.answers = ["stop"]
     node.execute.side_effect = EngineError("refused", "no plan", True)
     with pytest.raises(Cancelled):
-        node._ui_run("open_door_ui", ctx)
+        node._ui_run("open_door", ctx)
     assert node.execute.call_count == 1
     assert ctx.cancelled()
 
@@ -298,7 +308,7 @@ def test_no_answer_to_the_retry_returns_the_refusal(flow):
     error = EngineError("refused", "no plan", True)
     node.execute.side_effect = error
     with pytest.raises(EngineError) as raised:
-        node._ui_run("open_door_ui", ctx)
+        node._ui_run("open_door", ctx)
     assert raised.value is error and raised.value.recoverable
     assert PROMPT_TIMEOUT_S <= clock.t < PROMPT_TIMEOUT_S + 1.0
     assert node.execute.call_count == 1
@@ -308,7 +318,7 @@ def test_holding_the_handle_is_reported_and_never_retried(flow):
     node, ctx, _, _ = flow
     node.execute.side_effect = EngineError("stopped", "the open stopped short -- still holding the handle", True)
     with pytest.raises(EngineError, match="holding the handle"):
-        node._ui_run("open_door_ui", ctx)
+        node._ui_run("open_door", ctx)
     assert node.execute.call_count == 1
     last = ctx.sent[-1]
     assert last["title"] == "Open microwave: failed"
@@ -321,7 +331,7 @@ def test_unrecoverable_failure_is_reported_without_retry(flow):
     node, ctx, _, _ = flow
     node.execute.side_effect = EngineError("bad_params", "bad speed", False)
     with pytest.raises(EngineError, match="bad speed"):
-        node._ui_run("close_door_ui", ctx)
+        node._ui_run("close_door", ctx)
     assert node.execute.call_count == 1
     assert "Bad speed." in ctx.sent[-1]["message"]
 
@@ -339,7 +349,7 @@ def test_cancel_while_waiting_to_retry_does_not_move_again(flow):
 
     clock.sleep = cancel_later
     with pytest.raises(Cancelled):
-        node._ui_run("open_door_ui", ctx)
+        node._ui_run("open_door", ctx)
     assert node.execute.call_count == 1
 
 
@@ -347,7 +357,7 @@ def test_execution_disabled_never_moves(flow):
     node, ctx, _, _ = flow
     node.cfg["allow_execute"] = False
     with pytest.raises(EngineError, match="disabled") as raised:
-        node._ui_run("close_door_ui", ctx)
+        node._ui_run("close_door", ctx)
     assert raised.value.recoverable and raised.value.error_code == "execution_disabled"
     node.execute.assert_not_called()
     assert ctx.sent[-1]["title"] == "Close microwave: not started"
@@ -360,7 +370,7 @@ def test_no_ui_session_returns_the_recoverable_error(flow):
     ctx.session = False
     node.execute.side_effect = EngineError("refused", "no plan", True)
     with pytest.raises(EngineError) as error:
-        node._ui_run("open_door_ui", ctx)
+        node._ui_run("open_door", ctx)
     assert error.value.recoverable
     assert node.execute.call_count == 1
 
@@ -369,15 +379,15 @@ def test_mock_says_nothing_moved(flow):
     node, ctx, _, _ = flow
     node.mock = True
     node.execute.return_value = {"executed": False, "mock": True}
-    node._ui_run("open_door_ui", ctx)
+    node._ui_run("open_door", ctx)
     assert "No arm motion" in ctx.sent[-1]["message"]
 
 
-def test_done_notice_is_bounded(flow):
+def test_a_success_ends_without_waiting_for_done(flow):
     node, ctx, _, clock = flow
     ctx.answers = [None]  # Done never tapped
-    assert node._ui_run("open_door_ui", ctx) == {"executed": True}
-    assert NOTICE_TIMEOUT_S <= clock.t < NOTICE_TIMEOUT_S + 1.0
+    assert node._ui_run("open_door", ctx) == {"executed": True}
+    assert clock.t < 1.0
 
 
 @pytest.fixture(autouse=True)
@@ -395,7 +405,7 @@ def test_a_refusal_shows_its_reason_and_what_to_do(flow):
         "refused", "NO DETECTION (1) after 3 retries -- the arm holds where it is", True
     )
     with pytest.raises(EngineError):
-        node._ui_run("open_door_ui", ctx)
+        node._ui_run("open_door", ctx)
     message = ctx.sent[1]["message"].replace(f"</>\n<{panels.UI_TEXT_STYLE}>", " ")
     assert message == (
         "The wrist camera couldn't see the microwave handle (3 tries). The arm is holding still. Make sure the handle "
@@ -413,7 +423,7 @@ def test_a_close_that_ended_false_names_what_its_run_said(flow):
 
     node.execute.side_effect = run
     with pytest.raises(EngineError):
-        node._ui_run("close_door_ui", ctx)
+        node._ui_run("close_door", ctx)
     message = ctx.sent[1]["message"].replace(f"</>\n<{panels.UI_TEXT_STYLE}>", " ")
     assert "no record of the microwave door being opened" in message
     assert "Open the door with Open Microwave Door first" in message
@@ -430,7 +440,7 @@ def test_the_arms_own_error_is_named_only_if_this_run_set_it(flow):
 
     node.execute.side_effect = run
     with pytest.raises(EngineError):
-        node._ui_run("open_door_ui", ctx)
+        node._ui_run("open_door", ctx)
     message = ctx.sent[1]["message"].replace(f"</>\n<{panels.UI_TEXT_STYLE}>", " ")
     assert "unexpected push or pull" in message and "emergency stop" not in message
 
@@ -443,7 +453,7 @@ def test_an_arm_error_that_isnt_an_engine_error_is_shown_then_raised(flow):
 
     node.execute.side_effect = EStopped("arm is E-STOPPED -- clear it first")
     with pytest.raises(EStopped):
-        node._ui_run("close_door_ui", ctx)
+        node._ui_run("close_door", ctx)
     last = ctx.sent[-1]
     assert last["title"] == "Close microwave: failed" and last["buttons"] == [DONE]
     assert "Release the emergency stop" in last["message"].replace(f"</>\n<{panels.UI_TEXT_STYLE}>", " ")
@@ -459,7 +469,7 @@ def test_the_stop_panel_follows_the_open_through_the_grasp_and_the_release(flow)
         return {"executed": True}
 
     node.execute.side_effect = run
-    node._ui_run("open_door_ui", ctx)
+    node._ui_run("open_door", ctx)
     assert [p[2] for p in ctx.progressed] == ["executing", "holding the handle", "let go of the handle"]
     assert ctx.progressed[1][3] is False  # passed on as it was: the hold isn't pausable
     assert [p["message"] for p in ctx.sent] == [
@@ -482,7 +492,7 @@ def test_no_panel_update_after_stop(flow):
 
     node.execute.side_effect = run
     with pytest.raises(Cancelled):
-        node._ui_run("open_door_ui", ctx)
+        node._ui_run("open_door", ctx)
     assert [p["title"] for p in ctx.sent] == ["Open microwave", "Open microwave: stopped"]
 
 
@@ -496,7 +506,7 @@ def test_orchestrator_cancel_that_ends_as_an_engine_error_shows_nothing_more(flo
 
     node.execute.side_effect = run
     with pytest.raises(EngineError, match="stopped short"):
-        node._ui_run("open_door_ui", ctx)
+        node._ui_run("open_door", ctx)
     assert node.execute.call_count == 1
     assert [p["buttons"] for p in ctx.sent] == [[STOP]]
 
@@ -517,6 +527,6 @@ def test_a_panel_update_that_raises_never_stops_the_open(flow):
         return {"executed": True}  # the open goes on past the failed update
 
     node.execute.side_effect = run
-    assert node._ui_run("open_door_ui", ctx) == {"executed": True}
+    assert node._ui_run("open_door", ctx) == {"executed": True}
     assert ctx.sent[-1]["message"] == "Microwave door opened."
     node.get_logger().warning.assert_called_once()

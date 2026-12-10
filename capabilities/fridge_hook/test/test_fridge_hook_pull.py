@@ -93,14 +93,14 @@ def test_hook_refuses_if_the_door_sweep_gate_is_blocked():
     assert planner.deadline is None
 
 
-def run_hook_pull(swing_ok, end_closure, *, finished=True, moment=-0.010, end_deg=94.0, polls=()):
+def run_hook_pull(swing_ok, end_closure, *, finished=True, moment=-0.010, end_deg=94.0, polls=(), let_go=False):
     """execute_open's hook branch on stand-ins. `polls`: gripper readings the grip watch sees while the pull runs."""
     from contextlib import nullcontext
 
     from fridge_hook import pull_checks
 
     tree = ast.parse(MODULE.read_text())
-    wanted = ("execute_open", "note_pull")
+    wanted = ("execute_open", "note_pull", "save_lost_door_angle", "may_let_go")
     body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in wanted]
     push = Mock()
     saved = Mock()
@@ -124,6 +124,7 @@ def run_hook_pull(swing_ok, end_closure, *, finished=True, moment=-0.010, end_de
         GRASP_TRACK_ABORT_M=0.03,
         REPLAN_DEG=1.0,
         HOOK_ANGLE_DEG=94.0,
+        HOOK_LET_GO=let_go,
         HOOK_CLOSURE=0.82,
         HOOK_FORCE=0.15,
         GRIP_CHECK="off",
@@ -196,11 +197,67 @@ def test_hook_stopped_part_way_keeps_the_door_file_for_release_only():
 
 
 def test_hook_bar_leaving_the_jaws_stops_the_pull():
-    scope, arm, planner, plan, push, _ = run_hook_pull(True, 0.82, polls=(0.728, 0.80, 0.82, 0.82, 0.82))
+    scope, arm, planner, plan, push, saved = run_hook_pull(True, 0.82, polls=(0.728, 0.80, 0.82, 0.82, 0.82))
     with pytest.raises(GripLost, match="GRIP LOST"):
         scope["execute_open"](arm, planner, plan, fast=True)
     push._release.assert_not_called()
     assert scope["LAST_CHECKS"]["grip"]["lost"]["closure"] == 0.82
+    # 12-09: the door file still said the firm pull's 8 deg, and the close refused the open door
+    assert saved.call_args.kwargs == {"door_open_deg": 94.0, "open_sign": -1}
+
+
+@pytest.mark.parametrize(
+    "end_deg, counts",
+    [
+        (94.0, True),  # 12-09 170926: the door pulled open, then the jaws crept 0.05 closed
+        (82.0, False),  # 12-09 170459: short of the open band
+        (30.0, False),  # any angle: the jaws were on the bar
+    ],
+)
+def test_a_grip_lost_in_the_light_pull_lets_go_and_backs_off(end_deg, counts):
+    polls = (0.728, 0.80, 0.82, 0.82, 0.82)
+    scope, arm, planner, plan, push, saved = run_hook_pull(True, 0.82, end_deg=end_deg, polls=polls, let_go=True)
+    assert scope["execute_open"](arm, planner, plan, fast=True)  # run() backs off and goes home
+    push._release.assert_called_once_with(arm, early=True, hold=True)  # the jaws open first
+    assert plan["after"].replan  # the back-off planned again from where the arm stopped
+    assert plan["hook_short"] is not counts
+    assert plan["hook_grip_lost_deg"] == pytest.approx(end_deg)
+    assert saved.call_args.kwargs["door_open_deg"] == pytest.approx(end_deg)
+    assert scope["LAST_CHECKS"]["grip"]["lost"]["closure"] == 0.82
+
+
+def test_with_let_go_off_a_grip_loss_stops_at_the_handle():
+    polls = (0.728, 0.80, 0.82, 0.82, 0.82)
+    scope, arm, planner, plan, push, saved = run_hook_pull(True, 0.82, end_deg=82.0, polls=polls, let_go=False)
+    with pytest.raises(GripLost, match="release_only"):
+        scope["execute_open"](arm, planner, plan, fast=True)
+    push._release.assert_not_called()
+    assert saved.call_args.kwargs["door_open_deg"] == pytest.approx(82.0)
+
+
+def test_the_jaws_closing_on_the_bar_marks_the_grasp():
+    scope, arm, planner, plan, push, _ = run_hook_pull(True, 0.70, polls=(0.728, 0.71, 0.70))
+    assert "grasped" not in plan
+    scope["execute_open"](arm, planner, plan, fast=True)
+    assert plan["grasped"] is True
+
+
+@pytest.mark.parametrize(
+    "lost, hand, door_deg",
+    [
+        ({"door_deg": -82.4}, 85.0, 82.4),  # where the jaws lost the bar: the door is free from there
+        ({"door_deg": None}, 85.0, 85.0),  # no angle at the loss: the hand's at the stop
+        (None, 94.5, 94.5),  # empty jaws at the end (is_empty), no loss latched
+        ({"door_deg": None}, float("nan"), None),  # neither: the file is left as it is
+    ],
+)
+def test_a_grip_loss_saves_the_angle_the_door_reached(lost, hand, door_deg):
+    scope, *_, saved = run_hook_pull(True, 0.82)
+    scope["save_lost_door_angle"](SimpleNamespace(lost=lost), hand, -1)
+    if door_deg is None:
+        saved.assert_not_called()
+    else:
+        assert saved.call_args.kwargs == {"door_open_deg": pytest.approx(door_deg), "open_sign": -1}
 
 
 def test_hook_fingers_reopened_is_not_a_success():
@@ -365,7 +422,15 @@ def run_firm_pull(
     from fridge_hook import pull_checks
 
     tree = ast.parse(MODULE.read_text())
-    wanted = ("execute_open", "note_pull", "hook_firm_pull", "hand_force", "held_point")
+    wanted = (
+        "execute_open",
+        "note_pull",
+        "hook_firm_pull",
+        "hand_force",
+        "held_point",
+        "save_lost_door_angle",
+        "may_let_go",
+    )
     body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in wanted]
     ai = FirmArm(hold_force, **arm)
 
@@ -394,6 +459,7 @@ def run_firm_pull(
         GRASP_TRACK_ABORT_M=0.03,
         REPLAN_DEG=1.0,
         HOOK_ANGLE_DEG=94.0,
+        HOOK_LET_GO=False,
         HOOK_CLOSURE=0.82,
         HOOK_FORCE=0.15,
         HOOK_FIRM_DEG=8.0,
@@ -497,6 +563,12 @@ def test_a_bar_lost_after_the_jaws_loosen_stops_the_arm():
         scope["execute_open"](ai, planner, plan, fast=True)
     assert scope["LAST_CHECKS"]["grip"]["lost"]["closure"] == 0.82
     scope["P"]._release.assert_not_called()
+    # 12-09: the door file kept the firm pull's angle, and the close after it refused the open door. The
+    # light pull's loss writes it again: the angle at the loss
+    calls = scope["save_door_geometry"].call_args_list
+    saved = [c.kwargs["door_open_deg"] for c in calls if "door_open_deg" in c.kwargs]
+    assert len(saved) == 2  # the firm pull's, then the loss's
+    assert saved[-1] == pytest.approx(abs(scope["LAST_CHECKS"]["grip"]["lost"]["door_deg"]))
 
 
 def test_a_light_close_that_meets_no_bar_stops_before_the_rest_of_the_pull():
@@ -543,6 +615,9 @@ def test_hook_lineup_is_the_front_grasps_first_unless_set():
             closed_door=Mock(),
             standoffs=lambda cand: [0.12, 0.08],
             approach_goals=lambda model, cand, standoff: used.append(standoff),
+            _library_hints=lambda planner, geom, cand, standoff: (None, None),  # no plan library
+            LIBRARY_REFUSE=False,
+            _hook_from=lambda planner, goals, q0, model, cand, geom, lags: None,
             HOOK_LINEUP_M=lineup,
             HOOK_TILT_DEG=5,
             say=Mock(),
@@ -555,7 +630,8 @@ def test_hook_lineup_is_the_front_grasps_first_unless_set():
     assert used == [0.12, 0.08]
 
 
-def test_optional_home_keeps_the_open_door_and_omits_the_handle_padding():
+@pytest.mark.parametrize("home_speed", [None, 1.0])
+def test_optional_home_keeps_the_open_door_and_omits_the_handle_padding(home_speed):
     tree = ast.parse(MODULE.read_text())
     back_off = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "HookBackOff")
     execute = next(node for node in back_off.body if isinstance(node, ast.FunctionDef) and node.name == "execute")
@@ -563,7 +639,9 @@ def test_optional_home_keeps_the_open_door_and_omits_the_handle_padding():
     planner = Mock()
     arm = Mock()
     arm.get_state.return_value = {"position": np.zeros(7)}
-    planned = SimpleNamespace(title="back off after hook pull", motion=SimpleNamespace(q0=np.zeros(7)))
+    planned = SimpleNamespace(
+        title="back off after hook pull", motion=SimpleNamespace(q0=np.zeros(7)), home_speed=home_speed
+    )
     scope = {
         "np": np,
         "pl": SimpleNamespace(START_TOL_DEG=2.0, _short_delta=np.subtract),
@@ -571,13 +649,17 @@ def test_optional_home_keeps_the_open_door_and_omits_the_handle_padding():
         "load_door": lambda: {"door_open_deg": 94.0},
         "FridgeModel": Mock(return_value=model),
         "HOOK_HOME_PRESET": "home",
+        "PRESET_JOINTS": None,  # open_hook_home_ahead off (or no joints): go_to_preset after the back-off
     }
     exec(compile(ast.Module(body=[execute], type_ignores=[]), str(MODULE), "exec"), scope)
     assert scope["execute"](planned, arm, planner)
     model.no_handle.assert_called_once_with(94.0)
     model.full.assert_not_called()
     planner.push_world.assert_called_once_with(model.no_handle.return_value, "the open door, no handle")
-    arm.go_to_preset.assert_called_once_with("home")
+    if home_speed is None:
+        arm.go_to_preset.assert_called_once_with("home")
+    else:  # as fast as the approach came in
+        arm.go_to_preset.assert_called_once_with("home", speed_scale=home_speed)
 
 
 def test_the_contact_thresholds_are_raised_at_the_handle_before_the_jaws_close():
