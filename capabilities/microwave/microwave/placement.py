@@ -7,7 +7,8 @@ facing the microwave. The chair's pose in it: `out_m` (how far out from the door
 `up_m` (the arm base's height relative to the handle) and `yaw_deg` (the arm base's x axis turned from pointing
 straight at the door; positive: turned to the right of someone facing the microwave).
 
-Each record goes into the run log (event "placement") and is appended to DATA_DIR/placements.jsonl with the outcome."""
+Each record goes into the run log (event "placement") and, with debug files on (common.DEBUG_FILES), is appended to
+DATA_DIR/placements.jsonl with the outcome. Nothing reads the file back."""
 
 import json
 import time
@@ -41,8 +42,8 @@ def chair_in_microwave(handle, normal):
 
 def record(log, task, handle, normal, source, ok, error=None, **extra):
     """Log where the chair stood for this `task` run ("open" / "close"): the run log `log`'s "placement" event, a line
-    of the console, and a line of DATA_DIR/placements.jsonl with whether the run succeeded (`ok`, `error`). `source`:
-    where the handle and normal came from. Never raises: a failed write is said, not fatal."""
+    of the console, and (common.DEBUG_FILES) a line of DATA_DIR/placements.jsonl with whether the run succeeded
+    (`ok`, `error`). `source`: where the handle and normal came from. Never raises: a failed write is said."""
     try:
         chair = chair_in_microwave(handle, normal)
         entry = {
@@ -64,6 +65,8 @@ def record(log, task, handle, normal, source, ok, error=None, **extra):
             f"{abs(chair['right_m']) * 100:.0f} cm to its {side} (facing it), turned {chair['yaw_deg']:+.1f} deg "
             f"from square -- {PLACEMENTS_FILE}"
         )
+        if not dc.DEBUG_FILES:
+            return
         with open(dc.DATA_DIR / PLACEMENTS_FILE, "a") as f:
             f.write(json.dumps(entry) + "\n")
     except Exception as e:  # noqa: BLE001 -- the log must not stop the task

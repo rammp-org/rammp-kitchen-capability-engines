@@ -53,6 +53,10 @@ def _schema(default):
 PARAMS = {
     "allow_execute": False,
     "data_dir": "/microwave_data",
+    # each run's debug files in data_dir: the run log (runs/<time>_<what>/: run.json, arm.npz, camera frames,
+    # console.log, a dry run's plan.json), every detection frame (detections/) and placements.jsonl. Off by default:
+    # the demo writes only door.json, which the close reads back
+    "debug_files": False,
     # mock (mock:=true) only: force the plan/gate stage's result (the reconfiguration check and whatever the
     # capability chains after it, e.g. push-open plannability -- door_common.open_door.MOCK_AFTER_SWING) instead of
     # asking cuRobo for real against a test URDF that wasn't built to agree with it. Both outcomes land on the same
@@ -111,15 +115,15 @@ PARAMS = {
     # ... and the grasp itself (m, arm base to the grasp point): the farthest point of the open, since the handle
     # swings toward the arm as the door opens. Raise it with max_reach_m (the swing's first waypoint is the grasp)
     "grasp_max_reach_m": shared_open.MAX_REACH,
-    # every run also records a rosbag into its run folder (bag.RunBag): the wrist and scene cameras' colour, depth
-    # and intrinsics bag_frame_hz times a second, and TF. A 640x400 frame (colour + depth) is ~1.3 MB, so at 0.5 Hz
-    # the two cameras are ~75 MB a minute; past bag_max_mb no more frames (TF still). The arm's joints are in the
-    # run's arm.npz (RunLog), what the node logs (errors too) in its console.log
+    # record_bag: each run records a rosbag into its run folder (bag.RunBag): the wrist and scene cameras' colour,
+    # depth and intrinsics bag_frame_hz times a second, and TF. A 640x400 frame (colour + depth) is ~1.3 MB, so at
+    # 0.5 Hz the two cameras are ~75 MB a minute; past bag_max_mb no more frames (TF still). Off by default: the demo
+    # writes no recordings
     # the open's plan search (door_common.open_door.plan_open: grasp tilts x arm configurations x swings, PyBullet IK)
     # in this many forked processes; 1: in the node's own, as before. The plan picked is the same either way.
     # 12-03/04 and 12-07/08 on gen_1_5 with 8: the open's whole planning 14-23 s, ~55 s in one process
     "plan_workers": 8,
-    "record_bag": True,
+    "record_bag": False,
     "bag_frame_hz": 0.5,
     "bag_max_mb": 300.0,
     # ... and the wrist camera's rectified stereo pair, for a learned stereo matcher later (+~15 MB a minute at 0.5):
@@ -297,6 +301,7 @@ class Capability(CapabilityEngine):
             self.cfg[name] = contact_parameter(name, self.cfg[name])
         self._contact = ContactThresholds(self, self.arm)
         open_door.configure(self.cfg["data_dir"])
+        dc.set_debug_files(self.cfg["debug_files"])
         dc.enable_chair_collision()  # the moves PyBullet plans stay out of the chair and user, as cuRobo's do
         open_door.VIEW_DISTS = tuple(float(v) for v in self.cfg["view_dists"])
         open_door.VIEW_HEIGHTS = tuple(float(v) for v in self.cfg["view_heights"])
