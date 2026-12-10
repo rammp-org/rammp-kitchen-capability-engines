@@ -184,8 +184,9 @@ PARAMS = {
     # the planned joint trajectories saved into the run folder (stage_plan.npz). Off: nothing is published or saved
     "stage_viz_enabled": False,
     # an open from the UI shows its steps on the moving panel, and its looks and the planner's routes on the UI's
-    # camera overlay until the arm starts to move (door_common.ui_view). Off: the panel says only that the arm is moving
-    "ui_planning_view": False,
+    # camera overlay until the arm starts to move (door_common.ui_view). Off: the panel says only that the arm is
+    # moving. On: the hook open holds the arm still 10-20 s on the chair while it looks and plans; this shows why
+    "ui_planning_view": True,
     "motion_stop_details": False,
     "motion_camera_timeout_s": 0.0,
     "open_step_through": False,
