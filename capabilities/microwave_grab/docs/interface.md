@@ -264,25 +264,26 @@ gates apply to this move.
 ## Validated Gen 1.5 test settings
 
 The real and mock alternative fragments override the node defaults with the attended
-2026-12-08 motion configuration. The fragments now use shared SAM3 instead of the
-YOLO detector used in that test; retrieval with SAM3 needs an attended pass. These
-values are setup-specific and need validation on another robot or microwave installation.
+2026-12-08 motion configuration, with the YOLO brim detector used in that test: shared SAM3
+found no container on the wrist view on gen_1_5 (2026-12-10: 0 instances on 53 frames from the
+take-out view). These values are setup-specific and need validation on another robot or
+microwave installation.
 
-| Parameter                                            | Fragment value                | Purpose                                                                               |
-| ---------------------------------------------------- | ----------------------------- | ------------------------------------------------------------------------------------- |
-| `container_detector`                                 | `sam3`                        | Shared SAM3 perception; brim YOLO requires idle-memory measurements before deployment |
-| `dock_depth_m`                                       | `[0.85, 0.95]`                | Opening centre ahead of arm_mount, m                                                  |
-| `dock_lateral_m`                                     | `[-0.30, -0.05]`              | Opening centre right of arm_mount, m                                                  |
-| `dock_yaw_deg`                                       | `[-5.0, 5.0]`                 | Dock yaw limits, deg                                                                  |
-| `dock_line_up_s`                                     | `0.0`                         | One-shot alignment refusal                                                            |
-| `timeout_s`                                          | `45.0`                        | Cavity-fit timeout, s                                                                 |
-| `cavity_height_offset_m`                             | `-0.021`                      | Lower the fitted microwave by 21 mm                                                   |
-| `cavity_brim_height_m`                               | `0.060`                       | Grasp tool height above modeled glass, m                                              |
-| `cavity_grasp_depth`                                 | `-0.025`                      | Grasp target 25 mm short of detected brim front                                       |
-| `impedance_in`                                       | `0.0`                         | Entire insertion in position control                                                  |
-| `take_approach_speed_scale`, `take_exit_speed_scale` | `0.6`                         | Fractions of planned speed                                                            |
-| `take_home_joints`                                   | Seven angles in the fragments | Fixed tested wrist viewing pose, radians                                              |
-| `take_home_dock_m`                                   | Unset                         | Disable automatic view shifting with cavity-fit jitter                                |
+| Parameter                                            | Fragment value                | Purpose                                                                                |
+| ---------------------------------------------------- | ----------------------------- | -------------------------------------------------------------------------------------- |
+| `container_detector`                                 | `brim_yolo`                   | Fine-tuned brim model, TensorRT engine in `brim_engine_dir`; SAM3 missed the container |
+| `dock_depth_m`                                       | `[0.85, 0.95]`                | Opening centre ahead of arm_mount, m                                                   |
+| `dock_lateral_m`                                     | `[-0.30, -0.05]`              | Opening centre right of arm_mount, m                                                   |
+| `dock_yaw_deg`                                       | `[-5.0, 5.0]`                 | Dock yaw limits, deg                                                                   |
+| `dock_line_up_s`                                     | `0.0`                         | One-shot alignment refusal                                                             |
+| `timeout_s`                                          | `45.0`                        | Cavity-fit timeout, s                                                                  |
+| `cavity_height_offset_m`                             | `-0.021`                      | Lower the fitted microwave by 21 mm                                                    |
+| `cavity_brim_height_m`                               | `0.060`                       | Grasp tool height above modeled glass, m                                               |
+| `cavity_grasp_depth`                                 | `-0.025`                      | Grasp target 25 mm short of detected brim front                                        |
+| `impedance_in`                                       | `0.0`                         | Entire insertion in position control                                                   |
+| `take_approach_speed_scale`, `take_exit_speed_scale` | `0.6`                         | Fractions of planned speed                                                             |
+| `take_home_joints`                                   | Seven angles in the fragments | Fixed tested wrist viewing pose, radians                                               |
+| `take_home_dock_m`                                   | Unset                         | Disable automatic view shifting with cavity-fit jitter                                 |
 
 The fixed viewing pose is reached only after the live cavity and door obstacles are
 loaded into the planner. A dry run requires the arm already at that view. The real
