@@ -91,7 +91,7 @@ LOOK_MARGIN_M = 0.02  # the sight line this far under the shelf over the contain
 
 # ROS parameter -> default (node.py's PARAMS repeats them literally)
 PARAMS = {
-    "grab_container_brim_offset_m": [0.053, 0.0, 0.012],
+    "grab_container_brim_offset_m": [0.053, 0.0, 0.090],
     "grab_container_look_back_m": 0.35,
     "grab_container_look_up_m": 0.10,
     "grab_container_direct_stream": True,
@@ -1238,7 +1238,9 @@ class ContainerStrategy:
 
         from ..move_guard import MoveRefused
 
-        _, p_grasp, _, R_grasp = grasp.grasp_targets(point, yaw)
+        tilt_kw = {"APPROACH_TILT_DEG": 88.0} if hasattr(grasp, "APPROACH_TILT_DEG") else {}
+        with sg.constants(grasp, **tilt_kw):
+            _, p_grasp, _, R_grasp = grasp.grasp_targets(point, yaw)
         p_grasp = np.asarray(p_grasp, dtype=float)
         R_grasp = np.asarray(R_grasp, dtype=float)
         quat_grasp = Rotation.from_matrix(R_grasp).as_quat()
@@ -1321,8 +1323,9 @@ class ContainerStrategy:
 
         cls = str(item.cls).capitalize()
         ctx.checkpoint()
+        # Drive gripper to 40% closed (~5.1 cm jaw gap) before approaching the brim
         arm.gripper(
-            grasp.GRIP_OPEN,
+            0.40,
             timeout_s=grasp.GRIP_SETTLE_S,
             force=grasp.GRIP_FORCE,
             speed=grasp.GRIP_SPEED,
@@ -1334,7 +1337,7 @@ class ContainerStrategy:
                 arm,
                 stream.FilletPath(p_now, None, p_level),
                 quat_grasp,
-                0.05,
+                0.04,
                 "brim: level",
                 log,
                 rot_speed=0.25,
@@ -1347,7 +1350,7 @@ class ContainerStrategy:
             arm,
             stream.FilletPath(p_cur, None, p_grasp),
             quat_grasp,
-            0.045,
+            0.025,
             "brim: push in",
             log,
             rot_speed=0.25,
