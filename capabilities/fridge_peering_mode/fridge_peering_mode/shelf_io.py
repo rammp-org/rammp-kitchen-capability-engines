@@ -44,13 +44,16 @@ Nothing here commands the arm.
 from __future__ import annotations
 
 import array
+import math
 import threading
 import time
 from collections import deque
 from dataclasses import replace
 
+import cv2
 import numpy as np
 import rammp_arm
+from ramms_ui_tools import style
 from ramms_ui_tools.ros import OVERLAY_STREAM_ID
 from ramms_ui_tools.ros import image_array as ros_image_array
 from ramms_ui_tools.taps import TapRipple, frame_point
@@ -561,6 +564,8 @@ class ShelfFeed:
         self._badges = {}  # item_id -> a word on its label ("drive +12 cm": set_badge)
         self._ripple = None  # (frame point, hit, monotonic) of the last tap
         self._shown = None  # (Layout, ((item_id, xyxy source px), ...)) of the last frame drawn
+        self._last_roll = 0.0  # last valid horizon derotation angle (rad)
+        self._last_M_inv = None  # 2x3 inverse affine of the last frame's derotation (for tap_source)
         self._decoded = (None, None, False)  # (source msg, array, bgr): a still decoded once
         self.render_s = deque(maxlen=240)  # the last frames' draw times (s), for the log
         self.stage_s = {k: deque(maxlen=240) for k in STAGES}  # the same, stage by stage
@@ -615,7 +620,14 @@ class ShelfFeed:
         p = layout.to_source(tap_point, image_size)
         if p is None:
             return None
-        return (float(p[0]), float(p[1]))
+        u, v = float(p[0]), float(p[1])
+        m_inv = self._last_M_inv
+        if m_inv is not None:
+            u, v = (
+                float(m_inv[0, 0] * u + m_inv[0, 1] * v + m_inv[0, 2]),
+                float(m_inv[1, 0] * u + m_inv[1, 1] * v + m_inv[1, 2]),
+            )
+        return (u, v)
 
     def tap(self, tap_point, image_size=None):
         """The item id under a tap on the feed (RammpUI's tap_point in pixels of the frame it
@@ -961,6 +973,37 @@ class ShelfFeed:
         arr, bgr = self._decode(image)
         if arr is None:
             return image
+        # Always keep the displayed wrist image horizon-level even as the gripper rolls:
+        # rotate the image around the camera principal point (filling exposed corners with RAMMP's
+        # blue backdrop) and apply the matching optical-Z roll to T_cam_S so every 3D overlay
+        # (boxes, fridge wireframe, reticle, grasp crosshair) stays pixel-locked.
+        if T is None and info is not None:
+            T, K = self._T_at(image), _K(image, info)
+            if T is None:
+                T = self._T_cam_S(image)
+        roll_rad = horizon_roll_rad(T)
+        if roll_rad is not None:
+            self._last_roll = roll_rad
+        elif T is not None:
+            roll_rad = self._last_roll
+        arr, T_lvl, M, M_inv = level_frame(arr, T, K, bgr=bgr, roll_rad=roll_rad)
+        self._last_M_inv = M_inv
+        if M is not None:
+            T = T_lvl
+            if view is not None and screen is not None and getattr(screen, "still", None) is not None:
+                v_rot = pan.live_view(
+                    screen.still,
+                    screen.items,
+                    screen.selected,
+                    self._front,
+                    T,
+                    K,
+                    arr.shape[1],
+                    arr.shape[0],
+                    self._max_zoom,
+                    self._margin,
+                )
+                view = None if v_rot.why else v_rot
         times["source"], t = _lap(t)
         boxes = self.boxes(image, info, screen, T, K, None if view is None else view.boxes)
         ov = self.overlay(image, info, screen, boxes=boxes)
@@ -969,6 +1012,8 @@ class ShelfFeed:
             ov = replace(ov, layers=(ml,) + ov.layers)
         self._sweep = False
         grab = self.grab_layers(image, info, T, K, self._guide)
+        if grab and M is not None:
+            grab = tuple(rotate_seg_mask(layer, M) for layer in grab)
         if grab:
             banner = any(isinstance(x, gp.StatusPill) for x in grab)
             ov = replace(ov, layers=ov.layers + grab, message="" if banner else ov.message)
@@ -1020,6 +1065,71 @@ def _K(image, info) -> np.ndarray:
     K[0, :] *= image.width / float(info.width or image.width)
     K[1, :] *= image.height / float(info.height or image.height)
     return K
+
+
+LEVEL_MIN_DEG = 1.0  # skip warpAffine when already horizon-level within 1 deg
+LEVEL_MIN_UP_PROJ = 0.15  # hold previous roll when camera points nearly straight up/down
+
+
+def horizon_roll_rad(T_cam_S, min_proj: float = LEVEL_MIN_UP_PROJ) -> float | None:
+    """CCW image rotation (rad) needed so world +Z (arm_mount up) points straight up (-v) in the
+    camera image, from T_cam_S (arm_mount -> optical frame). None when T_cam_S is None or the
+    camera looks nearly straight up/down (near gimbal lock)."""
+    if T_cam_S is None:
+        return None
+    T = np.asarray(T_cam_S, dtype=float)
+    ux, uy = float(T[0, 2]), float(T[1, 2])
+    if math.hypot(ux, uy) < min_proj:
+        return None
+    return math.atan2(ux, -uy)
+
+
+def level_frame(arr, T_cam_S, K=None, *, bgr: bool = False, roll_rad: float | None = None,
+                min_deg: float = LEVEL_MIN_DEG):  # fmt: skip
+    """Rotate `arr` around the camera principal point so the horizon is level, filling exposed
+    corners with RammpUI's blue backdrop (style.ROLE_BACKDROP), and apply the matching optical-Z
+    rotation to `T_cam_S`. Returns (arr, T_rot, M, M_inv); M is None when no rotation is needed."""
+    roll = horizon_roll_rad(T_cam_S) if roll_rad is None else float(roll_rad)
+    if roll is None or abs(math.degrees(roll)) < min_deg:
+        return arr, T_cam_S, None, None
+    h, w = arr.shape[:2]
+    if K is not None:
+        cx, cy = float(K[0, 2]), float(K[1, 2])
+    else:
+        cx, cy = 0.5 * w, 0.5 * h
+    deg = math.degrees(roll)
+    M = cv2.getRotationMatrix2D((cx, cy), deg, 1.0)
+    M_inv = cv2.getRotationMatrix2D((cx, cy), -deg, 1.0)
+    rgb = style.ROLE_BACKDROP
+    fill = (int(rgb[2]), int(rgb[1]), int(rgb[0])) if bgr else (int(rgb[0]), int(rgb[1]), int(rgb[2]))
+    rot = cv2.warpAffine(
+        arr,
+        M,
+        (w, h),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=fill,
+    )
+    T_rot = None
+    if T_cam_S is not None:
+        c, s = math.cos(roll), math.sin(roll)
+        R_roll = np.array([[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]], dtype=float)
+        T_rot = np.asarray(T_cam_S, dtype=float).copy()
+        T_rot[:3, :] = R_roll @ T_rot[:3, :]
+    return rot, T_rot, M, M_inv
+
+
+def rotate_seg_mask(layer, M):
+    """Transform a SegMaskLayer's raw-image polygon contours through affine matrix `M`."""
+    if M is None or not isinstance(layer, gp.SegMaskLayer) or not layer.contours:
+        return layer
+    a, b, tx = float(M[0, 0]), float(M[0, 1]), float(M[0, 2])
+    c, d, ty = float(M[1, 0]), float(M[1, 1]), float(M[1, 2])
+    new_cnts = tuple(
+        tuple((a * u + b * v + tx, c * u + d * v + ty) for u, v in poly)
+        for poly in layer.contours
+    )
+    return replace(layer, contours=new_cnts)
 
 
 def badged(label: str, badge: str | None) -> str:
