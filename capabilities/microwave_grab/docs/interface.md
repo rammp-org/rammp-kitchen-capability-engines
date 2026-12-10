@@ -271,10 +271,10 @@ values are setup-specific and need validation on another robot or microwave inst
 | Parameter                                            | Fragment value                | Purpose                                                                               |
 | ---------------------------------------------------- | ----------------------------- | ------------------------------------------------------------------------------------- |
 | `container_detector`                                 | `sam3`                        | Shared SAM3 perception; brim YOLO requires idle-memory measurements before deployment |
-| `dock_depth_m`                                       | `[0.85, 0.95]`                | Opening centre ahead of arm_mount, m                                                  |
+| `dock_depth_m`                                       | `[0.90, 0.95]`                | Opening centre ahead of arm_mount, m (nearer: J4 at its limit for the carry home)     |
 | `dock_lateral_m`                                     | `[-0.30, -0.05]`              | Opening centre right of arm_mount, m                                                  |
 | `dock_yaw_deg`                                       | `[-5.0, 5.0]`                 | Dock yaw limits, deg                                                                  |
-| `dock_line_up_s`                                     | `0.0`                         | One-shot alignment refusal                                                            |
+| `dock_line_up_s`                                     | `90.0`                        | Live line-up on the UI, s                                                             |
 | `timeout_s`                                          | `45.0`                        | Cavity-fit timeout, s                                                                 |
 | `cavity_height_offset_m`                             | `-0.021`                      | Lower the fitted microwave by 21 mm                                                   |
 | `cavity_brim_height_m`                               | `0.060`                       | Grasp tool height above modeled glass, m                                              |

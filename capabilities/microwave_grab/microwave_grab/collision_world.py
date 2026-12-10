@@ -232,6 +232,15 @@ def minimum_withdrawal(oven, brim_point, heading, mouth_clearance):
     return max(0.0, inward + mouth_clearance) / outward_progress
 
 
+def stand_off_outside(oven, target, heading, clearance):
+    """The stand-off (m, back along `heading` from `target`) that leaves the pre-grasp `clearance` in front of the
+    opening's frame plane: cuRobo takes the hand to there, and the straight line in runs only through the opening."""
+    progress = float(np.dot(heading, oven.n))
+    if progress <= 0.0:
+        raise InvalidGeometry("the grasp heading does not enter the microwave opening")
+    return max(0.0, float(np.dot(np.asarray(target) - oven.b0, oven.n)) + clearance) / progress
+
+
 def cavity_boxes(oven, opening, depth, recess, floor, outer, wall, comp_down=0.0, comp_up=0.0, thick=THICK):
     """The open microwave around the cavity, in arm_mount: the control panel / right wall, the left wall, the ceiling,
     the back, the bottom frame under the opening and the turntable glass `floor` over it. comp_down lowers the glass
