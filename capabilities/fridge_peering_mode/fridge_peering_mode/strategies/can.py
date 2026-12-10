@@ -23,18 +23,61 @@ grasp     shelf_grab.grab_selected (#142's push to the palm's touch, close, rais
 
 from __future__ import annotations
 
+from dataclasses import replace
+from pathlib import Path
+import time
+
 import numpy as np
 
+from .. import items as itm
 from .. import routes
 from .. import shelf_grab as sg
-from . import pose
+from . import NoWrist, pose
+from ._backoff import BACKOFF_MAX_STEPS, BACKOFF_STEP_M, mask_clipped, step_back_ee
+
+# Alex 2026-12-09 Demo #1: stop 19 cm behind #142's 8 cm pre-grasp (= 27 cm from grasp point,
+# camera ~35 cm from can) so the full can + shelf fit cleanly inside the wrist frame for close-up
+# segmentation before moving in to grasp.
+CAN_LOOK_BACK_M = 0.19
+CAN_REFINE_MAX_SHIFT_M = 0.15
+
+
+def _save_can_closeup(wrist, seg, front, item, matched, log, step: int) -> None:
+    """Save the close-up wrist RGB frame with detected masks/boxes to /tmp/fpm_refine for review."""
+    try:
+        import cv2
+
+        out_dir = Path("/tmp/fpm_refine")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        wf = wrist.latest() if hasattr(wrist, "latest") else None
+        if wf is None or wf.color is None:
+            return
+        bgr = np.ascontiguousarray(wf.color[:, :, ::-1]).copy()
+        for _mid, cls, score, box in seg.dets or ():
+            x0, y0, x1, y1 = (int(round(float(v))) for v in box)
+            cv2.rectangle(bgr, (x0, y0), (x1, y1), (0, 220, 255), 2)
+            cv2.putText(
+                bgr,
+                f"{cls} {float(score):.2f}",
+                (x0, max(16, y0 - 6)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (0, 220, 255),
+                2,
+            )
+        tag = f"{time.strftime('%Y%m%d-%H%M%S')}_{item.item_id}_step{step}.png"
+        p = out_dir / tag
+        cv2.imwrite(str(p), bgr)
+        log(f"grab: saved close-up can frame -> {p}")
+    except Exception:  # noqa: BLE001 -- debug save must never interrupt a grab
+        pass
 
 
 class CanStrategy:
     route = sg.CAN
-    # no settle after the move out: the can's grasp reads no camera, and #142 streams its push
-    # right after its own move to the pre-grasp with none (reviewer 12-09: 0.32 s of waiting)
-    settle = False
+    # Wait for the first still frame (settle_s=0.0) before running the close-up wrist segmentation
+    settle = True
+    settle_s = 0.0
     # pre-open the fingers in parallel with the move-out trajectory (self.arm gripper=, PR #126)
     move_out_gripper = 0.0
 
@@ -42,11 +85,13 @@ class CanStrategy:
         self.world, self.execute = world, bool(execute)
         self.base_ok = base_ok or (lambda: None)
         self.robot_description = robot_description
-        self.warmed = {}  # (item_id, its centre) -> what warm found (the pre-grasp pose)
+        self.warmed = {}  # (item_id, its centre) -> what warm found (the pre-look pose)
 
     def pre_look(self, item, front, cfg, env=None) -> np.ndarray:
-        p, R = sg.can_pre_pose(item, front, cfg)
-        return pose(p, R)
+        p_pre, R = sg.can_pre_pose(item, front, cfg)
+        # Pull back CAN_LOOK_BACK_M along -approach so the wrist camera frames the entire can
+        p_look = np.asarray(p_pre, dtype=float) - CAN_LOOK_BACK_M * np.asarray(R, dtype=float)[:, 2]
+        return pose(p_look, R)
 
     def warm(self, item, front, cfg, env=None) -> None:
         if _key(item) in self.warmed:
@@ -57,14 +102,95 @@ class CanStrategy:
             sg.tool_model(urdf)
             sg._gripper(urdf)
         self.warmed[_key(item)] = self.pre_look(item, front, cfg)
-        if self.robot_description is not None and getattr(env, "q_pre", None) is not None:
-            sg.presolve_ahead(item, front, cfg, env.q_pre, self.robot_description(), env.above,
-                              measure=getattr(env, "measure", None))  # fmt: skip
+
+    def _refine_closeup(self, item, front, cfg, arm, ctx, log, env):
+        """Take a close-up wrist picture of the can at pre_look; if its mask is cut off at any
+        image edge, back EE 8 cm straight out and re-take until the full can is inside the frame.
+        Returns the refined Item (or the original item if no wrist camera is available)."""
+        wrist = None if env is None else getattr(env, "wrist", None)
+        if wrist is None or isinstance(wrist, NoWrist) or not hasattr(wrist, "segment"):
+            return item
+        urdf = self.robot_description() if self.robot_description is not None else None
+        prompts = [str(item.cls)]
+        if str(item.cls).lower() != "can":
+            prompts.append("can")
+        thr = float(cfg.get("scan_sam3_threshold", 0.4))
+        erode_px = int(cfg.get("scan_mask_erode_px", 2))
+        z_range = tuple(float(v) for v in cfg.get("scan_depth_range_m", (0.1, 1.2)))
+        c_est = np.asarray(item.center, dtype=float)
+
+        best_item = None
+        for step in range(BACKOFF_MAX_STEPS + 1):
+            ctx.checkpoint()
+            ctx.progress("detect", 0.0, f"Looking closely at the {item.cls}")
+            seg, why = wrist.segment(prompts, thr)
+            if seg is None:
+                log(f"grab: close-up can look failed ({why}); keeping scan estimate")
+                break
+            labels = np.asarray(seg.labels)
+            found, _notes = itm.items_from_masks(
+                labels,
+                seg.dets,
+                np.asarray(seg.depth_m, dtype=float),
+                np.asarray(seg.K_depth, dtype=float),
+                np.asarray(seg.T_S_cam, dtype=float),
+                front,
+                erode_px=erode_px,
+                z_range=z_range,
+                stamp_ns=0,
+            )
+            # Match detection nearest our expected can center (within CAN_REFINE_MAX_SHIFT_M)
+            matched_det = None
+            matched_it = None
+            best_d = CAN_REFINE_MAX_SHIFT_M
+            for cand in found:
+                d = float(np.linalg.norm(np.asarray(cand.center, dtype=float) - c_est))
+                if d <= best_d:
+                    best_d = d
+                    matched_it = cand
+            # Find corresponding raw mask for edge-clip check
+            if matched_it is not None:
+                for mid, _cls, _sc, box in seg.dets or ():
+                    if list(box) == list(matched_it.box):
+                        matched_det = (mid, box)
+                        break
+            elif seg.dets:
+                top_det = max(seg.dets, key=lambda x: float(x[2]))
+                matched_det = (top_det[0], top_det[3])
+
+            _save_can_closeup(wrist, seg, front, item, matched_it, log, step)
+
+            clipped = (
+                mask_clipped(labels == int(matched_det[0]))
+                if matched_det is not None
+                else ["not_seen"]
+            )
+            if clipped and self.execute and step < BACKOFF_MAX_STEPS:
+                log(
+                    f"grab: can mask clipped ({', '.join(clipped)}) -- backing EE "
+                    f"{BACKOFF_STEP_M * 100:.0f} cm ({step + 1}/{BACKOFF_MAX_STEPS})"
+                )
+                if step_back_ee(arm, front, BACKOFF_STEP_M, ctx=ctx, log=log, urdf=urdf):
+                    continue
+            if matched_it is not None:
+                best_item = matched_it
+            break
+
+        if best_item is None:
+            log("grab: close-up can look did not match a refined can; keeping scan estimate")
+            return item
+        shift = np.asarray(best_item.center, dtype=float) - c_est
+        refined = replace(best_item, item_id=item.item_id, cls=item.cls)
+        log(
+            f"grab: can close-up refined to {np.round(refined.center, 3).tolist()} "
+            f"(shift [{shift[0] * 100:+.1f}, {shift[1] * 100:+.1f}, {shift[2] * 100:+.1f}] cm "
+            f"from scan, h={refined.size[2] * 100:.1f} cm)"
+        )
+        return refined
 
     def grasp(self, item, front, cfg, arm, ctx, log, env=None) -> dict:
-        T_pre = self.warmed.get(_key(item))
-        if T_pre is None:
-            T_pre = self.pre_look(item, front, cfg)
+        item = self._refine_closeup(item, front, cfg, arm, ctx, log, env)
+        T_pre = pose(*sg.can_pre_pose(item, front, cfg))
         T_now = routes.tool_pose(arm)
         there, mm, deg = routes.at_pose(T_now, T_pre)
         presolve = None
@@ -72,7 +198,7 @@ class CanStrategy:
             presolve = sg.presolve_here()
             log(f"grab: at #142's pre-grasp ({mm:.0f} mm, {deg:.1f} deg): its IK search skipped")
         else:
-            log(f"grab: {mm:.0f} mm, {deg:.1f} deg from #142's pre-grasp: its own search")
+            log(f"grab: {mm:.0f} mm, {deg:.1f} deg from #142's pre-grasp: moving in from picture pose")
         above = None if env is None else env.above
         log(f"grab: {sg.above_note(item, front, cfg, above)}")
         return sg.grab_selected(

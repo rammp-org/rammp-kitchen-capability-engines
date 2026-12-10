@@ -150,10 +150,11 @@ CLEAR_FROM_M, CLEAR_RAMP_M = 0.15, 0.10
 # Alex 12-09 run 1 (lap 4.5 cm at the edge of reach): the extra 0.01 -> 0.21, the chair 20 cm
 # closer than the least drive so the move out ends short of full extension; still capped by
 # chair_room (approach_base_max_m) and the held arm's ride check, refused only short of the need
-# Alex 12-09 (float demos 01..04): demonstrated corridors keep J1 > 0 and reach tool.x = 1.06 m
-# cleanly with person >= 10.3 cm. Trigger chair drive-in only when pre-look is past 0.96 m, with
-# a small 4 cm extra margin so the chair is never pulled so close that the elbow folds into the lap.
-COMFORT_REACH_X_M = 0.96
+# Alex 12-09 (float demos 01/03/04): all three strategies now stop at the close-up picture pose
+# (~24-27 cm before the grasp). In Alex's demos, picture pose tool.x = 0.79-0.84 m puts the final
+# grasp right in the arm's 1.03-1.07 m sweet spot (J1 > 0, person >= 10.3 cm). Trigger chair
+# drive-in when pre_look.x > 0.80 m, with 4 cm extra margin.
+COMFORT_REACH_X_M = 0.80
 DIRECT_DRIVE_MIN_M, DIRECT_DRIVE_EXTRA_M = 0.02, 0.04
 AT_POSE_M, AT_POSE_DEG = 0.01, 3.0  # the arm this near the pre-look pose: it is there
 START_TOL_RAD = 0.03  # a cached route is sent only from within this of its start (move_guard's)
@@ -193,8 +194,8 @@ PROC_REST_GAIN = 0.12  # null-space elbow-out pole vector gain in kin.Chain.ik
 # demo (Alex's 12-09 height-matched demonstrated corridor + straight local-IK finish), then
 # procedural (2-stage C2 Bezier + elbow pole vector), then aimed and the original guided fallbacks
 VARIANTS = (
-    Variant("demo", DIRECT_LEVEL_FROM, DIRECT_ROLL_SPAN, PRE_LOOK_LEAD_M, demo=True),
     Variant("procedural", DIRECT_LEVEL_FROM, DIRECT_ROLL_SPAN, PRE_LOOK_LEAD_M, procedural=True),
+    Variant("demo", DIRECT_LEVEL_FROM, DIRECT_ROLL_SPAN, PRE_LOOK_LEAD_M, demo=True),
     Variant("aimed", DIRECT_LEVEL_FROM, DIRECT_ROLL_SPAN, PRE_LOOK_LEAD_M, aim=True),
     Variant("guided", DIRECT_LEVEL_FROM, DIRECT_ROLL_SPAN, PRE_LOOK_LEAD_M),
     Variant("guided joints to 50%", 0.5, DIRECT_ROLL_SPAN, PRE_LOOK_LEAD_M),
