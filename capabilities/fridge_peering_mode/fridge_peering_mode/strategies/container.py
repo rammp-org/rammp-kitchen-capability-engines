@@ -68,12 +68,14 @@ DETECT_TIMEOUT_S = 15.0
 POLL_S = 0.02
 
 BRIM_RADIUS_M = 0.0843  # grab_container grasp.RING_RADIUS_M: the brim's outer radius
-# Live fridge containers vary slightly around 8.4 cm (snorlax 12-09: real brim fit 9.1-9.3 cm)
-# and CPU torch runs ~1-2 fps, so 2 agreeing frames within 8 s avoids timing out at 1/5 frames.
+# Live fridge containers viewed at a shallow angle (35 cm back, 12 cm up) show ~11-12 cm apparent
+# circle-fit radius and 14-15 mm stereo spread between 2 frames even when the front edge is accurate
+# to ~3 mm (snorlax 12-10 dry run). Relax RADIUS_TOL_M and AGREE_M so valid brims aren't rejected.
 LOCAL_BRIM_N_FRAMES = 2
 LOCAL_BRIM_TIMEOUT_S = 8.0
-LOCAL_BRIM_RADIUS_TOL_M = 0.025
-LOCAL_BRIM_FIT_RMS_M = 0.018
+LOCAL_BRIM_RADIUS_TOL_M = 0.045
+LOCAL_BRIM_FIT_RMS_M = 0.020
+LOCAL_BRIM_AGREE_M = 0.025
 # the brim found this far (level) from the container the scan placed: another container, refused
 BRIM_MATCH_M = 0.15
 # Continuous YOLO watch during the final approach: start predicting once the wrist camera is
@@ -228,45 +230,6 @@ class GrabContainerBrim:
             )
         return self._type, self._client
 
-    def check_clipped(self, checkpoint, log) -> tuple[bool, list[str]]:
-        """Quick 1-frame YOLO check on the latest upright wrist frame: returns (clipped, edges)
-        where clipped is True if the best brim mask touches the image border (or no brim seen)."""
-        if self.down or self._detect_fn is not None:
-            return False, []
-        if self._wrist is None or isinstance(self._wrist, NoWrist):
-            return False, []
-        try:
-            model = self._loader.get(checkpoint=checkpoint)
-        except NoDetector:
-            return False, []
-        cam = WristCameraAdapter(self._wrist)
-        got = cam.frame(timeout=1.5)
-        if got is None:
-            return False, []
-        bgr, _dm = got
-        try:
-            from microwave_grab import brim_engine
-
-            with brim_engine.LOCK:
-                res = model.predict(bgr, conf=0.35, retina_masks=True, verbose=False)
-        except ImportError:
-            res = model.predict(bgr, conf=0.35, retina_masks=True, verbose=False)
-        if not res or res[0].masks is None or len(res[0].masks.data) == 0:
-            return True, ["not_seen"]
-        boxes = res[0].boxes
-        best_i = int(boxes.conf.argmax().item()) if boxes is not None and len(boxes) else 0
-        conf = float(boxes.conf[best_i].item()) if boxes is not None and len(boxes) else 0.0
-        mask = res[0].masks.data[best_i].cpu().numpy() > 0.5
-        edges = mask_clipped(mask)
-        if hasattr(self._wrist, "show_mask"):
-            self._wrist.show_mask(
-                cam.unrotate_mask(mask),
-                label=f"YOLO brim {conf:.2f}",
-                clipped=bool(edges),
-                hold_s=6.0,
-            )
-        return bool(edges), edges
-
     def detect(self, yaw_deg: float, checkpoint, log) -> Brim:
         if self.down:
             raise NoDetector(self.down)
@@ -419,7 +382,13 @@ class WristCameraAdapter:
     def frame(self, timeout: float, after=None):
         deadline = time.monotonic() + max(float(timeout), 0.0)
         while True:
-            f = self._wrist.latest()
+            if getattr(self, "_exact_tf", False):
+                try:
+                    f = self._wrist.latest(exact_tf=True)
+                except TypeError:
+                    f = self._wrist.latest()
+            else:
+                f = self._wrist.latest()
             if (
                 f is not None
                 and f.color is not None
@@ -430,11 +399,11 @@ class WristCameraAdapter:
             if time.monotonic() >= deadline:
                 return None
             time.sleep(0.005)
-        if self._turns is None:
-            R = np.asarray(f.T_S_cam, dtype=float)[:3, :3]
-            self._turns = max(
-                range(4), key=lambda k: -(R @ np.linalg.matrix_power(_QUARTER, k))[2, 1]
-            )
+        # Recompute upright quarter-turn per frame so continuous approach watching tracks wrist roll
+        R = np.asarray(f.T_S_cam, dtype=float)[:3, :3]
+        self._turns = max(
+            range(4), key=lambda k: -(R @ np.linalg.matrix_power(_QUARTER, k))[2, 1]
+        )
         self._frame = f
         self.stamp = f.stamp_ns
         rgb = np.asarray(f.color)
@@ -479,6 +448,25 @@ class WristCameraAdapter:
         return R, T[:3, 3].copy()
 
 
+class _LockedModel:
+    """Serialize Ultralytics .predict() across approach watch and stationary detect_ring calls."""
+
+    def __init__(self, model, lock: threading.Lock, extra_lock=None):
+        self._model = model
+        self._lock = lock
+        self._extra = extra_lock
+
+    def predict(self, *args, **kwargs):
+        with self._lock:
+            if self._extra is not None:
+                with self._extra:
+                    return self._model.predict(*args, **kwargs)
+            return self._model.predict(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._model, name)
+
+
 class LocalBrim:
     """In-process GPU YOLO brim detector running grab_container.grasp.detect_ring directly on
     this capability's wrist camera frames (no cross-container call to grab_container)."""
@@ -489,6 +477,7 @@ class LocalBrim:
         self._wrist = None
         self.down = ""
         self._watch_lock = threading.Lock()
+        self._predict_lock = threading.Lock()
         self._watch_stop: threading.Event | None = None
         self._watch_thread: threading.Thread | None = None
         self._approach_brim: Brim | None = None
@@ -539,7 +528,9 @@ class LocalBrim:
             self._watch_thread = th
         th.start()
 
-    def _watch_loop(self, c_scan: np.ndarray, yaw_deg: float, stop_ev: threading.Event, log) -> None:
+    def _watch_loop(
+        self, c_scan: np.ndarray, yaw_deg: float, stop_ev: threading.Event, log
+    ) -> None:
         try:
             model = self._loader.get(checkpoint=lambda: None, timeout_s=2.0)
             from grab_container import grasp
@@ -548,13 +539,15 @@ class LocalBrim:
         try:
             from microwave_grab import brim_engine
 
-            lock = brim_engine.LOCK
+            extra_lock = brim_engine.LOCK
         except ImportError:
-            lock = None
+            extra_lock = None
+        locked_model = _LockedModel(model, self._predict_lock, extra_lock)
 
         a = grasp.grasp_orientation(yaw_deg)[:2, 2]
         a = a / max(float(np.linalg.norm(a)), 1e-6)
         cam = WristCameraAdapter(self._wrist)
+        cam._exact_tf = True
         last_stamp = None
         hits: list[tuple] = []  # (ring, conf, bbox_frac)
         t0 = time.monotonic()
@@ -574,15 +567,9 @@ class LocalBrim:
             if float(np.linalg.norm(t_cam - c_scan)) > APPROACH_WATCH_DIST_M:
                 continue
             try:
-                if lock is not None:
-                    with lock:
-                        res = model.predict(
-                            bgr, conf=grasp.CONF, retina_masks=True, verbose=False
-                        )[0]
-                else:
-                    res = model.predict(
-                        bgr, conf=grasp.CONF, retina_masks=True, verbose=False
-                    )[0]
+                res = locked_model.predict(
+                    bgr, conf=grasp.CONF, retina_masks=True, verbose=False
+                )[0]
             except Exception:  # noqa: BLE001
                 continue
             if res.masks is None or res.boxes is None or len(res.boxes) == 0:
@@ -634,12 +621,16 @@ class LocalBrim:
             edges = np.array([[*(c - r * a), h] for (c, r, h, _), _, _ in use])
             edge = np.median(edges, axis=0)
             spread = float(np.max(np.linalg.norm(edges - edge, axis=1)))
-            if len(use) >= 2 and spread > float(getattr(grasp, "AGREE_M", 0.025)):
+            if len(use) >= 2 and spread > LOCAL_BRIM_AGREE_M:
                 hits = hits[-1:]
                 continue
             r_med = float(np.median([r for (_, r, _, _), _, _ in use]))
             y = math.radians(yaw_deg)
-            centre = np.array([edge[0] + r_med * math.cos(y), edge[1] + r_med * math.sin(y), edge[2]])
+            centre = np.array(
+                [edge[0] + r_med * math.cos(y), edge[1] + r_med * math.sin(y), edge[2]]
+            )
+            if stop_ev.is_set():
+                return
             brim = Brim(
                 edge=edge,
                 radius=r_med,
@@ -669,33 +660,50 @@ class LocalBrim:
         except NoDetector as e:
             self.down = str(e)
 
-    def check_clipped(self, checkpoint, log) -> tuple[bool, list[str]]:
-        """Quick 1-frame YOLO check on the latest upright wrist frame: returns (clipped, edges)
-        where clipped is True if the best brim mask touches the image border (or no brim seen)."""
+    def check_clipped(
+        self, checkpoint, log, after: int | None = None
+    ) -> tuple[bool, list[str], int | None]:
+        """Quick 1-frame YOLO check on the latest upright wrist frame: returns
+        (clipped, edges, stamp_ns)."""
         if self.down or self._detect_fn is not None:
-            return False, []
+            return False, [], after
         if self._wrist is None or isinstance(self._wrist, NoWrist):
-            return False, []
+            return False, [], after
         try:
             model = self._loader.get(checkpoint=checkpoint)
         except NoDetector:
-            return False, []
+            return False, [], after
         cam = WristCameraAdapter(self._wrist)
-        got = cam.frame(timeout=1.5)
+        got = cam.frame(timeout=1.5, after=after)
         if got is None:
-            return False, []
+            return False, [], after
         bgr, _dm = got
         try:
             from microwave_grab import brim_engine
 
-            with brim_engine.LOCK:
-                res = model.predict(bgr, conf=0.35, retina_masks=True, verbose=False)
+            extra_lock = brim_engine.LOCK
         except ImportError:
-            res = model.predict(bgr, conf=0.35, retina_masks=True, verbose=False)
+            extra_lock = None
+        res = _LockedModel(model, self._predict_lock, extra_lock).predict(
+            bgr, conf=0.35, retina_masks=True, verbose=False
+        )
         if not res or res[0].masks is None or len(res[0].masks.data) == 0:
-            return True, ["not_seen"]
+            return True, ["not_seen"], cam.stamp
         boxes = res[0].boxes
-        best_i = int(boxes.conf.argmax().item()) if boxes is not None and len(boxes) else 0
+        best_i = 0
+        if boxes is not None and len(boxes):
+            try:
+                from grab_container import grasp
+
+                grab_cls = getattr(grasp, "GRAB_CLASS", None)
+            except ImportError:
+                grab_cls = None
+            idx = list(range(len(boxes)))
+            if grab_cls is not None and getattr(res[0], "names", None):
+                idx = [i for i in idx if res[0].names[int(boxes.cls[i])] == grab_cls]
+            if not idx:
+                return True, ["not_seen"], cam.stamp
+            best_i = max(idx, key=lambda i: float(boxes.conf[i]))
         conf = float(boxes.conf[best_i].item()) if boxes is not None and len(boxes) else 0.0
         mask = res[0].masks.data[best_i].cpu().numpy() > 0.5
         edges = mask_clipped(mask)
@@ -706,7 +714,7 @@ class LocalBrim:
                 clipped=bool(edges),
                 hold_s=6.0,
             )
-        return bool(edges), edges
+        return bool(edges), edges, cam.stamp
 
     def detect(self, yaw_deg: float, checkpoint, log) -> Brim:
         if self.down:
@@ -732,6 +740,13 @@ class LocalBrim:
             if self._detect_fn is not None:
                 edge, ev = detect_ring(cam, model, yaw_deg, checkpoint)
             else:
+                try:
+                    from microwave_grab import brim_engine
+
+                    extra_lock = brim_engine.LOCK
+                except ImportError:
+                    extra_lock = None
+                locked_model = _LockedModel(model, self._predict_lock, extra_lock)
                 ov = {
                     k: v
                     for k, v in (
@@ -739,11 +754,12 @@ class LocalBrim:
                         ("DETECT_TIMEOUT_S", LOCAL_BRIM_TIMEOUT_S),
                         ("RADIUS_TOL_M", LOCAL_BRIM_RADIUS_TOL_M),
                         ("FIT_RMS_M", LOCAL_BRIM_FIT_RMS_M),
+                        ("AGREE_M", LOCAL_BRIM_AGREE_M),
                     )
                     if hasattr(grasp, k)
                 }
                 with sg.constants(grasp, **ov):
-                    edge, ev = detect_ring(cam, model, yaw_deg, checkpoint)
+                    edge, ev = detect_ring(cam, locked_model, yaw_deg, checkpoint)
         except Exception as e:
             if isinstance(e, abort_cls) or type(e).__name__ == "Abort":
                 raise BrimNotFound(str(e)) from e
@@ -874,7 +890,7 @@ class ContainerStrategy:
 
     @property
     def settle(self) -> bool:
-        """Skip stationary settle when continuous approach YOLO already latched an unclipped brim."""
+        """Skip stationary settle when continuous approach YOLO latched an unclipped brim."""
         return not (
             isinstance(self.detector, LocalBrim) and self.detector.has_approach_brim()
         )
@@ -990,9 +1006,12 @@ class ContainerStrategy:
         if brim is not None:
             log(f"grab: using brim latched on approach (0.0 s wait): {brim.evidence}")
         backed = 0
+        after_stamp = None
         while brim is None:
             if execute and isinstance(self.detector, LocalBrim) and backed < BACKOFF_MAX_STEPS:
-                clipped, edges = self.detector.check_clipped(ctx.checkpoint, log)
+                clipped, edges, after_stamp = self.detector.check_clipped(
+                    ctx.checkpoint, log, after=after_stamp
+                )
                 if clipped:
                     log(
                         f"grab: {cls} brim mask clipped ({', '.join(edges)}) -- backing EE "
@@ -1021,7 +1040,8 @@ class ContainerStrategy:
                         yaw0, _ = approach_yaw(c_scan, tool, front)
                         continue
                 raise sg.GrabRefused(
-                    f"the {cls}'s brim isn't seen from here ({e}): check it is in view, then Grab again"
+                    f"the {cls}'s brim isn't seen from here ({e}): "
+                    "check it is in view, then Grab again"
                 ) from e
         centre = brim.centre if brim.centre is not None else c_scan
         off_scan = scan_miss(brim, c_scan, yaw0)
@@ -1203,7 +1223,14 @@ def scan_miss(brim: Brim, c_scan, yaw_deg: float) -> float:
 
 
 def make(
-    *, engine=None, execute=True, world=None, base_ok=None, robot_description=None, log=lambda s: None, **_
+    *,
+    engine=None,
+    execute=True,
+    world=None,
+    base_ok=None,
+    robot_description=None,
+    log=lambda s: None,
+    **_,
 ) -> ContainerStrategy:
     """The registry's (strategies.strategy_for): local GPU YOLO brim detector (preloaded on
     `engine.fpm_brim_loader` at startup); falls back to microwave_grab's take-out if unavailable."""

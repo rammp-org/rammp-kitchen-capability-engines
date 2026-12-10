@@ -113,6 +113,7 @@ params:
   front_check_yaw_deg: 5.0
   front_max_disagreement_m: 0.15
   front_max_lateral_disagreement_m: 0.15
+  front_live_confirm: true
   fridge_width_m: 0.4477
   fridge_height_m: 0.8262
   sam3_service: "/perception/sam3/detect"
@@ -148,7 +149,7 @@ params:
   lookat_backoff_m: 0.1
   lookat_level: true
   lookat_cache: true
-  lookat_early: true
+  lookat_early: false
   lookat_cache_tol_m: 0.01
   lookat_cache_tol_deg: 2.0
   grab_execute: true
@@ -272,7 +273,7 @@ params:
   grab_min_elbow_deg: 20.0
   grab_can_height_frac: 0.6
   grab_refine_tol_m: 0.05
-  grab_refine_debug_dir: /tmp/fpm_refine
+  grab_refine_debug_dir: ""
   grab_recover_auto: true
   grab_cup_lift_m: 0.02
   grab_cup_turn_ok_deg: [-5.0, 35.0]
@@ -306,3 +307,4 @@ subscribes:
   - /wrist_camera/color/camera_info
   - /wrist_camera/color/image_raw
   - /fridge_peering_mode/ui_button
+  - /arm/robot_description

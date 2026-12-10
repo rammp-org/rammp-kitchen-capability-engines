@@ -31,3 +31,4 @@ subscribes:
   - /wrist_camera/color/camera_info
   - /wrist_camera/color/image_raw
   - /fridge_peering_mode/ui_button
+  - /arm/robot_description

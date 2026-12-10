@@ -48,7 +48,6 @@ from dataclasses import dataclass, replace
 import cv2
 import numpy as np
 from ramms_ui_tools import Overlay, style
-from ramms_ui_tools.guides import MessagePill
 from ramms_ui_tools.parking import (
     MAP_PX,
     Face,

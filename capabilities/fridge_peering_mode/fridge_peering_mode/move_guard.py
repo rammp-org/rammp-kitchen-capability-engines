@@ -132,26 +132,42 @@ class MoveGuard:
                 self._known[key] = got
                 self._known_q[key] = q.copy()
                 while len(self._known_q) > KNOWN_PATHS_KEEP:  # the joints of the newest only
-                    self._known_q.pop(next(iter(self._known_q)))
+                    old_k = next(iter(self._known_q))
+                    self._known_q.pop(old_k, None)
+                    self._known.pop(old_k, None)
         return got
 
     def approve_confirmed(self, q_path, got, note: str = "user confirmed") -> None:
-        """Remember `q_path` as approved after the user explicitly confirmed an uncertain clearance
-        margin on screen. Only relaxes the soft body-check gate for this exact path; never bypasses
-        e-stop, control ownership, or physical driver limits."""
+        """Remember `q_path` as approved after an explicit confirmation or carry-margin override.
+        Never approves a path with non-positive clearance (actual collision) or a >170 deg
+        continuous-joint wrap discontinuity."""
         q = np.atleast_2d(np.asarray(q_path, dtype=float))
+        p_m = float(getattr(got, "person_m", math.inf))
+        f_m = float(getattr(got, "forearm_m", math.inf))
+        s_m = float(getattr(got, "seat_m", math.inf))
+        if p_m <= 0.0 or f_m <= 0.0 or s_m <= 0.0:
+            raise MoveRefused(
+                f"cannot approve colliding path ({note}): "
+                f"person {p_m * 100:.1f} cm, forearm {f_m * 100:.1f} cm, seat {s_m * 100:.1f} cm"
+            )
+        step = body_layers.largest_continuous_step(q)
+        if step > body_layers.MAX_CONTINUOUS_STEP_RAD:
+            raise MoveRefused(
+                f"cannot approve continuous-joint jump ({math.degrees(step):.0f} deg > "
+                f"{math.degrees(body_layers.MAX_CONTINUOUS_STEP_RAD):.0f} deg)"
+            )
         approved = got._replace(ok=True, why="") if hasattr(got, "_replace") else got
         with self._lock:
             key = self._path_key(q)
             self._known[key] = approved
             self._known_q[key] = q.copy()
             while len(self._known_q) > KNOWN_PATHS_KEEP:
-                self._known_q.pop(next(iter(self._known_q)))
+                old_k = next(iter(self._known_q))
+                self._known_q.pop(old_k, None)
+                self._known.pop(old_k, None)
         self._log.warning(
             f"move guard: path approved ({note}): {len(q)} points, "
-            f"person {getattr(got, 'person_m', math.inf) * 100:.1f} cm, "
-            f"forearm {getattr(got, 'forearm_m', math.inf) * 100:.1f} cm, "
-            f"seat {getattr(got, 'seat_m', math.inf) * 100:.1f} cm"
+            f"person {p_m * 100:.1f} cm, forearm {f_m * 100:.1f} cm, seat {s_m * 100:.1f} cm"
         )
 
     def _tail_known(self, q):
@@ -337,6 +353,7 @@ class GuardedArm:
         return plan
 
     def execute_joint_trajectory(self, names, points, **kw):
+        self._error = ""
         kind, label = self._label
         # a one-pass iterable (microwave_grab's take-out sends zip(...)): read once, here, and
         # the same list checked and sent (twin run 28 on 031bc20: TypeError at the take-out)
@@ -357,16 +374,24 @@ class GuardedArm:
     def go_to_joint_config(self, q, label="go_to_joint_config", speed_scale=None, **kw):
         """cuRobo's plan to `q`, checked, run as a joint trajectory (never re-planned unseen); True
         at once, nothing sent, when the arm already stands at `q` (AT_GOAL_RAD)."""
+        self._error = ""
         q_now = np.asarray(self._arm.raw_joints(), dtype=float)
         start, plan = self._plans.pop(self._key(q), (None, None))
-        dq = (np.asarray(q, dtype=float) - q_now + math.pi) % (2.0 * math.pi) - math.pi
+        c = list(body_layers.CONTINUOUS)
+        dq = np.asarray(q, dtype=float) - q_now
+        dq[c] = (dq[c] + math.pi) % (2.0 * math.pi) - math.pi
         if float(np.max(np.abs(dq))) <= AT_GOAL_RAD:
             self.guard._log.info(
                 f"move [plan] {label}: the arm stands at the goal (every joint within "
                 f"{math.degrees(float(np.max(np.abs(dq)))):.2f} deg): nothing planned or sent"
             )
             return True
-        if plan is None or float(np.max(np.abs(start - q_now))) > START_TOL_RAD:
+        if plan is not None:
+            ds = np.asarray(start, dtype=float) - q_now
+            ds[c] = (ds[c] + math.pi) % (2.0 * math.pi) - math.pi
+            if float(np.max(np.abs(ds))) > START_TOL_RAD:
+                plan = None
+        if plan is None:
             plan = self._arm.plan_to_joints(q, q_now)
         if not getattr(plan, "success", False):
             self._error = f"{label}: no cuRobo plan ({getattr(plan, 'message', '')})"

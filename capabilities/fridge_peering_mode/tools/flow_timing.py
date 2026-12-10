@@ -915,7 +915,7 @@ class Grasps:
         raise AssertionError(f"no grasp fake for route {route}")
 
     def grab_cup(self, item, front, cfg, arm, ctx, log, execute, above, look, world=None,
-                 libs=None, prep=None):  # fmt: skip
+                 libs=None, prep=None, urdf=None):  # fmt: skip
         """cup_grab.grab_cup's steps (CODE's cup_* say which of 12-09's cuts are in)."""
         L, out, o = self.lat, self._outcome(), self.opts
         phase("grasp: SAM 3 handle look", L["cup_look"].s, "perception")

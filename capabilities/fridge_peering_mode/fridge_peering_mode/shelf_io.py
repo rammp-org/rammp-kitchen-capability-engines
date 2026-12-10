@@ -425,11 +425,16 @@ class FeedRenderer:
     it also goes with the process)."""
 
     def __init__(self, worker: bool = True, log=None):
+        import atexit
+
         self._r = None
+        self._lock = threading.Lock()
+        self._closed = False
         self._log = log
         self.why = "" if worker else "feed_draw_worker false"
         self._ready = threading.Event()
         self._said = False
+        atexit.register(self.close)
         if worker:
             threading.Thread(target=self._start, name="feed_renderer", daemon=True).start()
         else:
@@ -441,7 +446,11 @@ class FeedRenderer:
 
             r = ProcessRenderer(fallback=True)
             if r.alive:
-                self._r = r
+                with self._lock:
+                    if self._closed:
+                        r.close()
+                    else:
+                        self._r = r
             else:
                 self.why = f"the render worker did not start: {r.fallback_reason}"
         except Exception as exc:  # noqa: BLE001 -- drawn here instead
@@ -467,7 +476,9 @@ class FeedRenderer:
         return annotate.render(image, overlay, bgr=bgr, aspect=aspect, height=height)
 
     def close(self) -> None:
-        r, self._r = self._r, None
+        with self._lock:
+            self._closed = True
+            r, self._r = self._r, None
         if r is not None:
             r.close()
 
@@ -660,6 +671,8 @@ class ShelfFeed:
                 t0 = time.monotonic()
                 times = {}
                 msg = self.frame(image, info, screen, times)
+                if self._stop.is_set():
+                    break
                 t1 = time.monotonic()
                 self._ctx.publish_overlay_image(msg)
                 t2 = time.monotonic()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import math
 import time
 
@@ -16,6 +17,26 @@ BACKOFF_MAX_STEPS = 3
 BACKOFF_DURATION_S = 0.85
 BACKOFF_SETTLE_S = 0.15
 BACKOFF_MAX_STEP_DEG = 12.0
+BACKOFF_MAX_JOINT_RAD_S = 0.65
+BACKOFF_PLAN_MAX_DEG = 45.0
+
+
+@functools.lru_cache(maxsize=4)
+def _chain(urdf: str):
+    from .. import kin
+
+    return kin.Chain(urdf)
+
+
+def _critical_exceptions() -> tuple[type[BaseException], ...]:
+    out: list[type[BaseException]] = []
+    try:
+        from capability_engine import ArmError, Cancelled, EngineError
+
+        out.extend([Cancelled, ArmError, EngineError])
+    except Exception:  # noqa: BLE001 -- unit tests stub capability_engine
+        pass
+    return tuple(out)
 
 
 def mask_clipped(mask, margin_px: int = MASK_EDGE_PX) -> list[str]:
@@ -75,9 +96,7 @@ def _min_jerk_points(q_knots: np.ndarray, duration_s: float) -> list[tuple]:
 
 
 def _local_backoff_knots(urdf: str, q0: np.ndarray, shift: np.ndarray) -> np.ndarray | None:
-    from .. import kin
-
-    chain = kin.Chain(urdf)
+    chain = _chain(urdf)
     T0 = np.asarray(chain.fk(q0), dtype=float)
     if T0.ndim == 3:
         T0 = T0[0]
@@ -107,39 +126,57 @@ def step_back_ee(
     urdf: str | None = None,
 ) -> bool:
     """Move the EE straight back `step_m` out of the fridge (-front normal), body-checked via
-    GuardedArm.execute_joint_trajectory. Returns True if moved, False if refused/unavailable."""
+    GuardedArm.execute_joint_trajectory. Returns True if moved, False if refused/unavailable.
+    Always propagates Cancelled / ArmError / EngineError and driver aborts."""
     if ctx is not None:
         ctx.checkpoint()
+    critical = _critical_exceptions()
     n = front_axes(front)[0]
     shift = -float(step_m) * n
     try:
         q0 = np.asarray(arm.raw_joints(), dtype=float)
     except Exception as exc:  # noqa: BLE001
+        if critical and isinstance(exc, critical):
+            raise
         log(f"grab: backoff skipped (could not read joints: {exc!r})")
         return False
 
     pts = None
+    speed_scale = 1.0
     if urdf:
         try:
             q_knots = _local_backoff_knots(urdf, q0, shift)
             if q_knots is not None:
-                pts = _min_jerk_points(q_knots, BACKOFF_DURATION_S)
+                max_dq = float(np.max(np.abs(q_knots[-1] - q_knots[0])))
+                dur = max(BACKOFF_DURATION_S, 1.875 * max_dq / BACKOFF_MAX_JOINT_RAD_S)
+                pts = _min_jerk_points(q_knots, dur)
         except Exception as exc:  # noqa: BLE001
+            if critical and isinstance(exc, critical):
+                raise
             log(f"grab: backoff local IK failed ({exc!r}); trying planner")
 
     if pts is None and hasattr(arm, "plan_to_pose") and hasattr(arm, "get_state"):
         try:
             st = arm.get_state()
-            p0 = np.asarray(st["ee_pos"][:3], dtype=float)
+            ee_pos = np.asarray(st["ee_pos"], dtype=float)
+            p0 = ee_pos[:3]
             quat = st.get("ee_quat")
+            if quat is None and len(ee_pos) >= 7:
+                quat = ee_pos[3:7].tolist()
             if quat is not None:
                 plan = arm.plan_to_pose((p0 + shift).tolist(), list(quat), q0.tolist())
                 if getattr(plan, "success", False) and len(getattr(plan, "q", ())):
-                    pts = [
-                        (float(t), qq, qd)
-                        for t, qq, qd in zip(plan.t, plan.q, plan.qd, strict=True)
-                    ]
+                    q_end = np.asarray(plan.q[-1], dtype=float)
+                    max_deg = math.degrees(float(np.max(np.abs(_wrapped(q_end - q0)))))
+                    if max_deg <= BACKOFF_PLAN_MAX_DEG:
+                        pts = [
+                            (float(t), qq, qd)
+                            for t, qq, qd in zip(plan.t, plan.q, plan.qd, strict=True)
+                        ]
+                        speed_scale = float(getattr(arm, "_speed", None) or 0.3)
         except Exception as exc:  # noqa: BLE001
+            if critical and isinstance(exc, critical):
+                raise
             log(f"grab: backoff plan_to_pose failed ({exc!r})")
 
     if not pts:
@@ -148,19 +185,28 @@ def step_back_ee(
 
     names = _joint_names(arm)
     label = f"grab: back EE {step_m * 100:.0f} cm (unclip mask)"
+    kw = {"speed_scale": speed_scale} if speed_scale != 1.0 else {}
     try:
         if hasattr(arm, "labelled"):
             with arm.labelled("line", label):
-                res = arm.execute_joint_trajectory(names, pts)
+                res = arm.execute_joint_trajectory(names, pts, **kw)
         else:
-            res = arm.execute_joint_trajectory(names, pts)
+            res = arm.execute_joint_trajectory(names, pts, **kw)
     except Exception as exc:  # noqa: BLE001
+        if critical and isinstance(exc, critical):
+            raise
         log(f"grab: backoff refused/failed ({exc!r})")
         return False
 
-    if getattr(res, "error_code", 0) != 0:
-        log(f"grab: backoff not sent ({getattr(res, 'error_string', res)})")
-        return False
+    code = getattr(res, "error_code", 0)
+    if code != 0:
+        from ..move_guard import REFUSED_CODE
+
+        msg = getattr(res, "error_string", str(res))
+        if code == REFUSED_CODE:
+            log(f"grab: backoff refused ({msg})")
+            return False
+        raise RuntimeError(f"backoff trajectory aborted ({code}: {msg})")
 
     # Brief settle so the wrist camera delivers a fresh stationary frame
     t_end = time.monotonic() + BACKOFF_SETTLE_S

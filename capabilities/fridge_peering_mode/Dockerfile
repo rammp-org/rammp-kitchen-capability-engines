@@ -36,6 +36,7 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN pip freeze | grep -iE '^(torch|torchvision|numpy)==' > /tmp/keep.txt \
     && pip install --no-cache-dir -c /tmp/keep.txt ultralytics==8.4.174 \
     && rm /tmp/keep.txt
+ENV YOLO_AUTOINSTALL=false YOLO_OFFLINE=true YOLO_CONFIG_DIR=/tmp/ultralytics
 
 # rammp_curobo_interfaces (the cuRobo planner's messages) is not in the base:
 # build it from the RAMMP-CuRobo v2.1.0 release (self.arm.set_obstacles needs its

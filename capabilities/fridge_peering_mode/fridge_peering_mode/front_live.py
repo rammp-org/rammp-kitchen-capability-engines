@@ -69,9 +69,15 @@ def odom_moved(a: OdomPose | None, b: OdomPose | None) -> tuple[float, float]:
     return dist, dyaw
 
 
-def shift_front_odom(front: dict, odom_cap: OdomPose | None, odom_now: OdomPose | None) -> dict:
-    """Shift a fridge front dict (in arm_mount / robot-aligned horizontal axes) from the robot's
-    odom pose at capture (`odom_cap`) to its current odom pose (`odom_now`). Pure SE(2)."""
+def shift_front_odom(
+    front: dict,
+    odom_cap: OdomPose | None,
+    odom_now: OdomPose | None,
+    T_S_base: np.ndarray | None = None,
+) -> dict:
+    """Shift a fridge front dict (in arm_mount) from the robot's odom pose at capture
+    (`odom_cap`) to its current odom pose (`odom_now`). Uses `T_S_base` (4x4 base_link in
+    arm_mount) when given so rotations pivot around base_link instead of arm_mount."""
     if front is None or odom_cap is None or odom_now is None:
         return front
     dx_w = odom_now.x - odom_cap.x
@@ -80,16 +86,26 @@ def shift_front_odom(front: dict, odom_cap: OdomPose | None, odom_now: OdomPose 
     if abs(dx_w) < 1e-6 and abs(dy_w) < 1e-6 and abs(dh) < 1e-6:
         return front
     c0, s0 = math.cos(odom_cap.yaw), math.sin(odom_cap.yaw)
-    # Robot displacement expressed in the robot frame at capture (+x forward, +y left)
+    # Robot displacement expressed in base_link at capture (+x forward, +y left)
     dx_b = c0 * dx_w + s0 * dy_w
     dy_b = -s0 * dx_w + c0 * dy_w
-    # Rigid transform of stationary world points into the new robot frame: Rz(-dh) @ (p - d_body)
     ch, sh = math.cos(-dh), math.sin(-dh)
     Rz = np.array([[ch, -sh, 0.0], [sh, ch, 0.0], [0.0, 0.0, 1.0]], dtype=float)
-    o = np.asarray(front["origin"], dtype=float) - np.array([dx_b, dy_b, 0.0], dtype=float)
-    o_now = Rz @ o
-    n_now = Rz @ np.asarray(front["normal"], dtype=float)
-    R_now = Rz @ np.asarray(front["R"], dtype=float)
+    d_body = np.array([dx_b, dy_b, 0.0], dtype=float)
+    if T_S_base is not None:
+        T_Sb = np.asarray(T_S_base, dtype=float)
+        R_Sb, p_Sb = T_Sb[:3, :3], T_Sb[:3, 3]
+        R_bS = R_Sb.T
+        o_b = R_bS @ (np.asarray(front["origin"], dtype=float) - p_Sb)
+        o_now = R_Sb @ (Rz @ (o_b - d_body)) + p_Sb
+        R_step = R_Sb @ Rz @ R_bS
+        n_now = R_step @ np.asarray(front["normal"], dtype=float)
+        R_now = R_step @ np.asarray(front["R"], dtype=float)
+    else:
+        o = np.asarray(front["origin"], dtype=float) - d_body
+        o_now = Rz @ o
+        n_now = Rz @ np.asarray(front["normal"], dtype=float)
+        R_now = Rz @ np.asarray(front["R"], dtype=float)
     return {**front, "origin": o_now, "normal": n_now, "R": R_now}
 
 
@@ -101,7 +117,7 @@ class OdomBuffer:
         from rclpy.qos import qos_profile_sensor_data
 
         self._lock = threading.Lock()
-        self._buf: deque[OdomPose] = deque(maxlen=200)
+        self._buf: deque[OdomPose] = deque(maxlen=1000)
         engine.create_action_subscription(
             Odometry,
             topic,
@@ -130,13 +146,16 @@ class OdomBuffer:
         with self._lock:
             return self._buf[-1] if self._buf else None
 
-    def at(self, stamp_ns: int | None) -> OdomPose | None:
+    def at(self, stamp_ns: int | None, max_dt_s: float = 0.25) -> OdomPose | None:
         with self._lock:
             if not self._buf:
                 return None
             if stamp_ns is None or stamp_ns <= 0:
                 return self._buf[-1]
-            return min(self._buf, key=lambda o: abs(o.stamp_ns - stamp_ns))
+            best = min(self._buf, key=lambda o: abs(o.stamp_ns - stamp_ns))
+            if abs(best.stamp_ns - stamp_ns) > max_dt_s * 1e9:
+                return None
+            return best
 
 
 def run_drive_confirm(
@@ -150,6 +169,7 @@ def run_drive_confirm(
     enter_base,
     log,
     prior_front=None,
+    T_S_base=None,
     ui_button_poll=lambda: None,
     clock=time.monotonic,
     sleep=time.sleep,
@@ -165,6 +185,7 @@ def run_drive_confirm(
 
     ui.quiet()
     lock = threading.Lock()
+    measure_lock = threading.Lock()
     state = {
         "front": None,
         "report": None,
@@ -181,7 +202,10 @@ def run_drive_confirm(
             o_pre = odom.latest()
             is_moving = bool(o_pre is not None and o_pre.moving)
             try:
-                front, report, stamp_ns = measure_once(moving=is_moving)
+                with measure_lock:
+                    if stop_ev.is_set() or ctx.cancelled():
+                        return
+                    front, report, stamp_ns = measure_once(moving=is_moving)
             except Exception as exc:  # noqa: BLE001 -- keep scanning while driving up
                 with lock:
                     state["tries"] += 1
@@ -194,8 +218,10 @@ def run_drive_confirm(
             o_cap = odom.at(stamp_ns) or o_pre
             o_post = odom.latest()
             dist, dyaw = odom_moved(o_pre, o_post)
-            stationary = (not is_moving) and (
-                o_pre is None or (dist < SETTLED_MOVE_M and dyaw < SETTLED_YAW_DEG)
+            stationary = (
+                (not is_moving)
+                and (o_pre is not None)
+                and (dist < SETTLED_MOVE_M and dyaw < SETTLED_YAW_DEG)
             )
             with lock:
                 state["front"] = front
@@ -234,7 +260,9 @@ def run_drive_confirm(
                 f_raw = state["front"]
                 o_cap = state["odom_cap"]
             has_lock = f_raw is not None
-            live_front = shift_front_odom(f_raw, o_cap, o_now) if has_lock else None
+            live_front = (
+                shift_front_odom(f_raw, o_cap, o_now, T_S_base=T_S_base) if has_lock else None
+            )
 
             if live_front is not None:
                 if feed is not None:
@@ -278,6 +306,9 @@ def run_drive_confirm(
                 confirmed = True
                 log.info("fridge model (drive-up): user confirmed model looks good")
                 break
+            elif ev and ev.get("type") == "button":
+                # Any button tap closes the UI bridge's RequestUserInput goal; re-send immediately
+                last_panel = None
             sleep(LOOP_DT_S)
     finally:
         stop_ev.set()
@@ -297,11 +328,15 @@ def run_drive_confirm(
         was_stat = state["stationary"]
         at = state["at"]
 
-    live_front = shift_front_odom(f_raw, o_cap, o_after)
+    live_front = shift_front_odom(f_raw, o_cap, o_after, T_S_base=T_S_base)
     dist, dyaw = odom_moved(o_cap, o_after)
     age = clock() - at
-    already_settled = was_stat and age <= SETTLED_AGE_S and (
-        o_cap is None or (dist < SETTLED_MOVE_M and dyaw < SETTLED_YAW_DEG)
+    already_settled = (
+        was_stat
+        and age <= SETTLED_AGE_S
+        and o_cap is not None
+        and dist < SETTLED_MOVE_M
+        and dyaw < SETTLED_YAW_DEG
     )
     if already_settled:
         log.info(
@@ -318,7 +353,8 @@ def run_drive_confirm(
         f"(moved {dist * 100:.1f} cm / {dyaw:.1f} deg since lock)"
     )
     try:
-        front_ref, rep_ref, _ = measure_once(moving=False)
+        with measure_lock:
+            front_ref, rep_ref, _ = measure_once(moving=False)
         if feed is not None:
             feed.set_front(front_ref)
         return front_ref, rep_ref

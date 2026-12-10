@@ -27,10 +27,12 @@ e-stop whenever allow_execute is on.
 
 import math
 import sys
+import threading
 import time
 import traceback
 
 import numpy as np
+from capability_engine.driver_state import Refused
 from capability_ui import STOPPED_MESSAGE, RunUI, cancel_own_run, sentence
 
 from capability_engine import (
@@ -44,7 +46,6 @@ from capability_engine import (
     StreamClosed,
     run,
 )
-from capability_engine.driver_state import Refused
 
 try:  # vendored in the image (Dockerfile, with the cup route); the offline tests run without it
     from rammp_drinking.ui_goal import UiGoalRetry
@@ -538,8 +539,8 @@ PARAMS = {
     "grab_wrist_swing_max_deg": 30.0,
     "grab_refine_tol_m": 0.05,
     # every last look saved here (frame with its detections and where the item was expected,
-    # .png and .json); "" saves nothing
-    "grab_refine_debug_dir": "/tmp/fpm_refine",
+    # .png and .json); "" saves nothing (default off per REVIEW_RULES R6)
+    "grab_refine_debug_dir": "",
     # a grab refused or failed at the pre-look recovers by itself first, each way at most once
     # (recovery.py): a look and a retarget, a better view, Pick on screen, the chair's drive, one
     # more grasp after a miss; false: the hold's Retry / Adjust / Back out at once
@@ -880,14 +881,26 @@ class Capability(UiGoalRetry, CapabilityEngine):
         # Permanent latched subscription to /arm/robot_description so mid-action URDF lookups
         # never create+destroy a transient subscription while MultiThreadedExecutor spins.
         self._fpm_urdf = None
+        self._fpm_urdf_ready = threading.Event()
+        self._fpm_orig_robot_description = getattr(self.arm, "robot_description", None)
         if not self.mock:
             from std_msgs.msg import String
 
             def _on_urdf(msg):
                 if getattr(msg, "data", ""):
                     self._fpm_urdf = msg.data
+                    self._fpm_urdf_ready.set()
 
             self.create_subscription(String, "/arm/robot_description", _on_urdf, latched)
+            # Route all internal sim.make_sim() and ArmInterface._read_tool_z() URDF reads
+            # through the permanent latched subscription too.
+            self.arm.robot_description = self.fpm_robot_description
+            try:
+                from capability_engine import sim
+
+                sim.set_model_provider(self.fpm_robot_description)
+            except Exception:  # noqa: BLE001
+                pass
         moves = self.fpm_cfg["allow_execute"]
         self.get_logger().info(
             f"allow_execute={moves}: "
@@ -938,6 +951,14 @@ class Capability(UiGoalRetry, CapabilityEngine):
                 log.warning(f"Capability.stop() called:\n{stack}")
         except Exception:  # noqa: BLE001 -- never block super().stop()
             pass
+        try:
+            shelf_grab.stop_fast_ik_worker()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.fpm_renderer.close()
+        except Exception:  # noqa: BLE001
+            pass
         return super().stop()
 
     def fpm_robot_description(self) -> str:
@@ -945,8 +966,13 @@ class Capability(UiGoalRetry, CapabilityEngine):
         RammpArm.robot_description()'s one-shot destroy_subscription() race with the executor."""
         if self._fpm_urdf is not None:
             return self._fpm_urdf
-        urdf = self.arm.robot_description()
-        self._fpm_urdf = urdf
+        if not self.mock and self._fpm_urdf_ready.wait(timeout=10.0) and self._fpm_urdf is not None:
+            return self._fpm_urdf
+        orig = self._fpm_orig_robot_description
+        urdf = orig() if orig is not None else ""
+        if urdf:
+            self._fpm_urdf = urdf
+            self._fpm_urdf_ready.set()
         return urdf
 
     def availability(self, instance_id, world_state):
@@ -1133,7 +1159,6 @@ class Capability(UiGoalRetry, CapabilityEngine):
         `enter_base()` once the user taps "Model looks good". Returns `(front, iid, report)` or
         `(None, '', {})` if cancelled."""
         from collections import deque
-        import threading
 
         from std_msgs.msg import String
 
@@ -1144,9 +1169,20 @@ class Capability(UiGoalRetry, CapabilityEngine):
             cfg["scene_forward_axis"]
         )
         axes = robot_axes(fwd, up)
+        T_S_base = None
+        try:
+            import rammp_arm
+            from rclpy.time import Time
+
+            from .front_measure import _matrix
+
+            base_frame = str(cfg.get("approach_base_frame", "base_link"))
+            T_S_base = _matrix(tf_buf.lookup_transform(rammp_arm.FRAME, base_frame, Time()))
+        except Exception:  # noqa: BLE001 -- falls back to arm_mount pivot
+            T_S_base = None
         measure = FrontMeasure(self, cfg, self.fpm_sam3, tf_buf, log, ctx.cancelled)
         odom = OdomBuffer(self, cfg["approach_odom_topic"], log)
-        btns = deque()
+        btns = deque(maxlen=32)
         btn_lock = threading.Lock()
 
         def on_btn(msg):
@@ -1173,6 +1209,7 @@ class Capability(UiGoalRetry, CapabilityEngine):
             ui=ui,
             feed=feed,
             axes=axes,
+            T_S_base=T_S_base,
             odom=odom,
             measure_once=measure_once,
             enter_base=enter_base,

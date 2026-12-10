@@ -202,6 +202,7 @@ The front a run holds (front_measure.py). front_source "sam3_checked": one SAM 3
 | `front_check_yaw_deg`              | `5.0`                               |
 | `front_max_disagreement_m`         | `0.15`                              |
 | `front_max_lateral_disagreement_m` | `0.15`                              |
+| `front_live_confirm`               | `true`                              |
 | `fridge_width_m`                   | `0.4477`                            |
 | `fridge_height_m`                  | `0.8262`                            |
 

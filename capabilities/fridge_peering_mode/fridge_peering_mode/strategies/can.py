@@ -53,11 +53,18 @@ CAN_YOLOE_CLASSES = ("bottle", "can")
 
 
 def _resolve_model_file(name: str) -> Path | None:
-    for p in (
+    cands = [
         Path("/module_ws/share/fridge_peering_mode/models") / name,
         Path("/tmp/fpm_models") / name,
         Path(__file__).resolve().parents[2] / "models" / name,
-    ):
+    ]
+    try:
+        from ament_index_python.packages import get_package_share_directory
+
+        cands.insert(0, Path(get_package_share_directory("fridge_peering_mode")) / "models" / name)
+    except Exception:  # noqa: BLE001
+        pass
+    for p in cands:
         if p.is_file():
             return p
     return None
@@ -125,11 +132,13 @@ def start_can_yoloe_preload(log=lambda s: None) -> CanYoloLoader:
     return CanYoloLoader(log=log).start()
 
 
-def _save_bgr_overlay(bgr, boxes_labels, item, log, tag_suffix: str) -> None:
+def _save_bgr_overlay(bgr, boxes_labels, item, log, tag_suffix: str, debug_dir: str = "") -> None:
+    if not debug_dir:
+        return
     try:
         import cv2
 
-        out_dir = Path("/tmp/fpm_refine")
+        out_dir = Path(debug_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         vis = np.ascontiguousarray(bgr).copy()
         for box, lbl, col in boxes_labels:
@@ -151,8 +160,12 @@ def _save_bgr_overlay(bgr, boxes_labels, item, log, tag_suffix: str) -> None:
         pass
 
 
-def _save_can_closeup(wrist, seg, front, item, matched, log, step: int) -> None:
-    """Save the close-up wrist RGB frame with detected masks/boxes to /tmp/fpm_refine for review."""
+def _save_can_closeup(
+    wrist, seg, front, item, matched, log, step: int, debug_dir: str = ""
+) -> None:
+    """Save the close-up wrist RGB frame with detected masks/boxes when debug_dir is set."""
+    if not debug_dir:
+        return
     try:
         wf = wrist.latest() if hasattr(wrist, "latest") else None
         if wf is None or wf.color is None:
@@ -162,26 +175,41 @@ def _save_can_closeup(wrist, seg, front, item, matched, log, step: int) -> None:
             (box, f"{cls} {float(score):.2f}", (0, 220, 255))
             for _mid, cls, score, box in (seg.dets or ())
         ]
-        _save_bgr_overlay(bgr, overlays, item, log, f"sam3_step{step}")
+        _save_bgr_overlay(bgr, overlays, item, log, f"sam3_step{step}", debug_dir=debug_dir)
     except Exception:  # noqa: BLE001
         pass
 
 
-def _yoloe_find_can(model, bgr, dm, intr, R_cam, t_cam, front, item, cfg, conf_min: float):
+def _can_nominal(cfg) -> dict:
+    diam = float(cfg.get("item_can_diameter_m", 0.066))
+    h_min = float(cfg.get("item_can_min_height_m", 0.115))
+    return {"can": (diam, h_min)}
+
+
+def _yoloe_find_can(
+    model, bgr, dm, intr, R_cam, t_cam, front, item, cfg, conf_min: float, lock=None
+):
     """Run one YOLOE-26m-seg frame and lift the best matching can mask to 3D.
     Returns (matched_item_or_None, clipped_edges, conf, mask_frac, overlays, best_mask_or_None)."""
     H, W = bgr.shape[:2]
-    res = model.predict(bgr, conf=conf_min, retina_masks=True, verbose=False)[0]
+    if lock is not None:
+        with lock:
+            res = model.predict(bgr, conf=conf_min, retina_masks=True, verbose=False)[0]
+    else:
+        res = model.predict(bgr, conf=conf_min, retina_masks=True, verbose=False)[0]
     if res.masks is None or res.boxes is None or len(res.boxes) == 0:
         return None, ["not_seen"], 0.0, 0.0, [], None
 
-    want = CAN_YOLOE_CLASSES if str(item.cls).lower() == "can" else (str(item.cls).lower(), *CAN_YOLOE_CLASSES)
+    cls_low = str(item.cls).lower()
+    want = CAN_YOLOE_CLASSES if cls_low == "can" else (cls_low, *CAN_YOLOE_CLASSES)
     labels_img = np.zeros((H, W), dtype=np.int32)
     dets = []
     overlays = []
     masks_by_mid = {}
     confs_by_mid = {}
-    for i in range(len(res.boxes)):
+    # Write masks ascending by confidence so higher-confidence detections win overlapping pixels
+    order = sorted(range(len(res.boxes)), key=lambda i: float(res.boxes.conf[i].item()))
+    for i in order:
         cname = str(res.names[int(res.boxes.cls[i].item())]).lower()
         if cname not in want:
             continue
@@ -204,8 +232,10 @@ def _yoloe_find_can(model, bgr, dm, intr, R_cam, t_cam, front, item, cfg, conf_m
     T_S_cam = np.eye(4)
     T_S_cam[:3, :3] = R_cam
     T_S_cam[:3, 3] = t_cam
-    erode_px = int(cfg.get("scan_mask_erode_px", 2))
-    z_range = tuple(float(v) for v in cfg.get("scan_depth_range_m", (0.1, 1.2)))
+    erode_px = int(cfg.get("item_mask_erode_px", cfg.get("scan_mask_erode_px", 2)))
+    z_range = tuple(
+        float(v) for v in cfg.get("item_depth_range_m", cfg.get("scan_depth_range_m", (0.1, 1.2)))
+    )
     found, _notes = itm.items_from_masks(
         labels_img,
         dets,
@@ -216,6 +246,7 @@ def _yoloe_find_can(model, bgr, dm, intr, R_cam, t_cam, front, item, cfg, conf_m
         erode_px=erode_px,
         z_range=z_range,
         stamp_ns=0,
+        nominal=_can_nominal(cfg),
     )
     c_est = np.asarray(item.center, dtype=float)
     best_it, best_mid, best_d = None, None, CAN_REFINE_MAX_SHIFT_M
@@ -229,7 +260,7 @@ def _yoloe_find_can(model, bgr, dm, intr, R_cam, t_cam, front, item, cfg, conf_m
                     best_mid = mid
                     break
     if best_mid is None:
-        best_mid = max(confs_by_mid, key=confs_by_mid.get)
+        return None, ["not_seen"], 0.0, 0.0, overlays, None
     m_best = masks_by_mid[best_mid]
     edges = mask_clipped(m_best)
     frac = float(m_best.sum()) / max(float(H * W), 1.0)
@@ -258,6 +289,7 @@ class CanStrategy:
         self._can_loader = can_loader
         self.warmed = {}  # (item_id, its centre) -> what warm found (the pre-look pose)
         self._watch_lock = threading.Lock()
+        self._predict_lock = threading.Lock()
         self._watch_stop: threading.Event | None = None
         self._watch_thread: threading.Thread | None = None
         self._latched: tuple | None = None  # (refined_item, meta_dict)
@@ -336,9 +368,11 @@ class CanStrategy:
         if model is None:
             return
         cam = WristCameraAdapter(wrist)
+        cam._exact_tf = True
         c_est = np.asarray(item.center, dtype=float)
         last_stamp = None
         t0 = time.monotonic()
+        debug_dir = str(cfg.get("grab_refine_debug_dir", "") or "")
         while not stop_ev.is_set():
             got = cam.frame(timeout=0.06, after=last_stamp)
             if got is None:
@@ -354,7 +388,17 @@ class CanStrategy:
                 continue
             try:
                 cand, edges, conf, frac, overlays, m_best = _yoloe_find_can(
-                    model, bgr, dm, intr, R_cam, t_cam, front, item, cfg, CAN_WATCH_CONF
+                    model,
+                    bgr,
+                    dm,
+                    intr,
+                    R_cam,
+                    t_cam,
+                    front,
+                    item,
+                    cfg,
+                    CAN_WATCH_CONF,
+                    lock=self._predict_lock,
                 )
             except Exception:  # noqa: BLE001
                 continue
@@ -367,6 +411,8 @@ class CanStrategy:
                 )
             if cand is None or edges or frac < CAN_MIN_MASK_FRAC:
                 continue
+            if stop_ev.is_set():
+                return
             refined = replace(cand, item_id=item.item_id, cls=item.cls)
             meta = {
                 "conf": round(conf, 2),
@@ -374,7 +420,9 @@ class CanStrategy:
                 "s": round(time.monotonic() - t0, 2),
                 "dist_cm": round(float(np.linalg.norm(t_cam - c_est)) * 100.0, 1),
             }
-            _save_bgr_overlay(bgr, overlays, item, lambda _s: None, "yoloe_approach")
+            _save_bgr_overlay(
+                bgr, overlays, item, lambda _s: None, "yoloe_approach", debug_dir=debug_dir
+            )
             with self._watch_lock:
                 self._latched = (refined, meta)
             return
@@ -389,11 +437,14 @@ class CanStrategy:
             return None
         cam = WristCameraAdapter(wrist)
         c_est = np.asarray(item.center, dtype=float)
+        debug_dir = str(cfg.get("grab_refine_debug_dir", "") or "")
+        after_stamp = None
         for step in range(BACKOFF_MAX_STEPS + 1):
             ctx.checkpoint()
-            got = cam.frame(timeout=1.0)
+            got = cam.frame(timeout=1.0, after=after_stamp)
             if got is None:
                 return None
+            after_stamp = cam.stamp
             bgr, dm = got
             try:
                 R_cam, t_cam = cam.pose_in_base(cam.stamp)
@@ -402,7 +453,17 @@ class CanStrategy:
                 return None
             t0 = time.monotonic()
             cand, edges, conf, frac, overlays, m_best = _yoloe_find_can(
-                model, bgr, dm, intr, R_cam, t_cam, front, item, cfg, CAN_STATIONARY_CONF
+                model,
+                bgr,
+                dm,
+                intr,
+                R_cam,
+                t_cam,
+                front,
+                item,
+                cfg,
+                CAN_STATIONARY_CONF,
+                lock=self._predict_lock,
             )
             ms = (time.monotonic() - t0) * 1000.0
             if m_best is not None and hasattr(wrist, "show_mask"):
@@ -412,7 +473,9 @@ class CanStrategy:
                     clipped=bool(edges),
                     hold_s=6.0,
                 )
-            _save_bgr_overlay(bgr, overlays, item, log, f"yoloe_step{step}")
+            _save_bgr_overlay(
+                bgr, overlays, item, log, f"yoloe_step{step}", debug_dir=debug_dir
+            )
             if edges and self.execute and step < BACKOFF_MAX_STEPS:
                 log(
                     f"grab: can YOLOE mask clipped ({', '.join(edges)}, {ms:.0f} ms) -- backing EE "
@@ -424,9 +487,11 @@ class CanStrategy:
                 shift = np.asarray(cand.center, dtype=float) - c_est
                 refined = replace(cand, item_id=item.item_id, cls=item.cls)
                 log(
-                    f"grab: can YOLOE refined in {ms:.0f} ms (conf {conf:.2f}, mask {frac * 100:.1f}%) "
+                    f"grab: can YOLOE refined in {ms:.0f} ms "
+                    f"(conf {conf:.2f}, mask {frac * 100:.1f}%) "
                     f"to {np.round(refined.center, 3).tolist()} "
-                    f"(shift [{shift[0] * 100:+.1f}, {shift[1] * 100:+.1f}, {shift[2] * 100:+.1f}] cm)"
+                    f"(shift [{shift[0] * 100:+.1f}, {shift[1] * 100:+.1f}, "
+                    f"{shift[2] * 100:+.1f}] cm)"
                 )
                 return refined
             break
@@ -462,9 +527,13 @@ class CanStrategy:
         prompts = [str(item.cls)]
         if str(item.cls).lower() != "can":
             prompts.append("can")
-        thr = float(cfg.get("scan_sam3_threshold", 0.4))
-        erode_px = int(cfg.get("scan_mask_erode_px", 2))
-        z_range = tuple(float(v) for v in cfg.get("scan_depth_range_m", (0.1, 1.2)))
+        thr = float(cfg.get("item_sam3_threshold", cfg.get("scan_sam3_threshold", 0.4)))
+        erode_px = int(cfg.get("item_mask_erode_px", cfg.get("scan_mask_erode_px", 2)))
+        z_range = tuple(
+            float(v)
+            for v in cfg.get("item_depth_range_m", cfg.get("scan_depth_range_m", (0.1, 1.2)))
+        )
+        debug_dir = str(cfg.get("grab_refine_debug_dir", "") or "")
 
         best_item = None
         for step in range(BACKOFF_MAX_STEPS + 1):
@@ -485,6 +554,7 @@ class CanStrategy:
                 erode_px=erode_px,
                 z_range=z_range,
                 stamp_ns=0,
+                nominal=_can_nominal(cfg),
             )
             matched_det = None
             matched_it = None
@@ -499,11 +569,10 @@ class CanStrategy:
                     if list(box) == list(matched_it.box):
                         matched_det = (mid, box)
                         break
-            elif seg.dets:
-                top_det = max(seg.dets, key=lambda x: float(x[2]))
-                matched_det = (top_det[0], top_det[3])
 
-            _save_can_closeup(wrist, seg, front, item, matched_it, log, step)
+            _save_can_closeup(
+                wrist, seg, front, item, matched_it, log, step, debug_dir=debug_dir
+            )
 
             sam_mask = labels == int(matched_det[0]) if matched_det is not None else None
             clipped = mask_clipped(sam_mask) if sam_mask is not None else ["not_seen"]
@@ -550,7 +619,10 @@ class CanStrategy:
             presolve = sg.presolve_here()
             log(f"grab: at #142's pre-grasp ({mm:.0f} mm, {deg:.1f} deg): its IK search skipped")
         else:
-            log(f"grab: {mm:.0f} mm, {deg:.1f} deg from #142's pre-grasp: moving in from picture pose")
+            log(
+                f"grab: {mm:.0f} mm, {deg:.1f} deg from #142's pre-grasp: "
+                "moving in from picture pose"
+            )
         above = None if env is None else env.above
         log(f"grab: {sg.above_note(item, front, cfg, above)}")
         return sg.grab_selected(

@@ -122,7 +122,7 @@ PARAMS = {
     "grab_can_depth_m": 0.045,
     "grab_can_lateral_m": 0.0,
     "grab_min_raise_m": 0.01,
-    "grab_raise_m": 0.015,
+    "grab_raise_m": 0.01,
     "grab_palm_contact_n": 7.5,
     "grab_headroom_margin_m": 0.01,
     "grab_shelf_thickness_m": 0.02,
@@ -768,7 +768,16 @@ def curobo_boxes(item, front, cfg, above=None) -> list:
     from .obstacles import fridge_boxes
 
     clear = float(cfg["grab_curobo_shelf_clear_m"])
-    return fridge_boxes(front, cfg) + shelf_boxes(item, front, cfg, above, clear)
+    boxes = fridge_boxes(front, cfg) + shelf_boxes(item, front, cfg, above, clear)
+    if cfg.get("_confirm_ceiling"):
+        skip = (
+            "fridge_peering_top",
+            "fridge_peering_cabinet_top",
+            "fridge_peering_shelf_over",
+            "fridge_peering_shelf_above",
+        )
+        boxes = [b for b in boxes if b.get("name") not in skip]
+    return boxes
 
 
 @lru_cache(maxsize=2)
@@ -1113,7 +1122,11 @@ class _FastIKWorker:
         with self._lock:
             self._ensure_locked()
 
-    def _ensure_locked(self) -> bool:
+    def close(self) -> None:
+        with self._lock:
+            self._kill_locked()
+
+    def _ensure_locked(self, checkpoint=None, timeout_s: float = 20.0) -> bool:
         import os
         import select
         import struct
@@ -1129,30 +1142,54 @@ class _FastIKWorker:
             [sys.executable, "-c", _FAST_WORKER_CMD],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             env=env,
         )
         fd = self._proc.stdout.fileno()
-        deadline = time.monotonic() + 20.0
+        deadline = time.monotonic() + float(timeout_s)
         buf = bytearray()
-        while len(buf) < 4:
-            rem = deadline - time.monotonic()
-            if rem <= 0 or self._proc.poll() is not None:
-                self._kill_locked()
-                return False
-            r, _, _ = select.select([fd], [], [], min(0.1, rem))
-            if r:
-                chunk = os.read(fd, 4 - len(buf))
-                if not chunk:
+        try:
+            while len(buf) < 4:
+                if checkpoint is not None:
+                    checkpoint()
+                rem = deadline - time.monotonic()
+                if rem <= 0 or self._proc.poll() is not None:
+                    self._log_stderr_locked("fast IK worker failed to start")
                     self._kill_locked()
                     return False
-                buf.extend(chunk)
+                r, _, _ = select.select([fd], [], [], min(0.05, rem))
+                if r:
+                    chunk = os.read(fd, 4 - len(buf))
+                    if not chunk:
+                        self._log_stderr_locked("fast IK worker closed stdout")
+                        self._kill_locked()
+                        return False
+                    buf.extend(chunk)
+        except BaseException:
+            self._kill_locked()
+            raise
         if struct.unpack(">I", bytes(buf))[0] != 0:
             self._kill_locked()
             return False
         self._ready = True
         self._log(f"fast IK worker: warm in {time.monotonic() - t0:.2f} s")
         return True
+
+    def _log_stderr_locked(self, prefix: str) -> None:
+        p = self._proc
+        if p is None or p.stderr is None:
+            return
+        try:
+            import os
+            import select
+
+            fd = p.stderr.fileno()
+            if select.select([fd], [], [], 0.05)[0]:
+                msg = os.read(fd, 1024).decode("utf-8", errors="replace").strip()
+                if msg:
+                    self._log(f"{prefix}: {msg}")
+        except Exception:  # noqa: BLE001
+            pass
 
     def _kill_locked(self) -> None:
         self._ready = False
@@ -1170,8 +1207,14 @@ class _FastIKWorker:
         import select
         import struct
 
-        with self._lock:
-            if not self._ensure_locked():
+        deadline = time.monotonic() + float(timeout_s)
+        while not self._lock.acquire(timeout=0.05):
+            checkpoint()
+            if time.monotonic() >= deadline:
+                return None
+        try:
+            rem_start = max(0.2, deadline - time.monotonic())
+            if not self._ensure_locked(checkpoint=checkpoint, timeout_s=rem_start):
                 return None
             p = self._proc
             try:
@@ -1181,7 +1224,6 @@ class _FastIKWorker:
                 self._kill_locked()
                 return None
             fd = p.stdout.fileno()
-            deadline = time.monotonic() + float(timeout_s)
 
             def read_n(n: int) -> bytes | None:
                 buf = bytearray()
@@ -1213,14 +1255,28 @@ class _FastIKWorker:
             except BaseException:
                 self._kill_locked()
                 raise
+        finally:
+            self._lock.release()
+
+
+def stop_fast_ik_worker() -> None:
+    """Terminate the persistent fast IK worker subprocess cleanly on node shutdown."""
+    global _FAST_WORKER
+    with _FAST_WORKER_LOCK:
+        worker = _FAST_WORKER
+    if worker is not None:
+        worker.close()
 
 
 def start_fast_ik_worker(log=lambda s: None) -> None:
     """Spawn and warm the persistent fast IK worker in a background daemon thread at startup."""
+    import atexit
+
     global _FAST_WORKER
     with _FAST_WORKER_LOCK:
         if _FAST_WORKER is None:
             _FAST_WORKER = _FastIKWorker(log=log)
+            atexit.register(stop_fast_ik_worker)
         worker = _FAST_WORKER
     threading.Thread(target=worker.start, name="fast_ik_warm", daemon=True).start()
 
@@ -1468,7 +1524,12 @@ def pre_scene(item, front, cfg, above) -> dict:
     goal_boxes = curobo_boxes(item, front, cfg, above)
     path_boxes = fridge_boxes(front, cfg) + shelf_boxes(item, front, cfg, above, 0.0)
     if cfg.get("_confirm_ceiling"):
-        skip = ("fridge_peering_top", "fridge_peering_cabinet_top", "fridge_peering_shelf_above")
+        skip = (
+            "fridge_peering_top",
+            "fridge_peering_cabinet_top",
+            "fridge_peering_shelf_over",
+            "fridge_peering_shelf_above",
+        )
         goal_boxes = [b for b in goal_boxes if b.get("name") not in skip]
         path_boxes = [b for b in path_boxes if b.get("name") not in skip]
     return {

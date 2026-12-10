@@ -134,6 +134,7 @@ class _Libs(SimpleNamespace):
 
 
 _LIBS = None
+_LIBS_LOCK = threading.Lock()
 
 
 def drinking():
@@ -143,23 +144,30 @@ def drinking():
     global _LIBS
     if _LIBS is not None:
         return _LIBS
-    for k, v in (("RAMMP_STATE_DIR", STATE_DIR), ("RAMMP_NO_LOCAL", "1"), ("RAMMP_NO_DEV", "1")):
-        os.environ.setdefault(k, v)
-    from rammp_drinking import actions, config, handle, pick_checks
-    from rammp_feeding import scene
+    with _LIBS_LOCK:
+        if _LIBS is not None:
+            return _LIBS
+        for k, v in (
+            ("RAMMP_STATE_DIR", STATE_DIR),
+            ("RAMMP_NO_LOCAL", "1"),
+            ("RAMMP_NO_DEV", "1"),
+        ):
+            os.environ.setdefault(k, v)
+        from rammp_drinking import actions, config, handle, pick_checks
+        from rammp_feeding import scene
 
-    for dotted, value in SITE.items():
-        node = config.cfg
-        *path, last = dotted.split(".")
-        for part in path:
-            node = node.setdefault(part, {})
-        node[last] = value
-    config.cfg["camera"]["mount"].update(
-        camera_in_tool_m=[0.0, 0.0, 0.0], rotation_quat_xyzw=[0.0, 0.0, 0.0, 1.0]
-    )
-    scene.refresh_mount()
-    _LIBS = _Libs(handle=handle, checks=pick_checks, actions=actions, config=config, D=config.D)
-    return _LIBS
+        for dotted, value in SITE.items():
+            node = config.cfg
+            *path, last = dotted.split(".")
+            for part in path:
+                node = node.setdefault(part, {})
+            node[last] = value
+        config.cfg["camera"]["mount"].update(
+            camera_in_tool_m=[0.0, 0.0, 0.0], rotation_quat_xyzw=[0.0, 0.0, 0.0, 1.0]
+        )
+        scene.refresh_mount()
+        _LIBS = _Libs(handle=handle, checks=pick_checks, actions=actions, config=config, D=config.D)
+        return _LIBS
 
 
 # ------------------------------------------------------------------ the cup's place (pure)
@@ -585,20 +593,16 @@ def _handle_mask_clipped(item, front, seg, thr: float) -> list[str]:
     labels = np.asarray(seg.labels)
     keep = on_ring(item, front, seg, lambda _s: None)
     best_mask, best_score = None, -1.0
-    fallback_mask, fallback_score = None, -1.0
-    for mid, label, score, _box in seg.dets or ():
+    for mid, label, score, _bbox in seg.dets or ():
         sc = float(score)
         if sc < thr:
             continue
         m = labels == int(mid)
-        if sc > fallback_score:
-            fallback_mask, fallback_score = m, sc
         if keep(m, label, sc) and sc > best_score:
             best_mask, best_score = m, sc
-    chosen = best_mask if best_mask is not None else fallback_mask
-    if chosen is None:
+    if best_mask is None:
         return ["not_seen"]
-    return mask_clipped(chosen)
+    return mask_clipped(best_mask)
 
 
 def _grab_cup(item, front, cfg, arm, ctx, log, execute, above, look, world, lib, place_motion,
@@ -630,8 +634,10 @@ def _grab_cup(item, front, cfg, arm, ctx, log, execute, above, look, world, lib,
             if not step_back_ee(arm, front, BACKOFF_STEP_M, ctx=ctx, log=log, urdf=urdf):
                 break
             seg2, why2 = look(prompts, thr)
-            if seg2 is not None:
-                seg = seg2
+            if seg2 is None:
+                log(f"grab: cup handle re-look after backoff failed ({why2}); stopping backoff")
+                break
+            seg = seg2
     ctx.checkpoint()
     # drinking's first pick step from here, the finder, the arm shape and its plan meanwhile; a
     # refusal (nothing moved) opens them again to where they were

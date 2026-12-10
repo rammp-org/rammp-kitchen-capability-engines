@@ -257,7 +257,10 @@ def rolled(R):
     """R turned about its z (the tool's approach) until its x is level (Alex's first jog)."""
     z, x = R[:, 2], R[:, 0]
     h = np.cross(np.array([0.0, 0.0, 1.0]), z)
-    h /= np.linalg.norm(h)
+    nh = float(np.linalg.norm(h))
+    if nh < 1e-6:
+        return R
+    h /= nh
     h = h if float(x @ h) >= 0.0 else -h
     ang = math.atan2(float(np.cross(x, h) @ z), float(x @ h))
     return Rotation.from_rotvec(z * ang).as_matrix() @ R

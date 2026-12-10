@@ -124,19 +124,25 @@ class ScannerWrist:
             if self._on_look is not None:
                 self._on_look(False)
 
-    def latest(self):
+    def latest(self, *, exact_tf: bool = False):
         s = self._s
         try:
-            from .arm_views import itm_stamp_ns
+            from .arm_views import SYNC_S, itm_stamp_ns
             from .items import depth_metres
             from .shelf_io import image_array
 
             with s._lock:
                 color = s._colors[-1] if s._colors else None
-                depth = s._depths[-1] if s._depths else None
+                depths = list(s._depths)
                 info = s._info
             if color is None or info is None:
                 return None
+            c_ns = itm_stamp_ns(color.header.stamp)
+            depth = None
+            if depths:
+                cand = min(depths, key=lambda m: abs(itm_stamp_ns(m.header.stamp) - c_ns))
+                if abs(itm_stamp_ns(cand.header.stamp) - c_ns) <= SYNC_S * 1e9:
+                    depth = cand
             K = np.asarray(info.k, dtype=float).reshape(3, 3)
             arr, is_bgr = image_array(color)
             if arr is None:
@@ -151,9 +157,18 @@ class ScannerWrist:
                 K_d = K.copy()
                 K_d[0, :] *= d.shape[1] / float(info.width)
                 K_d[1, :] *= d.shape[0] / float(info.height)
-            T = s._pose_at(color.header.frame_id, color.header.stamp)
-            return st.WristFrame(rgb, d, K_c, K_d, T, itm_stamp_ns(color.header.stamp))
-        except Exception as exc:  # noqa: BLE001 -- no frame is an answer (the strategy waits or says so)
+            if exact_tf and hasattr(s, "_tf") and s._tf is not None:
+                import rammp_arm
+
+                from .front_measure import _matrix
+
+                T = _matrix(
+                    s._tf.lookup_transform(rammp_arm.FRAME, color.header.frame_id, color.header.stamp)
+                )
+            else:
+                T = s._pose_at(color.header.frame_id, color.header.stamp)
+            return st.WristFrame(rgb, d, K_c, K_d, T, c_ns)
+        except Exception as exc:  # noqa: BLE001 -- no frame is an answer
             if not self._err_logged and self._log is not None:
                 self._err_logged = True
                 self._log(f"wrist.latest() error: {exc!r}")
@@ -196,9 +211,10 @@ class Pipeline(Recovering):
         scanner = getattr(self.a._v, "_scanner", None)
         if scanner is None:
             return st.NoWrist()
-        on_mask = lambda mask, label="", clipped=False, hold_s=6.0: self.a._ui(
-            "grab_mask", mask, label, clipped, hold_s
-        )
+
+        def on_mask(mask, label="", clipped=False, hold_s=6.0):
+            return self.a._ui("grab_mask", mask, label, clipped, hold_s)
+
         return ScannerWrist(scanner, self._looking, on_mask=on_mask, log=self.a._log.warning)
 
     def env(self, item, front, chair_b=0.0) -> st.GrabEnv:
@@ -425,31 +441,28 @@ class Pipeline(Recovering):
         )
         move_grip = getattr(strat, "move_out_gripper", None)
         try:
-            out = a._run_in(route.path, it, "grab: the move out", "line", gripper=move_grip)
-        except EngineError:
-            if hasattr(strat, "stop_watch"):
-                strat.stop_watch()
-            if not a.guard.last_refused:
-                raise
-            log.warning(f"pipeline: refused, nothing moved: {a.guard.last_refused}")
-            self._refuse(item, a.guard.last_refused, "1 out: the body check", route=route)
-            self._chair_back(f2, item)
-            return None
+            try:
+                out = a._run_in(route.path, it, "grab: the move out", "line", gripper=move_grip)
+            except EngineError:
+                if not a.guard.last_refused:
+                    raise
+                log.warning(f"pipeline: refused, nothing moved: {a.guard.last_refused}")
+                self._refuse(item, a.guard.last_refused, "1 out: the body check", route=route)
+                self._chair_back(f2, item)
+                return None
+            if out == "exit":
+                self._back(route.path, "grab: back along the move out (Exit)")
+                self._chair_back(f2, item)
+                return {"ended": "exit", "why": "approach_exit"}
+            if getattr(strat, "settle", True):  # a strategy that reads the camera first (can: no)
+                a._settle(getattr(strat, "settle_s", None))
+            while th.is_alive():
+                v._ctx.checkpoint()
+                th.join(WARM_WAIT_S)
         except BaseException:
             if hasattr(strat, "stop_watch"):
                 strat.stop_watch()
             raise
-        if out == "exit":
-            if hasattr(strat, "stop_watch"):
-                strat.stop_watch()
-            self._back(route.path, "grab: back along the move out (Exit)")
-            self._chair_back(f2, item)
-            return {"ended": "exit", "why": "approach_exit"}
-        if getattr(strat, "settle", True):  # a strategy that reads the camera first (the can: no)
-            a._settle(getattr(strat, "settle_s", None))  # its dwell (the cup: the first still)
-        while th.is_alive():
-            v._ctx.checkpoint()
-            th.join(WARM_WAIT_S)
         if "error" in warm:
             log.warning(f"pipeline: {strat.route}'s warm failed ({warm['error']}): grasp warms")
         else:
@@ -493,7 +506,7 @@ class Pipeline(Recovering):
 
                 dt = 1.0 / BACK_RATE_HZ
                 while not stop_ev.is_set():
-                    if a._lost() or getattr(v._ctx, "is_cancelled", lambda: False)():
+                    if a._lost() or getattr(v._ctx, "cancelled", lambda: False)():
                         a._base.stop()
                         return
                     sample = io.stick()
@@ -916,10 +929,15 @@ class Pipeline(Recovering):
                                 daemon=True)  # fmt: skip
         warm.start()
         log.info(f"pipeline: {why_here}: onto the {it.cls}'s pre-look, {path.t[-1]:.1f} s")
-        a._run(path, f"grab: onto the pre-look ({why_here})", "line")
-        while warm.is_alive():
-            v._ctx.checkpoint()
-            warm.join(WARM_WAIT_S)
+        try:
+            a._run(path, f"grab: onto the pre-look ({why_here})", "line")
+            while warm.is_alive():
+                v._ctx.checkpoint()
+                warm.join(WARM_WAIT_S)
+        except BaseException:
+            if hasattr(strat, "stop_watch"):
+                strat.stop_watch()
+            raise
         return True
 
     def _search_carry(self, item):
@@ -1018,6 +1036,8 @@ class Pipeline(Recovering):
             return a._carry_move(item)[0]
         finally:
             stop.set()
+            if a._base is not None:
+                a._base.stop()
 
     def _back(self, path, label) -> None:
         """Back along `path` (the move out) to its start, at the joint pace of every way back."""

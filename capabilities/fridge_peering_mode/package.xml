@@ -16,6 +16,7 @@
   <exec_depend>microwave_grab</exec_depend>
   <!-- the cup: the drinking task's handle finder and grasp poses (cup_grab.py) -->
   <exec_depend>rammp_drinking</exec_depend>
+  <exec_depend>rammp_feeding</exec_depend>
   <exec_depend>python3-scipy</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
   <exec_depend>launch</exec_depend>
@@ -23,8 +24,10 @@
   <exec_depend>rclpy</exec_depend>
   <exec_depend>tf2_ros</exec_depend>
   <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
   <exec_depend>sensor_msgs</exec_depend>
   <exec_depend>std_msgs</exec_depend>
+  <exec_depend>rammp_orchestrator_interfaces</exec_depend>
   <exec_depend>rammp_perception_interfaces</exec_depend>
   <exec_depend>rammp_peripheral_interfaces</exec_depend>
   <exec_depend>rammp_base_interfaces</exec_depend>

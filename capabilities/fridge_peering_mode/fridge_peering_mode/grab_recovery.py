@@ -68,11 +68,9 @@ class Recovering:
         for k, var in enumerate(routes.VARIANTS):
             checkpoint()
             self._preview(item, guided, TRYING, "path", k, n)
-            use_fork = (
-                bool(a._cfg.get("route_fork", True))
-                and a.guard._measure is None
-                and threading.current_thread().name != "route_cache"
-            )
+            # Never os.fork() in a multi-threaded CUDA/PyTorch/rclpy process (deadlock & CUDA
+            # context corruption risk); run in-process with OPENBLAS_NUM_THREADS=1 instead.
+            use_fork = False
             route = routes.plan(
                 v._level,
                 v._T_cam_G,

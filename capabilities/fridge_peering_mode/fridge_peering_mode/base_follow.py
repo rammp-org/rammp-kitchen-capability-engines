@@ -320,10 +320,14 @@ def _smooth_joints(q: np.ndarray, t: np.ndarray, q0: np.ndarray, q1: np.ndarray)
     Eliminates piecewise-linear knot-corner acceleration/jerk spikes without exceeding peak."""
     if PACE_SMOOTH_S <= 0.0 or len(q) < 5:
         return q
+    T_total = float(t[-1] - t[0])
+    sigma = min(PACE_SMOOTH_S, 0.15 * T_total)
+    if sigma < 1e-3:
+        return q
     dt_eff = float(t[1] - t[0])
-    rad = max(1, int(round(3.0 * PACE_SMOOTH_S / max(dt_eff, 1e-4))))
+    rad = max(1, int(round(3.0 * sigma / max(dt_eff, 1e-4))))
     k = np.arange(-rad, rad + 1, dtype=float)
-    w = np.exp(-0.5 * (k * dt_eff / PACE_SMOOTH_S) ** 2)
+    w = np.exp(-0.5 * (k * dt_eff / sigma) ** 2)
     w /= w.sum()
     pad = np.vstack([np.repeat(q[:1], rad, axis=0), q, np.repeat(q[-1:], rad, axis=0)])
     q_sm = np.column_stack([np.convolve(pad[:, j], w, mode="valid") for j in range(q.shape[1])])
@@ -808,11 +812,10 @@ class BaseLink:
     execute(); every entity is the action's."""
 
     def __init__(self, engine, shared, odom_topic: str):
+        from capability_engine.arm import SETPOINT_QOS
         from nav_msgs.msg import Odometry
         from rammp_base_interfaces.msg import TwistSetpoint
         from rclpy.qos import qos_profile_sensor_data
-
-        from capability_engine.arm import SETPOINT_QOS
 
         self._shared = shared
         self._Twist = TwistSetpoint
@@ -1808,20 +1811,6 @@ class ApproachViews:
                 log.info(f"approach: no aim: no local IK goal ({why}); the last look from here")
                 return None
             goals = [("the local IK", np.asarray(q_goal, dtype=float))]
-        self._uncertain_carry = None
-        best_uncertain = None  # (clearance_score, path, label, tilt, got)
-
-        def note_uncertain(path, label, got):
-            nonlocal best_uncertain
-            p_m = float(getattr(got, "person_m", math.inf))
-            s_m = float(getattr(got, "seat_m", math.inf))
-            f_m = float(getattr(got, "forearm_m", math.inf))
-            if p_m <= 0.0 or s_m <= 0.0 or f_m <= 0.0:
-                return  # never propose an actual collision (dist <= 0)
-            score = min(f_m, p_m - 0.05, s_m)
-            if best_uncertain is None or score > best_uncertain[0]:
-                best_uncertain = (score, path, label, tilt_deg(path.q), got)
-
         whys = []
         for name, q_goal in goals:  # J1 held first: the arm's branch (level.Level.goals)
             change = float(np.degrees(np.max(np.abs(np.asarray(q_goal) - q_now))))
@@ -2113,17 +2102,28 @@ class ApproachViews:
         v, io, base, log = self._v, self._io, self._base, self._log
         world = getattr(v, "_world", None)
         result = {}
+        cancel_ev = threading.Event()
 
         def move():
             try:
+                if cancel_ev.is_set():
+                    result["ok"], result["why"] = False, "cancelled"
+                    return
                 if world is not None:
                     world.push([], "the carry: the fridge's boxes dropped")
                 else:
                     v._arm.set_obstacles([])
+                if cancel_ev.is_set():
+                    result["ok"], result["why"] = False, "cancelled"
+                    return
                 if planned is None:
                     result["ok"], result["why"] = self._carry_move(item)
                 else:  # found while the user backed out (the grab pipeline): run it
-                    result["ok"], result["why"] = self._carry_run(item, planned())
+                    plan = planned()
+                    if cancel_ev.is_set():
+                        result["ok"], result["why"] = False, "cancelled"
+                        return
+                    result["ok"], result["why"] = self._carry_run(item, plan)
             except Exception as exc:  # noqa: BLE001 -- reported; the chair loop goes on
                 result["ok"], result["why"] = False, repr(exc)
 
@@ -2178,7 +2178,10 @@ class ApproachViews:
                 )
                 time.sleep(dt)
         finally:
+            cancel_ev.set()
             base.stop()
+            if th.is_alive():
+                th.join(timeout=1.0)
         if result.get("ok"):
             log.info(f"carry: the arm holds the {item.cls} at home's tool point, level")
         else:
@@ -2355,25 +2358,35 @@ class ApproachViews:
             knots_rev, why_rev = level_reverse_route(lv, T_cam_G, q_now, route_path)
             if knots_rev is not None:
                 path_rev = paced(knots_rev)
-                rev_tilt = tilt_deg(path_rev.q)
-                if rev_tilt > 20.0:
-                    whys.append(f"reversed move-out: tilts {rev_tilt:.0f} deg (> 20)")
-                else:
-                    got_rev = self.guard.measure(path_rev.q, remember=True)
-                    p_m = float(getattr(got_rev, "person_m", math.inf))
-                    s_m = float(getattr(got_rev, "seat_m", math.inf))
-                    f_m = float(getattr(got_rev, "forearm_m", math.inf))
-                    if got_rev.ok:
-                        return found(path_rev, f"carry: reversed move-out, the {item.cls} level")
-                    if p_m >= 0.08 and s_m >= 0.005 and f_m >= 0.020:
-                        self.guard.approve_confirmed(
-                            path_rev.q, got_rev, "reversed move-out carry (>=2 cm clear)"
+                if path_rev is not None:
+                    is_cup = str(item.cls).lower() == "cup" or bool(getattr(item, "handle", False))
+                    max_rev_tilt = CARRY_TILT_DEG if is_cup else 20.0
+                    rev_tilt = tilt_deg(path_rev.q)
+                    if rev_tilt > max_rev_tilt:
+                        whys.append(
+                            f"reversed move-out: tilts {rev_tilt:.0f} deg (> {max_rev_tilt:.0f})"
                         )
-                        return found(path_rev, f"carry: reversed move-out, the {item.cls} level")
-                    note_uncertain(
-                        path_rev, f"carry: reversed move-out, the {item.cls} level", got_rev
-                    )
-                    whys.append(f"reversed move-out: {got_rev.why}")
+                    else:
+                        got_rev = self.guard.measure(path_rev.q, remember=True)
+                        p_m = float(getattr(got_rev, "person_m", math.inf))
+                        s_m = float(getattr(got_rev, "seat_m", math.inf))
+                        f_m = float(getattr(got_rev, "forearm_m", math.inf))
+                        if got_rev.ok:
+                            return found(path_rev, f"carry: reversed move-out, the {item.cls} level")
+                        if p_m >= 0.08 and s_m >= 0.005 and f_m >= 0.020:
+                            try:
+                                self.guard.approve_confirmed(
+                                    path_rev.q, got_rev, "reversed move-out carry (>=2 cm clear)"
+                                )
+                                return found(
+                                    path_rev, f"carry: reversed move-out, the {item.cls} level"
+                                )
+                            except Exception:  # noqa: BLE001 -- fall through to level_home
+                                pass
+                        note_uncertain(
+                            path_rev, f"carry: reversed move-out, the {item.cls} level", got_rev
+                        )
+                        whys.append(f"reversed move-out: {got_rev.why}")
             else:
                 whys.append(f"reversed move-out: {why_rev}")
 
