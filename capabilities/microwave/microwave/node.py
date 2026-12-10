@@ -152,9 +152,10 @@ PARAMS = {
     "line_up_yaw_deg": 6.0,
     "line_up_timeout_s": 300.0,
     # an open from the UI shows its steps on the Stop panel, and its looks and cuRobo's plans on the UI's camera
-    # overlay until the hand takes the handle (ui_view.py, door_common.ui_view). Off: the panel says only that the
-    # arm is moving until then
-    "ui_planning_view": False,
+    # overlay until the hand takes the handle (ui_view.py, door_common.ui_view); a close, every candidate its search
+    # checks on the scene camera until the arm moves (close_view.py). Off: the panel says only that the arm is moving
+    # until then. On by default (12-10, the user)
+    "ui_planning_view": True,
     "record_bag": False,
     "bag_frame_hz": 0.5,
     "bag_max_mb": 300.0,
@@ -440,7 +441,9 @@ class Capability(CapabilityEngine):
             if line_up and mode != "floor_box_scene":
                 open_door.LINE_UP = lambda mode=mode: self._line_up(ctx, ui, label, mode)
             # the line-up runs before the open's looks, the planning view's feed from the first look: one at a time
-            view = self._planning_view(ui) if action_id == "open" and self.cfg.get("ui_planning_view") else None
+            view = None
+            if self.cfg.get("ui_planning_view"):  # the open's on the wrist camera, the close's on the scene camera
+                view = self._planning_view(ui) if action_id == "open" else self._close_planning_view(ui, params)
             try:
                 try:
                     if line_up and mode == "floor_box_scene":
@@ -523,6 +526,32 @@ class Capability(CapabilityEngine):
         shared_open.configure(LOOK_HOOK=view.on_look)
         self._view = view
         view.begin(self, dc.camera)
+        return view
+
+    def _close_planning_view(self, ui, params):
+        """The close's view on the UI (close_view) while it plans, begun on this thread: close_door.run shows it the
+        door file's door and every candidate its search checks. Its scene camera and TF are on a scope of its own,
+        made at its first frame and closed once the arm starts to move (close_view.CloseView). The caller ends it."""
+        from types import SimpleNamespace
+
+        from . import close_view
+
+        holding, _ = close_door.holding_now(params.get("holding"), self.world_state_snapshot, self.arm.get_state())
+        view = close_view.view(ui, holding, log=self.get_logger().warning)
+        view.scope = scope = self._floor_box_scope()
+        engine = SimpleNamespace(create_action_subscription=scope.create_subscription, get_logger=self.get_logger)
+        made = {}
+
+        def camera():
+            if "cam" not in made:
+                topics = (self.cfg["scene_color_topic"], self.cfg["scene_camera_info_topic"])
+                made["cam"] = SimpleNamespace(
+                    tf_buffer=scope.create_tf_buffer(), base_frame=rammp_arm.FRAME, topics=topics
+                )
+            return made["cam"]
+
+        self._view = view
+        view.begin(engine, camera)
         return view
 
     def _floor_box(self, ctx, ui, close=False, params=None):
@@ -870,6 +899,7 @@ class Capability(CapabilityEngine):
                         log_args=log_args,
                         mock=self.mock,
                         pushing=lambda: self._contact.during(self.cfg["close_contact_thresholds"]),
+                        view=getattr(self, "_view", None),  # the UI's planning view (close_view), if one is up
                         # planned from the view pose either way (from home the way above the door runs into joint
                         # limits), reached from where the arm is
                         plan_from=None if at_view or open_door.VIEW_JOINTS_DEG is None else open_door.view_joints(),

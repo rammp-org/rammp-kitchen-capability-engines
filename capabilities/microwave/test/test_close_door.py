@@ -334,6 +334,31 @@ def test_the_plan_from_its_own_process_is_the_same_plan(fk):
         np.testing.assert_array_equal(np.asarray(here[k]), np.asarray(apart[k]))
 
 
+@pytest.mark.parametrize(
+    ("door", "start", "holding"),
+    [(DOOR_1210B, VIEW, False), (DOOR_1208, VIEW, False), (DOOR_1209, CARRY_1209, True)],
+)
+def test_the_plan_search_sends_each_candidate_as_it_checks_it(fk, door, start, holding):
+    """plan_apart's on_try (the UI's planning view) gets every candidate the forked search checks, in order: the
+    refused ones with their reason, then the plan, whose path ends above the door, down, the sweep and the seat."""
+    df = cd.door_frame(door)
+    tries = []
+    p = cd.plan_apart(fk, df, start, holding=holding, on_try=lambda pts, ok, why: tries.append((pts, ok, why)))
+    assert tries and tries[-1][1] and all(not ok and why for _, ok, why in tries[:-1])
+    np.testing.assert_array_equal(p["above"], cd.plan(fk, df, start, holding=holding)["above"])  # the same plan
+    path = np.asarray(tries[-1][0])
+    assert path.shape[1] == 3 and len(path) > 4
+    np.testing.assert_allclose(path[-4:], [p["above"], p["pre"], p["near"], p["end"]], atol=1e-9)
+
+
+def test_a_view_that_fails_never_stops_the_search(fk):
+    def broken(*_):
+        raise RuntimeError("UI down")
+
+    df = cd.door_frame(DOOR_1208)
+    np.testing.assert_array_equal(cd.plan_apart(fk, df, VIEW, on_try=broken)["above"], cd.plan(fk, df, VIEW)["above"])
+
+
 def test_a_refusal_comes_back_from_the_plan_process(fk):
     df = cd.door_frame({**DOOR, "door_z": [0.30, 0.34]})
     with pytest.raises(cd.Refused, match="door too small"):

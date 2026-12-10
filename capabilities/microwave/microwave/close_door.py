@@ -101,6 +101,8 @@ APPROACH_STEPS = 60  # the way above the door: local IK this many steps along it
 APPROACH_KNOTS = 3  # ... run as one blended cuRobo motion through this many of them
 APPROACH_BLEND_M = 0.05
 PLAN_BUDGET_S = 30.0
+TRY_SAMPLES = 16  # tool points of a candidate's way above the door, drawn (try_points)
+TRY_POLL_S = 0.05  # plan_apart passes the search's candidates on this often
 HAND_HALF_M = 0.05  # the hand's half width across the push (the gripper's base, the widest part)
 PRE_M = 0.03  # the way down passes this far off the door's outer face (beyond the hand's reach toward it: points())
 HANDLE_OUT_M = 0.05  # the handle sticks out this far from the door's face
@@ -729,10 +731,11 @@ def _level_between(fk, qs):
     return ""
 
 
-def plan(fk, df, q0, push_z=None, holding=False):
+def plan(fk, df, q0, push_z=None, holding=False, on_try=None):
     """The first candidate (in order of preference) that passes; Refused when none does (or after PLAN_BUDGET_S).
     `holding`: the hand keeps the tilt it has at q0 and turns only about the vertical (HOLD_HEADINGS_DEG in place
-    of TILTS_DEG x TOWARD_DEG; a plan's `toward` is then its heading)."""
+    of TILTS_DEG x TOWARD_DEG; a plan's `toward` is then its heading). `on_try(points, ok, why)`: each candidate the
+    search checks, its tool path (try_points) and whether it passed (the UI's planning view; plan_apart)."""
     z0, z1 = df["z"]
     mid = (z0 + z1) / 2
     zs = (
@@ -775,12 +778,36 @@ def plan(fk, df, q0, push_z=None, holding=False):
             hand = None if holding else hand_tool(quat)
             ways[key] = reach_above(fk, q0, points(df, u, z, body, axis, hand, off)[0], quat, lift=holding)
         p, why = plan_one(fk, df, q0, z, u, tilt, toward, ways[key], quat if holding else None, off)
+        if on_try is not None:  # this candidate's own body and hand (those above are only made with a new way)
+            held = (
+                (np.vstack(push_body(quat)), container_axis(quat), None) if holding else (None, None, hand_tool(quat))
+            )
+            on_try(try_points(fk, q0, ways[key][0], points(df, u, z, *held, off)), p is not None, why)
         if p is not None:
             return p
         why = re.sub(r"-?[\d.]+ (cm|mm|deg)|\d+% (along|of the way)", "..", why)
         whys[why] = whys.get(why, 0) + 1
     worst = "; ".join(f"{w} ({k}x)" for w, k in sorted(whys.items(), key=lambda kv: -kv[1])[:3])
     raise Refused(f"no plan passes every gate -- refusing, arm untouched. Most common: {worst}")
+
+
+def try_points(fk, q0, approach, motion, samples=TRY_SAMPLES):
+    """A candidate's tool path for the UI's planning view (arm_mount): the way above the door (its joints through fk,
+    `samples` of them; none planned: from where the tool is), then down, the sweep and the seat (`motion`, points())."""
+    if approach is not None and len(approach):
+        q = np.asarray(approach, float)
+        way = [fk.pose(q[i])[0] for i in np.unique(np.linspace(0, len(q) - 1, samples).round().astype(int))]
+    else:
+        way = [fk.pose(np.asarray(q0, float))[0]]
+    return [np.asarray(v, float)[:3].tolist() for v in (*way, *motion)]
+
+
+def view_door(df):
+    """The open door as the UI's planning view takes a look (UiView.on_look's det), arm_mount, at the door's middle
+    height: the handle where the open left it (the view's ring), the door's outward normal, and its hinge."""
+    z = float(np.mean(df["z"]))
+    handle = df["H"] + along(df, df["deg"]) * df["u_h"] + outward(df, df["deg"]) * df["face"]
+    return {"handle": np.r_[handle, z], "normal": np.r_[outward(df, df["deg"]), 0.0], "hinge": np.r_[df["H"], z]}
 
 
 def _no_model_after_fork():
@@ -809,18 +836,51 @@ def _ready_to_fork(q0):
         sim.keep_out_message(sim.make_sim()[1], np.asarray(q0, float))
 
 
-def plan_apart(fk, df, q0, push_z=None, holding=False):
+_TRIES = None  # plan_apart's queue of the forked search's candidates (on_try), inherited by its process
+
+
+def _send_try(points, ok, why):
+    _TRIES.put((points, ok, why))
+
+
+def _plan_sending(fk, df, q0, push_z, holding):
+    return plan(fk, df, q0, push_z, holding, on_try=_send_try)
+
+
+def plan_apart(fk, df, q0, push_z=None, holding=False, on_try=None):
     """plan() in a forked process of its own (as the open's plan search): in the node the search shares the
     interpreter with the callbacks of the arm's state. On snorlax (12-08) it ran 0.55 s alone, 0.89 s beside the
     arm's state and 1.36 s beside a wrist camera too; forked, 0.66 s beside either. The sim its chair checks use is
-    built first, here (_ready_to_fork). Returns and raises what plan() does; Refused too when the process gives no
-    answer."""
+    built first, here (_ready_to_fork). `on_try(points, ok, why)`: called here, on this thread, with each candidate
+    the search checks, as it checks them (sent from its process through a queue). Returns and raises what plan()
+    does; Refused too when the process gives no answer."""
+    global _TRIES
     _ready_to_fork(q0)
-    with multiprocessing.get_context("fork").Pool(1, _worker_init) as pool:
+    ctx = multiprocessing.get_context("fork")
+    _TRIES = ctx.SimpleQueue() if on_try is not None else None
+    try:
+        with ctx.Pool(1, _worker_init) as pool:
+            job = pool.apply_async(_plan_sending if on_try else plan, (fk, df, q0, push_z, holding))
+            deadline = time.monotonic() + PLAN_BUDGET_S + 10.0
+            while not job.ready() and time.monotonic() < deadline:
+                job.wait(TRY_POLL_S)
+                _pass_tries(on_try)
+            if not job.ready():
+                raise Refused("the plan search stopped answering (its process lost?) -- nothing moved.")
+            _pass_tries(on_try)
+            return job.get()
+    finally:
+        _TRIES = None
+
+
+def _pass_tries(on_try):
+    """The candidates the search has sent so far, to on_try; a view that fails never stops the close."""
+    while _TRIES is not None and not _TRIES.empty():
+        points, ok, why = _TRIES.get()
         try:
-            return pool.apply_async(plan, (fk, df, q0, push_z, holding)).get(PLAN_BUDGET_S + 10.0)
-        except multiprocessing.TimeoutError:
-            raise Refused("the plan search stopped answering (its process lost?) -- nothing moved.") from None
+            on_try(points, ok, why)
+        except Exception as e:  # noqa: BLE001 -- the planning view only listens
+            say(f"close: the planning view failed on a candidate, the close is unaffected: {e!r}")
 
 
 # -- the stream -------------------------------------------------------------------------------------------------------
@@ -1035,7 +1095,16 @@ def return_home(ai, df):
 
 
 def run(
-    ai, fk, execute, speed=1.0, log_args=None, mock=False, pushing=contextlib.nullcontext, plan_from=None, **settings
+    ai,
+    fk,
+    execute,
+    speed=1.0,
+    log_args=None,
+    mock=False,
+    pushing=contextlib.nullcontext,
+    plan_from=None,
+    view=None,
+    **settings,
 ):
     """The close as the node runs it (CLOSE_DEFAULTS' settings), logged to RUNS_DIR/<time>_close (RunLog). `speed`
     scales the free moves (cuRobo's). `plan_from`: the joints the way above the door is planned from (default: where
@@ -1043,7 +1112,8 @@ def run(
     lines, the close's contact with the door. Returns True when the door was pushed shut (or the dry run planned),
     False when a motion stopped short (the arm holds). Raises Refused when it can't plan (nothing moved). `holding` (a
     setting; None: holding_now() from the arm's state): the hand holds a container and the close keeps it level
-    (module docstring); it is planned from where the arm is, whatever `plan_from` says.
+    (module docstring); it is planned from where the arm is, whatever `plan_from` says. `view`: the UI's planning view
+    (close_view; None: none), shown the door file's door and every candidate the search checks, until the arm moves.
     """
     s = {**CLOSE_DEFAULTS, **settings}
     log = dc.RunLog("close", log_args or {"execute": execute, **s}, ai)
@@ -1071,7 +1141,17 @@ def run(
         if holding:  # planned from where the arm is: the way from the view pose would turn the container on its side
             plan_from = None
         start = np.asarray(ai.joint_states().position if plan_from is None else plan_from, float)
-        p = plan_apart(fk, df, start, s["push_z"], holding)
+        say(f"close: planning the push from the door file (door open {df['deg']:.0f} deg)")
+        tried = None
+        if view is not None:
+            view.on_look(None, "door file", 1, view_door(df), None)
+
+            def tried(points, ok, why):
+                view.leg(points, ok)
+                if not ok:
+                    view.say(f"close: option declined: {why}")  # the view's alone: the log has the search's summary
+
+        p = plan_apart(fk, df, start, s["push_z"], holding, on_try=tried)
         hand = (
             f"the hand level as it holds the container, heading {p['toward']:.0f} deg"
             if holding
@@ -1090,6 +1170,7 @@ def run(
             say("\nDRY RUN (close) -- planned, nothing commanded.")
             ok = True
             return ok
+        say("close: reaching above the door")
         if holding:
             reached = run_level(ai, fk, start, p["knots"], "close: above the door", speed)
         else:
