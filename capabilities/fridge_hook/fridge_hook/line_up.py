@@ -1,4 +1,4 @@
-"""Lining the chair up with the fridge before the open, on the chair's UI (node param `ui_line_up`, off by default).
+"""Lining the chair up with the fridge before the open, on the chair's UI (node param `ui_line_up`, on by default).
 
 The microwave's line-up guide (rammp-kitchen-capability-engines #173, microwave/line_up.py) for the fridge: the same
 model, words and frames, with the fridge's own handle detector as the measurement and its own reference.
