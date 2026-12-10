@@ -2350,16 +2350,15 @@ class Capability(CapabilityEngine):
         return took
 
     def availability(self, instance_id, world_state):
-        """open_box for a container the world state does not already hold opened (its object
-        record's `opened`, which a run writes as it lets the lid go on the table), while the
-        gripper holds nothing: a run that stopped with the lid in the fingers says so in
-        `gripper.holding`, and a run started from there would start holding it."""
-        opened = ((world_state.get("objects") or {}).get(instance_id) or {}).get("opened") is True
+        """open_box while the gripper holds nothing: a run that stopped with the lid in the fingers says so in
+        `gripper.holding`, and a run started from there would start holding it. Not refused on the container's
+        `opened` record (which a run writes as it lets the lid go on the table): nothing here can see the lid
+        put back, so the record would refuse a container closed again by hand until the orchestrator restarts.
+        A run on a container whose lid is off ends at its look, with no button found and the arm sent home
+        (no_button)."""
         holding = (world_state.get("gripper") or {}).get("holding")
         if holding:
             why = f"the gripper holds {holding}: empty it, attended, before the next run"
-        elif opened:
-            why = "the container is already opened"
         else:
             # REVIEW_RULES O1: offered only where it will run: not with a param its goal refuses (_execute, the
             # mock's too), and not where allow_execute is off; the mock moves nothing, so it needs no allow_execute
@@ -2862,8 +2861,7 @@ class Capability(CapabilityEngine):
     def _mark_opened(track, ctx, world):
         """The container's object record `opened`, once, as the lid is let go on the table
         (REVIEW_RULES C6): a run that fails or is cancelled after that, on its way home, leaves
-        the container open, and open_box must not be offered on it again. track.opened is the
-        orchestrator's answer."""
+        the container open, and the world state says so. track.opened is the orchestrator's answer."""
         if not track.instance_id or track.opened is not None:
             return
         track.opened = False  # asked; True once the orchestrator takes it

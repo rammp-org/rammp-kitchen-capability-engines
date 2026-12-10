@@ -57,6 +57,8 @@ PRE_M = 0.06  # pre-push: this far off the back skin
 BOX_BACK_M = 0.03
 WAYPOINT_PAST_M = 0.12  # the reach-round passes this far beyond the free edge
 WAYPOINT_BLEND_M = 0.06
+# the reach round the door runs at most at this speed_scale (12-10 on the chair: asked slower than the 0.7 of the rest)
+REACH_SPEED = 0.6
 # the chair's outline in arm_mount (x forward, y left), from the twin's chair boxes (casters, footrest), and the
 # clearance kept from it to the door and the cabinet while the base drives
 # boxes (x0, x1, y0, y1, z0, z1) from door_common/chair's layers (gen_1_5; the floor is at z -0.50): the body back to
@@ -103,7 +105,7 @@ SETTINGS = {
     "base_max_m": 0.30,  # the base never drives further than this in the push (12-10: 0.40 drove 41.5 cm, too far)
     "force_stop_n": 12.0,
     "hold_force_n": 8.0,  # contact: from here the hand holds its room position (12-02: the free swing took <= 7 N)
-    "arm_speed": 0.7,  # speed_scale of the reach-round, the back-off and home
+    "arm_speed": 0.7,  # speed_scale of the back-off and home, and of the reach-round up to REACH_SPEED
     # arm_mount height of the push on the door: above the handle bar, which was extended (12-06: at 0.45 the hand was
     # at the bar's height and the arm stopped on contact going home; 0.60 is the tool height the user set on the arm)
     "push_z_m": 0.60,
@@ -801,10 +803,11 @@ def run(
         ctx.progress("close_base", 50.0, summary)
         ctx.checkpoint()
         world.push([door_box(door)], "close_base: the reach-round, the door as the look saw it")
+        reach_speed = min(arm_speed, REACH_SPEED)
         if not arm.go_to_ee_poses(
             [
-                PoseTarget(pre["waypoint"], pre["quat"], blend_radius=WAYPOINT_BLEND_M, speed_scale=arm_speed),
-                PoseTarget(pre["pre"][:3, 3], pre["quat"], speed_scale=arm_speed),
+                PoseTarget(pre["waypoint"], pre["quat"], blend_radius=WAYPOINT_BLEND_M, speed_scale=reach_speed),
+                PoseTarget(pre["pre"][:3, 3], pre["quat"], speed_scale=reach_speed),
             ]
         ):
             raise dc.Refused("the arm stopped during the reach around the door")
