@@ -7,22 +7,13 @@ ee_twist as a closed-loop servo: the joystick slides the camera along the wall, 
 follows as the detector re-estimates it. Teleop runs until `max_teleop_s` (success) or a cancel.
 The joystick only moves the camera: no buttons are read.
 
+Action `take_out` (take_out.TakeOutSession.run): from where the wrist camera sees it, SAM 3 finds
+the object `label` names, the arm reaches straight in along its line of sight, grasps it and
+backs out straight to where it started (take_out.py has the steps).
+
 No fridge TF to home on (and `search_when_no_fridge`): the same servo runs in a search mode, the
 stick moving the camera a little (orientation held) so the detector gets another view. Once a
 fridge TF is measured with the arm still (the stick let go), it homes by itself.
-
-Tap-to-pick (food_pick.py; the goal's `pick` and pick_enabled): while the arm is still, the wrist
-camera's food containers are tappable on the UI; a tap ends teleop, the container is taken out
-(microwave_place's take-out, from this pose) and the arm backs out of the fridge holding it.
-
-Without the UI: ~/ui_panel mirrors (JSON, latched) what the UI is sent, ~/simulate_tap takes what
-it sends back (the bridge's object_tapped JSON, an instance id, or "" for the best container).
-
-Action `pick`: the same pick from wherever the arm is, of what `label` names: a SAM3 tracked id
-("food_2", from ~/in_view), or a class / prompt that must match exactly one object in view (never
-a guess among several). Sent WHILE `peer` teleops, it ends peer first (handoff.py): peer leaves
-teleop with the arm holding and succeeds with ended "handed_off", then the pick runs. No UI or
-orchestrator needed: two `ros2 action send_goal`s.
 
 SAFETY: the arm moves only if the node runs with `allow_execute:=true` AND the goal sets `execute`.
 Otherwise the goal is a dry run: the standoff is planned (nothing moves) and teleop publishes what
@@ -32,19 +23,9 @@ someone stands at the e-stop whenever allow_execute is on.
     ros2 launch fridge_peering_mode fridge_peering_mode.launch.py use_orchestrator:=false \
         allow_execute:=true
     make action CAP=fridge_peering_mode ACTION=peer PARAMS='{"execute": false}'
-    ros2 topic echo --qos-durability transient_local /fridge_peering_mode/ui_panel
-    ros2 topic pub --once /fridge_peering_mode/simulate_tap std_msgs/msg/String '{data: food_3_0}'
-    make action CAP=fridge_peering_mode ACTION=pick PARAMS='{"execute": false}'
-    # while that peer runs, from another terminal: end it and pick food_3 (dry; add execute)
-    make action CAP=fridge_peering_mode ACTION=pick PARAMS='{"label": "food_3"}'
     ros2 service call /fridge_peering_mode/control rammp_orchestrator_interfaces/srv/Control \
         '{command: 2}'  # cancel: ends teleop
 """
-
-import threading
-import time
-
-import rammp_arm
 
 from capability_engine import (
     Action,
@@ -57,46 +38,40 @@ from capability_engine import (
     run,
 )
 from capability_engine.driver_state import Refused
+from capability_ui import RunUI, cancel_own_run, sentence
 
-from . import food_pick, ui_flow
 from . import geometry as geo
-from .food_pick import FoodPicker, PickRefused
-from .handoff import hand_off
 from .streaming import PeerSession, facing, follow_params
+from .base_shared import SharedBase
+from .fridge_front import FRONT_NORMALS, FrontTracker
+from .sam3_tracking import TrackingSession
+from .take_out import TakeOutSession
+from .ui_panels import DONE, START, Narrated
+from .wrist_feed import WristFeed
 
 ENGINE_ID = "fridge_peering_mode"  # = the package, its image and /<id>/... (make action CAP=)
 FOLLOW_MODES = ("off", "idle", "continuous")
-
-# mock peer: how long (s) the made-up "looking" and "picking" stages hold the panel, so the UI
-# flow (overlay, ask-to-look, detect, ask-to-pick, picking, done) can be reviewed with no hardware.
-MOCK_LOOK_S = 3.0
-MOCK_PICK_S = 2.5
-# a heartbeat while waiting for a tap, so the orchestrator's execute_timeout (120 s with no
-# progress) does not end the run while the user is still deciding what to tap
-MOCK_TAP_HEARTBEAT_S = 20.0
-
-# the mock's two made-up tracked objects (one food, one drink), fixed boxes over the mock wrist
-# frame (640x480) so the overlay has something to draw and the panel something to tap
-MOCK_OBJECTS = [
-    {
-        "instance_id": "mock_food_1",
-        "perception_class": "food",
-        "box": [100.0, 140.0, 290.0, 340.0],
-        "source": "overlay",  # box is in the mock frame's own pixel space, not the scene camera's
-    },
-    {
-        "instance_id": "mock_drink_1",
-        "perception_class": "drink",
-        "box": [360.0, 110.0, 480.0, 380.0],
-        "source": "overlay",
-    },
-]
+SCENE_SOURCES = ("auto", "front", "box_depth")
 SCENE_APPROACHES = ("robot_forward", "camera_ray", "from_arm")
 
 # ROS parameter -> default. Frames, topics and what is measured on the fridge are per robot (the
 # fragment's params:). /ee_state's frame and the goals' frame are arm.frame, not one of these.
 PARAMS = {
     "allow_execute": False,
+    # the wheelchair base (base_shared.py): with base_shared, every action that reads the stick
+    # (peer with teleop) or moves the arm (execute) puts it in SHARED first -- the joystick is
+    # then this node's and the chair stays still -- and releases it after, to IDLE (the user
+    # re-enables driving from the joystick). Not SHARED within base_enter_timeout_s (s):
+    # base_shared_required refuses the action, else it runs, warned. Losing it mid-action
+    # (e-stop, another node's grant, MibStatus older than base_status_timeout_s) ends the action
+    # with the arm holding. base_profile: the DriveCommand's profile (0 = LOW; nothing here drives
+    # the base)
+    "base_shared": True,
+    "base_shared_required": True,
+    "base_owner_id": "fridge_peering_mode",
+    "base_enter_timeout_s": 3.0,
+    "base_status_timeout_s": 1.5,
+    "base_profile": 0,
     # teleop streams ee_twist at rate_hz; the driver closes the session after stream_timeout_s with
     # no setpoint (> 1 / rate_hz)
     "rate_hz": 50.0,
@@ -139,22 +114,48 @@ PARAMS = {
     # always does)
     "search_when_no_fridge": True,
     "search_range_m": 0.15,
-    # scene homing, first: the scene camera's scene_class box (scene_detections_topic) and depth
-    # (scene_depth_topic, ALIGNED TO COLOUR) place a point at scene_box_point (fractions across /
-    # down the box: 0.75 = 1/4 from its right border), its depth the scene_depth_percentile of the
-    # fridge's mask pixels within scene_window_frac x the box around it (scene_depth_range_m, at
-    # least scene_min_samples), the median of scene_frames detections within scene_wait_s.
-    # ee_link goes scene_standoff_m in front of it, the camera looking along scene_approach (level):
-    # "robot_forward" (scene_forward_axis of base_frame), "camera_ray" (from the scene camera
-    # through the point) or "from_arm" (from the arm base through it). Skipped, with a warning, when
-    # it finds nothing or cannot plan
+    # the fridge front (fridge_front.py): odom3d's (rammp-perception/odom3d) tracked 3D box of the
+    # best front_class object (has_pose, score >= front_min_score) on front_detections_topic,
+    # its front plane: level normal front_normal ("robot_forward": scene_forward_axis of
+    # base_frame; "box_face": the box's level face axis nearest it; "from_arm"), at the box's near
+    # extent along it, moved front_offset_m (m, + = into the fridge). Published as TF front_frame
+    # (parent arm.frame, z INTO the fridge, y down) at front_tf_hz while at most front_max_age_s
+    # (s) old; scene homing and take_out's corridor use it while it is that fresh
+    "front_detections_topic": "/perception/object_detections",
+    "front_class": "fridge",
+    "front_min_score": 0.3,
+    "front_normal": "robot_forward",
+    "front_offset_m": 0.0,
+    "front_frame": "fridge_front_frame",
+    "front_tf_hz": 10.0,
+    "front_max_age_s": 5.0,
+    # scene homing, first (scene_homing). scene_source: "front" (the fridge front: ee_link
+    # scene_front_standoff_m in front of it, at scene_box_point -- fractions across from the left /
+    # down from the top as seen from the robot -- on its face), "box_depth" (below) or "auto" (the
+    # front when there is one within scene_wait_s, else the box + depth)
     "scene_homing": True,
+    "scene_source": "auto",
+    "scene_front_standoff_m": 0.05,
+    # when cuRobo can't plan that goal (e.g. IK_FAIL: in the seat / person boxes, or out of
+    # reach), these are planned, nothing moving, in order -- every height offset (m, + = up) with
+    # every standoff (m) -- and the first that plans is used
+    "scene_front_height_offsets_m": [0.0, 0.1, 0.2, -0.1],
+    "scene_front_standoffs_m": [0.05, 0.1, 0.2],
+    "scene_box_point": [0.75, 0.5],
+    # box_depth: the scene camera's scene_class box (scene_detections_topic) and depth
+    # (scene_depth_topic, ALIGNED TO COLOUR) place a point at scene_box_point (0.75 = 1/4 from the
+    # box's right border), its depth the scene_depth_percentile of the fridge's mask pixels within
+    # scene_window_frac x the box around it (scene_depth_range_m, at least scene_min_samples; with
+    # odom3d there are no masks: the whole window), the median of scene_frames detections within
+    # scene_wait_s. ee_link goes scene_standoff_m in front of it, the camera looking along
+    # scene_approach (level): "robot_forward" (scene_forward_axis of base_frame), "camera_ray"
+    # (from the scene camera through the point) or "from_arm" (from the arm base through it).
+    # Skipped, with a warning, when it finds nothing or cannot plan
     "scene_detections_topic": "/perception/object_detections",
     "scene_depth_topic": "/scene_camera/depth/image_rect_raw",
     "scene_camera_info_topic": "/scene_camera/color/camera_info",
     "scene_class": "fridge",
     "scene_min_score": 0.5,
-    "scene_box_point": [0.75, 0.5],
     "scene_window_frac": 0.1,
     "scene_depth_percentile": 50.0,
     "scene_depth_range_m": [0.3, 3.0],
@@ -170,13 +171,64 @@ PARAMS = {
     "unwind_limits": True,
     "unwind_extra_rad": 0.05,
     "unwind_max_rad": 0.25,
+    # take_out: SAM 3 (sam3_service) on the wrist colour image, its mask on the wrist depth
+    # (ALIGNED TO COLOUR) eroded take_mask_erode_px, within take_depth_range_m; take_frames
+    # consecutive detections within take_agree_m (m) of each other, within take_timeout_s
+    "sam3_service": "/perception/sam3/detect",
+    "wrist_color_topic": "/wrist_camera/color/image_raw",
+    "wrist_depth_topic": "/wrist_camera/aligned_depth_to_color/image_raw",
+    "wrist_camera_info_topic": "/wrist_camera/color/camera_info",
+    "take_sam3_threshold": 0.4,
+    # peer, once the arm is in front of the fridge: the wrist colour image on the UI's camera feed
+    # at ui_overlay_hz (0: no feed), with what SAM 3 tracks boxed on it (track_enabled): one
+    # tracking session for track_prompts above track_sam3_threshold, re-detecting every
+    # track_redetect_s, up to track_max_objects, lease track_lease_s (renewed while peer runs)
+    "ui_overlay_hz": 10.0,
+    "track_enabled": True,
+    "track_prompts": ["food", "drink"],
+    "track_sam3_threshold": 0.5,
+    "track_redetect_s": 2.0,
+    "track_max_objects": 10,
+    "track_lease_s": 10.0,
+    "take_mask_erode_px": 2,
+    "take_depth_range_m": [0.1, 1.2],
+    "take_frames": 3,
+    "take_agree_m": 0.02,
+    "take_timeout_s": 20.0,
+    # the grasp (m): ee_link grasp_depth_m past the object's front surface along the level line of
+    # sight and grasp_up_m above its centre; the pre-grasp pregrasp_m back from it; after the close,
+    # up lift_m. Lines at take_speed (m/s peak) x the goal's speed. Refused for an object wider than
+    # grip_max_width_m across the approach or a grasp further than take_max_reach_m. A start with
+    # J4 / J6 within take_guard_margin_deg of move_cartesian's guards is turned back first
+    # the corridor (take_out.py, step 3): motions inside the fridge are level; height changes only
+    # in front of the shelves, fridge_depth_m (m, back wall to the shelves' front edges) +
+    # corridor_clearance_m in front of the back wall. The wall: a fridge_frame seen within
+    # take_fridge_tf_wait_s (s), else the last peer's (up to take_fridge_plane_max_age_s old), else
+    # (warned) corridor_back_m (m) behind the start pose. MEASURE fridge_depth_m on the fridge
+    "fridge_depth_m": 0.45,
+    "corridor_clearance_m": 0.05,  # also: the corridor this far in front of the fridge front
+    "corridor_back_m": 0.15,
+    "take_fridge_tf_wait_s": 1.0,
+    "take_fridge_plane_max_age_s": 300.0,
+    "grasp_depth_m": 0.03,
+    "grasp_up_m": 0.0,
+    "pregrasp_m": 0.12,
+    "lift_m": 0.02,
+    "take_speed": 0.06,
+    "take_max_reach_m": 0.6,
+    "take_guard_margin_deg": 3.0,
+    # the gripper: 0 open .. 1 closed. Opened to grip_open, closed at grip_force; closed past
+    # grip_empty_above = nothing in it (it opens and backs out). 2F-85: 0.085 m wide open
+    "grip_open": 0.0,
+    "grip_force": 0.5,
+    "grip_empty_above": 0.97,
+    "grip_max_width_m": 0.085,
     # the axes ee_twist setpoints are in (the driver: arm_mount)
     "twist_frame": "arm_mount",
-    # the servo: full stick slides the target at max_speed on the wall and standoff_speed toward it
-    # (m/s); v = v_ff + kp_lin * error, w = w_ff + kp_ang * error (1/s), capped at max_lin (m/s) and
-    # max_ang (rad/s)
+    # the servo: full stick slides the target at max_speed (m/s) over the wall (the stick has no
+    # standoff axis); v = v_ff + kp_lin * error, w = w_ff + kp_ang * error (1/s), capped at max_lin
+    # (m/s) and max_ang (rad/s)
     "max_speed": 0.08,
-    "standoff_speed": 0.05,
     "kp_lin": 2.0,
     "kp_ang": 2.0,
     "max_lin": 0.12,
@@ -208,121 +260,37 @@ PARAMS = {
     "follow_max_shift_m": 0.05,
     "follow_max_step_deg": 5.0,
     "follow_max_step_m": 0.03,
-    # the joystick (an Xbox-style pad on joy_node, xpad layout: check every index with ros2 topic
-    # echo /joy). Axes: u + = left, v + = up, standoff + = closer (-1 = off); deadzone, then sign,
-    # then expo. No buttons are read
-    "joy_topic": "/joy",
-    "axis_u": 0,
-    "axis_v": 1,
-    "axis_standoff": -1,
-    "axis_signs": [1.0, 1.0, 1.0],
-    "deadzone": 0.1,
+    # the joystick: rammp_peripheral_interfaces/XYTwist on joystick_topic (best effort), its x
+    # (+ = right) and y (+ = forward) only -- twist and buttons are not read. The camera moves
+    # u (+ = left) = stick_signs[0] * x and v (+ = up) = stick_signs[1] * y: stick right moves it
+    # right, forward moves it up. The joystick applies its own deadzones; deadzone (radial) adds
+    # one, then expo shapes the stick's magnitude (1 = linear)
+    "joystick_topic": "/rammp/joystick/xy_twist",
+    "stick_signs": [-1.0, 1.0],
+    "deadzone": 0.0,
     "expo": 2.0,
-    # older than this is not used (s): /joy holds the target (> 1 / joy_node's autorepeat_rate), the
+    # older than this is not used (s): the joystick holds the target (> its resend period), the
     # fridge TF is not followed (<= 0 disables; a static TF is exempt), /ee_state sends a zero twist
-    "joy_timeout_s": 0.25,
+    "joystick_timeout_s": 0.25,
     "fridge_tf_timeout_s": 1.0,
     "ee_state_timeout_s": 0.2,
-    # tap-to-pick (food_pick.py). While the arm is still, SAM3 (pick_prompt, pick_sam3_threshold)
-    # runs on the wrist camera every pick_detect_period_s; its containers are tappable on the UI
-    # over the wrist colour stream (ui_overlay_hz; 0: not published). false: peer never picks
-    "pick_enabled": True,
-    "wrist_topics": [
-        "/wrist_camera/color/image_raw",
-        "/wrist_camera/depth/image_rect_raw",
-        "/wrist_camera/color/camera_info",
-    ],
-    # SAM3 always polling the wrist camera through peer and pick (sam3_tracking.py): one tracking
-    # session for track_prompts, re-detecting every track_redetect_s (new items get ids, tracked
-    # ones keep theirs), up to track_max_objects, lease track_lease_s (renewed; only used when the
-    # SAM3 node has lease_enabled). false: one-shot detections only, as before
-    "track_enabled": True,
-    "track_prompts": ["food", "drink"],
-    "track_redetect_s": 2.0,
-    "track_max_objects": 10,
-    "track_lease_s": 10.0,
-    # wrist colour and depth frames buffered (each): SAM3's frame must still be in it when its
-    # answer comes (180 = 6 s at 30 Hz, as microwave_place; ~1.5 MB a pair at 640x480)
-    "wrist_buffer_frames": 180,
-    "pick_prompt": "food container",
-    "pick_sam3_threshold": 0.5,
-    "pick_detect_period_s": 1.0,
-    "ui_overlay_hz": 10.0,
-    # the pick's detection: pick_frames consecutive masks agreeing (IoU >= pick_mask_iou) within
-    # pick_timeout_s; the tapped container is the mask overlapping the tapped one by >=
-    # pick_select_iou. The grasp point: "top" = the near face's top edge (pick_top_percentile of
-    # its heights, the face pick_face_band_m deep), "nearest" = the microwave's nearest depths
-    "pick_frames": 3,
-    "pick_mask_iou": 0.85,
-    "pick_timeout_s": 20.0,
-    "pick_select_iou": 0.3,
-    "pick_point": "top",
-    "pick_face_band_m": 0.02,
-    "pick_top_percentile": 95.0,
-    # the grasp (microwave_place take_out's, tuned 2026-11-03 on the tupperware): the tool frame
-    # pick_grasp_depth (m) past the point along the heading and pick_grasp_up above it; pre-grasp
-    # pick_reach_in back along the heading (the straight line in). CHECK on the fridge: the
-    # microwave's point was the rim seen from above
-    "pick_grasp_depth": 0.0,
-    "pick_grasp_up": 0.035,
-    "pick_reach_in": 0.30,
-    "pick_grip_open": 0.0,
-    # cuRobo plans the approach in pick_world (resolved in the planner's container; must hold
-    # flatbot's platform, seat, person and floor layers; "" = whatever is loaded) at
-    # pick_speed_scale x the goal's speed; the tool must stay within pick_approach_corridor_m of
-    # the straight line to pre-grasp (the fridge is not in that world)
-    "pick_world": "/config/robot/curobo/world.yaml",
-    "pick_speed_scale": float(rammp_arm.GO_TO_SPEED_SCALE),
-    "pick_approach_corridor_m": 0.10,
-    # the line in at pick_line_speed (m/s peak), its last pick_impedance_in_m in joint impedance at
-    # pick_impedance_speed (held pick_settle_s first); close; lift pick_lift_m; back to pre-grasp
-    "pick_line_speed": 0.16,
-    "pick_impedance_in_m": 0.10,
-    "pick_impedance_speed": 0.08,
-    "pick_settle_s": 0.2,
-    "pick_impedance_kq": [400.0, 400.0, 400.0, 400.0, 200.0, 200.0, 200.0],
-    "pick_impedance_zeta": 0.7,
-    "pick_impedance_torque_limit": [float(v) for v in rammp_arm.IMPEDANCE["torque_limit"]],
-    "pick_lift_m": 0.03,
-    # leaving: straight and level pick_leave_back_m (m) further back, then (pick_leave_to_joints)
-    # cuRobo to pick_leave_joints (rad, J1..J7; the container's tilt is not held on that move)
-    "pick_leave_back_m": 0.20,
-    "pick_leave_to_joints": False,
-    "pick_leave_joints": [0.0, 0.26, 3.14, -2.27, 0.0, 0.96, 1.57],
 }
 
 
 def _problems(cfg) -> list[str]:
     """Everything wrong with the parameters; the node refuses to start on any."""
     out = []
-    for name in (
-        "rate_hz",
-        "joy_timeout_s",
-        "ee_state_timeout_s",
-        "fridge_tf_wait_s",
-        "static_tf_timeout_s",
-        "max_lin",
-        "max_ang",
-        "max_lead_m",
-        "expo",
-        "follow_stale_s",
-        "standoff_distance",
-        "search_range_m",
-        "scene_wait_s",
-        "scene_standoff_m",
-        "scene_window_frac",
-        "unwind_max_rad",
-    ):
+    for name in ("rate_hz", "joystick_timeout_s", "ee_state_timeout_s", "fridge_tf_wait_s",
+                 "static_tf_timeout_s", "max_lin", "max_ang", "max_lead_m", "expo",
+                 "follow_stale_s", "standoff_distance", "search_range_m", "scene_wait_s",
+                 "scene_standoff_m", "scene_window_frac", "unwind_max_rad", "take_agree_m",
+                 "take_timeout_s", "pregrasp_m", "take_speed", "take_max_reach_m",
+                 "grip_max_width_m", "fridge_depth_m", "front_tf_hz", "front_max_age_s",
+                 "base_enter_timeout_s", "base_status_timeout_s"):
         if not cfg[name] > 0.0:
             out.append(f"{name} must be > 0, got {cfg[name]}")
-    for name in (
-        "max_speed",
-        "standoff_speed",
-        "kp_lin",
-        "kp_ang",
-        "follow_settle_s",
-        "unwind_extra_rad",
-    ):
+    for name in ("max_speed", "kp_lin", "kp_ang", "follow_settle_s",
+                 "unwind_extra_rad"):
         if cfg[name] < 0.0:
             out.append(f"{name} must be >= 0, got {cfg[name]}")
     if cfg["rate_hz"] > 0.0 and not cfg["stream_timeout_s"] > 1.0 / cfg["rate_hz"]:
@@ -331,8 +299,8 @@ def _problems(cfg) -> list[str]:
         out.append("deadzone must be in [0, 1)")
     if not 0.0 <= cfg["lead_slowdown_m"] < cfg["max_lead_m"]:
         out.append("need 0 <= lead_slowdown_m < max_lead_m")
-    if len(cfg["axis_signs"]) != 3:
-        out.append("axis_signs must be [u, v, standoff]")
+    if len(cfg["stick_signs"]) != 2 or any(abs(float(v)) != 1.0 for v in cfg["stick_signs"]):
+        out.append("stick_signs must be [+-1.0 for u from x, +-1.0 for v from y]")
     for name in ("u_limits", "v_limits", "standoff_limits"):
         lim = cfg[name]
         if not (len(lim) == 2 and lim[0] < lim[1]):
@@ -343,6 +311,14 @@ def _problems(cfg) -> list[str]:
             f"standoff_distance {cfg['standoff_distance']} lies outside standoff_limits "
             f"[{lo}, {hi}]: teleop would start outside its own limits"
         )
+    if cfg["base_profile"] not in (0, 1, 2):
+        out.append("base_profile must be 0 (LOW), 1 (NORMAL) or 2 (HIGH)")
+    if cfg["front_normal"] not in FRONT_NORMALS:
+        out.append(f"front_normal must be one of {FRONT_NORMALS}, got {cfg['front_normal']!r}")
+    if cfg["scene_source"] not in SCENE_SOURCES:
+        out.append(f"scene_source must be one of {SCENE_SOURCES}, got {cfg['scene_source']!r}")
+    if not 0.0 <= cfg["front_min_score"] <= 1.0:
+        out.append("front_min_score must be in [0, 1]")
     if cfg["scene_approach"] not in SCENE_APPROACHES:
         out.append(
             f"scene_approach must be one of {SCENE_APPROACHES}, got {cfg['scene_approach']!r}"
@@ -357,13 +333,23 @@ def _problems(cfg) -> list[str]:
         out.append("scene_depth_percentile must be in [0, 100]")
     if not 0.0 <= cfg["scene_min_score"] <= 1.0:
         out.append("scene_min_score must be in [0, 1]")
-    for name in ("scene_frames", "scene_min_samples"):
+    for name in ("lift_m", "take_mask_erode_px", "take_guard_margin_deg", "corridor_clearance_m",
+                 "corridor_back_m", "take_fridge_tf_wait_s", "take_fridge_plane_max_age_s"):
+        if cfg[name] < 0:
+            out.append(f"{name} must be >= 0, got {cfg[name]}")
+    for name in ("grip_open", "grip_force", "grip_empty_above", "take_sam3_threshold",
+                 "track_sam3_threshold"):
+        if not 0.0 <= cfg[name] <= 1.0:
+            out.append(f"{name} must be in [0, 1], got {cfg[name]}")
+    tz = list(cfg["take_depth_range_m"])
+    if not (len(tz) == 2 and 0.0 < tz[0] < tz[1]):
+        out.append("take_depth_range_m must be [min, max], 0 < min < max")
+    for name in ("scene_frames", "scene_min_samples", "take_frames"):
         if cfg[name] < 1:
             out.append(f"{name} must be >= 1, got {cfg[name]}")
     if cfg["follow_mode"] not in FOLLOW_MODES:
         out.append(f"follow_mode must be one of {FOLLOW_MODES}, got {cfg['follow_mode']!r}")
     out += [f"follow_*: {p}" for p in follow_params(cfg).problems()]
-    out += food_pick.check_params(cfg)
     try:
         facing(cfg)
         geo.axis_vector(cfg["up_axis"])
@@ -386,18 +372,10 @@ def _error_code(exc: ArmError) -> str:
     return next((code for cls, code in _ARM_ERROR_CODES if isinstance(exc, cls)), "arm_error")
 
 
-_EXECUTE = {"type": "boolean", "default": False}
-# what to pick: a SAM3 tracked id ("food_2", see ~/in_view), or a class / prompt ("drink",
-# "yogurt cup") that must match exactly one object in view; "" = the only food or drink in view
-_LABEL = {"type": "string", "maxLength": 120, "default": ""}
-# scales arm.go_to_speed_scale for the moves to the standoff, and pick_speed_scale for the pick's
-_SPEED = {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "default": 1.0}
-
-
 class Capability(CapabilityEngine):
     display_name = "Look inside the fridge"
     perception_classes = ["fridge"]
-    required_resources = ["arm", "gripper"]  # the gripper: picking up food
+    required_resources = ["arm", "gripper"]  # the gripper: take_out
     actions = [
         Action(
             "peer",
@@ -405,8 +383,14 @@ class Capability(CapabilityEngine):
             params_schema={
                 "type": "object",
                 "properties": {
-                    "execute": _EXECUTE,
-                    "speed": _SPEED,
+                    "execute": {"type": "boolean", "default": True},
+                    # scales arm.go_to_speed_scale for the move to the standoff
+                    "speed": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "maximum": 1,
+                        "default": 1.0,
+                    },
                     # false: stop at the standoff (and fail with no_fridge instead of searching)
                     "teleop": {"type": "boolean", "default": True},
                     # end teleop (successfully) after this long in total; null: only on a cancel
@@ -415,315 +399,157 @@ class Capability(CapabilityEngine):
                         "exclusiveMinimum": 0,
                         "default": None,
                     },
-                    # tap a food container on the UI to pick it up (and pick_enabled)
-                    "pick": {"type": "boolean", "default": True},
-                    # which tracked class (or one-shot prompt) the overlay boxes are of
-                    "label": _LABEL,
                 },
             },
         ),
         Action(
-            "pick",
-            "Take the food container in view out of the fridge",
+            "take_out",
+            "Take an object out of the fridge",
             params_schema={
                 "type": "object",
                 "properties": {
-                    "execute": _EXECUTE,
-                    "speed": _SPEED,
-                    "label": _LABEL,
+                    # what to take, as SAM 3's prompt ("water bottle", "yogurt cup", ...)
+                    "label": {"type": "string", "minLength": 1},
+                    "execute": {"type": "boolean", "default": True},
+                    # scales take_speed
+                    "speed": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "maximum": 1,
+                        "default": 1.0,
+                    },
                 },
+                "required": ["label"],
             },
-        ),
-        # the touchscreen's one-press buttons (ui_flow.py): peer, executing, under capability_ui
-        *(
-            Action(ui_id, label, perception_classes=list(classes))
-            for ui_id, (_, label, _, classes) in ui_flow.UI_ACTIONS.items()
         ),
     ]
 
     def __init__(self):
         super().__init__(ENGINE_ID)
-        self.cfg = {
+        self.fpm_cfg = {
             name: self.declare_parameter(name, default).value for name, default in PARAMS.items()
         }
-        bad = _problems(self.cfg)
+        bad = _problems(self.fpm_cfg)
         if bad:
             raise ValueError("fridge_peering_mode parameters: " + "; ".join(bad))
-        from rclpy.qos import DurabilityPolicy, QoSProfile
-        from sensor_msgs.msg import Image
+        # SAM 3's client lives as long as the node (a client gets no messages; only subscriptions
+        # are per action)
+        from rammp_perception_interfaces.srv import Detect
+        from rclpy.callback_groups import ReentrantCallbackGroup
 
-        # SAM3 debug images (microwave_place's WristCamera publishes on engine.sam3_overlay, and so
-        # do the tappable boxes, with their instance ids): advertised while idle, the last latched
-        self.sam3_overlay = self.create_publisher(
-            Image,
-            f"/{ENGINE_ID}/sam3_overlay",
-            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+        self.fpm_sam3 = self.create_client(
+            Detect, self.fpm_cfg["sam3_service"], callback_group=ReentrantCallbackGroup()
         )
-        # a pick goal ending a running peer (handoff.py)
-        self._handoff = threading.Event()
-        self._session = None  # the running peer's PeerSession
-        self._handoff_target = None  # (instance id, container or None, why) peer left for pick
-        self._mock_bridge = None  # CvBridge, made on first use (mock peer's overlay frames)
-        # SAM3's tracking session, kept across peer's handoff to pick (sam3_tracking.py)
-        self._tracking = None
-        if self.cfg["track_enabled"] and not self.mock:
-            try:
-                from .sam3_tracking import TrackingSession
-
-                self._tracking = TrackingSession(self, self.cfg)
-            except ImportError as e:  # an interfaces release without the tracking services
-                self.get_logger().warning(f"SAM3 tracking off ({e}): one-shot detections only")
-        moves = self.cfg["allow_execute"]
+        # The fridge front from odom3d: node-level (wanted between actions, and in RViz)
+        self.fpm_front = None if self.mock else FrontTracker(self, self.fpm_cfg)
+        # The base's endpoints are made once, here (the MIB's docs: re-made ones may never match)
+        use_base = self.fpm_cfg["base_shared"] and not self.mock
+        self.fpm_base = SharedBase(self, self.fpm_cfg) if use_base else None
+        self._fpm_base_held = False
+        # SAM 3's tracking session for the camera feed (sam3_tracking.py): its clients and timer
+        self.fpm_tracking = None
+        if self.fpm_cfg["track_enabled"] and not self.mock:
+            self.fpm_tracking = TrackingSession(self, self.fpm_cfg)
+        moves = self.fpm_cfg["allow_execute"]
         self.get_logger().info(
             f"allow_execute={moves}: "
             + ("the arm WILL move on execute goals" if moves else "every goal is a dry run")
         )
 
+    def destroy_node(self):
+        if self.fpm_tracking is not None:
+            self.fpm_tracking.shutdown()  # with SAM 3's leases off nothing else would stop it
+        return super().destroy_node()
+
     def execute(self, action_id, params, ctx):
-        if action_id in ui_flow.UI_ACTIONS:
-            return ui_flow.run(self, action_id, ctx)
         speed = float(params.get("speed", 1.0))
         if not 0.0 < speed <= 1.0:
             raise EngineError("bad_params", "'speed' must be in (0, 1]", recoverable=True)
         max_teleop_s = params.get("max_teleop_s")
         if max_teleop_s is not None and not float(max_teleop_s) > 0.0:
             raise EngineError("bad_params", "'max_teleop_s' must be > 0 or null", recoverable=True)
-        label = params.get("label") or ""
-        if not isinstance(label, str) or len(label) > 120 or "\n" in label:
-            raise EngineError(
-                "bad_params", "'label' must be a one-line string (<= 120 chars)", recoverable=True
-            )
-        execute = bool(params.get("execute", False)) and self.cfg["allow_execute"]
+        # Chair test build: a goal that does not say (a UI click sends no params) executes, so
+        # allow_execute alone decides. "execute": false still asks for a dry run.
+        execute = bool(params.get("execute", True)) and self.fpm_cfg["allow_execute"]
         note = ""
         if params.get("execute") and not execute:
             note = "allow_execute is false: ran as a DRY RUN"
         if self.mock:
-            if action_id == "peer":
-                return self._mock_peer(ctx)
             ctx.progress(action_id, 100.0, "mock: nothing detected or moved")
             return {"executed": False, "mock": True}
 
+        label = str(params.get("label", "")).strip()
+        if action_id == "take_out" and not label:
+            raise EngineError("bad_params", "take_out needs a 'label'", recoverable=True)
+
+        # The touchscreen: one panel with Stop from the first moment, following ctx.progress()
+        # (ui_panels.py), then how it ended. Stop is the engine's own cancel.
+        title = next(a.label for a in self.actions if a.action_id == action_id)
+        ui = RunUI(ctx, title, cancel=lambda: cancel_own_run(self), logger=self.get_logger())
+        ctx = Narrated(ctx, ui, dry_run=not execute)
+        args = (action_id, params, ctx, execute, speed, label, max_teleop_s, note)
+        try:
+            out = ui.motion(START, lambda: self._fpm_action(*args))
+        except EngineError as error:
+            if not ui.user_stopped:
+                ui.error(sentence(str(error)))
+            raise
+        ui.done(DONE)
+        return out
+
+    def _fpm_action(self, action_id, params, ctx, execute, speed, label, max_teleop_s, note):
         ctx.checkpoint()
         ctx.progress(action_id, 0.0, note or ("executing" if execute else "dry run"))
-        try:
-            if action_id == "pick":
-                self._want_tracking(ctx)
-                try:
-                    out = self._pick(ctx, execute, speed, params)
-                finally:
-                    if self._tracking is not None:
-                        self._tracking.release()
-            else:
-                self._handoff.clear()
-                self._handoff_target = None
-                self._want_tracking(ctx)
-                # Its joystick subscription, tf buffer and debug publishers are this action's.
-                session = PeerSession(
-                    self,
-                    ctx,
-                    self.cfg,
-                    execute=execute,
-                    speed=speed,
-                    pick=bool(params.get("pick", True)),
-                    handoff=self._handoff,
-                    label=label.strip(),
-                    tracking=self._tracking,
+        teleop = bool(params.get("teleop", True)) and action_id == "peer"
+        if self.fpm_base is not None and (execute or teleop):
+            ctx.progress(action_id, 0.0, "putting the base in SHARED")
+            ok, why = self.fpm_base.enter(ctx, float(self.fpm_cfg["base_enter_timeout_s"]))
+            if ok:
+                self._fpm_base_held = True
+            elif self.fpm_cfg["base_shared_required"]:
+                raise EngineError(
+                    "base_not_shared", f"{why} -- nothing moved (base_shared_required)",
+                    recoverable=True,
                 )
-                self._session = session
-                try:
-                    out = session.run(
-                        teleop=bool(params.get("teleop", True)), max_teleop_s=max_teleop_s
-                    )
-                finally:
-                    self._session = None
-                    if session.handoff_target is not None:
-                        self._handoff_target = session.handoff_target
-                    if self._tracking is not None:
-                        if session.handoff_target is not None:
-                            self._tracking.hand_over()  # the pick keeps it: same instance ids
-                        else:
-                            self._tracking.release()
+            else:
+                self.get_logger().warning(
+                    f"{why}; running anyway (base_shared_required is false): the joystick may "
+                    f"also drive the chair"
+                )
+        try:
+            return self._fpm_run(action_id, params, ctx, execute, speed, label, max_teleop_s, note)
+        finally:
+            if self._fpm_base_held:
+                self._fpm_base_held = False
+                self.fpm_base.exit()
+
+    def fpm_base_lost(self) -> str:
+        """'' while the base is ours and SHARED (or not ours to hold), else why not."""
+        return self.fpm_base.check() if self._fpm_base_held else ""
+
+    def _fpm_run(self, action_id, params, ctx, execute, speed, label, max_teleop_s, note):
+        feed = None
+        try:
+            if action_id == "take_out":
+                session = TakeOutSession(self, ctx, self.fpm_cfg, execute=execute, speed=speed)
+                out = session.run(label)
+            else:
+                # Its joystick subscription, tf buffer and debug publishers are this action's.
+                feed = WristFeed(self, ctx, self.fpm_cfg, self.fpm_tracking)
+                session = PeerSession(
+                    self, ctx, self.fpm_cfg, execute=execute, speed=speed, feed=feed
+                )
+                out = session.run(
+                    teleop=bool(params.get("teleop", True)), max_teleop_s=max_teleop_s
+                )
         except ArmError as e:  # Cancelled is not one: it propagates, as the engine expects
             raise EngineError(
                 _error_code(e), f"{e} -- the arm holds where it is", recoverable=True
             ) from e
+        finally:
+            if feed is not None:
+                feed.stop()
         return {"executed": execute, "note": note, **out}
-
-    def availability(self, instance_id, world_state):
-        """The UI is offered only the one-press actions (ui_flow.UI_ACTIONS): `peer` and `pick`
-        from the UI would only dry-run (the orchestrator sends no `execute`). Both stay callable
-        directly. With arm motion off (not mock) they are offered unavailable, with the reason
-        (REVIEW_RULES O1: an action reported available must be runnable)."""
-        offered = super().availability(instance_id, world_state)
-        offered = [a for a in offered if a.action_id in ui_flow.UI_ACTIONS]
-        if not (self.mock or self.cfg["allow_execute"]):
-            for a in offered:
-                a.available = False
-                a.reason = ui_flow.DISABLED_REASON
-        return offered
-
-    def _want_tracking(self, ctx) -> None:
-        """This action wants SAM3 tracking food and drink (released when it ends)."""
-        if self._tracking is None:
-            return
-        ctx.progress("tracking", 0.0, "starting SAM3 tracking")
-        if not self._tracking.want(timeout_s=3.0):
-            self.get_logger().warning(
-                "SAM3 tracking did not start: one-shot detections for " "now (it keeps retrying)"
-            )
-
-    def _mock_peer(self, ctx) -> dict:
-        """peer, mocked: no camera, SAM3 or arm, but the same panel/overlay/tap-to-pick flow a
-        real run shows (overlay on, ask to look, made-up food+drink detections, ask to pick,
-        picking, Done), so the UI can be reviewed and tested with no hardware. Stop still ends it
-        at any point: every wait below calls ctx.checkpoint(), which raises Cancelled."""
-        ctx.set_overlay_visible(True)
-        ctx.publish_overlay_image(self._mock_frame())
-        ctx.progress("teleop", 0.0, "mock: move the joystick to look inside the fridge")
-        ctx.update_user_panel(
-            panel_json={
-                "title": "Fridge",
-                "message": "Use the joystick to look inside the fridge.",
-            },
-            objects=[],
-        )
-        self._mock_wait(ctx, MOCK_LOOK_S)
-
-        ctx.publish_overlay_image(self._mock_frame(MOCK_OBJECTS))
-        ctx.progress("teleop", 50.0, "mock: food and drink detected")
-        ctx.update_user_panel(
-            panel_json={"title": "Fridge", "message": "Tap an object to pick it up."},
-            objects=MOCK_OBJECTS,
-        )
-        target = self._mock_wait_for_tap(ctx, MOCK_OBJECTS)
-
-        kind = "drink" if target["perception_class"] == "drink" else "food"
-        ctx.progress("pick", 60.0, f"mock: picking up the {kind}")
-        ctx.update_user_panel(
-            panel_json={"title": "Fridge", "message": f"The arm is picking up the {kind}."},
-            objects=[],
-            selected_instance_id=target["instance_id"],
-        )
-        self._mock_wait(ctx, MOCK_PICK_S)
-
-        ctx.update_user_panel(
-            panel_json={"title": "Fridge", "message": f"Done: picked up the {kind} (mock)."}
-        )
-        return {
-            "executed": False,
-            "mock": True,
-            "ended": "picked",
-            "pick": {"executed": True, "mock": True, "instance_id": target["instance_id"]},
-        }
-
-    @staticmethod
-    def _mock_wait(ctx, seconds: float) -> None:
-        """Sleep `seconds`, a bit at a time, cancellable throughout (Stop) rather than in one
-        uninterruptible block."""
-        deadline = time.monotonic() + seconds
-        while True:
-            ctx.checkpoint()
-            left = deadline - time.monotonic()
-            if left <= 0.0:
-                return
-            time.sleep(min(0.2, left))
-
-    @staticmethod
-    def _mock_wait_for_tap(ctx, objects: list) -> dict:
-        """Poll poll_ui_event() for an object_tapped on one of `objects` until it comes (or Stop
-        cancels, through checkpoint()). A heartbeat progress keeps the run from going silent long
-        enough for the orchestrator's execute_timeout to end it."""
-        by_id = {o["instance_id"]: o for o in objects}
-        next_heartbeat = time.monotonic() + MOCK_TAP_HEARTBEAT_S
-        while True:
-            ctx.checkpoint()
-            event = ctx.poll_ui_event()
-            if event and event.get("type") == "object_tapped":
-                target = by_id.get(event.get("instance_id"))
-                if target is not None:
-                    return target
-            now = time.monotonic()
-            if now >= next_heartbeat:
-                next_heartbeat = now + MOCK_TAP_HEARTBEAT_S
-                ctx.progress("teleop", 50.0, "mock: waiting for an object to be tapped")
-            time.sleep(0.1)
-
-    def _mock_frame(self, objects: list | None = None):
-        """A placeholder wrist-camera frame (640x480) for the mock's overlay, `objects`' boxes
-        drawn on it (food_pick._draw does the same on the real wrist frame). Must never fail the
-        action: the mock flow itself carries no image data to go wrong."""
-        import cv2
-        import numpy as np
-        from cv_bridge import CvBridge
-
-        img = np.full((480, 640, 3), 60, dtype=np.uint8)
-        cv2.putText(
-            img,
-            "MOCK: fridge_peering_mode",
-            (16, 30),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.6,
-            (255, 255, 0),
-            1,
-            cv2.LINE_AA,
-        )
-        for o in objects or []:
-            x0, y0, x1, y1 = (int(round(v)) for v in o["box"][:4])
-            cv2.rectangle(img, (x0, y0), (x1, y1), (0, 200, 255), 2)
-            cv2.putText(
-                img,
-                f"{o['perception_class']} ({o['instance_id']})",
-                (x0 + 2, max(12, y0 - 4)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.4,
-                (255, 255, 0),
-                1,
-                cv2.LINE_AA,
-            )
-        if self._mock_bridge is None:
-            self._mock_bridge = CvBridge()
-        msg = self._mock_bridge.cv2_to_imgmsg(img, encoding="rgb8")
-        msg.header.stamp = self.get_clock().now().to_msg()
-        msg.header.frame_id = "wrist_camera_color_optical_frame"
-        return msg
-
-    def destroy_node(self):
-        if getattr(self, "_tracking", None) is not None:
-            self._tracking.shutdown()  # SAM3 sessions outlive their client (no leases by default)
-        return super().destroy_node()
-
-    def _on_goal(self, goal):
-        """A pick goal while peer runs: end peer first (handoff.py), then the engine's own
-        acceptance (only when idle)."""
-        if goal.action_id == "pick":
-            hand_off(
-                self._lifecycle,
-                lambda: self._current,
-                self._session,
-                goal.params_json,
-                self._handoff,
-                self.get_logger(),
-            )
-        return super()._on_goal(goal)
-
-    def _pick(self, ctx, execute: bool, speed: float, params: dict) -> dict:
-        """The `pick` action, from here, of what `label` names (FoodPicker.plan)."""
-        self._handoff_target = None
-        self._handoff.clear()
-        label = (params.get("label") or "").strip()
-        try:
-            picker = FoodPicker(self, ctx, self.cfg, execute=execute, speed=speed)
-            if self._tracking is not None and self._tracking.active:
-                from .sam3_tracking import TrackedView
-
-                picker.view = TrackedView(self, self._tracking.prompts, picker.camera)
-            plan = picker.plan(None, label=label or None)
-        except PickRefused as e:
-            raise EngineError("pick_refused", f"{e} -- nothing moved", recoverable=True) from e
-        if not execute:
-            self.get_logger().info("dry run: the pick is planned, nothing moved")
-            return {"plan": plan["summary"]}
-        return picker.run(plan)
 
 
 def main():

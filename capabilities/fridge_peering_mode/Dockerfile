@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-# Built from the repo root (`make build CAP=example`). The image colcon-builds
+# Built from the repo root (`make build CAP=fridge_peering_mode`). The image colcon-builds
 # the same packages you build natively in ~/ros2_ws — capability_engine and
 # this capability — and runs the same launch file.
 #
@@ -34,19 +34,11 @@ ADD https://github.com/rammp-org/RAMMP-CuRobo/archive/refs/tags/v2.1.0.tar.gz /t
 RUN mkdir -p src && tar -xzf /tmp/curobo.tar.gz -C src --strip-components=1 --wildcards '*/rammp_curobo_interfaces' && rm /tmp/curobo.tar.gz
 
 COPY capability_engine/ src/capability_engine/
-# capability_ui: the UI action's panels (RunUI: Stop on every panel, bounded waits), shared with the
-# other capabilities; microwave_place depends on it too
 COPY shared/capability_ui/ src/capability_ui/
-COPY shared/door_common/ src/door_common/
-# tap-to-pick imports microwave_place's take-out (an exec_depend): built here too, its deps by rosdep.
-# microwave_place itself exec_depends on microwave (and both exec_depend on door_common), so rosdep
-# can resolve them locally instead of looking for system packages named "microwave"/"door_common".
-COPY capabilities/microwave/ src/microwave/
-COPY capabilities/microwave_place/ src/microwave_place/
 COPY capabilities/fridge_peering_mode/ src/fridge_peering_mode/
 
 # /module_ws is an overlay on the base's /ros2_ws (the RAMMP interfaces); the
-# base's entrypoint sources its install/ automatically. The base ships
+# base's entrypoint sources its install/ automatically. The nightly base ships
 # rosdep's sources but no cache, so rosdep update first.
 RUN . /opt/ros/humble/setup.sh \
     && . /ros2_ws/install/setup.sh \

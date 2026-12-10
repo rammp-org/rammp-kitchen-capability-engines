@@ -2,11 +2,15 @@
 
 The phases, in order:
 
-  scene homing   (scene_homing) the scene camera's fridge box and depth place a point in the
-                 fridge (scene_homing.SceneFridge); go_to_ee_pose puts the wrist camera
-                 scene_standoff_m in front of it, looking along scene_approach. This only gets
-                 the wrist camera a view of the back wall; nothing is fine-tuned from it. No fridge
-                 in the scene camera, or no plan: it is skipped, with a warning.
+  scene homing   (scene_homing) where the scene camera sees the fridge. scene_source "front"
+                 (or "auto" with a fresh one): odom3d's fridge front (fridge_front.FrontTracker,
+                 TF fridge_front_frame): ee_link scene_front_standoff_m in front of the front
+                 plane, at scene_box_point across its face, facing into it. "box_depth" (or
+                 "auto" without one): the scene camera's fridge box and depth place a point in the
+                 fridge (scene_homing.SceneFridge), ee_link scene_standoff_m in front of it,
+                 looking along scene_approach. Either way go_to_ee_pose; it only gets the wrist
+                 camera a view of the back wall, nothing is fine-tuned from it. No fridge, or no
+                 plan: it is skipped, with a warning.
   fridge TF      wait up to fridge_tf_wait_s for the plane detector's fridge_frame (measured with
                  the arm still). Found: home again on it, then wall teleop. Not found: search
                  teleop until it is, then home on it and wall teleop.
@@ -21,7 +25,8 @@ Everything the old node did to talk to the driver is now self.arm's:
            /list_controllers and discovery), and leaving the block, however it is left, sends a
            zero twist and closes it. /ee_state comes from self.arm.ee_state().
 
-The joystick, the TF buffer and the debug publishers are this action's own entities
+The joystick (rammp_peripheral_interfaces/XYTwist: x right, y forward), the TF buffer and the
+debug publishers are this action's own entities
 (create_action_subscription / create_action_tf_buffer / create_action_publisher): they exist
 from the start of execute() to its end, and the engine destroys them safely.
 
@@ -37,17 +42,8 @@ Two teleop modes, one servo:
            starts. No fridge after all goes back to searching.
 
 The joystick only moves the camera: no buttons are read. Teleop ends on max_teleop_s (the action
-succeeds), on the orchestrator's cancel (Cancelled: the block exits and the stream closes), on
-an arm error, or on a tap on a food container (food_pick.py; `pick` and pick_enabled):
-
-  pick     while the arm is still, SAM3 finds food containers in the wrist camera and the UI shows
-           them as tappable boxes over the wrist camera's view. A tap ends teleop (the stream
-           closes, the arm holds), and food_pick.FoodPicker takes that container out of the fridge
-           and backs out with it: the action then succeeds, holding it. A pick refused before
-           anything moved goes back to teleop, in the same mode, without homing again.
-  handoff  a `pick` goal sent while this action teleops (node.Capability._on_goal): teleop ends
-           (the stream closes, the arm holds) and this action succeeds with ended "handed_off";
-           the pick goal then runs, SAM3's tracking session (and its ids) carried over.
+succeeds), on the orchestrator's cancel (Cancelled: the block exits and the stream closes), or on
+an arm error.
 
 Homing uses only a fridge TF stamped follow_settle_s after the arm last moved (measured from
 /ee_state's twist, and the end of every stream): an estimate from a moving camera is not a goal.
@@ -68,18 +64,15 @@ from typing import NamedTuple
 
 import numpy as np
 import rammp_arm
-from geometry_msgs.msg import PoseStamped, TwistStamped
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-from rclpy.time import Time
-from sensor_msgs.msg import Joy
-from tf2_ros import TransformException
-
 from capability_engine import ArmError, EngineError, StateTimeout
+from geometry_msgs.msg import PoseStamped, TwistStamped
+from rammp_peripheral_interfaces.msg import XYTwist
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from rclpy.time import Time
+from tf2_ros import TransformException
 
 from . import geometry as geo
 from . import plane_follow as pf
-from .food_pick import FoodPicker, FoodTargets, PickRefused
-from .sam3_tracking import TrackedView
 from .scene_homing import SceneFridge
 
 CONTROLLER = "ee_twist"
@@ -130,6 +123,32 @@ def _tf_matrix(tf) -> np.ndarray:
     return geo.transform_from_pq((t.x, t.y, t.z), (r.x, r.y, r.z, r.w))
 
 
+def smooth_joint_move(arm, q0, q1):
+    """One slow min-jerk joint trajectory q0 -> q1, executed directly by the driver (no cuRobo, not
+    collision-checked): for small moves away from a joint limit. (True, '') or (False, why)."""
+    q0, q1 = np.asarray(q0, dtype=float), np.asarray(q1, dtype=float)
+    delta = q1 - q0
+    T = max(1.0, float(np.max(np.abs(delta))) / UNWIND_SPEED)
+    points = []
+    for k in range(UNWIND_POINTS + 1):
+        tau = k / UNWIND_POINTS
+        s = 10 * tau**3 - 15 * tau**4 + 6 * tau**5
+        ds = (30 * tau**2 - 60 * tau**3 + 30 * tau**4) / T
+        points.append((tau * T, q0 + s * delta, ds * delta))
+    res = arm.execute_joint_trajectory(list(rammp_arm.JOINTS), points)
+    if res.error_code != 0:
+        return False, f"the joint move ended {res.error_code} {res.error_string}"
+    time.sleep(0.3)  # let /joint_states catch up before the next plan reads them
+    return True, ""
+
+
+def describe_joint_move(delta) -> str:
+    return ", ".join(
+        f"{rammp_arm.JOINTS[j]} {math.degrees(delta[j]):+.1f} deg"
+        for j in range(len(delta)) if abs(delta[j]) > 1e-6
+    )
+
+
 def facing(cfg) -> np.ndarray:
     """R_FE, the camera's target orientation in the fridge frame. ValueError on bad axes."""
     return geo.facing_rotation(
@@ -169,37 +188,14 @@ def search_frame(R_SE: np.ndarray, p_SE: np.ndarray, optical_E, up_S) -> np.ndar
 class PeerSession:
     """The state of one `peer` action. Make it inside execute() (its entities are the action's)."""
 
-    def __init__(
-        self,
-        engine,
-        ctx,
-        cfg,
-        *,
-        execute: bool,
-        speed: float,
-        pick: bool = True,
-        handoff=None,
-        label: str = "",
-        tracking=None,
-    ):
+    def __init__(self, engine, ctx, cfg, *, execute: bool, speed: float, feed=None):
         self._node = engine
+        self._feed = feed  # wrist_feed.WristFeed: started once in front of the fridge
         self._arm = engine.arm
         self._ctx = ctx
         self._log = engine.get_logger()
-        self._cfg = cfg
         self.execute = execute
         self.speed = speed
-        self.pick = pick and bool(cfg["pick_enabled"])
-        self.label = label  # SAM3's prompt for the tappable boxes ("" = pick_prompt)
-        self._tracking = tracking  # sam3_tracking.TrackingSession (running), or None
-        self._view = None  # its TrackedView, this action's
-        # set by a `pick` goal arriving while this teleops (node.Capability._on_goal); then
-        # self.handoff_request is the instance id it names ("" = none)
-        self._handoff = handoff
-        self.handoff_request = ""
-        self.handoff_target = None  # (instance id, container dict or None, why) at handoff
-        self.in_teleop = False  # True while the teleop loop runs (a handoff ends it cleanly)
-        self.picking = False  # True while a tap's pick plans or runs (a pick goal is refused)
 
         c = cfg
         self.rate_hz = float(c["rate_hz"])
@@ -216,7 +212,7 @@ class PeerSession:
         self.goal_offset = (float(c["offset_x"]), float(c["offset_y"]))
         self.twist_frame = c["twist_frame"]
         self.max_speed = float(c["max_speed"])
-        self.standoff_speed = float(c["standoff_speed"])
+        self.standoff_speed = 0.0  # the stick has no standoff axis (XYTwist: x and y only)
         self.kp_lin = float(c["kp_lin"])
         self.kp_ang = float(c["kp_ang"])
         self.max_lin = float(c["max_lin"])
@@ -236,18 +232,20 @@ class PeerSession:
         self.scene_frames = int(c["scene_frames"])
         self.scene_standoff = float(c["scene_standoff_m"])
         self.scene_approach = c["scene_approach"]
+        self.scene_source = c["scene_source"]
+        self.scene_front_standoff = float(c["scene_front_standoff_m"])
+        self.scene_front_standoffs = [float(v) for v in c["scene_front_standoffs_m"]]
+        self.scene_front_heights = [float(v) for v in c["scene_front_height_offsets_m"]]
+        self.scene_box_point = [float(v) for v in c["scene_box_point"]]
         self._scene_forward_B = geo.axis_vector(c["scene_forward_axis"])
         self.unwind_limits = bool(c["unwind_limits"])
         self.unwind_extra_rad = float(c["unwind_extra_rad"])
         self.unwind_max_rad = float(c["unwind_max_rad"])
-        self.joy_topic = c["joy_topic"]
-        self.axis_u = int(c["axis_u"])
-        self.axis_v = int(c["axis_v"])
-        self.axis_standoff = int(c["axis_standoff"])
-        self.axis_signs = [float(v) for v in c["axis_signs"]]
+        self.joy_topic = c["joystick_topic"]
+        self.stick_signs = [float(v) for v in c["stick_signs"]]
         self.deadzone = float(c["deadzone"])
         self.expo = float(c["expo"])
-        self.joy_timeout_s = float(c["joy_timeout_s"])
+        self.joy_timeout_s = float(c["joystick_timeout_s"])
         self.fridge_tf_timeout_s = float(c["fridge_tf_timeout_s"])
         self.ee_state_timeout_s = float(c["ee_state_timeout_s"])
 
@@ -265,7 +263,6 @@ class PeerSession:
         self._frame_checked = False
         self._joy = None
         self._joy_rx = 0.0
-        self._bad_indices = set()
         self._faults = set()
         self._input_armed = False  # the stick has been seen at neutral since teleop began
         self._cmd = (0.0, 0.0, 0.0)  # stick (u, v, standoff), -1..1
@@ -283,13 +280,13 @@ class PeerSession:
         self._was_engaged = False
         self._target_G = None  # servo target of E in the plane frame
         self._ff_prev = None  # (p_SW, R_SW) target on the previous tick, for feedforward
-        self._food = None  # FoodTargets: the tap (None: tap-to-pick is off)
-        self._picker = None  # FoodPicker
-        self._tapped = None  # the container the last tap chose
 
         # --- this action's ROS entities (the engine destroys them when it ends) --------------
         self._tf = engine.create_action_tf_buffer()
-        engine.create_action_subscription(Joy, self.joy_topic, self._on_joy, 10)
+        # best effort, as the joystick sends it (a reliable subscription would get nothing)
+        engine.create_action_subscription(
+            XYTwist, self.joy_topic, self._on_joy, qos_profile_sensor_data
+        )
         pub = engine.create_action_publisher
         self._goal_pub = pub(PoseStamped, "~/goal_pose", LATCHED)
         self._twist_pub = pub(TwistStamped, "~/commanded_twist", 10)
@@ -305,6 +302,14 @@ class PeerSession:
     def _now_ns(self) -> int:
         return self._node.get_clock().now().nanoseconds
 
+    def _base_ok(self) -> None:
+        """Raise unless the wheelchair base is still SHARED and ours (when the node holds it)."""
+        check = getattr(self._node, "fpm_base_lost", None)
+        why = check() if callable(check) else ""
+        if why:
+            raise EngineError("base_not_shared", f"{why} -- the arm holds where it is",
+                              recoverable=True)
+
     # ------------------------------------------------------------------ the action
 
     def run(self, *, teleop: bool, max_teleop_s) -> dict:
@@ -312,22 +317,17 @@ class PeerSession:
         `max_teleop_s`. With no fridge TF to home on, search (with `teleop` and
         search_when_no_fridge) until one appears, then home on it by itself."""
         self._wait_arm_tf()
-        self._open_pick()
         scene_homed = self.scene_homing and self._scene_home()
+        if self._feed is not None:  # in the peer position (or as near as it got): the UI's feed
+            self._feed.start()
         homes, searches, teleop_s, deadline = 0, 0, 0.0, None
         while True:
             found, why = self._wait_for_fridge()
             if found is None:
                 if not teleop and scene_homed and homes == 0:
                     self._log.warning(f"scene-homed, but no usable fridge TF ({why})")
-                    return {
-                        "ended": "scene_homed",
-                        "scene_homed": True,
-                        "homes": 0,
-                        "searches": 0,
-                        "teleop_s": 0.0,
-                        "fridge_tf": why,
-                    }
+                    return {"ended": "scene_homed", "scene_homed": True, "homes": 0,
+                            "searches": 0, "teleop_s": 0.0, "fridge_tf": why}
                 if not (teleop and self.search_when_no_fridge):
                     raise EngineError(
                         "no_fridge",
@@ -342,60 +342,22 @@ class PeerSession:
                     f"detector another view"
                 )
             else:
-                if self._handoff is not None and self._handoff.is_set():
-                    # a pick goal arrived as a search found the fridge: no homing, hand off here
-                    self._take_handoff()
-                    return {
-                        "ended": "handed_off",
-                        "scene_homed": scene_homed,
-                        "homes": homes,
-                        "searches": searches,
-                        "teleop_s": round(teleop_s, 1),
-                    }
                 self._home(found)
                 homes += 1
                 if not teleop:
-                    return {
-                        "ended": "homed",
-                        "scene_homed": scene_homed,
-                        "homes": homes,
-                        "searches": 0,
-                        "teleop_s": 0.0,
-                    }
+                    return {"ended": "homed", "scene_homed": scene_homed, "homes": homes,
+                            "searches": 0, "teleop_s": 0.0}
                 mode = WALL
             if deadline is None and max_teleop_s is not None:
                 deadline = time.monotonic() + float(max_teleop_s)
             started = time.monotonic()
             why = self._teleop(mode, deadline)
-            while why == "pick":  # a tap: the stream has closed, the arm holds
-                self._moved_ns = self._now_ns()
-                teleop_s += time.monotonic() - started
-                picked = self._pick_tapped()
-                if picked is not None:
-                    return {
-                        "ended": "picked",
-                        "scene_homed": scene_homed,
-                        "homes": homes,
-                        "searches": searches,
-                        "teleop_s": round(teleop_s, 1),
-                        "pick": picked,
-                    }
-                started = time.monotonic()  # refused, nothing moved: teleop again, same mode
-                why = self._teleop(mode, deadline, resume=True)
             # The stream has closed: the arm comes to rest now. No fridge TF from before is a goal.
             self._moved_ns = self._now_ns()
             teleop_s += time.monotonic() - started
-            if why == "handoff":
-                self._take_handoff()
             if why != "found":  # only a search ends with "found": home on it
-                ended = "handed_off" if why == "handoff" else why
-                return {
-                    "ended": ended,
-                    "scene_homed": scene_homed,
-                    "homes": homes,
-                    "searches": searches,
-                    "teleop_s": round(teleop_s, 1),
-                }
+                return {"ended": why, "scene_homed": scene_homed, "homes": homes,
+                        "searches": searches, "teleop_s": round(teleop_s, 1)}
 
     def _wait_arm_tf(self) -> None:
         deadline = time.monotonic() + self.static_tf_timeout_s
@@ -422,79 +384,6 @@ class PeerSession:
             f"{self.driver_ee_frame}; the tool frame is {np.linalg.norm(self._T_EG[:3, 3]):.3f} m "
             f"from {self.ee_link}; follow_mode = {self.follow_mode}"
         )
-
-    # ------------------------------------------------------------------ tap-to-pick
-
-    def _open_pick(self) -> None:
-        """The wrist camera, SAM3 and the UI for tap-to-pick; off (warned) when SAM3 is not up.
-        With SAM3's tracking session running (and no label it does not track) the boxes and ids
-        are the tracked food and drink."""
-        tracking = self._tracking
-        tracked = (
-            tracking is not None
-            and tracking.active
-            and (not self.label or self.label in tracking.prompts)
-        )
-        if not self.pick:
-            if tracked:  # still ~/in_view (no points: no wrist camera without picking)
-                self._view = TrackedView(self._node, tracking.prompts)
-            return
-        try:
-            self._picker = FoodPicker(
-                self._node, self._ctx, self._cfg, execute=self.execute, speed=self.speed
-            )
-        except PickRefused as exc:
-            self._log.warning(f"tap-to-pick is off for this action: {exc}")
-            return
-        if tracked:
-            self._view = TrackedView(self._node, tracking.prompts, self._picker.camera)
-            self._picker.view = self._view
-        self._food = FoodTargets(
-            self._node,
-            self._ctx,
-            self._picker.camera,
-            self._cfg,
-            self._settled,
-            self._now_ns,
-            prompt=self.label or None,
-            view=self._view,
-        )
-
-    def _take_handoff(self) -> None:
-        """A `pick` goal is waiting: mark the handoff (the node keeps SAM3's tracking session for
-        the pick, so the ids its `label` may name stay valid)."""
-        self.handoff_target = (self.handoff_request, None, "")
-        self._log.info(f"handing off to the pick goal ({self.handoff_request or 'no label'})")
-        if self._food is not None:
-            self._food.say("Handing off to the pick action.", objects=[])
-
-    def _pick_tapped(self):
-        """Pick the tapped container: the pick's result, or None when it was refused before
-        anything moved (teleop resumes). Raises EngineError once the pick has moved and failed."""
-        from . import ui_text
-
-        target, self._tapped = self._tapped, None
-        food = self._food
-        word = ui_text.noun(target.get("prompt"))
-        the_it = "the container" if word == "container" else f"the {word}"
-        food.say(f"Picking up {the_it}...", objects=[])
-        self.picking = True
-        try:
-            try:
-                plan = self._picker.plan(target)
-            except PickRefused as exc:
-                self._log.warning(f"pick refused, nothing moved: {exc}. Back to teleop")
-                food.say(f"Could not pick that up ({exc}). Move the stick, hold still, tap again.")
-                return None
-            if not self.execute:
-                self._log.info("dry run: the pick is planned, nothing moved")
-                food.say("Dry run: the pick is planned, nothing moved.")
-                return {"executed": False, "plan": plan["summary"]}
-            out = self._picker.run(plan)
-            food.say(f"Holding {the_it} outside the fridge.")
-            return out
-        finally:
-            self.picking = False
 
     # ------------------------------------------------------------------ homing
 
@@ -537,6 +426,8 @@ class PeerSession:
 
     def _home(self, found) -> None:
         (pos, R), latch = found
+        # take_out's corridor uses the last homing's wall when it sees no fridge_frame itself
+        self._node.fpm_last_fridge_plane = (latch.n.copy(), latch.anchor.copy(), time.monotonic())
         if latch.off_deg > 1.0:
             self._log.warning(
                 f"{self.fridge_frame}'s in-plane axes are {latch.off_deg:.1f} deg from world down "
@@ -554,14 +445,14 @@ class PeerSession:
         )
         ok, why = self._move_to("homing", (pos, R), "to the fridge standoff")
         if not ok:
-            raise EngineError(
-                "refused", f"homing: {why} -- the arm holds where it is", recoverable=True
-            )
+            raise EngineError("refused", f"homing: {why} -- the arm holds where it is",
+                              recoverable=True)
 
     def _move_to(self, phase: str, goal, label: str):
         """go_to_ee_pose the tool frame to `goal` = (position, rotation) in arm.frame; a dry run
         only plans it. (True, '') or (False, why). A start inside cuRobo's joint-limit margin
         (START_IN_LIMIT_MARGIN) is unwound first (unwind_limits) and the move tried once more."""
+        self._base_ok()
         ok, why = self._try_move(phase, goal, label, None)
         if ok or not self.unwind_limits or "START_IN_LIMIT_MARGIN" not in why:
             return ok, why
@@ -575,43 +466,62 @@ class PeerSession:
         past the margin: one slow min-jerk joint trajectory, executed directly by the driver (no
         cuRobo: it would refuse the same start), only those joints moving. (True, joints the next
         plan starts from -- None: the measured ones --, '') or (False, None, why)."""
+        q0, q1, moves, why_u = self._unwound_joints(why)
+        if q1 is None:
+            return False, None, why_u
+        if not self.execute:
+            self._log.warning(f"dry run: would first turn {moves} away from the limit")
+            return True, q1, ""
+        self._log.warning(f"start inside cuRobo's joint-limit margin: turning {moves} first")
+        self._ctx.progress("unwind", 0.0, f"turning {moves} away from its limit")
+        ok, why_m = smooth_joint_move(self._arm, q0, q1)
+        self._moved_ns = self._now_ns()
+        if not ok:
+            return False, None, why_m
+        return True, None, ""
+
+    def _unwound_joints(self, why: str):
+        """(measured joints, the unwound joints, what moves, '') for the joints the planner said
+        are inside their limit margin, or (q0, None, '', why not)."""
+        q0 = np.asarray(self._arm.raw_joints(), dtype=float)
         hits = LIMIT_MARGIN.findall(why)
         if not hits:
-            return False, None, "could not read the joint and its limits from the planner's message"
-        q0 = np.asarray(self._arm.raw_joints(), dtype=float)
+            return q0, None, "", "could not read the joint and its limits from the planner's reply"
         q1 = q0.copy()
         for idx, lo, hi, margin in hits:
             j, m = int(idx) - 1, float(margin) + self.unwind_extra_rad
             q1[j] = min(max(q0[j], float(lo) + m), float(hi) - m)
         delta = q1 - q0
         big = float(np.max(np.abs(delta)))
-        moves = ", ".join(
-            f"{rammp_arm.JOINTS[j]} {math.degrees(delta[j]):+.1f} deg"
-            for j in range(len(delta))
-            if abs(delta[j]) > 1e-6
-        )
+        moves = describe_joint_move(delta)
         if big > self.unwind_max_rad:
-            return False, None, f"it needs {moves}, more than unwind_max_rad {self.unwind_max_rad}"
+            return q0, None, moves, (
+                f"it needs {moves}, more than unwind_max_rad {self.unwind_max_rad}"
+            )
         if big < 1e-6:
-            return False, None, "the joints are already outside the margin"
-        if not self.execute:
-            self._log.warning(f"dry run: would first turn {moves} away from the limit")
-            return True, q1, ""
-        self._log.warning(f"start inside cuRobo's joint-limit margin: turning {moves} first")
-        self._ctx.progress("unwind", 0.0, f"turning {moves} away from its limit")
-        T = max(1.0, big / UNWIND_SPEED)
-        points = []
-        for k in range(UNWIND_POINTS + 1):
-            tau = k / UNWIND_POINTS
-            s = 10 * tau**3 - 15 * tau**4 + 6 * tau**5
-            ds = (30 * tau**2 - 60 * tau**3 + 30 * tau**4) / T
-            points.append((tau * T, q0 + s * delta, ds * delta))
-        res = self._arm.execute_joint_trajectory(list(rammp_arm.JOINTS), points)
-        self._moved_ns = self._now_ns()
-        if res.error_code != 0:
-            return False, None, f"the unwind trajectory ended {res.error_code} {res.error_string}"
-        time.sleep(0.3)  # let /joint_states catch up before the next plan reads them
-        return True, None, ""
+            return q0, None, "", "the joints are already outside the margin"
+        return q0, q1, moves, ""
+
+    def _first_reachable(self, goals):
+        """The index of the first of `goals` = [(position, rotation)] cuRobo can plan to from the
+        current joints (from the unwound ones when the start is inside a limit margin and
+        unwind_limits), and the reasons the earlier ones failed. Nothing moves. (index or None,
+        [reasons])."""
+        q_start, reasons = np.asarray(self._arm.raw_joints(), dtype=float), []
+        for i, (pos, R) in enumerate(goals):
+            self._ctx.checkpoint()
+            plan = self._arm.plan_to_pose(pos, geo.matrix_to_quat(R), q_start)
+            msg = str(plan.message)
+            if not plan.success and self.unwind_limits and "START_IN_LIMIT_MARGIN" in msg:
+                _, q1, _, _ = self._unwound_joints(msg)
+                if q1 is not None:  # every candidate would fail the same way from here
+                    q_start = q1
+                    plan = self._arm.plan_to_pose(pos, geo.matrix_to_quat(R), q_start)
+                    msg = str(plan.message)
+            if plan.success:
+                return i, reasons
+            reasons.append(msg.strip() or "no plan")
+        return None, reasons
 
     def _try_move(self, phase: str, goal, label: str, q_start):
         """One go_to_ee_pose (dry run: plan_to_pose from `q_start`, else the measured joints)."""
@@ -640,6 +550,19 @@ class PeerSession:
     def _scene_home(self) -> bool:
         """Put the wrist camera in front of the fridge the scene camera sees. True if it moved
         there (a dry run: planned it); False, with a warning, if it was skipped."""
+        tracker = getattr(self._node, "fpm_front", None)
+        if self.scene_source in ("front", "auto"):
+            self._ctx.progress("scene_homing", 0.0, "waiting for the fridge front (odom3d)")
+            got = tracker.wait(self._ctx, self.scene_wait_s) if tracker is not None else None
+            if got is not None:
+                return self._front_home(*got)
+            if self.scene_source == "front":
+                self._log.warning(
+                    "scene homing skipped: no fridge front from odom3d within scene_wait_s "
+                    f"({tracker.topic if tracker else 'no tracker: mock?'})"
+                )
+                return False
+            self._log.info("scene homing: no fridge front from odom3d; using the box and depth")
         self._ctx.progress("scene_homing", 0.0, "locating the fridge in the scene camera")
         est, why = self._scene.estimate(self._ctx, self.scene_wait_s, self.scene_frames)
         if est is None:
@@ -668,6 +591,64 @@ class PeerSession:
             f"({self.scene_approach}); {self.ee_link} {self.scene_standoff:.2f} m in front of it"
         )
         ok, why = self._move_to("scene_homing", goal, "in front of the fridge (scene camera)")
+        if not ok:
+            self._log.warning(f"scene homing skipped: {why}")
+        return ok
+
+    def _front_candidates(self):
+        """(height offset, standoff) pairs, in the order tried: scene_front_standoff_m at the
+        scene_box_point height first, then every scene_front_height_offsets_m (m, + = up) with
+        every scene_front_standoffs_m."""
+        out = [(0.0, self.scene_front_standoff)]
+        for dh in self.scene_front_heights:
+            for st in self.scene_front_standoffs:
+                if (dh, st) not in out:
+                    out.append((dh, st))
+        return out
+
+    def _front_home(self, front, age_s: float, instance_id: str) -> bool:
+        """Scene homing on odom3d's fridge front: ee_link scene_front_standoff_m in front of the
+        front plane, at scene_box_point (across from the left, down from the top, as seen from
+        the robot) on its face, facing into it. If cuRobo can't plan there, the other
+        (height, standoff) candidates are planned, nothing moving, and the first that plans is
+        the goal."""
+        fx, fy = self.scene_box_point
+        R, o = front["R"], front["origin"]
+        p = o + (fx - 0.5) * front["width"] * R[:, 0] + (fy - 0.5) * front["height"] * R[:, 1]
+        up = -R[:, 1]
+        cands = self._front_candidates()
+        goals = [
+            self._goal_from(geo.make_transform(R, p + dh * up), standoff=st, offset=(0.0, 0.0))
+            for dh, st in cands
+        ]
+        n = front["normal"]
+        self._log.info(
+            f"scene homing on the fridge front ({instance_id}, {age_s:.1f} s old): front point "
+            f"({p[0]:.3f}, {p[1]:.3f}, {p[2]:.3f}) in {self._arm_frame}, face "
+            f"{front['width']:.2f} x {front['height']:.2f} m, normal ({n[0]:+.2f}, {n[1]:+.2f}, "
+            f"{n[2]:+.2f}); {self.ee_link} {self.scene_front_standoff:.2f} m in front of it"
+        )
+        self._ctx.progress("scene_homing", 5.0, f"planning up to {len(goals)} goals in front")
+        k, reasons = self._first_reachable(goals)
+        if k is None:
+            self._goal_pub.publish(self._pose_msg(*goals[0]))
+            self._log.warning(
+                f"scene homing skipped: cuRobo could plan none of {len(goals)} goals in front of "
+                f"the fridge (heights {sorted({c[0] for c in cands})} m, standoffs "
+                f"{sorted({c[1] for c in cands})} m). First: {reasons[0]}"
+            )
+            return False
+        dh, st = cands[k]
+        if k > 0:
+            m = re.search(r"ended ([^:]+)", reasons[0]) if reasons else None
+            first = m.group(1).strip() if m else (reasons[0][:80] if reasons else "")
+            self._log.warning(
+                f"scene homing: the first {k} goal(s) could not be planned ({first}); using "
+                f"{dh:+.2f} m height, {st:.2f} m standoff"
+            )
+        goal = goals[k]
+        self._goal_pub.publish(self._pose_msg(*goal))
+        ok, why = self._move_to("scene_homing", goal, "in front of the fridge (its front)")
         if not ok:
             self._log.warning(f"scene homing skipped: {why}")
         return ok
@@ -746,14 +727,10 @@ class PeerSession:
         elif self.fridge_tf_timeout_s > 0.0:
             age = (self._now_ns() - stamp_ns) * 1e-9
             if age > self.fridge_tf_timeout_s:
-                return (
-                    None,
-                    (
-                        f"fridge TF is {age:.2f}s old (> fridge_tf_timeout_s = "
-                        f"{self.fridge_tf_timeout_s}s)"
-                    ),
-                    0,
-                )
+                return None, (
+                    f"fridge TF is {age:.2f}s old (> fridge_tf_timeout_s = "
+                    f"{self.fridge_tf_timeout_s}s)"
+                ), 0
         T_BF = _tf_matrix(tf_BF)
         try:
             T_XB = self._lookup(frame, self.base_frame)
@@ -780,26 +757,9 @@ class PeerSession:
 
     # ------------------------------------------------------------------ joystick
 
-    def _on_joy(self, msg: Joy) -> None:  # on the executor: must never block
+    def _on_joy(self, msg) -> None:  # on the executor: must never block
         self._joy = msg
         self._joy_rx = time.monotonic()
-
-    def _warn_index(self, kind: str, idx: int, n: int) -> None:
-        if (kind, idx) not in self._bad_indices:
-            self._bad_indices.add((kind, idx))
-            self._log.error(
-                f"joy {kind} index {idx} is out of range (the joystick reports {n}); treating "
-                f"it as released. Fix the axis_* indices"
-            )
-
-    def _axis(self, joy, idx: int) -> float:
-        if idx < 0:
-            return 0.0
-        if idx >= len(joy.axes):
-            self._warn_index("axis", idx, len(joy.axes))
-            return 0.0
-        v = float(joy.axes[idx])
-        return v if math.isfinite(v) else 0.0
 
     def _read_input(self, joy):
         """Whether `joy` is fresh. Also sets self._cmd (the stick; no buttons are read)."""
@@ -810,28 +770,27 @@ class PeerSession:
             self._fault(
                 "joy",
                 f"no {self.joy_topic} message for > {self.joy_timeout_s}s; holding position. Is "
-                f"joy_node running with autorepeat_rate > 0?",
+                f"the joystick up (ros2 topic hz {self.joy_topic})? joystick_timeout_s must "
+                f"exceed its resend period",
             )
             return False
         self._clear_fault("joy")
         self._cmd = self._read_stick(joy)
         return True
 
-    def _read_stick(self, joy):
-        """(u, v, standoff) in -1..1: deadzone, sign, then expo. u + = LEFT, v + = UP,
-        standoff + = closer."""
-
-        def axis(idx: int, sign: float) -> float:
-            if idx < 0:
-                return 0.0
-            a = geo.scalar_deadzone(self._axis(joy, idx), self.deadzone) * sign
-            return math.copysign(abs(a) ** self.expo, a) if a else 0.0
-
-        return (
-            axis(self.axis_u, self.axis_signs[0]),
-            axis(self.axis_v, self.axis_signs[1]),
-            axis(self.axis_standoff, self.axis_signs[2]),
-        )
+    def _read_stick(self, msg):
+        """(u, v, standoff) from the stick's x (+ = right) and y (+ = forward): u + = LEFT,
+        v + = UP, standoff 0 (no axis). Radial deadzone, then expo on the magnitude (the
+        direction kept), within the unit circle."""
+        x, y = float(msg.x), float(msg.y)
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return 0.0, 0.0, 0.0
+        x, y = geo.radial_deadzone(x, y, self.deadzone)
+        r = math.hypot(x, y)
+        if r == 0.0:
+            return 0.0, 0.0, 0.0
+        scale = min(r, 1.0) ** self.expo / r
+        return self.stick_signs[0] * x * scale, self.stick_signs[1] * y * scale, 0.0
 
     def _engaged(self, fresh: bool) -> bool:
         """Whether the stick moves the target this tick: deflected, and seen at neutral since
@@ -851,16 +810,13 @@ class PeerSession:
 
     # ------------------------------------------------------------------ teleop
 
-    def _teleop(self, mode: str, deadline, resume: bool = False) -> str:
-        """Servo in `mode` (WALL or SEARCH) until a search finds the fridge ("found"), `deadline`
-        ("max_teleop_s") or a tap on a food container ("pick"; the container in self._tapped). A
-        cancel raises Cancelled out of it. `resume`: after a refused pick, keep following the plane
-        followed until then (WALL)."""
+    def _teleop(self, mode: str, deadline) -> str:
+        """Servo in `mode` (WALL or SEARCH) until a search finds the fridge ("found") or
+        `deadline` ("max_teleop_s"). A cancel raises Cancelled out of it."""
         self._mode = mode
         if mode == WALL:
-            if not (resume and self._follower is not None):
-                self._latch = self._pending_latch  # the plane homing just used
-                self._start_follower()
+            self._latch = self._pending_latch  # the plane homing just used
+            self._start_follower()
         else:
             self._latch = self._follower = None
             self._search = None  # fixed on the first tick, from where the arm is
@@ -873,8 +829,6 @@ class PeerSession:
         if mode == WALL:
             phase = "teleop"
             message = "teleop: move the stick to move the camera, let go to hold"
-            if self._food is not None:
-                message += "; hold still and tap a food container to pick it up"
         else:
             phase = "searching"
             message = (
@@ -885,15 +839,12 @@ class PeerSession:
         self._log.info(message)
         # A stream ignores pause (holding still in a paused send() would expire the session): say
         # so. A dry run sends nothing and pauses at its checkpoint.
-        self._ctx.progress(phase, 50.0 if mode == WALL else 0.0, message, pausable=not self.execute)
-        self.in_teleop = True
-        try:
-            if not self.execute:
-                return self._loop(None, deadline)
-            with self._arm.stream(CONTROLLER, timeout_s=self.stream_timeout_s) as s:
-                return self._loop(s.send, deadline)
-        finally:
-            self.in_teleop = False
+        self._ctx.progress(phase, 50.0 if mode == WALL else 0.0, message,
+                           pausable=not self.execute)
+        if not self.execute:
+            return self._loop(None, deadline)
+        with self._arm.stream(CONTROLLER, timeout_s=self.stream_timeout_s) as s:
+            return self._loop(s.send, deadline)
 
     def _loop(self, send, deadline) -> str:
         period = 1.0 / self.rate_hz
@@ -902,22 +853,15 @@ class PeerSession:
             now = time.monotonic()
             dt = min(max(now - last, 0.0), 0.1)
             last = now
+            self._base_ok()  # the stick must not be driving the chair too
             fresh = self._read_input(self._joy)
             if deadline is not None and now > deadline:
                 self._log.info("teleop: max_teleop_s reached")
                 return "max_teleop_s"
-            if self._handoff is not None and self._handoff.is_set():
-                self._log.info("teleop: a pick goal arrived, ending teleop")
-                return "handoff"  # leaving the stream's block holds the arm
             if self._mode == SEARCH and now >= self._next_check:
                 self._next_check = now + SEARCH_CHECK_S
                 if self._search_check():
                     return "found"
-            if self._food is not None:
-                tapped = self._food.tick()
-                if tapped is not None:
-                    self._tapped = tapped
-                    return "pick"  # leaving the stream's block holds the arm
             v, w = self._command(dt, self._engaged(fresh))
             if send is not None:
                 send([*v, *w])  # raises Cancelled once cancelled; the block's exit closes
