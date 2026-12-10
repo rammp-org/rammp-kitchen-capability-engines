@@ -21,11 +21,14 @@ in the microwave.
 **The arm moves only if the node runs with `allow_execute: true` and the goal sets
 `execute`.** Otherwise every goal is a dry run: detect, plan and gate, nothing commanded.
 
-The open saves the door's geometry (`<data_dir>/door.json`) for the close; every run is logged
-to `<data_dir>/runs/<time>_open/` (events, every trajectory sent, arm state at 25 Hz, camera
-frames) and every detection frame to `<data_dir>/detections/`.
-Every open and close also appends where the chair stood relative to the microwave to
-`<data_dir>/placements.jsonl`, with the run's name and outcome (`microwave/placement.py`):
+The open saves the door's geometry (`<data_dir>/door.json`) for the close. That is the only
+file a run writes unless `debug_files` is `true`: then every run is logged to
+`<data_dir>/runs/<time>_open/` (events, every trajectory sent, arm state at 25 Hz, camera
+frames, the node's `console.log`, a dry run's `plan.json`) and every detection frame to
+`<data_dir>/detections/`.
+Every open and close also logs where the chair stood relative to the microwave, and with
+`debug_files` appends it to `<data_dir>/placements.jsonl`, with the run's name and outcome
+(`microwave/placement.py`):
 the arm base's distance out from the door at the handle, how far to the right of the handle
 (seen facing the microwave), its height and its turn from square. The open takes it from its
 detection, the close from the door file. A later step can guide the user back to a placement
@@ -184,6 +187,7 @@ passes them as a params file.
 | `allow_execute`           | `false`                              | `true` lets execute goals move the arm. Attended runs only                                                                                                                  |
 | `ui_bridge_node_name`     | `ui_bridge_node`                     | The UI bridge the UI buttons' panels go to (`/<name>/request_user_input`)                                                                                                   |
 | `data_dir`                | `/microwave_data`                    | Door file, grasp record, run logs, detection frames (a host volume)                                                                                                         |
+| `debug_files`             | `false`                              | Write the run logs, detection frames, `console.log`, dry-run `plan.json` and `placements.jsonl`. Off: only `door.json`                                                      |
 | `color_topic`             | `/wrist_camera/color/image_raw`      | Wrist colour image                                                                                                                                                          |
 | `camera_info_topic`       | `/wrist_camera/color/camera_info`    | Wrist camera intrinsics                                                                                                                                                     |
 | `depth_topic`             | `/wrist_camera/depth/image_rect_raw` | Wrist depth, aligned to colour (D405, OAK); the D435i needs `/wrist_camera/aligned_depth_to_color/image_raw`                                                                |
@@ -200,7 +204,7 @@ passes them as a params file.
 | `max_reach_m`             | `0.90`                               | How far out (m, arm base to the tool point, 12 cm past the flange) any goal and the swing may reach; the Gen3 is rated to 902 mm, and past ~0.90 the arm nears full stretch |
 | `grasp_max_reach_m`       | `0.915`                              | How far out (m, arm base to the grasp point) the grasp may be: the farthest point of the open, since the handle swings toward the arm. Raise it together with `max_reach_m` |
 | `plan_workers`            | `8`                                  | Forked processes the open's plan search (grasp tilts, arm configurations, swings) runs in; `1` searches in the node's own process. The plan picked is the same              |
-| `record_bag`              | `true`                               | Record a rosbag into each run's folder (skipped with under 5 GB free)                                                                                                       |
+| `record_bag`              | `false`                              | Record a rosbag into each run's folder (skipped with under 5 GB free)                                                                                                       |
 | `bag_frame_hz`            | `0.5`                                | Camera frames a second in the bag, both cameras (~75 MB a minute)                                                                                                           |
 | `bag_max_mb`              | `300.0`                              | Past this the bag takes no more frames (TF still)                                                                                                                           |
 | `wrist_infra*_topic`      | `""`                                 | The wrist stereo pair (infra1/2 image + info) in the bag; any `""`: not recorded                                                                                            |

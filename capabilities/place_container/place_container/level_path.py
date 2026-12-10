@@ -54,18 +54,36 @@ class Chair:
         self.model = model
         self.client = model.rb.physics_client_id
         base = sim.make_sim()[0].robot_base_pose
-        self.boxes = []  # (body, name)
+        self.boxes = []  # names, in the order of the body's links
+        shapes, poses = [], []
         for layer in CHAIR_LAYERS:
             data = yaml.safe_load((CHAIR_DIR / f"layer_mebot_{layer}.yaml").read_text())
             pad = float(data["meta"]["padding_assumed_m"])
             for o in data["obstacles"]:
                 half = [float(d) / 2 + pad for d in o["dims"]]
-                at = plan_pose_in_world(base, o["position"])
-                cs = p.createCollisionShape(p.GEOM_BOX, halfExtents=half, physicsClientId=self.client)
-                body = p.createMultiBody(0, cs, basePosition=at[0], baseOrientation=at[1], physicsClientId=self.client)
-                self.boxes.append((body, f"{layer}/{o['name']}"))
+                poses.append(plan_pose_in_world(base, o["position"]))
+                shapes.append(p.createCollisionShape(p.GEOM_BOX, halfExtents=half, physicsClientId=self.client))
+                self.boxes.append(f"{layer}/{o['name']}")
         if not self.boxes:
             raise Refused(f"no chair boxes in {CHAIR_DIR}: without them nothing is checked against the chair")
+        # every box a fixed link of ONE body, placed where it is in the world: a distance query against the body
+        # measures each box as a body of its own would, in one call instead of one per box
+        n = len(shapes)
+        self.body = p.createMultiBody(
+            0,
+            -1,
+            linkMasses=[0.0] * n,
+            linkCollisionShapeIndices=shapes,
+            linkVisualShapeIndices=[-1] * n,
+            linkPositions=[at[0] for at in poses],
+            linkOrientations=[at[1] for at in poses],
+            linkInertialFramePositions=[[0.0, 0.0, 0.0]] * n,
+            linkInertialFrameOrientations=[[0.0, 0.0, 0.0, 1.0]] * n,
+            linkParentIndices=[0] * n,
+            linkJointTypes=[p.JOINT_FIXED] * n,
+            linkJointAxis=[[0.0, 0.0, 1.0]] * n,
+            physicsClientId=self.client,
+        )
         self.fixed = {-1, *range(sim.ARM[0] + 1)}  # the root, the links before joint 1, and the shoulder
         # the held container: a cylinder (lip outer radius, BOWL_DEPTH tall) placed by container_pose()
         cs = p.createCollisionShape(
@@ -86,24 +104,27 @@ class Chair:
         """(m, part, box): the smallest distance of the arm's links -- and of the held container, once
         set_container() -- to a padded box at joints q (negative: inside)."""
         rb = self.model.rb
-        for j, jj in enumerate(sim.ARM):
-            p.resetJointState(rb.robot_id, jj, float(q[j]), physicsClientId=self.client)
-        best = (np.inf, "", "")
-        for body, name in self.boxes:
-            for pt in p.getClosestPoints(rb.robot_id, body, CLEAR_WANT_M + 0.05, physicsClientId=self.client):
-                if pt[3] not in self.fixed and pt[8] < best[0]:
-                    link = p.getJointInfo(rb.robot_id, pt[3], physicsClientId=self.client)[12].decode()
-                    best = (float(pt[8]), link, name)
+        arm = [[float(q[j])] for j in range(len(sim.ARM))]
+        p.resetJointStatesMultiDof(rb.robot_id, sim.ARM, arm, physicsClientId=self.client)
+        # the nearest (distance, box, link) wins: on a tie, the box listed first, as when each box was queried in turn
+        best, key = (np.inf, "", ""), (np.inf, 0, 0)
+        for pt in p.getClosestPoints(rb.robot_id, self.body, CLEAR_WANT_M + 0.05, physicsClientId=self.client):
+            if pt[3] not in self.fixed and (pt[8], pt[4], pt[3]) < key:
+                key = (pt[8], pt[4], pt[3])
+        if key[0] < np.inf:
+            link = p.getJointInfo(rb.robot_id, key[2], physicsClientId=self.client)[12].decode()
+            best = (float(key[0]), link, self.boxes[key[1]])
         if self.up_tool is not None:
             centre, axis = container_pose(self.model, q, self.up_tool)
             quat = z_to(axis)
             at = plan_pose_in_world(self.base, centre)[0]
             world_q = p.multiplyTransforms([0, 0, 0], self.base.orientation, [0, 0, 0], list(quat))[1]
             p.resetBasePositionAndOrientation(self.container, at, world_q, physicsClientId=self.client)
-            for body, name in self.boxes:
-                for pt in p.getClosestPoints(self.container, body, CLEAR_WANT_M + 0.05, physicsClientId=self.client):
-                    if pt[8] < best[0]:
-                        best = (float(pt[8]), "the container", name)
+            near = p.getClosestPoints(self.container, self.body, CLEAR_WANT_M + 0.05, physicsClientId=self.client)
+            for d, box in sorted((pt[8], pt[4]) for pt in near):
+                if d < best[0]:
+                    best = (float(d), "the container", self.boxes[box])
+                break
         return best
 
 
@@ -374,6 +395,33 @@ def carry(model, chair, q_from, spot, table_z, heading, step=CARRY_KNOT_M):
     raise Refused("no carry height plans: " + " | ".join(why))
 
 
+def through(model, chair, q_from, route, step=CARRY_KNOT_M):
+    """The joint knots from q_from through `route`, one list per leg: a route's points are (x, y, z, turn) -- the
+    tool's position (m, arm_mount) and the hand's turn about vertical (deg) from how q_from has it -- each leg a
+    straight searched line. For a spot the straight carry doesn't reach (a joint limit on the way): the route goes
+    round it, the carry goes on from its end. Refused when a leg doesn't plan."""
+    R0, q, legs = model.fk(q_from)[:3, :3], q_from, []
+    for x, y, z, turn in route:
+        R = Rotation.from_rotvec([0.0, 0.0, np.radians(turn)]).as_matrix() @ R0
+        legs.append(search_line(model, chair, q, np.array([x, y, z]), R, step, f"by ({x:.2f}, {y:.2f}, {z:.2f})"))
+        q = legs[-1][-1]
+    return legs
+
+
+def timed_legs(q_from, legs, model, speed_scale):
+    """timed() for each of `legs` (lists of knots) after the other, one trajectory: the arm comes to rest where two
+    meet, so it turns the corner without a jerk."""
+    ts, qs, qds, q = [], [], [], np.asarray(q_from, dtype=float)
+    for knots in legs:
+        t, qq, qd = (np.asarray(a, dtype=float) for a in timed(q, knots, model, speed_scale)[0])
+        k = 1 if ts else 0  # the sample where two legs meet, once
+        ts.append(t[k:] + (ts[-1][-1] if ts else 0.0))
+        qs.append(qq[k:])
+        qds.append(qd[k:])
+        q = qq[-1]
+    return np.concatenate(ts), np.vstack(qs), np.vstack(qds)
+
+
 def descent_line(model, chair, q_top, floor_z):
     """The straight line down from q_top's tool pose to floor_z (orientation kept), searched like the carry
     (LINE_KNOT_M knots, elbow kept clear), then densified to plan.PATH_STEP by joint interpolation for the
@@ -410,8 +458,10 @@ __all__ = [
     "check_samples",
     "descent_line",
     "search_line",
+    "through",
     "tilt_from",
     "timed",
+    "timed_legs",
     "turned_to",
     "up_in_tool",
     "wrap_continuous",

@@ -58,6 +58,17 @@ def test_minimum_withdrawal_counts_full_brim_and_heading_projection(oven):
         world.minimum_withdrawal(oven, point, -heading, 0.015)
 
 
+def test_the_deep_stand_off_leaves_the_pre_grasp_just_outside_the_opening(oven):
+    heading = np.array([0.8, -0.6, 0.0])
+    target = np.array([0.03, 0.0, 0.1])  # 3 cm past the frame plane
+    reach = world.stand_off_outside(oven, target, heading, 0.0786)
+    pre = target - reach * heading
+    assert pre @ oven.n == pytest.approx(-0.0786)  # the clearance in front of the frame plane, along the axis
+    assert world.stand_off_outside(oven, np.array([-0.2, 0.0, 0.1]), heading, 0.05) == 0.0  # already outside
+    with pytest.raises(world.InvalidGeometry, match="does not enter"):
+        world.stand_off_outside(oven, target, -heading, 0.05)
+
+
 def inside(box, p):
     a = np.radians(box["rpy_deg"][2])
     R = np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1]])

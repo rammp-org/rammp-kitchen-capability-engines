@@ -442,3 +442,192 @@ def test_raw_dock_can_back_then_turn_directly_to_the_final_heading():
     assert position == pytest.approx(displacement)
     assert final_yaw == pytest.approx(yaw)
     assert distance <= 0.35 and heading <= math.pi
+
+
+def test_carry_moves_a_handle_by_the_chairs_own_motion():
+    mount = np.asarray(docking.AXLE_TO_MOUNT[:2])
+    handle = np.array([0.9, -0.1, 0.35])
+    normal = -docking.rotation(math.radians(5))[:, 0]
+    normal = np.r_[normal, 0.0]
+    target, target_yaw = np.array([0.82, -0.24]), math.radians(-10)
+    delta, yaw = docking.correction(handle, normal, mount, target, target_yaw)
+    # the move correction() asks for puts the handle on the target
+    moved_handle, moved_normal = docking.carry(handle, normal, delta, yaw, mount)
+    assert moved_handle[:2] == pytest.approx(target)
+    assert moved_handle[2] == handle[2]
+    assert math.atan2(-moved_normal[1], -moved_normal[0]) == pytest.approx(target_yaw)
+    # no motion: no change
+    same, _ = docking.carry(handle, normal, np.zeros(2), 0.0, mount)
+    assert same == pytest.approx(handle)
+
+
+def test_carried_guidance_looks_only_where_the_chair_is_parked():
+    """With `geometry`, the steps between looks follow the last look by odometry: one look to
+    start, one where the estimate says parked (it ends the guidance), against a look per step."""
+    ctx = Ctx()
+    base = VirtualBase((-0.16, 0.0, 0.0), ctx)
+    mount = np.asarray(docking.AXLE_TO_MOUNT[:2])
+    target = docking.TARGET_HANDLE + np.array([0.025, -0.02])
+    normal = np.r_[-docking.rotation(docking.TARGET_YAW)[:, 0], 0.0]
+    observations, prompts, waits = [], [], []
+
+    def look():
+        observations.append(base.pose.copy())
+        return dict(h_raw=np.r_[target - base.pose[:2], 0.393], n=normal.copy()), []
+
+    def guide_driver(distance, turn):
+        prompts.append((distance, turn))
+        base.pose[0] += 0.9 * distance
+
+    (geom, _), steps = docking.guide(
+        base,
+        base,
+        ctx,
+        look,
+        lambda *_: None,
+        axle_to_mount=mount,
+        odom_to_axle=np.asarray(docking.ODOM_TO_AXLE),
+        show=guide_driver,
+        target_handle=target,
+        geometry=lambda handle, n: dict(h_raw=handle, n=n),
+        on_wait=lambda handle, n: waits.append(handle),
+        clock=base.monotonic,
+        sleep=base.sleep,
+    )
+    assert len(prompts) == 2
+    assert len(observations) == 2  # the first look, and the one that ends the guidance
+    assert geom["h_raw"][:2] == pytest.approx(target, abs=docking.POSITION_TOLERANCE)
+    assert waits  # the overlay saw the estimate while the driver drove
+
+
+def test_a_ready_region_replaces_the_target_tolerance():
+    ctx = Ctx()
+    base = VirtualBase((0.0, 0.0, 0.0), ctx)
+    normal = np.r_[-docking.rotation(docking.TARGET_YAW)[:, 0], 0.0]
+    far = docking.TARGET_HANDLE + np.array([0.06, 0.0])  # 6 cm off: not parked by tolerance
+
+    def look():
+        return dict(h_raw=np.r_[far - base.pose[:2], 0.393], n=normal.copy()), []
+
+    (_, _), steps = docking.guide(
+        base,
+        base,
+        ctx,
+        look,
+        lambda *_: None,
+        axle_to_mount=np.asarray(docking.AXLE_TO_MOUNT[:2]),
+        odom_to_axle=np.asarray(docking.ODOM_TO_AXLE),
+        show=lambda *_: pytest.fail("no step: the region already holds the handle"),
+        ready=lambda handle, n: abs(handle[0] - far[0]) < 0.01,
+        clock=base.monotonic,
+        sleep=base.sleep,
+    )
+    assert steps == 0
+
+
+def test_the_overlay_projects_the_ghost_handle_into_the_image():
+    from fridge_hook import guidance_overlay
+
+    K = np.array([[600.0, 0.0, 320.0], [0.0, 600.0, 240.0], [0.0, 0.0, 1.0]])
+    # a camera at the origin looking along +x (optical z forward, x right = -y, y down = -z)
+    base_T_cam = np.eye(4)
+    base_T_cam[:3, :3] = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
+    points = np.array([[1.0, 0.0, 0.0], [1.0, -0.1, 0.1], [-1.0, 0, 0]])
+    uv = guidance_overlay.project(points, K, base_T_cam)
+    assert uv[0] == pytest.approx([320.0, 240.0])
+    assert uv[1] == pytest.approx([380.0, 180.0])  # right of and above the centre
+    assert np.isnan(uv[2]).all()  # behind the camera
+    image = np.zeros((480, 640, 3), np.uint8)
+    out = guidance_overlay.draw(image, K, base_T_cam, [1.0, 0.0, 0.0], [1.0, 0.05, 0.0])
+    assert out[240, 320].tolist() == list(guidance_overlay.TARGET_BGR)
+    assert not image.any()  # the camera's own frame is left alone
+
+
+def test_a_ready_with_no_verdict_falls_back_to_the_target_tolerance():
+    """ready None (the library planned too few handles near this one): parked by
+    POSITION_TOLERANCE and YAW_TOLERANCE, as without a ready region."""
+    ctx = Ctx()
+    base = VirtualBase((0.0, 0.0, 0.0), ctx)
+    normal = np.r_[-docking.rotation(docking.TARGET_YAW)[:, 0], 0.0]
+    asked = []
+
+    def look():
+        return dict(h_raw=np.r_[docking.TARGET_HANDLE - base.pose[:2], 0.393], n=normal.copy()), []
+
+    def ready(handle, n):
+        asked.append(handle)
+        return None
+
+    (_, _), steps = docking.guide(
+        base,
+        base,
+        ctx,
+        look,
+        lambda *_: None,
+        axle_to_mount=np.asarray(docking.AXLE_TO_MOUNT[:2]),
+        odom_to_axle=np.asarray(docking.ODOM_TO_AXLE),
+        show=lambda *_: pytest.fail("no step: the handle is on the target"),
+        ready=ready,
+        clock=base.monotonic,
+        sleep=base.sleep,
+    )
+    assert steps == 0 and asked
+
+
+def test_the_overlay_lets_a_cancel_through():
+    """camera.grab's checkpoint raises Cancelled: the step ends now, not logged as an overlay
+    failure."""
+    from fridge_hook import guidance_overlay
+
+    warned = []
+
+    def cancelled(*_):
+        raise Cancelled()
+
+    throttle = guidance_overlay.Throttle(cancelled, 0.25, lambda: 0.0, warned.append)
+    with pytest.raises(Cancelled):
+        throttle(None, None)
+    assert not warned
+    failing = guidance_overlay.Throttle(lambda *_: 1 / 0, 0.25, lambda: 0.0, warned.append)
+    failing(None, None)  # any other failure: logged once, the guidance goes on
+    assert len(warned) == 1
+
+
+def test_guided_wrist_looks_are_marked_on_the_detection(monkeypatch):
+    """The wrist's looks carry a mark on the detection (not an id(), which a freed dict can
+    hand to a later scene look), and the library's parked test gives no verdict where it
+    planned too few handles near."""
+    from fridge_hook import node, open_door
+
+    def wrist_detect(arm, for_docking=False):
+        return dict(h_raw=np.zeros(3), n=np.r_[-1.0, 0.0, 0.0]), None
+
+    monkeypatch.setattr(open_door, "detect", wrist_detect)
+    counts = {}
+    library = Obj(feasible=lambda handle, yaw, radius: counts["now"])
+    monkeypatch.setattr(open_door, "PLAN_LIBRARY", library)
+    cfg = dict(
+        guided_wrist_looks=True,
+        guided_carry_estimates=False,
+        guided_overlay=False,
+        guided_ready_radius_m=0.04,
+        guided_ready_min_planned=4,
+    )
+    engine = Obj(cfg=cfg, arm=None, get_logger=lambda: MagicMock())
+    camera = Obj(require_frames_after_now=lambda: None)
+
+    def scene_look():
+        return dict(h_raw=np.zeros(3), n=np.r_[-1.0, 0.0, 0.0]), None
+
+    options = node.Capability._guidance_options(
+        engine, camera, object(), scene_look, np.zeros(2), None
+    )
+    assert options["wrist"](options["look"]())
+    assert not options["wrist"](scene_look())
+    handle, normal = np.zeros(3), np.r_[-1.0, 0.0, 0.0]
+    counts["now"] = (0, 0)  # e.g. a handle at another height than the sweep's
+    assert options["ready"](handle, normal) is None
+    counts["now"] = (4, 4)
+    assert options["ready"](handle, normal) is True
+    counts["now"] = (3, 4)
+    assert options["ready"](handle, normal) is False

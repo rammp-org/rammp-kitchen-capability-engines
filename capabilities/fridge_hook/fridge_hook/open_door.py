@@ -40,6 +40,7 @@ Refusals raise door_common.common.Refused: the arm holds where it is.
 
 import json
 import os
+import re
 import threading
 import time
 from collections import Counter
@@ -61,8 +62,8 @@ from fridge_hook._door import timing
 from fridge_hook._door.common import Refused, quiet, save_door_geometry, say
 
 from . import constants as F
+from . import plan_library, proven, relocalize
 from . import planning as pl
-from . import proven, relocalize
 from . import pull_checks as C
 from . import push_open as P
 from . import side_grasp as S
@@ -95,6 +96,15 @@ HOOK_RELAX_MAX_FORCE_N = 13.0
 # the arm further than this from the planned stop after the jaws loosen: the rest of the pull is planned again
 HOOK_RELAX_REPLAN_DEG = 0.9  # under planning.START_TOL_DEG; 0.5 re-planned (3-4 s, the arm still) for a 0.6 deg settle
 HOOK_BACK_OFF_M = 0.05
+# A hook open that fails after its jaws closed on the bar lets go of the handle and backs off before it reports the
+# failure, instead of leaving the arm stopped at the handle with the jaws closed for release_only (as until 12-09:
+# grips lost at 82 and 94 deg, 12-08 at 92, each left so). A grip lost in the light pull ends as the pull does: the
+# jaws open, the back-off is planned again from where the arm stopped, the arm goes home, and the open counts if the
+# door is at 90 to HOOK_ANGLE_DEG + 2. Any other failure from the close on (a grip lost in the firm pull, a door still
+# held by its seal, the light squeeze failing, a pull stopped part way, the fingers reopened): release_only's release
+# and back-off (execute_or_let_go). Never after a stop or cancel (Cancelled), an arm fault (an ArmError: nothing is
+# asked of the arm), or in step-through (every motion confirmed). The node's open_hook_let_go.
+HOOK_LET_GO = False
 # the driver's preset the arm goes to after a completed hook open and its back-off (the node's open_hook_home_preset;
 # '' = stay off the handle). Planned by cuRobo against the open door and the cabinet, pushed first.
 HOOK_HOME_PRESET = ""
@@ -109,6 +119,12 @@ HOOK_LINEUP_M = 0.0
 # that plans (WS11-MON4); the Orin plans 5-6x slower (1.3 s a plan, 2026-11-30), so the 12 s this was until
 # WS11-HOOK2 declined every hook there and paid 12 s for it
 HOOK_PREFLIGHT_S = 40.0
+# the hook approach's cuRobo plan (the free move to the line-up) is abandoned after this long, and the hook declined
+# (the node's open_hook_approach_plan_s; 0: no limit but HOOK_PREFLIGHT_S). Offline (gen_1_5, the twin's cuRobo on an
+# Orin) every approach of a handle that hooked planned within 1.59 s (1495 of them), and the 17 that took over 3 s (up
+# to 10.8 s) were handles 60-66 cm out that refused anyway. The robot's one recorded approach (2026-12-08) took
+# 0.95 s, 1.4-2.3x the same handle's offline
+HOOK_APPROACH_PLAN_S = 0.0
 HOOK_DEFAULT_SPEED = 0.7
 HOOK_EARLY_PULL_SCALE = 0.90
 HOOK_EARLY_PULL_SPEEDUP = 0.90 / 0.595
@@ -121,6 +137,28 @@ HOOK_EXIT_LIMIT_MARGIN_DEG = 9.0
 # open_hook_lags_deg. More lag bends the wrist (J6) less: at the chair's park of 2026-11-30 these three end within
 # 6 deg of J6's limit between 84 and 94 deg of the pull, and 65 and 70 do not (WS11-HOOK2)
 HOOK_LAGS_DEG = (55.0, 60.0, 45.0)
+# the hook's plan library (plan_library.PlanLibrary; the node's open_hook_library), or None: what the planner found
+# offline for handles near this one orders the lags tried and seeds the approach. None: today's search, unseeded
+PLAN_LIBRARY = None
+# The hook refused before any planning when at least LIBRARY_REFUSE_MIN planned handles lie within plan_library.NEAR_M
+# of this one and none of them hooked (the node's open_hook_library_refuse; False: planned as any other). Left out in
+# turn on the 0.368 m sweep (3 cm grid, 6 deg of yaw), the rule refused 895 of the 1,490 handles cuRobo refused and 2
+# of the 840 that hooked. Offline only: a robot run has not checked it
+LIBRARY_REFUSE = False
+LIBRARY_REFUSE_MIN = 4
+# The node's open_jaws_on_approach. False: closed jaws open before the approach, the arm still (2026-12-08 on the chair:
+# 3 s from the order to the approach's start). True: they open while the approach runs (the plan accepted, as
+# before). They must read open (<= 0.2) by the time the tool is JAWS_OPEN_BY_M from the grasp, or the arm stops there.
+# On 12-08 the jaws went from 0.96 to 0.2 in 1.35 s once moving (<= 0.8 s after the order: open by ~2.2 s), and the
+# approach reached the line-up 2.2 s after it was sent and 6 cm out 0.8 s later (~3.0 s). The fingertips reach 4.1 cm
+# past the tool point, so they meet the bar ~3-4 cm before the grasp
+JAWS_ON_APPROACH = False
+JAWS_OPEN_BY_M = 0.06
+# The node's open_hook_home_ahead: (preset name) -> the arm node's joints for it (7, rad; its presets.<name>, which
+# go_to_preset goes to), or None when it cannot say. Set: the way to HOOK_HOME_PRESET is planned while the arm backs
+# off the bar (HomeAhead), and run when the back-off has ended. None: go_to_preset after the back-off, the arm still
+# while the driver plans it
+PRESET_JOINTS = None
 REPLAN_DEG = 1.0  # after the grasp, the swing is planned again from the real joints if they are further than this off
 # The node's open_grip_check and open_door_angle_check (pull_checks.MODES), for every profile. off: as before.
 # Grip: report says when the bar left the jaws during the pull; stop also stops the arm there. Door angle: report
@@ -315,6 +353,10 @@ def configure(
     release_back_off_min_m=0.0,
     look_max_age_s=0.0,
     hook_preflight_s=None,
+    hook_approach_plan_s=None,
+    hook_library_refuse=None,
+    jaws_on_approach=None,
+    hook_let_go=None,
     hook_lags_deg=None,
     hook_force=None,
     hook_firm_deg=None,
@@ -352,14 +394,14 @@ def configure(
     global _HANDLE_LENGTH, _DOOR_Z_FROM_HANDLE, OPEN_PREFLIGHT_S, LOOK_MAX_AGE_S
     global OPEN_POLICY_S, FRONT_SEARCH_S, SIDE_FIXED_SEARCH_S, HOOK_PREFLIGHT_S, HOOK_LAGS_DEG
     global GRIP_CHECK, DOOR_ANGLE_CHECK, HOOK_FORCE, HOOK_FIRM_DEG, HOOK_RELAX_MAX_FORCE_N, HOOK_LINEUP_M
-    global HOOK_HOME_PRESET, HOOK_TILT_DEG
+    global HOOK_HOME_PRESET, HOOK_TILT_DEG, HOOK_APPROACH_PLAN_S, LIBRARY_REFUSE, JAWS_ON_APPROACH, HOOK_LET_GO
     HOOK_HOME_PRESET = str(hook_home_preset)
     P.HOLD_BEFORE_RELEASE = bool(hook_hold_before_release)
     if not -40 <= int(hook_tilt_deg) <= 40:
         raise ValueError("open_hook_tilt_deg must be from -40 to 40 deg")
     HOOK_TILT_DEG = int(hook_tilt_deg)
-    if swing_checks not in ("pose", "stretch"):
-        raise ValueError("open_swing_checks must be pose or stretch")
+    if swing_checks not in ("pose", "stretch", "local"):
+        raise ValueError("open_swing_checks must be pose, stretch or local")
     pl.SEGMENT_CHECKS = swing_checks
     if hook_lineup_m is not None:
         if hook_lineup_m != 0 and not 0.05 <= hook_lineup_m <= 0.20:
@@ -400,6 +442,16 @@ def configure(
         if not hook_preflight_s > 0:
             raise ValueError("open_hook_preflight_s must be positive")
         HOOK_PREFLIGHT_S = float(hook_preflight_s)
+    if hook_approach_plan_s is not None:
+        if hook_approach_plan_s < 0:
+            raise ValueError("open_hook_approach_plan_s must be 0 (no limit) or positive")
+        HOOK_APPROACH_PLAN_S = float(hook_approach_plan_s)
+    if hook_library_refuse is not None:
+        LIBRARY_REFUSE = bool(hook_library_refuse)
+    if jaws_on_approach is not None:
+        JAWS_ON_APPROACH = bool(jaws_on_approach)
+    if hook_let_go is not None:
+        HOOK_LET_GO = bool(hook_let_go)
     P.configure_planning(
         push_first, release_replan, plan_during_pull, release_reuse_m, push_point_deg, replan_while_releasing
     )
@@ -753,9 +805,10 @@ def lineup_point(cand, standoff):
     return cand["pos"] - approach / np.linalg.norm(approach) * standoff
 
 
-def approach_goals(model, cand, standoff, q_lineup=None):
+def approach_goals(model, cand, standoff, q_lineup=None, lineup_label=None):
     """To the line-up point (a free leg; or a joint-space one to `q_lineup`, cuRobo's joints for it), then straight in
-    (the side grasp: the slide along the door, against side_grasp.hold_world)."""
+    (the side grasp: the slide along the door, against side_grasp.hold_world). `lineup_label`: the joint leg's label
+    (default: another arm configuration's)."""
     pre = lineup_point(cand, standoff)
     if q_lineup is None:
         first = pl.free(
@@ -771,7 +824,7 @@ def approach_goals(model, cand, standoff, q_lineup=None):
             q_lineup,
             pre,
             cand["quat"],
-            f"line up {standoff * 100:.0f} cm out (other arm configuration)",
+            lineup_label or f"line up {standoff * 100:.0f} cm out (other arm configuration)",
             model.full(0.0),
             blend=0.03,
             world_label="the closed door",
@@ -1400,6 +1453,21 @@ def detect(ai, *, for_docking=False):
     h_raw, orient, n, door_z, door_mid, hinge_seen = shared.detect_handle()
     if shared.PLACEMENT_NOTE is not None:
         say(shared.PLACEMENT_NOTE(h_raw, n, q0))
+    geom = geometry_from_handle(h_raw, n, orient, hinge_seen, door_z, door_mid, for_docking=for_docking)
+    return geom, q0
+
+
+DETECTOR_HANDLE_QUAT = np.array(
+    [-0.5, 0.5, 0.5, -0.5]
+)  # every look's handle orientation (_door.perception.HANDLE_QUAT)
+
+
+def geometry_from_handle(h_raw, n, orient=None, hinge_seen=None, door_z=None, door_mid=None, *, for_docking=False):
+    """detect()'s geometry dict for handle `h_raw` (arm_mount) on a door of outward normal `n`: from a look, or from no
+    look (the orchestrator's detection, or a look carried along by the chair's odometry; `orient` then the detector's
+    fixed handle orientation). `for_docking`: with the closed fridge's model (closed_model), unchecked for reach."""
+    h_raw, n = np.asarray(h_raw, float), np.asarray(n, float)
+    orient = DETECTOR_HANDLE_QUAT if orient is None else orient
     try:
         settings = {"check_reach": False} if for_docking else {}
         hinge, h, grasp, hinge_fields = shared.FIND_HINGE(h_raw, orient, n, hinge_seen, **settings)
@@ -1417,7 +1485,7 @@ def detect(ai, *, for_docking=False):
     )
     if for_docking:
         geom["closed_model"] = FridgeModel(closed_door(geom, h, grasp.position))
-    return geom, q0
+    return geom
 
 
 @timing.timed("wrist_relook")
@@ -1530,6 +1598,80 @@ class GraspUnconfirmed(Refused):
 
 class GripLost(Refused):
     """The bar left the jaws during the pull (pull_checks.GripWatch) and the arm was stopped."""
+
+
+class LetGo(Refused):
+    """A hook open that failed after its jaws closed on the bar, then let go of the handle (execute_or_let_go)."""
+
+
+def may_let_go(plan):
+    """Whether a failure of this open lets go of the handle first (HOOK_LET_GO): a hook whose jaws closed on the bar,
+    not in step-through (CONFIRM_PHASE: every motion there is confirmed)."""
+    return bool(HOOK_LET_GO and plan.get("grasped") and plan["cand"].get("hook") and not plan.get("step_through"))
+
+
+def execute_or_let_go(ai, planner, plan, **kw):
+    """execute_open; a refusal or a stop of a hook open after its jaws closed on the bar (may_let_go) first lets go of
+    the handle and backs off (let_go), then is reported: a refusal as LetGo, with what the let-go did. A stop or
+    cancel (Cancelled) and an arm fault (an ArmError) are not refusals: they pass with nothing more asked of the arm."""
+    plan["step_through"] = getattr(planner, "confirm_phase", None) is not None
+    try:
+        swung = execute_open(ai, planner, plan, **kw)
+    except Refused as error:
+        if not may_let_go(plan):
+            raise
+        why = without_recovery(str(error))
+        record = let_go(ai, planner, why)
+        raise LetGo(f"{why} Then: {record['words']}") from error
+    if not swung and may_let_go(plan):
+        let_go(ai, planner, "the hook pull stopped with the hand on the handle")
+    return swung
+
+
+def without_recovery(text):
+    """`text` without its sentences that ask for release_only (the let-go has done what they ask)."""
+    kept = [p for p in re.split(r"(?<=[.;])\s+", str(text)) if "release_only" not in p]
+    return " ".join(kept).strip() or str(text)
+
+
+def let_go(ai, planner, why):
+    """release_only's release and back-off (release_back_off) from wherever the hand is, after a failure with the jaws
+    on the bar. A back-off that doesn't plan leaves the jaws closed and the arm where it is, as before; one that
+    stops short leaves the jaws open. Kept in LAST_CHECKS["let_go"] (the node's error says it)."""
+    say(f"\n{why} -- the jaws are on the bar: letting go of the handle and backing off (open_hook_let_go)")
+    record = LAST_CHECKS["let_go"] = dict(why=why, backed_off=False, released=False)
+    try:
+        record["backed_off"] = bool(release_back_off(ai, planner, True))
+        record["released"] = True
+    except Refused as e:
+        record["error"] = str(e)
+        record["released"] = "the jaws are open" in str(e)
+    try:
+        record["door_deg"] = float(load_door()["door_open_deg"])
+    except Exception:  # noqa: BLE001 -- the door's angle is only reported
+        record["door_deg"] = None
+    if record["backed_off"]:
+        record["words"] = "the hand let go of the handle and the arm backed off it."
+    elif record["released"]:
+        record["words"] = f"the hand let go of the handle, but the back-off stopped ({record.get('error', 'short')})."
+    else:
+        record["words"] = f"the hand did not let go: {record.get('error', '')}"
+    say(f"  let go: {record['words']}")
+    return record
+
+
+def save_lost_door_angle(watch, hand_deg, sign):
+    """Before a GripLost in the hook pull: the door file's door_open_deg to where the door had got -- the grip watch's
+    angle when the jaws lost the bar (the door is free from there), else the hand's at the stop (`hand_deg`). Neither
+    valid: the file is left as it is. Returns the angle saved, or None."""
+    lost = None if watch.lost is None else watch.lost.get("door_deg")
+    deg = abs(float(lost)) if lost is not None and np.isfinite(lost) else float(hand_deg)
+    if not np.isfinite(deg):
+        say("  door file: no valid door angle at the grip loss -- left as it was")
+        return None
+    save_door_geometry(door_open_deg=float(np.clip(deg, 0.0, 180.0)), open_sign=sign)
+    say(f"  door file: the door ~{deg:.0f} deg open, where the grip was lost")
+    return deg
 
 
 def note_pull(plan, deg, watch, trace):
@@ -1766,6 +1908,64 @@ def hook_firm_pull(ai, planner, plan, watch, rest):
     return light, relatched, position
 
 
+class JawsOnTheWay:
+    """The approach with the jaws opening as it runs (JAWS_ON_APPROACH): stopped if they do not read open by the time
+    the tool is JAWS_OPEN_BY_M from the grasp, the fingertips still short of the bar."""
+
+    def __init__(self, ai, planner, approach, open_by_s):
+        self.ai, self.planner, self.approach, self.open_by_s = ai, planner, approach, open_by_s
+
+    @classmethod
+    def of(cls, ai, planner, approach):
+        """For an approach whose last leg goes straight in at least JAWS_OPEN_BY_M; else None (open them first)."""
+        if len(approach.goals) < 2 or approach.joined is None:
+            return None
+        lineup, grasp = (np.asarray(g.pos, float) for g in approach.goals[-2:])
+        run_in = float(np.linalg.norm(grasp - lineup))
+        if run_in <= JAWS_OPEN_BY_M:
+            return None
+        return cls(ai, planner, approach, planner.passes(approach, grasp + (lineup - grasp) * JAWS_OPEN_BY_M / run_in))
+
+    def jaws(self):
+        grip = self.ai.gripper_state() if hasattr(self.ai, "gripper_state") else None
+        position = float(grip.position if grip is not None else self.ai.get_state()["gripper_pos"])
+        return position, grip is None or grip.present
+
+    def run(self):
+        """True when the approach reached the grasp with the jaws open; False when it stopped short (the driver);
+        Refused when the jaws were not open in time (the arm stopped JAWS_OPEN_BY_M or more out) or did not open."""
+        wait = dc.gripper_on_the_move(self.ai, 0.0, "approach", speed=F.GRIP_OPEN_SPEED)
+        t0, late = time.monotonic(), []
+
+        def monitor():
+            if late or time.monotonic() - t0 < self.open_by_s:
+                return bool(late)
+            position, _ = self.jaws()
+            if position > 0.2:
+                late.append(position)
+            return bool(late)
+
+        reached = None
+        try:
+            reached = self.planner.run(self.approach, "approach", monitor=monitor)
+        finally:
+            try:
+                opened = wait()  # the jaws' order finishes either way: opening on nothing leaves them safe
+            except BaseException:
+                if reached is not None:  # the approach finished: the gripper's own failure is the one to report
+                    raise
+                opened = False
+        position, present = self.jaws()
+        if late:
+            raise Refused(
+                f"The jaws were not open {JAWS_OPEN_BY_M * 100:.0f} cm before the grasp (at {late[0]:.2f}; now "
+                f"{position:.2f}): the arm stopped short of the handle, the door untouched. Send the open again."
+            )
+        if opened is False or not present or not 0.0 <= position <= 0.2:
+            raise Refused(f"The gripper did not open on the approach (at {position:.2f}) -- stopped before closing.")
+        return reached
+
+
 def execute_open(ai, planner, plan, *, fast=False, on_contact=None):
     """Approach, confirm closure, swing under impedance, then release at rest. `on_contact(True)`: called with the
     hand at the handle, before the gripper closes on it."""
@@ -1782,12 +1982,16 @@ def execute_open(ai, planner, plan, *, fast=False, on_contact=None):
                 "door or the chair may have moved since -- refusing before any motion. Send the open again."
             )
     st = ai.get_state()
+    on_the_way = None
     if float(st["gripper_pos"]) > 0.2:
         if confirm is not None:
             raise Refused("Step-through requires open jaws before approach. Check whether the hand is on the handle.")
-        say("gripper is closed -- opening it first")
-        P._release(ai)
-    if not planner.run(plan["approach"], "approach"):
+        on_the_way = JawsOnTheWay.of(ai, planner, plan["approach"]) if JAWS_ON_APPROACH else None
+        if on_the_way is None:
+            say("gripper is closed -- opening it first")
+            P._release(ai)
+    reached = on_the_way.run() if on_the_way is not None else planner.run(plan["approach"], "approach")
+    if not reached:
         raise Refused("Did not reach the grasp -- ABORT before closing the gripper.")
     e = float(np.linalg.norm(np.asarray(ai.get_state()["ee_pos"][:3]) - cand["pos"]))
     say(f"grasp: tracking {e * 100:.1f} cm")
@@ -1855,6 +2059,7 @@ def execute_open(ai, planner, plan, *, fast=False, on_contact=None):
         rest = hand_force(ai)  # before the jaws close: closing them loads the hand by 18-30 N on the chair
         confirm_grasp(ai)  # the Standard grasp's close and its check
         hook_closure_at_grasp = float(ai.get_state()["gripper_pos"])
+        plan["grasped"] = True  # the jaws on the bar: a failure from here lets go first (execute_or_let_go)
     elif hook:
         if timing.timed("hook_close")(ai.gripper)(HOOK_CLOSURE, force=HOOK_FORCE) is False:
             raise Refused("Could not close to the hook position.")
@@ -1869,6 +2074,7 @@ def execute_open(ai, planner, plan, *, fast=False, on_contact=None):
                 f"The hook close met no bar (the jaws reached {position:.3f}, the empty position). Gripper opened; "
                 "the door is closed."
             )
+        plan["grasped"] = True  # the jaws on the bar: a failure from here lets go first (execute_or_let_go)
     # the grip, watched while the pull runs: the hook's retention evidence (always, and it stops the pull), and the
     # opt-in checks of every profile
     watch = None
@@ -1921,6 +2127,22 @@ def execute_open(ai, planner, plan, *, fast=False, on_contact=None):
             say("  hook: the fingers reopened during the pull -- the hand is not holding the handle")
             return False
         if watch.lost is not None or watch.is_empty(closure):
+            # the door file first: the angle the door had reached, so release_only backs off against it and a close
+            # sees the door open, not the firm pull's HOOK_FIRM_DEG (12-09: a close refused at "open only ~8 deg")
+            lost_deg = save_lost_door_angle(watch, inferred, model.df.sign)
+            if may_let_go(plan) and lost_deg is not None:
+                # the door is free (12-09: 82 and 94 deg, the arm then left stopped at the handle): let go and back
+                # off as at the pull's end, the back-off planned again from where the arm stopped
+                say(
+                    f"  {watch.words()}, the door ~{lost_deg:.0f} deg open: the jaws open and the arm backs off, as at "
+                    "the pull's end (open_hook_let_go)"
+                )
+                note_pull(plan, lost_deg, watch, arc)
+                plan["hook_short"] = not 90.0 <= lost_deg <= HOOK_ANGLE_DEG + 2
+                plan["hook_grip_lost_deg"] = float(lost_deg)
+                plan["after"].replan = True
+                P._release(ai, early=fast, hold=True)
+                return True
             raise GripLost(
                 f"{watch.words()} during the hook pull. The arm stopped; the jaws are closed on nothing and the door "
                 "is free. Check the door, then send the open with release_only true to open the jaws and back off."
@@ -2072,6 +2294,10 @@ class HookBackOff(_AfterPull):
     """Clear the bar along the insertion axis on the exterior side."""
 
     title = "back off after hook pull"
+    # The way home's speed_scale, as the approach's (run(): the hook's free speed); None: go_to_preset's own
+    # (GO_TO_SPEED_SCALE, 0.21 at the UI's speed 0.7). On the chair 2026-12-09 that took 7.0 s home against the
+    # approach's 4.6 s at a fifth of its joint speed.
+    home_speed = None
 
     def __init__(self, distance=HOOK_BACK_OFF_M):
         super().__init__()
@@ -2107,15 +2333,30 @@ class HookBackOff(_AfterPull):
             say(f"  the plan checked before the swing (the arm {off:.1f} deg from its start)")
         model = FridgeModel(door)
         planner.join(self.motion, model.cabinet())
+        home = None
+        if HOOK_HOME_PRESET and PRESET_JOINTS is not None:
+            home = HomeAhead(
+                planner, model, float(door["door_open_deg"]), self.motion.joined.q[-1], speed=self.home_speed
+            )
         # in position control, as release_only's: under the pull's soft wrist the hand ended 1.6 cm off this 5 cm move
         # (2026-12-01, run 118) and the open was called stopped short with the hand clear of the bar
-        ok = planner.run(self.motion, self.title)
+        try:
+            ok = planner.run(self.motion, self.title)
+        finally:
+            if home is not None:
+                home.wait()  # its planner request ends before anything else is asked
         say(f"{self.title.upper()} {'DONE' if ok else 'STOPPED SHORT'}")
         if ok and HOOK_HOME_PRESET:
-            say(f"  to the '{HOOK_HOME_PRESET}' preset, the open door and the cabinet in the planner's world")
-            # The withdrawn hand starts inside the padding around the handle.
-            planner.push_world(model.no_handle(float(door["door_open_deg"])), "the open door, no handle")
-            ok = bool(ai.go_to_preset(HOOK_HOME_PRESET))
+            ahead = home.take(ai) if home is not None else None
+            if ahead is not None:
+                say(f"  to the '{HOOK_HOME_PRESET}' preset, planned while the arm backed off")
+                ok = planner.run(ahead, f"preset {HOOK_HOME_PRESET}")
+            else:
+                say(f"  to the '{HOOK_HOME_PRESET}' preset, the open door and the cabinet in the planner's world")
+                # The withdrawn hand starts inside the padding around the handle.
+                planner.push_world(model.no_handle(float(door["door_open_deg"])), "the open door, no handle")
+                fast = {} if self.home_speed is None else {"speed_scale": self.home_speed}
+                ok = bool(ai.go_to_preset(HOOK_HOME_PRESET, **fast))
             say(f"PRESET {HOOK_HOME_PRESET.upper()} {'DONE' if ok else 'NOT REACHED'}")
         return ok
 
@@ -2140,8 +2381,63 @@ class HookBackOff(_AfterPull):
         ]
 
 
-def _plan_hook(planner, plan, geom):
-    """Try a stationary hook from the already checked approach."""
+class HomeAhead:
+    """The way to HOOK_HOME_PRESET planned while the back-off runs (the planner node is idle then; nothing here commands
+    the arm): from the joints the back-off ends on, to the arm node's joints for the preset (PRESET_JOINTS), against
+    the open door with no handle (the withdrawn hand starts inside the handle's padding) -- the world go_to_preset is
+    asked in, at `speed` (the approach's: HookBackOff.home_speed), or go_to_preset's (GO_TO_SPEED_SCALE) if None."""
+
+    WORLD = "the open door, no handle"
+
+    def __init__(self, planner, model, door_deg, q_from, speed=None):
+        self.planner, self.q_from, self.speed = planner, np.asarray(q_from, float), speed
+        self.motion, self.message, self.thread = None, "not finished", None
+        try:
+            q = PRESET_JOINTS(HOOK_HOME_PRESET)
+            pos, quat = planner.fk.poses(q) if q is not None else (None, None)
+        except Exception as e:  # noqa: BLE001 -- go_to_preset then: the back-off runs either way
+            self.message = f"the '{HOOK_HOME_PRESET}' preset's joints: {type(e).__name__}: {e}"
+            return
+        if q is None:
+            self.message = f"the arm node gave no joints for its '{HOOK_HOME_PRESET}' preset"
+            return
+        world = model.no_handle(door_deg)
+        self.goal = pl.to_joints(q, pos[0], quat[0], f"preset {HOOK_HOME_PRESET}", world, 0.0, self.WORLD)
+        self.thread = threading.Thread(target=copy_context().run, args=(self._plan,), daemon=True)
+        self.thread.start()
+
+    def _plan(self):
+        try:
+            self.planner.search()
+            motion, why = self.planner.motion([self.goal], self.q_from)
+            if motion is None:
+                self.message = why
+                return
+            self.planner.join(motion, self.goal.world, self.WORLD, speed=self.speed)
+            self.motion, self.message = motion, "planned"
+        except BaseException as e:  # noqa: BLE001 -- go_to_preset then (a cancel is the action's own to see)
+            self.motion, self.message = None, f"{type(e).__name__}: {e}"
+
+    def wait(self):
+        if self.thread is not None:
+            self.thread.join()
+
+    def take(self, ai):
+        """When the back-off has ended: the planned way home if it was made and the arm is where it starts, else None
+        (go_to_preset), with why said."""
+        self.wait()
+        if self.motion is None:
+            say(f"  the way to the '{HOOK_HOME_PRESET}' preset was not planned ahead: {self.message}")
+            return None
+        off = float(np.degrees(np.max(np.abs(pl._short_delta(self.q_from, ai.get_state()["position"])))))
+        if off >= pl.START_TOL_DEG:
+            say(f"  the back-off ended {off:.1f} deg from its plan: the '{HOOK_HOME_PRESET}' preset planned again")
+            return None
+        return self.motion
+
+
+def _plan_hook(planner, plan, geom, lags=None):
+    """Try a stationary hook from the already checked approach, the hand lags `lags` in order (HOOK_LAGS_DEG)."""
     model = plan["model"]
     original = plan["cand"]
     if original.get("side") or original["flip"]:
@@ -2150,7 +2446,7 @@ def _plan_hook(planner, plan, geom):
     closed = closed_door(geom, cand["h"], cand["pos"], cand)
     try:
         check_open(model, planner.world, (HOOK_ANGLE_DEG + 2,), None)
-        for lag in HOOK_LAGS_DEG:
+        for lag in HOOK_LAGS_DEG if lags is None else lags:
             firm = None
             if HOOK_FIRM_DEG:
                 # firm, then light: the pull in two parts with a stop between them, the hand lagging only in the second
@@ -2209,6 +2505,70 @@ def _plan_hook(planner, plan, geom):
     return None
 
 
+def _library_hints(planner, geom, cand, standoff):
+    """(lags in the order to try, line-up joints or None) from PLAN_LIBRARY for this handle; (HOOK_LAGS_DEG, None)
+    without a library or with no planned handle near this one."""
+    lib = PLAN_LIBRARY
+    if lib is None:
+        return HOOK_LAGS_DEG, None
+    yaw = plan_library.door_yaw_deg(geom["n"])
+    lags = lib.lag_order(geom["h_raw"], yaw, HOOK_LAGS_DEG)
+    near = lib.seed(geom["h_raw"], yaw)
+    seed = None
+    if near is not None:
+        seed, why = planner.fk.ik(lineup_point(cand, standoff), cand["quat"], near)
+        if seed is None:
+            say(f"  library seed: no IK at this line-up from its joints ({why})")
+    hooked, planned = lib.feasible(geom["h_raw"], yaw)
+    say(
+        f"  plan library: {hooked} of {planned} planned handles near this one hooked; lags "
+        f"{', '.join(f'{lag:g}' for lag in lags)}; {'seeded' if seed is not None else 'no seed'}"
+    )
+    return lags, seed
+
+
+def _library_refuses(geom):
+    """True (and why, said) when PLAN_LIBRARY planned at least LIBRARY_REFUSE_MIN handles near this one and none
+    hooked."""
+    lib = PLAN_LIBRARY
+    if lib is None:
+        return False
+    yaw = plan_library.door_yaw_deg(geom["n"])
+    hooked, planned = lib.feasible(geom["h_raw"], yaw)
+    if planned < LIBRARY_REFUSE_MIN or hooked:
+        return False
+    h = np.asarray(geom["h_raw"], float)[:3]
+    where = ""
+    near = [e for _, e in lib.near(h, yaw, radius=np.inf, k=len(lib.entries)) if e.get("ok")]
+    if near:
+        e = near[0]
+        d = (np.asarray(e["h"], float) - h) * 100
+        where = (
+            f"; the nearest that hooked had the handle {d[0]:+.0f} cm out, {d[1]:+.0f} cm left, door yaw "
+            f"{float(e['yaw']):+.0f} deg"
+        )
+    say(
+        f"  plan library: none of the {planned} planned handles within {plan_library.NEAR_M * 100:.0f} cm of this one "
+        f"hooked -- the hook refused without planning{where}"
+    )
+    return True
+
+
+def _hook_from(planner, goals, q0, model, cand, geom, lags):
+    """The hook planned from approach `goals` (approach_goals), or None (the approach or every lag declined). SlowPlan
+    when cuRobo had no approach within HOOK_APPROACH_PLAN_S."""
+    planner.free_plan_s = HOOK_APPROACH_PLAN_S or None
+    try:
+        approach, why = planner.motion(goals, q0, from_arm=True)
+    finally:
+        planner.free_plan_s = None
+    if approach is None:
+        say(f"  hook approach declined: {why}")
+        return None
+    planner.join(approach, model.cabinet())
+    return _plan_hook(planner, dict(cand=cand, model=model, approach=approach), geom, lags)
+
+
 def _hook_preflight(planner, geom, q0, staging, free_speed=None):
     """Plan the validated front approach before searching the push fallback."""
     if F.GRASP == "side":
@@ -2224,13 +2584,27 @@ def _hook_preflight(planner, geom, q0, staging, free_speed=None):
         if planner.preflight_start(model.full(0.0), q0, parked):
             return None
         standoff = HOOK_LINEUP_M or standoffs(cand)[0]
-        approach, why = planner.motion(approach_goals(model, cand, standoff), q0, from_arm=True)
-        if approach is None:
-            say(f"  hook approach declined: {why}")
+        if LIBRARY_REFUSE and _library_refuses(geom):
             return None
-        planner.join(approach, model.cabinet())
-        plan = _plan_hook(planner, dict(cand=cand, model=model, approach=approach), geom)
-        if plan is not None and free_speed is not None:
+        lags, seed = _library_hints(planner, geom, cand, standoff)
+        plan = None
+        if seed is not None:
+            # the joints the library's nearest handle lined up with: a joint plan there, and the hook from it
+            goals = approach_goals(model, cand, standoff, seed, f"line up {standoff * 100:.0f} cm out (library seed)")
+            try:
+                plan = _hook_from(planner, goals, q0, model, cand, geom, lags)
+            except (pl.OverBudget, pl.PlannerBusy, pl.StartNotClear, pl.SlowPlan):
+                raise  # the unseeded search would meet the same (SlowPlan: cuRobo is still finishing the seeded plan)
+            except Refused as e:
+                say(f"  hook approach (library seed) declined: {e}")
+            if plan is None:
+                say("  the library's seed found no hook: the approach's pose goal, as without the library")
+        if plan is None:
+            plan = _hook_from(planner, approach_goals(model, cand, standoff), q0, model, cand, geom, lags)
+        if plan is None:
+            return None
+        approach = plan["approach"]
+        if free_speed is not None:
             # Keep the preflight and fallback request order for refused hooks.
             # A declined retime leaves the original checked approach in place.
             try:
@@ -2239,6 +2613,9 @@ def _hook_preflight(planner, geom, q0, staging, free_speed=None):
                 say(f"  hook approach retime declined: {error}")
         planner.check_deadline()
         return plan
+    except pl.SlowPlan as e:
+        say(f"  hook approach declined: {e} (a handle this hard to reach refused before any other request)")
+        return None
     except Refused as e:
         say(f"  hook approach declined: {e}")
         return None
@@ -2508,6 +2885,7 @@ def run(
         getattr(planner, "confirm_plan", bool)()  # stop_after look (node._step_open_phase); nothing without it
         h, n = geom["h_raw"], geom["n"]
         start = f"Start joints {np.round(np.degrees(q0), 1)}."
+        hook_free_speed = min(1.0, speed / HOOK_DEFAULT_SPEED)
         try:
             plan = timing.timed("final_preflight")(_select_open_plan)(
                 planner,
@@ -2526,11 +2904,12 @@ def run(
                     progress=progress,
                     prediction=prediction,
                 ),
-                hook_free_speed=min(1.0, speed / HOOK_DEFAULT_SPEED),
+                hook_free_speed=hook_free_speed,
                 hook_only=not hook_fallback,
             )
             if plan["cand"].get("hook"):
                 after = plan["after"]
+                after.home_speed = hook_free_speed  # home as fast as the approach came in
             if hook and push and swing_deg is None:
                 took = plan["cand"].get("hook")
                 LAST_CHECKS["route"] = f"hook, lag {plan['lag']:g} deg" if took else "push-open (hook declined)"
@@ -2568,7 +2947,9 @@ def run(
                 save_planned_door(plan, push and not plan["cand"].get("hook"), after)
             return True
         try:
-            swung = timing.timed("approach_and_pull")(execute_open)(ai, planner, plan, fast=fast, on_contact=on_contact)
+            swung = timing.timed("approach_and_pull")(execute_or_let_go)(
+                ai, planner, plan, fast=fast, on_contact=on_contact
+            )
         except GraspUnconfirmed as first:
             if plan["cand"].get("hook") and not hook_fallback:  # the retry below plans the push-open
                 raise Refused(f"{first} The goal set hook_fallback false: no other open tried.") from first
@@ -2593,10 +2974,15 @@ def run(
                 raise Refused(f"{first} Could not plan a new grasp after retreating: {error}") from error
             plan.update(after=after, hinge_fields=geom["hinge_fields"], door_mid=geom["door_mid"], looked_at=looked_at)
             LAST_PLAN = dict(plan, geom=geom, q0=q0)
-            swung = timing.timed("approach_and_pull")(execute_open)(ai, planner, plan, fast=fast, on_contact=on_contact)
+            swung = timing.timed("approach_and_pull")(execute_or_let_go)(
+                ai, planner, plan, fast=fast, on_contact=on_contact
+            )
         if not swung:
             if plan["cand"].get("hook"):
-                say("Hook stopped in place. Check the door and the grip; release_only lets go and backs off.")
+                if "let_go" in LAST_CHECKS:
+                    say(f"Hook stopped; {LAST_CHECKS['let_go']['words']}")
+                else:
+                    say("Hook stopped in place. Check the door and the grip; release_only lets go and backs off.")
                 return False
             holding = float(ai.get_state()["gripper_pos"]) > 0.2
             say(
@@ -2622,7 +3008,16 @@ def run(
                 P.FINAL_ANGLE_DEG = float(load_door()["door_open_deg"])
             verified = door_check(90.0)
             if plan.get("hook_short"):
-                say("Hook pull ended outside 90 to 96 deg: the hand let go and backed off; the open does not count.")
+                lost = plan.get("hook_grip_lost_deg")
+                deg = float(lost if lost is not None else load_door()["door_open_deg"])
+                # the node's error: the hand let go and the arm backed off (and went home), not a stop at the handle
+                LAST_CHECKS["hook_short"] = dict(door_deg=deg, grip_lost=lost is not None, backed_off=bool(ok))
+                say(
+                    f"Hook pull ended with the door ~{deg:.0f} deg open, outside 90 to {HOOK_ANGLE_DEG + 2:g}"
+                    + (" (the grip was lost)" if lost is not None else "")
+                    + f": the hand let go and {'backed off' if ok else 'the back-off stopped short'}; "
+                    "the open does not count."
+                )
                 return False
             return ok and verified
         if ok and not P.NEXT_STEP:  # an open still waiting for its wheelchair move has not pushed yet

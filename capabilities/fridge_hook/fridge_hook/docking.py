@@ -472,7 +472,7 @@ def guided_step(delta, yaw, geom, guard):
 
 
 @timing.timed("user_drive_wait")
-def _await_guided_step(base, arm, ctx, start, step, odom_to_axle, deadline, clock, sleep):
+def _await_guided_step(base, arm, ctx, start, step, odom_to_axle, deadline, clock, sleep, on_tick=None):
     distance, turn = step
     stopped_since = None
     while clock() < deadline:
@@ -480,6 +480,8 @@ def _await_guided_step(base, arm, ctx, start, step, odom_to_axle, deadline, cloc
         if arm.control_status().estopped:
             raise BaseError("Arm e-stop during guided docking")
         pose, v, w = _sample(base)
+        if on_tick is not None:
+            on_tick(pose)
         (x, y), yaw = relative_axle(start, pose, odom_to_axle)
         if distance:
             progress = math.copysign(1, distance) * x
@@ -502,6 +504,16 @@ def _await_guided_step(base, arm, ctx, start, step, odom_to_axle, deadline, cloc
     raise Refused("Stop the wheelchair. Guided docking timed out.")
 
 
+def carry(handle, normal, moved, turn, axle_to_mount):
+    """A handle (arm_mount x, y, z) and door normal measured before the chair's axle moved `moved` (m, in the chair's
+    frame then) and turned `turn` (rad): where they are in the chair's frame now."""
+    axle = np.asarray(axle_to_mount, float)[:2]
+    back = rotation(-turn)
+    xy = back @ (np.asarray(handle[:2], float) + axle - np.asarray(moved, float)) - axle
+    n = np.r_[back @ np.asarray(normal[:2], float), float(normal[2])]
+    return np.r_[xy, float(handle[2])], n
+
+
 @timing.timed("guided_dock")
 def guide(
     base,
@@ -516,32 +528,66 @@ def guide(
     coarse=False,
     target_handle=TARGET_HANDLE,
     target_yaw=TARGET_YAW,
+    estimate=None,
+    geometry=None,
+    ready=None,
+    on_wait=None,
     clock=time.monotonic,
     sleep=time.sleep,
 ):
-    """Guide a manual driver using fresh looks between bounded steps."""
+    """Guide a manual driver between bounded steps. Each step starts from a fresh look; or, with `geometry` (handle,
+    normal -> detect()'s geometry dict), from the last look carried along by the chair's odometry, a look only when
+    that says the chair is parked: the look that ends the guidance is then the only one where it is parked, and the
+    open plans from it. `estimate`: () -> (geom, q) or None, the handle before any look (the orchestrator's detection
+    of the fridge). `ready`: (handle, normal) -> bool, the parked test, or None for no verdict (then, as without
+    `ready`: within POSITION_TOLERANCE and YAW_TOLERANCE of the target). `on_wait`: (handle, normal) -> None, called
+    while the driver drives (the camera overlay). Returns ((geom, q) of the last look, number of steps)."""
     deadline = clock() + GUIDED_MAX_TIME
+    current = estimate() if estimate is not None and geometry is not None else None  # (geom, q), from no look
     for count in range(GUIDED_MAX_STEPS + 1):
         ctx.checkpoint()
-        geom, q = stationary_look(base, arm, look, odom_to_axle, mode_entered=False)
+        looked = current is None
+        geom, q = stationary_look(base, arm, look, odom_to_axle, mode_entered=False) if looked else current
         handle, normal = geom["h_raw"], geom["n"]
         if not np.isfinite([*handle, *normal]).all() or np.linalg.norm(normal[:2]) < 0.9:
             raise Refused("Guidance requires a measured fixture heading and finite handle position")
         delta, yaw = correction(handle, normal, axle_to_mount, target_handle, target_yaw)
+        verdict = None if coarse or ready is None else ready(handle, normal)
         if coarse:
-            ready = np.linalg.norm(delta) <= 0.08 and abs(yaw) <= math.radians(6)
+            parked = np.linalg.norm(delta) <= 0.08 and abs(yaw) <= math.radians(6)
+        elif verdict is not None:
+            parked = bool(verdict)
         else:
-            ready = np.linalg.norm(handle[:2] - target_handle) <= POSITION_TOLERANCE and abs(yaw) <= YAW_TOLERANCE
-        if clock() >= deadline or (count == GUIDED_MAX_STEPS and not ready):
+            parked = np.linalg.norm(handle[:2] - target_handle) <= POSITION_TOLERANCE and abs(yaw) <= YAW_TOLERANCE
+        if clock() >= deadline or (count == GUIDED_MAX_STEPS and not parked):
             break
-        if ready:
+        if parked and looked:
             return (geom, q), count
+        if parked:  # the estimate says parked: look to be sure (and to plan from)
+            current = None
+            continue
         step = guided_step(delta, yaw, geom, guard)
         start, v, w = _sample(base)
         if v > LINEAR_SETTLED or w > ANGULAR_SETTLED:
             raise Refused("Stop the wheelchair before continuing guided docking.")
         show(*step)
-        _await_guided_step(base, arm, ctx, start, step, odom_to_axle, min(deadline, clock() + 18), clock, sleep)
+        tick = None
+        if on_wait is not None:
+
+            def tick(pose, handle=handle, normal=normal, start=start):
+                on_wait(*carry(handle, normal, *relative_axle(start, pose, odom_to_axle), axle_to_mount))
+
+        _await_guided_step(
+            base, arm, ctx, start, step, odom_to_axle, min(deadline, clock() + 18), clock, sleep, on_tick=tick
+        )
+        current = None
+        if geometry is not None:
+            end, _, _ = _sample(base)
+            moved, turn = relative_axle(start, end, odom_to_axle)
+            try:
+                current = (geometry(*carry(handle, normal, moved, turn, axle_to_mount)), q)
+            except Refused:
+                current = None  # the carried handle gives no door model: look
     raise Refused("Stop the wheelchair. Guided docking did not converge.")
 
 

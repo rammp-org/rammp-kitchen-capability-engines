@@ -16,5 +16,10 @@ setup(
     install_requires=["setuptools"],
     zip_safe=True,
     description="Put the held food container down on the table (CapabilityEngine + self.arm).",
-    entry_points={"console_scripts": [f"{package_name}_node = {package_name}.node:main"]},
+    entry_points={
+        "console_scripts": [
+            f"{package_name}_node = {package_name}.node:main",
+            f"place_mug_node = {package_name}.place_mug:main",
+        ]
+    },
 )

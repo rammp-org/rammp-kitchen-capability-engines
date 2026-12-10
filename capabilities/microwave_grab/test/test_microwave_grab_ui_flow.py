@@ -7,7 +7,7 @@ import importlib.util
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -48,9 +48,33 @@ GLOBALS = {
     "UI_DONE",
     "UI_RETRY",
     "UI_RETRYABLE",
+    "CLEAR",
+    "UI_ASK_CLEAR",
+    "GRAB_NOW",
+    "UI_ASK_LINE_UP",
+    "UI_OPEN_FRONT",
+    "UI_LOOKING",
+    "UI_UNSEEN",
+    "STOW",
+    "UI_ASK_STOW",
+    "UI_STILL_IN",
+    "UI_HOLDING_OUT",
+    "UI_NOT_STOWED",
+    "BEAT_S",
 }
 FUNCTIONS = {"_site_words", "_hand_note", "_started", "_PhaseCtx"}
-METHODS = {"_clear_stopped_grasp", "_ui_run", "_live_dock", "availability", "_take_out"}
+METHODS = {
+    "_clear_stopped_grasp",
+    "_ui_run",
+    "_live_dock",
+    "availability",
+    "_take_out",
+    "_manual_pick_ui",
+    "_ui_step",
+    "_ask",
+    "_stow_short",
+    "_ui_goal",
+}
 
 
 class Cancelled(Exception):
@@ -113,6 +137,10 @@ def load(**extra):
         "place_motion": SimpleNamespace(Refused=Refused),
         "ArmRefused": type("ArmRefused", (Exception,), {}),
         "ui_text": UI_TEXT,
+        "Cancelled": Cancelled,
+        "STOP": panels.STOP,
+        "STOPPED_MESSAGE": panels.STOPPED_MESSAGE,
+        "PROMPT_TIMEOUT_S": panels.PROMPT_TIMEOUT_S,
         **extra,
     }
     exec(compile(module, str(NODE), "exec"), scope)
@@ -123,11 +151,13 @@ class FakeCtx:
     """The engine's ctx as RunUI sees it. A panel with Done is tapped Done at once; one with a retry button gets the
     next of `answers` ("retry" or "stop")."""
 
-    def __init__(self, session=True, answers=()):
+    def __init__(self, session=True, answers=(), taps=()):
         self.session = session
         self.answers = list(answers)
+        self.taps = list(taps)  # a question's button tapped at once, in order (the manual pick's "clear", "grab")
         self.sent = []
         self.phases = []
+        self.pcts = []
         self._event = None
         self._lock = threading.Lock()
         self._cancelled = threading.Event()
@@ -137,6 +167,8 @@ class FakeCtx:
         ids = [b["button_id"] for b in panel_json.get("buttons", [])]
         if "done" in ids:
             self.tap("done")
+        elif self.taps and self.taps[0] in ids and len(ids) > 1:  # a question, not the moving panel's Stop alone
+            self.tap(self.taps.pop(0))
         elif "retry" in ids and self.answers:
             self.tap(self.answers.pop(0))
         return self.session
@@ -162,6 +194,7 @@ class FakeCtx:
 
     def progress(self, phase, pct, message="", pausable=True):
         self.phases.append(phase)
+        self.pcts.append((phase, pct))
 
 
 @pytest.fixture(autouse=True)
@@ -414,12 +447,12 @@ def test_mock_says_nothing_moved(scope):
 @pytest.mark.parametrize(
     "tapped, offered",
     [
-        ("microwave", {"retrieve"}),
+        ("microwave", {"retrieve", "manual_pick_from_microwave"}),
         ("food_container", set()),  # the grab is offered on the microwave, not on the tupperware
         ("food container", set()),
         ("fridge", set()),  # no fridge grab on the UI
         ("table", set()),
-        (None, {"retrieve"}),  # class unknown: every UI action
+        (None, {"retrieve", "manual_pick_from_microwave"}),  # class unknown: every UI action
     ],
 )
 def test_availability_offers_only_the_ui_actions_on_their_class(scope, tapped, offered):
@@ -440,9 +473,13 @@ def test_direct_actions_stay_declared_and_the_microwave_activates_the_engine(sco
         "move_to_grasp",
         "release_and_back_out",
         "take_out",
+        "pick_ready",
+        "pick_close",
+        "pick_stow",
         "retrieve",
+        "manual_pick_from_microwave",
     }
-    assert set(scope["UI_ACTIONS"]) == {"retrieve"}
+    assert set(scope["UI_ACTIONS"]) == {"retrieve", "manual_pick_from_microwave"}
     assert set(cap.perception_classes) == {"microwave"}
     labels = {a.action_id: a.label for a in cap.actions}
     assert labels["retrieve"] == "Grab Tupperware"
@@ -558,3 +595,158 @@ def test_dock_confirmation_reaches_the_line_up_and_stop_reaches_run_ui(scope):
     assert wrapped.dock_press is not None
     ctx.tap("stop")
     assert wrapped.poll_ui_event()["button_id"] == "stop"
+
+
+# -- Pick up from microwave: the driver lines the open hand up ----------------------------------------------------
+
+PICK = "manual_pick_from_microwave"
+
+
+def make_pick(scope, ctx, checked=False):
+    """The node for the manual pick, its back-up check (_pick_back_up: the scene camera, odom) answering `checked`."""
+    node = make(scope, ctx)
+    node._pick_back_up = Mock(return_value=checked)
+    node._wrist_feed = Mock(return_value=nullcontext())  # the wrist camera on the overlay (ramms_ui_tools)
+    return node
+
+
+def test_the_manual_pick_asks_reaches_waits_for_grab_then_closes(scope):
+    ctx = FakeCtx(taps=["clear", "grab", "stow"])
+    node = make_pick(scope, ctx)
+    assert node._ui_run(PICK, ctx)["executed"]
+    assert [c.args[:2] for c in node.execute.call_args_list] == [
+        ("pick_ready", {"execute": True}),
+        ("pick_close", {"execute": True}),
+        ("pick_stow", {"execute": True}),
+    ]
+    messages = [unwrap(p["message"]) for p in ctx.sent]
+    assert messages[0] == scope["UI_ASK_CLEAR"]
+    assert scope["UI_MOVING"]["pick_ready"] in messages
+    asked = messages.index(scope["UI_ASK_LINE_UP"])
+    assert ctx.sent[asked]["buttons"] == [scope["GRAB_NOW"], panels.STOP]
+    assert scope["UI_ASK_STOW"] in messages
+    assert messages[-1] == scope["UI_DONE"][PICK]
+
+
+def test_stop_at_path_is_clear_moves_nothing(scope):
+    ctx = FakeCtx(taps=["stop"])
+    node = make_pick(scope, ctx)
+    with pytest.raises(Cancelled):
+        node._ui_run(PICK, ctx)
+    node.execute.assert_not_called()
+
+
+def test_stop_while_lining_up_says_the_hand_is_out_open(scope):
+    ctx = FakeCtx(taps=["clear", "stop"])
+    node = make_pick(scope, ctx)
+    with pytest.raises(Cancelled):
+        node._ui_run(PICK, ctx)
+    assert [c.args[0] for c in node.execute.call_args_list] == ["pick_ready"]  # never closed
+    last = ctx.sent[-1]
+    assert last["title"].endswith(": stopped")
+    assert scope["UI_OPEN_FRONT"] in unwrap(last["message"])
+
+
+def test_a_refused_close_is_shown_not_offered_again(scope):
+    ctx = FakeCtx(taps=["clear", "grab"], answers=["retry"])
+    node = make_pick(scope, ctx)
+    node.execute.side_effect = [
+        {"executed": True},
+        EngineError("refused", "the arm is 9 deg from the microwave pick pose (at most 4)", True),
+    ]
+    with pytest.raises(EngineError):
+        node._ui_run(PICK, ctx)
+    assert node.execute.call_count == 2
+    assert not any(b["button_id"] == "retry" for p in ctx.sent for b in p.get("buttons", []))
+
+
+def test_a_refused_reach_is_offered_again(scope):
+    ctx = FakeCtx(taps=["clear", "grab", "stow"], answers=["retry"])
+    node = make_pick(scope, ctx)
+    node.execute.side_effect = [
+        EngineError("refused", "cuRobo refused: no plan", True),
+        {"executed": True},
+        {"executed": True},
+        {"executed": True, "stowed": True},
+    ]
+    assert node._ui_run(PICK, ctx)["executed"]
+    assert [c.args[0] for c in node.execute.call_args_list] == ["pick_ready", "pick_ready", "pick_close", "pick_stow"]
+
+
+def test_after_backing_up_reach_out_is_the_go_ahead(scope):
+    ctx = FakeCtx(taps=["grab", "stow"])
+    node = make_pick(scope, ctx, checked=True)
+    assert node._ui_run(PICK, ctx)["executed"]
+    assert not any(unwrap(p["message"]).endswith(scope["UI_ASK_CLEAR"]) for p in ctx.sent)  # not asked again
+    assert [c.args[0] for c in node.execute.call_args_list] == ["pick_ready", "pick_close", "pick_stow"]
+
+
+def test_unseen_the_driver_is_told_to_check_the_distance(scope):
+    ctx = FakeCtx(taps=["clear", "grab", "stow"])
+    node = make_pick(scope, ctx, checked=None)
+    node._ui_run(PICK, ctx)
+    assert unwrap(ctx.sent[0]["message"]) == f"{scope['UI_UNSEEN']} {scope['UI_ASK_CLEAR']}"
+
+
+def test_the_wrist_feed_is_up_while_lining_up(scope):
+    ctx = FakeCtx(taps=["clear", "grab", "stow"])
+    node = make_pick(scope, ctx)
+    node._ui_run(PICK, ctx)
+    node._wrist_feed.assert_called_once()
+
+
+def test_stow_waits_until_the_hand_is_out_of_the_microwave(scope):
+    ctx = FakeCtx(taps=["clear", "grab", "stow", "stow"])
+    node = make_pick(scope, ctx)
+    node._stow_short = Mock(side_effect=[0.05, -0.01])  # 5 cm still to back out, then clear (odom)
+    node._ui_run(PICK, ctx)
+    messages = [unwrap(p["message"]) for p in ctx.sent]
+    assert scope["UI_STILL_IN"].format(cm=5) in messages
+    assert [c.args[0] for c in node.execute.call_args_list] == ["pick_ready", "pick_close", "pick_stow"]
+
+
+def test_a_stow_with_no_way_found_says_where_it_holds(scope):
+    ctx = FakeCtx(taps=["clear", "grab", "stow"])
+    node = make_pick(scope, ctx)
+    node.execute.side_effect = [{"executed": True}, {"executed": True}, {"executed": True, "stowed": False}]
+    assert node._ui_run(PICK, ctx)["stowed"] is False
+    assert unwrap(ctx.sent[-1]["message"]) == scope["UI_NOT_STOWED"]
+
+
+def test_stop_before_stow_says_the_hand_holds_it_out_front(scope):
+    ctx = FakeCtx(taps=["clear", "grab", "stop"])
+    node = make_pick(scope, ctx)
+    with pytest.raises(Cancelled):
+        node._ui_run(PICK, ctx)
+    assert [c.args[0] for c in node.execute.call_args_list] == ["pick_ready", "pick_close"]
+    assert scope["UI_HOLDING_OUT"] in unwrap(ctx.sent[-1]["message"])
+
+
+def test_a_stopped_stow_says_the_hand_holds_it(scope):
+    note = scope["_hand_note"]
+    assert note("pick_stow", "") == "The hand is holding the tupperware."  # stopped before its "return" phase
+    assert note("pick_stow", "return") == "The hand is holding the tupperware, on its way to stow it."
+    assert note("pick_close", "") == "Nothing has been grasped."
+
+
+def test_the_stow_wait_does_not_go_backwards(scope):
+    ctx = FakeCtx(taps=["clear", "grab", "stow"])
+    node = make_pick(scope, ctx)
+    node._ui_run(PICK, ctx)
+    assert ("wait", 0.8) in ctx.pcts
+
+
+def test_the_stow_needs_the_held_tupperware_clear(scope):
+    node = make_pick(scope, FakeCtx())
+    node.cfg["manual_pick_stow_clear_m"] = 0.30
+    node._pick_clear = (SimpleNamespace(clear=lambda chair: 0.20), lambda: "pose")
+    assert node._stow_short() == pytest.approx(0.10)  # 10 cm more: the empty hand's 12 cm would have passed
+    node._pick_clear = (SimpleNamespace(clear=lambda chair: 0.20), lambda: None)
+    assert node._stow_short() is None  # no odom: the driver judges
+
+
+def test_the_goal_drops_the_pick_clearance(scope):
+    node = make_pick(scope, FakeCtx())
+    node._ui_run = Mock(side_effect=lambda ui_id, ctx: setattr(node, "_pick_clear", ("clearance", "odom")) or {})
+    node._ui_goal(PICK, FakeCtx())
+    assert node._pick_clear is None

@@ -352,6 +352,71 @@ def test_the_tee_logs_as_its_callers_lines(perception, tmp_path):
     ]
 
 
+class _RunStopped(Exception):
+    pass
+
+
+@pytest.mark.parametrize("stops", [False, True])
+def test_a_failed_log_close_still_stops_the_bag_and_the_console_and_restores_the_speeds(monkeypatch, tmp_path, stops):
+    """logged_run's cleanup: every step runs even if one before it raised, and the caller gets the run's own outcome
+    (its return or its exception), not the cleanup's error."""
+    from fridge import motion
+
+    speeds = {"CART_SPEED": 0.1, "JOINT_SPEED": 0.5, "GO_TO_SPEED_SCALE": 0.6}
+    for name, v in speeds.items():
+        monkeypatch.setattr(motion.rammp_arm, name, v)
+    stopped = []
+
+    class Log:
+        dir = tmp_path / "run"
+
+        def __init__(self, *a):
+            pass
+
+        def event(self, *a, **kw):
+            pass
+
+        def frame(self, tag):
+            pass
+
+        def close(self, ok):
+            raise OSError("no space left on device")
+
+    monkeypatch.setattr(motion, "RunLog", Log)
+    monkeypatch.setattr(motion, "_start_bag", lambda run_dir: "the bag")
+    monkeypatch.setattr(motion, "_stop_bag", stopped.append)
+
+    def task():
+        motion._set_console(tmp_path / "console.log")  # as a run with its console on
+        if stops:
+            raise _RunStopped("stopped")
+        return True
+
+    if stops:
+        with pytest.raises(_RunStopped):
+            motion.logged_run("open", None, {}, 0.5, task)
+    else:
+        assert motion.logged_run("open", None, {}, 0.5, task) is True
+    assert stopped == ["the bag"] and motion._CONSOLE is None
+    assert {name: getattr(motion.rammp_arm, name) for name in speeds} == speeds
+
+
+def test_without_debug_files_a_run_writes_nothing(monkeypatch, tmp_path):
+    from fridge import motion
+
+    class Arm:
+        def get_state(self):
+            return {"position": np.zeros(7), "ee_pos": np.zeros(7), "gripper_pos": 0.0}
+
+    monkeypatch.setattr(dc, "DEBUG_FILES", False)
+    monkeypatch.setattr(dc, "RUNS_DIR", tmp_path / "runs")
+    monkeypatch.setattr(motion, "BAG", None)
+    for name, v in {"CART_SPEED": 0.1, "JOINT_SPEED": 0.5, "GO_TO_SPEED_SCALE": 0.6}.items():
+        monkeypatch.setattr(motion.rammp_arm, name, v)
+    assert motion.logged_run("open", Arm(), {}, 1.0, lambda: motion.to_console("INFO", "a line") or True) is True
+    assert list(tmp_path.iterdir()) == [] and motion._CONSOLE is None
+
+
 def test_a_sparse_door_plane_is_a_miss_not_a_crash(perception, monkeypatch):
     base, _ = perception
     # two door points 3 m apart along the door: no point near either percentile edge

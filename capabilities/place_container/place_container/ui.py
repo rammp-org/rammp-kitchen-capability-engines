@@ -135,6 +135,23 @@ VIEW_TAPPED = (
 )
 
 
+LOOKING_MAP = "Looking at the table with the scene camera."
+MAP_PICK = (
+    "Tap where to put the container: the bright part of the table is where the arm can put it down. Pick a clear "
+    "spot: the robot doesn't check what is already there. Then press Place here."
+)
+MAP_TAPPED = (
+    "The yellow circle is where the container will go. Press Place here, or tap somewhere else in the bright part."
+)
+MAP_CHECK = "Checking that the table hasn't moved."
+MAP_GONE = "The table or the chair has moved since you tapped. Tap the spot again in the bright part. "
+
+
+def map_tap_refused(why):
+    """The map picker's text after a tap it can't use: `why` (place_map.tapped), then what to do."""
+    return f"{why[:1].upper()}{why[1:]}. Tap inside the bright part of the table."
+
+
 def view_message(note=""):
     """The picture picker's text (node._pick_spot_view): `note` (why it is asking again) first."""
     return f"{note}{VIEW}"
@@ -252,6 +269,12 @@ def no_spot_message(problem, marked, note=""):
     else:
         other = MARK_INSTEAD if re.search(_CALIBRATION, str(problem)) else ""
     return f"{note}No spot to offer. {text} {todo}{other}"
+
+
+def no_map_spot_message(problem, marked):
+    """no_spot_message for the map picker, whose picture refreshes by itself: there is no Look again to press."""
+    text = no_spot_message(problem, marked)
+    return text.replace(f", {LOOK_AGAIN}.", ".").replace(" Press Look again to try again.", "")
 
 
 def table_note(why):

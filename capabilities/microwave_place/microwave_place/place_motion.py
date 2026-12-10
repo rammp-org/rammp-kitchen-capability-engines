@@ -1235,7 +1235,7 @@ def approach_knots(shift, Qs, line):
 
 def run_place(arm, model, q0, oven, cand, plan, cfg, ctx, log, descents_dir, res):
     """The checked place, on the arm (`res`: plan_place_in's result). The lowering's /ee_state recording goes
-    to descents_dir."""
+    to descents_dir (None: not written)."""
     c = cfg
     h, floor_z = cand["heading"], oven.floor_z
     R0 = model.fk(q0)[:3, :3]
@@ -1299,13 +1299,17 @@ def run_place(arm, model, q0, oven, cand, plan, cfg, ctx, log, descents_dir, res
         ctx.progress("lower", 0.0)
         lower(arm, model, descent, cfg, rec, log)
     finally:
-        path = rec.write(descents_dir)
-        if path is not None:
-            log(f"recorded {len(rec.rows)} /ee_state messages -> {path} (plot: plot_descent.py)")
+        if descents_dir is not None:
+            try:  # a debug file: a failed write is logged, never the place's outcome
+                path = rec.write(descents_dir)
+            except OSError as e:
+                log(f"the descent recording was not written: {e}")
+            if path is not None:
+                log(f"recorded {len(rec.rows)} /ee_state messages -> {path} (plot: plot_descent.py)")
     # still in impedance at the hold: open in place, tilt, then position control and the back-out
     release_and_back_out(arm, model, cand["pre"], h, cfg, ctx, log)
     log("Done: container placed, hand back at the pre-insert pose outside the opening (position control).")
-    return {"executed": True, "recording": str(path)}
+    return {"executed": True, "recording": "" if path is None else str(path)}
 
 
 def release_and_back_out(arm, model, pre, h, cfg, ctx, log):

@@ -47,6 +47,8 @@ RUN curl -fsSL https://repo.download.nvidia.com/jetson/jetson-ota-public.asc \
     && rm -rf /var/lib/apt/lists/*
 # Never pip-install or download at run time: what the image has is what runs.
 ENV YOLO_AUTOINSTALL=false YOLO_OFFLINE=true YOLO_CONFIG_DIR=/tmp/ultralytics
+# One OpenBLAS thread: the scene look's many small solves ran twice as slow threaded (button_press/__init__.py).
+ENV OPENBLAS_NUM_THREADS=1
 
 # rammp_curobo_interfaces (the cuRobo planner's messages) is not in the base:
 # build it from the RAMMP-CuRobo v2.1.0 release (self.arm.set_obstacles needs its

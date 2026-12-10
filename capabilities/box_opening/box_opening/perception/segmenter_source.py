@@ -149,6 +149,11 @@ class SegFrame(NamedTuple):
     containers: object = None  # how many containers of the classes it held (a lid boxed on its holder is one with it)
     lone: object = None  # the id of that container where it held exactly one, else None
     adopted: object = None  # the id it read as the selected one, the selected id itself gone (SegmenterRung.alias)
+    # the selected container's pose as perception's tracker publishes it (visible, has_pose): (x, y, z) of its
+    # centre in the message's frame, of the box read as the selected one (its own id, its holder's, or the one
+    # followed or adopted for it: `mine`), else None. What the scene locator places the box by first (owner
+    # 2026-12-09: the orchestrator's pose, the tracker's, before the run's own lift)
+    tracked: object = None
 
 
 class SceneCand(NamedTuple):
@@ -268,8 +273,14 @@ def frame_of(msg, classes, now_s, instance_id=None, near=None, holder_id=None, a
     wh = (int(li.width), int(li.height)) if li is not None else (0, 0)
     kept = []
     n = 0
+    poses = {}  # id -> the tracker's centre, of each visible object it has a pose of
     for o in msg.objects:
         n += 1
+        if instance_id and int(o.state) == STATE_VISIBLE and getattr(o, "has_pose", False):
+            p = o.pose.position
+            xyz = (float(p.x), float(p.y), float(p.z))
+            if all(math.isfinite(v) for v in xyz) and xyz[2] > 0.0:
+                poses.setdefault(str(getattr(o, "instance_id", "")), xyz)
         if int(o.state) != STATE_VISIBLE or o.perception_class not in classes:
             continue
         box = tuple(float(v) for v in o.box)
@@ -284,7 +295,7 @@ def frame_of(msg, classes, now_s, instance_id=None, near=None, holder_id=None, a
     boxes = [k[2] for k in kept]
     holders = [k for i, k in enumerate(kept) if not stacked_on(k[2], boxes[:i] + boxes[i + 1 :])]
     lone = holders[0][3] if len(holders) == 1 and holders[0][3] else None
-    selected = mine_box = followed = resolved = adopted = None
+    selected = mine_box = followed = resolved = adopted = tracked = None
     if instance_id:
         mine = [k for k in kept if holder_id and k[3] == holder_id]  # the holder a selected lid resolved to
         if mine:
@@ -307,6 +318,9 @@ def frame_of(msg, classes, now_s, instance_id=None, near=None, holder_id=None, a
             mine, adopted = [holders[0]], alias
         selected = bool(mine)
         mine_box = mine[0][2] if mine else None
+        tracked = (
+            poses.get(mine[0][3]) if mine and mine[0][3] else None
+        )  # its own, its holder's, or the one read for it
         lids = [k for k in kept if k not in mine and stacked_on(k[2], [m[2] for m in mine])]
         kept = mine + lids
     objects = tuple(k[:3] for k in kept)
@@ -324,6 +338,7 @@ def frame_of(msg, classes, now_s, instance_id=None, near=None, holder_id=None, a
         len(holders),
         lone,
         adopted,
+        tracked,
     )
 
 
@@ -368,7 +383,7 @@ class SegmenterRung:
             ObjectDetections, DetectedObject = (import_types or _import_types)()
         except ImportError as e:
             self.why = (
-                "rammp_perception_interfaces does not import (%s): this install does not chain " "~/ros2_ws/install" % e
+                "rammp_perception_interfaces does not import (%s): this install does not chain ~/ros2_ws/install" % e
             )
             return
         if not _has_field(DetectedObject, "size"):

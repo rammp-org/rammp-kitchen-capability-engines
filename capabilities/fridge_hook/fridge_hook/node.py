@@ -7,13 +7,17 @@ close goal options from the fridge engine.
 
 import contextlib
 import math
+import sys
 import time
 from functools import partial
+from pathlib import Path
 
 import numpy as np
 import rammp_arm
+import yaml
 from capability_engine import Action, BaseError, Cancelled, CapabilityEngine, EngineError, run
 from capability_engine import arm as arm_module
+from capability_engine.driver_state import Refused as ArmRefused
 from capability_ui import RunUI, cancel_own_run
 from door_common.contact import ContactThresholds
 from door_common.contact import parameter as contact_parameter
@@ -30,20 +34,28 @@ from . import (
     close_door,
     constants,
     docking,
+    guidance_overlay,
     motion,
     open_door,
+    plan_library,
+    planning,
     push_open,
     relocalize,
     scene_look,
     start_routine,
     ui_text,
+    ui_view,
 )
+from .door_checks import DoorChecks
 from .door_sweep import SweepBlocked
 from .kinematics import Chain
 from .perception import WristCamera
 from .planning import Planner
 from .tee_logger import TeeLogger
 from .world import PlannerWorld, chair_stand_in
+
+# Guided docking marks the wrist camera's looks with this key on the detection (the open plans from such a look as is).
+WRIST_LOOK = "guided_wrist_look"
 
 # The arm driver's contact stop (door_common.contact): while an executed action is in contact with the door it raises
 # the driver's default thresholds, [16, 16, 12, 12, 4, 4, 4] N.m, to PARAMS' <action>_contact_thresholds, and puts the
@@ -125,6 +137,12 @@ PARAMS = {
     # how often a request to the planner polls for its answer (s); 0: arm.poll_s (0.01), as before. A hook open asks
     # the planner about 80 things before it moves, each answered in a few ms and each then waiting out two polls
     "planner_poll_s": 0.0,
+    # the legs the node solves itself (the IK along a line or an arc and the swing's door checks; Planner._along) in a
+    # child process forked for each, away from the node's other threads; false: in the planning thread, as before
+    "planner_fork_local_legs": False,
+    # each look's handle fit (open3d and numpy on the wrist frame) in a child process forked for it, away from the
+    # node's other threads; false: in the action's thread, as before
+    "detect_fork_fit": False,
     "planner_sweep_config": "/config/robot/curobo/planner.yaml",
     "chair_back_dir": list(constants.CHAIR_BACK_DIR),
     # go_to_start's pose: the arm's joints J1..J7 (deg)
@@ -137,8 +155,12 @@ PARAMS = {
     "look_standoff_m": scene_look.LOOK_STANDOFF_M,
     "look_height_m": scene_look.LOOK_HEIGHT_M,
     # every run also records a rosbag into its run folder (bag.RunBag): the wrist camera this many times a second
-    # (~75 MB a minute at 1) and TF
-    "record_bag": True,
+    # (~75 MB a minute at 1) and TF. Off by default: no disk writes during a demo
+    "record_bag": False,
+    # every run's debug files (dc.DEBUG_FILES): its run log (run.json, arm.npz, start and end frames), console.log,
+    # each look's detection frame, close_base's plan.json and close.csv. Off: none written. door.json, the
+    # relocalization reference and the proven opens, which later actions read back, are written either way
+    "debug_files": False,
     "bag_frame_hz": 1.0,
     # ... and the scene camera's frames too (any of its topics "": not recorded), and boxer's 3D boxes ("": not)
     "scene_color_topic": "/scene_camera/color/image_raw",
@@ -161,12 +183,31 @@ PARAMS = {
     # a live view of the open's stages for Foxglove (stage_viz.py: /fridge/stage/markers, image, status, numbers), and
     # the planned joint trajectories saved into the run folder (stage_plan.npz). Off: nothing is published or saved
     "stage_viz_enabled": False,
+    # an open from the UI shows its steps on the moving panel, and its looks and the planner's routes on the UI's
+    # camera overlay until the arm starts to move (door_common.ui_view). Off: the panel says only that the arm is moving
+    "ui_planning_view": False,
     "motion_stop_details": False,
     "motion_camera_timeout_s": 0.0,
     "open_step_through": False,
     # go_to_start one confirmed step at a time at speed 0.2 (start_routine): a lift of joint 2 out of the rest poses
     # cuRobo refuses to plan from on the Gen1.5 chair, then the planned move. Off: go_to_start as it always was.
     "go_to_start_stepped": False,
+    # An open from the UI first waits at the start pose while the person lines the chair up with the fridge, guided on
+    # the UI's camera overlay by the open's own handle looks (line_up.py: the microwave's guide, #173), until they press
+    # Open the door (or Open anyway). Off by default; needs ramms_ui_tools in the image
+    "ui_line_up": False,
+    # line_up.STYLES: ghost_top (both), ghost, top, gauges, arrow on the wrist camera; floor_box: the scene camera
+    # with a box on the floor where the chair has to be and a map (floor_box.py, the microwave's #173 view), the same
+    # measurement and words
+    "ui_line_up_style": "ghost_top",
+    # lined up: the chair within these of where the 2026-12-09 20:08 open stood (line_up.REF). Provisional and loose:
+    # the 12-08 19:49 open opened the door 6.4 cm further out; one 12 cm further left failed (the hook pull didn't
+    # plan). Loose as the microwave's guide found on the chair (12-09: 3-4 cm / 4 deg made the chair hard to line up,
+    # its opens worked 8 cm to the side): a tight box costs more than the open's own checks refusing a bad parking
+    "line_up_along_m": 0.05,
+    "line_up_across_m": 0.08,
+    "line_up_yaw_deg": 6.0,
+    "line_up_timeout_s": 300.0,
     "open_early_empty_view_switch": False,
     # the side grasp's planning budget before any motion (s): 8 s on the desktop planner leaves ~1 s to spare on a
     # feasible plan (WS11-MON4), so a slower planner refuses opens it could plan. Raise it where robustness matters more
@@ -174,6 +215,15 @@ PARAMS = {
     # profile hook: its own planning budget before any motion (s), then the fallback search gets open_preflight_s.
     # 40 s covers the Orin's 1.3 s a plan (a hook that plans took 2.6-4.0 s on the desktop, WS11-MON4)
     "open_hook_preflight_s": 40.0,
+    # profile hook: the approach's cuRobo plan is abandoned after this long (s) and the hook declined, with no other
+    # request while cuRobo finishes it (open_door.HOOK_APPROACH_PLAN_S); 0: no limit but open_hook_preflight_s
+    "open_hook_approach_plan_s": 0.0,
+    # profile hook: refuse before planning when the plan library planned 4 or more handles near this one and none hooked
+    # (open_door.LIBRARY_REFUSE); false: plan as any other
+    "open_hook_library_refuse": False,
+    # closed jaws open while the approach runs, not before it with the arm still; the arm stops if they do not read open
+    # by the time the tool is 6 cm from the grasp (open_door.JAWS_ON_APPROACH); false: they open first, as before
+    "open_jaws_on_approach": False,
     # profile hook: how far the hand ends behind the door (deg), in the order tried (open_door.HOOK_LAGS_DEG)
     "open_hook_lags_deg": [55.0, 60.0, 45.0],
     # profile hook: the jaws' force setting on the bar (the normal close uses 0.5)
@@ -184,12 +234,19 @@ PARAMS = {
     # if the hand's opening force at that stop is under this (N); over it the open stops there, the bar in the jaws
     "open_hook_firm_deg": 0.0,
     "open_hook_relax_force_n": 13.0,
+    # profile hook: a failure after the jaws closed on the bar lets go of the handle and backs off before it is
+    # reported (open_door.HOOK_LET_GO); false: the arm stops there with the jaws closed, for release_only
+    "open_hook_let_go": False,
     # profile hook: how far straight out from the grasp the hand lines up (m); 0 = the front grasp's first (0.12)
     "open_hook_lineup_m": 0.0,
     # how much deeper than the middle of the finger pads the front and hook grasps take the bar (m, 0 to 0.02)
     "open_grasp_deeper_m": 0.0,
     # the driver's preset the arm goes to after a completed hook open ('' = it stays backed off the handle)
     "open_hook_home_preset": "",
+    # the way to open_hook_home_preset planned while the arm backs off the bar, to the arm node's joints for the preset
+    # (its presets.<name> parameter), and run when the back-off ends; false (or no joints from the arm node):
+    # go_to_preset after the back-off, the arm still while the driver plans it
+    "open_hook_home_ahead": False,
     # profile hook: before the jaws open at the end of the pull (and in release_only on a hook door) the arm is held at
     # its measured joints in position control (one 0.1 s trajectory at those joints, no streaming session), so the wrist
     # does not go back to the planned stop as the bar lets it go. Off: the jaws open under the pull's impedance
@@ -197,8 +254,14 @@ PARAMS = {
     # the hook grasp's tilt, deg (+ nose-down, 0 level); 25 is the front grasp's first tilt
     "open_hook_tilt_deg": 25,
     # the swing's checks against the door where it is (side and hook pulls). pose: one cuRobo request per 2 deg pose, as
-    # before. stretch: the same per-pose trajectories, the ones checked against one world (6 deg of door) in one request
+    # before. stretch: the same per-pose trajectories, the ones checked against one world (6 deg of door) in one
+    # request. local: the same trajectories checked here, with cuRobo's spheres, padding and test (door_checks; the
+    # 30 deg mount only, else pose), no planner request
     "open_swing_checks": "pose",
+    # the hook's plan library (plan_library): what the planner found offline for handles near this one orders the lags
+    # and seeds the approach. "packaged": the one shipped with this package (hook_library.jsonl); a path; "" for none.
+    # Used only when it was built with this configuration (plan_library.settings), else ignored with a warning
+    "open_hook_library": "packaged",
     # the frame saved at a run's start: false, the camera's latest, which is the last frame of the action before this
     # one and costs a 2 s wait for its camera pose once it is over 10 s old; true, the first frame captured after the
     # goal (waited for 0.5 s at most, as before)
@@ -247,6 +310,20 @@ PARAMS = {
     "open_scene_fallback_enabled": False,  # retry a refused fixed-base wrist look on the scene camera
     "guided_docking_enabled": False,  # show checked drive steps on the Open UI buttons
     "guided_parking_instruction": "",  # deployment-specific floor mark for the initial arrival
+    # guided docking: between steps, the last look carried along by the chair's odometry instead of a new look, which
+    # comes only when that says the chair is parked (false: a look before every step, as before)
+    "guided_carry_estimates": True,
+    # guided docking's looks: the wrist camera first (the scene camera when the wrist sees no handle), so the look
+    # that ends the guidance is the open's own detection and no separate wrist confirmation follows (false: the scene
+    # camera's looks, then the wrist's confirmation, as before)
+    "guided_wrist_looks": True,
+    # guided docking is done where the open's plan library has planned every handle within guided_ready_radius_m of
+    # this one and hooked them all (at least guided_ready_min_planned of them); without a usable library, within
+    # docking's tolerance of docking_target_handle_xy / _yaw_deg, as before
+    "guided_ready_radius_m": 0.04,
+    "guided_ready_min_planned": 4,
+    # guided docking's camera overlay: the open's camera image with a ghost handle where it should be
+    "guided_overlay": True,
     "docking_target_handle_xy": docking.TARGET_HANDLE.tolist(),
     "docking_target_yaw_deg": float(np.degrees(docking.TARGET_YAW)),
     "docking_axle_to_mount_xy": list(docking.AXLE_TO_MOUNT[:2]),
@@ -255,23 +332,24 @@ PARAMS = {
 
 # The UI's buttons (one press each, no settings): the action each runs, with what. An open first moves the arm to the
 # start pose (start_joints_deg: where the wrist camera sees the handle) at UI_START_SPEED, then opens: the hook at its
-# configured speed. The close at close_speed. "with driving": close_base, the arm and the wheelchair together, at its
-# own settings (base_close.SETTINGS). A wheelchair move the open's push or the close needs is asked for on the UI
-# (Continue, then the rest with chair_moved), or, on the open's "wheelchair drives" button, driven by the base
-# (drive_base) within the goal.
-UI_DRIVE = {"drive_base": True, "base_speed": 0.03}
-UI_START_SPEED = 0.5
+# configured speed, the wheelchair still (the hook open never asks for a wheelchair move, so it has no driving button).
+# The close at close_speed. "with driving": close_base, the arm and the wheelchair together, at its own settings
+# (base_close.SETTINGS). A wheelchair move the close (or the standard profile's push) needs is asked for on the UI
+# (Continue, then the rest with chair_moved). UI_START_SPEED 1: the start pose at cuRobo's full speed (speed_scale 1),
+# as the hook's approach; until 12-09 0.5, then GO_TO_SPEED_SCALE x 1 (0.3): ~26 s, then ~13 s from home.
+UI_START_SPEED = 1.0
 UI_ACTIONS = {
-    "open_door": ("open", "Open Fridge Door", {"execute": True, "speed": 0.7}),
-    "open_door_drive": ("open", "Open Fridge Door (wheelchair drives)", {"execute": True, "speed": 0.7, **UI_DRIVE}),
+    "open_door": ("open", "Open Fridge", {"execute": True, "speed": 0.7}),
     "close_door": ("close", "Close Fridge Door", {"execute": True}),
     "close_door_with_driving": ("close_base", "Close Fridge Door (with driving)", {"execute": True}),
 }
 # The door's pre- and post-conditions, on the orchestrator's record of this fridge (`opened` in its object state).
 # Pre: the UI offers an open only while the door is closed and a close only while it is open (availability); with no
 # record yet (no executed open since the orchestrator started) both are offered. Post: an executed open that finished
-# writes `opened` true (_execute); a close (its seal is unverified), a dry run, a refusal, a stop or an open still
-# waiting on its push write nothing. go_to_start (the open's first leg, and a direct goal) has neither.
+# writes `opened` true (_execute_action); an executed close that finished, with or without driving, clears the
+# record (`opened` null: its seal is unverified, so the door is neither known open nor known closed, and open and
+# close are both offered again, as before the first open); a dry run, a refusal, a stop or an open still waiting on
+# its push write nothing. go_to_start (the open's first leg, and a direct goal) has neither.
 UI_DOOR_NEEDS = {"open": False, "close": True, "close_base": True}  # the `opened` each action needs
 UI_TITLE = {"open": "Open fridge", "close": "Close fridge", "close_base": "Close fridge"}
 UI_MOVING = {
@@ -296,6 +374,14 @@ UI_WHAT = {
 CLOSE_BASE_SEATED = ("contact", "line end")
 # A failed goal on the UI: its own reason in plain words, what state it leaves things in and what to do (ui_text; the
 # full message stays in the log)
+ARM_NODE = "/kinova_gen3_node"  # the arm's driver node (the manifest's arm and arm mock): its presets.<name> parameters
+PRESET_WAIT_S = 1.0  # how long _preset_joints waits for the arm node's service, then for its answer
+# The arm driver's contact stop latches: it holds the arm, refusing every motion, until an operator calls /clear_faults
+# (2026-12-08: two trips, cleared by hand). Its /diagnostics status (~1 Hz) then reads, at ERROR, "stopped on contact:
+# joint 5, |r| = 6.03 N.m > ... call /clear_faults". After a motion stopped, the action's error says so; this node
+# never clears it
+CONTACT_STATUS = "Contact detection"
+CONTACT_LATCH_WAIT_S = 1.5
 BASE_CONTROL_STATUS_TOPIC = "/base/control_status"  # the MIB's rt/base/control_status (rammp-rtps control_message.hpp)
 
 
@@ -326,6 +412,21 @@ def _joint_gap_deg(q_a, q_b):
     d = np.asarray(q_a, float) - np.asarray(q_b, float)
     d[rammp_arm.CONTINUOUS] = (d[rammp_arm.CONTINUOUS] + np.pi) % (2 * np.pi) - np.pi
     return float(np.degrees(np.max(np.abs(d))))
+
+
+def _start_refused(why):
+    """go_to_start's refusal: cuRobo found no path to the start pose (`why`: its message, or the driver's error)."""
+    msg = " ".join(str(why).split())
+    hint = (
+        " The arm's start is inside an obstacle of the planner's world (the boxes it names): teleop it clear first."
+        if "START_STATE" in msg
+        else ""
+    )
+    return EngineError(
+        "refused",
+        f"cuRobo found no collision-free path to the fridge start pose: {msg}.{hint} -- the arm holds where it is",
+        recoverable=True,
+    )
 
 
 class Capability(CapabilityEngine):
@@ -442,10 +543,14 @@ class Capability(CapabilityEngine):
             release_back_off_min_m=self.cfg["open_release_back_off_min_m"],
             look_max_age_s=self.cfg["open_look_max_age_s"],
             hook_preflight_s=self.cfg["open_hook_preflight_s"],
+            hook_approach_plan_s=self.cfg["open_hook_approach_plan_s"],
+            hook_library_refuse=self.cfg["open_hook_library_refuse"],
+            jaws_on_approach=self.cfg["open_jaws_on_approach"],
             hook_lags_deg=self.cfg["open_hook_lags_deg"],
             hook_force=self.cfg["open_hook_force"],
             hook_firm_deg=self.cfg["open_hook_firm_deg"],
             hook_relax_force_n=self.cfg["open_hook_relax_force_n"],
+            hook_let_go=self.cfg["open_hook_let_go"],
             hook_lineup_m=self.cfg["open_hook_lineup_m"],
             grasp_deeper_m=self.cfg["open_grasp_deeper_m"],
             hook_home_preset=self.cfg["open_hook_home_preset"],
@@ -468,6 +573,7 @@ class Capability(CapabilityEngine):
             cabinet_inflation_m=self.cfg["cabinet_inflation_m"],
             **{k: self.cfg[k] for k in constants.MEASURED},
         )
+        open_door.PLAN_LIBRARY = self._plan_library()
         if self.cfg["handle_source"] not in ("depth", "sam3"):
             raise ValueError(f"handle_source must be 'depth' or 'sam3', not {self.cfg['handle_source']!r}")
         if self.cfg["door_normal"] in ("handle_model", "handle") and self.cfg["handle_source"] != "sam3":
@@ -487,7 +593,7 @@ class Capability(CapabilityEngine):
             raise ValueError(
                 f"detect_camera {self.cfg['detect_camera']}: its colour, info and depth topics must be set"
             )
-        shared_open.configure(HANDLE_SOURCE=self.cfg["handle_source"])
+        shared_open.configure(HANDLE_SOURCE=self.cfg["handle_source"], FORK_FIT=bool(self.cfg["detect_fork_fit"]))
         shared_perception.configure_sam3(self.cfg["sam3_timeout_s"], self.cfg["sam3_frame_keep_s"])
         for action_id in CONTACT_THRESHOLDS:
             name = f"{action_id}_contact_thresholds"
@@ -519,9 +625,11 @@ class Capability(CapabilityEngine):
             full = _base_topics()
             motion.BAG = lambda run_dir: RunBag(self, run_dir, cams, self.cfg["bag_frame_hz"], extra, stereo, full)
         motion.FRESH_START_FRAME = bool(self.cfg["open_fresh_start_frame"])
+        dc.DEBUG_FILES = bool(self.cfg["debug_files"])
         if not 0.0 <= self.cfg["planner_poll_s"] <= 0.05:
             raise ValueError("planner_poll_s must be from 0 (arm.poll_s) to 0.05 s")
         arm_module.PLANNER_POLL_S = float(self.cfg["planner_poll_s"]) or None
+        planning.LOCAL_LEGS_FORKED = bool(self.cfg["planner_fork_local_legs"])
         self._fk = None  # the arm's forward kinematics, from its model (read in the first action)
         self._stage = None
         if self.cfg["stage_viz_enabled"] and not self.mock:
@@ -531,6 +639,9 @@ class Capability(CapabilityEngine):
                 self, {k: self.cfg[k] for k in constants.MEASURED}, 1 if self.cfg["hinge_side"] == "left" else -1
             )
         # SAM 3's client lives as long as the node (a client gets no messages; only subscriptions are per action)
+        self._presets = {}
+        self._preset_client = None
+        open_door.PRESET_JOINTS = self._preset_joints if self.cfg["open_hook_home_ahead"] else None
         self.sam3 = None
         if self.cfg["handle_source"] == "sam3":
             from rammp_perception_interfaces.srv import Detect
@@ -541,6 +652,62 @@ class Capability(CapabilityEngine):
             f"allow_execute={self.cfg['allow_execute']}: "
             + ("the arm WILL move on execute goals" if self.cfg["allow_execute"] else "every goal is a dry run")
         )
+
+    def _contact_latch(self):
+        """The arm driver's latched contact stop in its own words, or "": a CONTACT_STATUS status at ERROR on
+        /diagnostics within CONTACT_LATCH_WAIT_S (it comes ~1 Hz, so a latch the stop has just made shows by then)."""
+        until = time.monotonic() + CONTACT_LATCH_WAIT_S
+        while True:
+            try:
+                for status in self.arm.diagnostics().status:
+                    if CONTACT_STATUS in status.name and status.level >= 2:
+                        return status.message
+            except Exception:  # noqa: BLE001 -- no /diagnostics (mock, a stale driver): nothing to add
+                pass
+            if time.monotonic() >= until:
+                return ""
+            time.sleep(0.05)
+
+    @staticmethod
+    def _latch_words(latch):
+        if not latch:
+            return ""
+        return (
+            f". The arm driver latched a contact stop ({latch}): it refuses every motion until an operator clears the"
+            " fault (/clear_faults) -- check the arm, the gripper and the door first"
+        )
+
+    def _preset_joints(self, name):
+        """The arm node's joints for its preset `name` (7, rad: its presets.<name> parameter, which go_to_preset goes
+        to), or None when it gives none within PRESET_WAIT_S (open_door.PRESET_JOINTS)."""
+        if name in self._presets:
+            return self._presets[name]
+        from rcl_interfaces.msg import ParameterType
+        from rcl_interfaces.srv import GetParameters
+        from rclpy.callback_groups import ReentrantCallbackGroup
+
+        if self._preset_client is None:
+            self._preset_client = self.create_client(
+                GetParameters, f"{ARM_NODE}/get_parameters", callback_group=ReentrantCallbackGroup()
+            )
+        if not self._preset_client.wait_for_service(timeout_sec=PRESET_WAIT_S):
+            dc.say(f"  no {ARM_NODE}/get_parameters in {PRESET_WAIT_S:g} s")
+            return None
+        future = self._preset_client.call_async(GetParameters.Request(names=[f"presets.{name}"]))
+        until = time.monotonic() + PRESET_WAIT_S
+        while not future.done() and time.monotonic() < until:
+            time.sleep(0.01)
+        if not future.done():
+            future.cancel()
+            dc.say(f"  {ARM_NODE} gave no presets.{name} in {PRESET_WAIT_S:g} s")
+            return None
+        values = future.result().values
+        q = list(values[0].double_array_value) if values else []
+        if not values or values[0].type != ParameterType.PARAMETER_DOUBLE_ARRAY or len(q) != 7:
+            dc.say(f"  {ARM_NODE} has no presets.{name} of 7 joints (its built-in default, if any, is not readable)")
+            return None
+        self._presets[name] = q  # the driver reads its presets once, at its start
+        return q
 
     def availability(self, instance_id, world_state):
         """The UI is offered only its buttons (UI_ACTIONS), each available only while the door meets its
@@ -571,6 +738,7 @@ class Capability(CapabilityEngine):
                 return self._ui_run(action_id, ctx)
             finally:
                 self._ui = None  # a direct goal after it shows nothing
+                self._line_up_ui = None  # ... nor waits on this press's line-up (a UI open that failed before it)
         if action_id == "close_base":
             return self._close_base(params, ctx)
         return self._execute(action_id, params, ctx)
@@ -580,11 +748,11 @@ class Capability(CapabilityEngine):
     def _ui_run(self, ui_id, ctx):
         """One UI press runs the whole action (UI_ACTIONS), with panels (capability_ui.RunUI): what it is doing, with
         Stop (it cancels this run as the orchestrator's cancel does: the arm and base stop, then a "Stopped" notice);
-        a wheelchair move it needs (Continue / Stop; the "wheelchair drives" button drives it instead); a recoverable
-        refusal (its reason, the same button to try again, Stop); and how it ended (Done). A failure that may have left
-        the hand on the handle, or any other, is shown with Done only and not retried. Every wait is bounded (Done
-        UI_NOTICE_TIMEOUT_S, a question UI_PROMPT_TIMEOUT_S, then no_answer). With no UI session (no token) nothing is
-        shown or waited for: a move or retry it would ask for ends the goal as the direct action would.
+        a wheelchair move it needs (Continue / Stop); a recoverable refusal (its reason, the same button to try again,
+        Stop); and how it ended (Done). A failure that may have left the hand on the handle, or any other, is shown
+        with Done only and not retried. Every wait is bounded (Done UI_NOTICE_TIMEOUT_S, a question
+        UI_PROMPT_TIMEOUT_S, then no_answer). With no UI session (no token) nothing is shown or waited for: a move or
+        retry it would ask for ends the goal as the direct action would.
 
         An open goes to the start pose first (go_to_start at UI_START_SPEED, then the open, in the one press): the
         open looks from there. Not in commissioning (open_step_through: every motion there is confirmed), and not
@@ -613,7 +781,7 @@ class Capability(CapabilityEngine):
             # commissioning: a close would move the arm at its own speed with no confirmations
             error = EngineError(
                 "commissioning_open_only",
-                "open_step_through is on (commissioning): the UI runs only Open Fridge Door",
+                "open_step_through is on (commissioning): the UI runs only Open Fridge",
                 recoverable=True,
             )
             self._ui_failed(ui, action_id, error)
@@ -639,6 +807,18 @@ class Capability(CapabilityEngine):
                 leg[0] = "go_to_start"
                 self._execute("go_to_start", {"execute": True, "speed": UI_START_SPEED}, ctx)
                 leg[0] = action_id
+            # ui_line_up: the open lines the chair up at the start pose first (_line_up), once per press. Not without
+            # a UI session (no one could press), not when the open drives the wheelchair itself (drive_base), and not
+            # when the press continues an open whose pull is done (chair_moved)
+            line_up = (
+                action_id == "open"
+                and self.cfg.get("ui_line_up", False)
+                and not self.mock
+                and ui.connected is not False
+                and not params.get("drive_base")
+                and not params.get("chair_moved")
+            )
+            self._line_up_ui = ui if line_up else None
             if action_id == "close_base":
                 return self._ui_close_base(params, ctx)
             return self._execute(action_id, dict(params), ctx)
@@ -666,6 +846,8 @@ class Capability(CapabilityEngine):
                 if self._ui_can_retry(leg[0], error):
                     if not self._ui_ask_retry(ui, leg[0], label, error):
                         raise
+                    if self.cfg.get("ui_planning_view"):
+                        ui.hide_overlay()  # the failed try's last picture (ui_view): not this try's
                     continue
                 self._ui_failed(ui, leg[0], error)
                 raise
@@ -685,6 +867,35 @@ class Capability(CapabilityEngine):
             done = UI_NOT_MOVED[action_id] if self.mock else UI_DONE[action_id]
             ui.notice(done, timeout_s=constants.UI_NOTICE_TIMEOUT_S)
             return result
+
+    def _line_up(self, ctx, ui, camera):
+        """At the start pose, before the open's looks: the line-up guide on the UI (line_up.run) until Open the door
+        (or Open anyway) is pressed, then the open goes on as it would have. Refused (recoverable: the UI offers the
+        open again), nothing moved since the start pose, if no one presses within line_up_timeout_s or the wrist
+        camera has no TF."""
+        from . import line_up  # here: ramms_ui_tools is only needed with ui_line_up on
+
+        cfg = self.cfg
+        tolerance = line_up.Tolerance(cfg["line_up_along_m"], cfg["line_up_across_m"], cfg["line_up_yaw_deg"])
+        try:
+            line_up.run(
+                self,
+                ctx,
+                ui,
+                camera,
+                shared_open.MAKE_DETECTOR(),
+                line_up.Front.from_det(line_up.REF),
+                cfg["ui_line_up_style"],
+                tolerance,
+                cfg["line_up_timeout_s"],
+                self.get_logger().info,
+                scene_topics=(cfg["scene_color_topic"], cfg["scene_camera_info_topic"]),
+            )
+        except (TimeoutError, RuntimeError) as error:  # not lined up in time; no TF for the camera: nothing moved
+            raise EngineError("refused", f"{error} -- nothing moved since the start pose.", recoverable=True) from None
+        finally:
+            ui.hide_overlay()
+        ui.moving(UI_MOVING["open"])
 
     def _ui_close_base(self, params, ctx):
         """close_base on its UI button: as the direct goal, but an executed close that ended anywhere other than on
@@ -1016,6 +1227,7 @@ class Capability(CapabilityEngine):
             "docking_max_linear_speed": self.cfg["docking_max_linear_speed"],
             "docking_max_yaw_speed": self.cfg["docking_max_yaw_speed"],
         }
+        guidance = None
         with contextlib.ExitStack() as ui_motion:
 
             def moving():
@@ -1025,6 +1237,7 @@ class Capability(CapabilityEngine):
 
             if guided:
                 ui = self._ui
+                guidance = self._guidance_options(camera, scene, look, target_handle, ui)
 
                 def show(distance, turn):
                     message = docking.guidance_text(distance, turn)
@@ -1034,18 +1247,22 @@ class Capability(CapabilityEngine):
                     self._guided = True
                     ctx.progress("open", 0.0, message, pausable=False)
 
-                detected, iterations = docking.guide(
-                    self.base,
-                    self.arm,
-                    ctx,
-                    look,
-                    guard,
-                    axle_to_mount=mount,
-                    odom_to_axle=odom,
-                    show=show,
-                    coarse=autonomous,
-                    **target,
-                )
+                with ui.overlay_shown() if guidance["on_wait"] is not None else contextlib.nullcontext():
+                    detected, iterations = docking.guide(
+                        self.base,
+                        self.arm,
+                        ctx,
+                        guidance["look"],
+                        guard,
+                        axle_to_mount=mount,
+                        odom_to_axle=odom,
+                        show=show,
+                        coarse=autonomous,
+                        geometry=guidance["geometry"],
+                        ready=None if autonomous else guidance["ready"],
+                        on_wait=guidance["on_wait"],
+                        **target,
+                    )
                 ui.moving("Checking the parking position. Keep the wheelchair stopped.")
             if autonomous:
                 detected, iterations = docking.dock(
@@ -1068,7 +1285,66 @@ class Capability(CapabilityEngine):
                     **target,
                 )
         ctx.progress("open", 0.0, f"Dock confirmed after {iterations} correction(s)", pausable=False)
-        return detected if autonomous else confirm(detected)
+        if autonomous or (guided and guidance["wrist"](detected)):
+            return detected  # the guidance's last look is the wrist's: the open's detection itself
+        return confirm(detected)
+
+    def _guidance_options(self, camera, scene, scene_look_fn, target_handle, ui):
+        """guide()'s look, geometry, parked test and overlay for guided docking (the guided_* parameters), and
+        `wrist(detected)`: whether a detection guide() returned is the wrist camera's."""
+        wrist_looks = bool(self.cfg["guided_wrist_looks"]) and camera is not scene
+
+        def look():
+            if not wrist_looks:
+                return scene_look_fn()
+            camera.require_frames_after_now()
+            try:
+                detected = open_door.detect(self.arm, for_docking=True)
+            except dc.Refused as error:
+                self.get_logger().info(f"Guided docking: the wrist sees no handle ({error}). Trying the scene view.")
+                return scene_look_fn()
+            detected[0][WRIST_LOOK] = True  # a mark on the detection itself: id() of a freed dict can come back
+            return detected
+
+        geometry = None
+        if self.cfg["guided_carry_estimates"]:
+
+            def geometry(handle, normal):
+                return open_door.geometry_from_handle(handle, normal, for_docking=True)
+
+        ready = None
+        lib = open_door.PLAN_LIBRARY
+        if lib is not None:
+            radius, least = float(self.cfg["guided_ready_radius_m"]), int(self.cfg["guided_ready_min_planned"])
+
+            def ready(handle, normal):
+                """Parked where every planned handle near hooked; None (the docking tolerance decides) where the
+                library planned too few near this handle, e.g. a handle at another height than the sweep's."""
+                hooked, planned = lib.feasible(handle, plan_library.door_yaw_deg(normal), radius=radius)
+                if planned < least:
+                    return None
+                return hooked == planned
+
+        on_wait = None
+        if self.cfg["guided_overlay"]:
+            from cv_bridge import CvBridge  # here: the image's, not needed to plan
+
+            bridge, length = CvBridge(), float(self.cfg.get("handle_length_m", 0.25))
+
+            def publish(handle, normal):
+                frame = camera.grab(0.2)
+                target = np.r_[target_handle, handle[2]]
+                image = guidance_overlay.draw(frame["rgb"], frame["K"], frame["base_T_cam"], target, handle, length)
+                ui.publish_overlay_image(bridge.cv2_to_imgmsg(image, "bgr8"))
+
+            on_wait = guidance_overlay.Throttle(publish, 0.25, time.monotonic, self.get_logger().warning)
+        return dict(
+            look=look,
+            geometry=geometry,
+            ready=ready,
+            on_wait=on_wait,
+            wrist=lambda detected: bool(detected[0].get(WRIST_LOOK)),
+        )
 
     def _close_base(self, params, ctx):
         self._contact.restore()  # asks only if the default did not come back when the last action ended
@@ -1123,6 +1399,8 @@ class Capability(CapabilityEngine):
             ) from e
         finally:
             dc.set_output(None)
+        if execute:  # the door's record cleared, as after the arm-only close (UI_DOOR_NEEDS)
+            ctx.update_object(self.instance_id, opened=None)
         return {**report, "note": note}
 
     def _execute(self, action_id, params, ctx):
@@ -1190,7 +1468,7 @@ class Capability(CapabilityEngine):
         ):
             raise EngineError(
                 "step_through_parked_only",
-                "Step-through requires the stationary Open Fridge Door button, with wrist re-look motion disabled.",
+                "Step-through requires the stationary Open Fridge button, with wrist re-look motion disabled.",
                 recoverable=True,
             )
         if action_id == "go_to_start":  # mock too: self.arm's mock plans and moves the mock joints
@@ -1203,7 +1481,9 @@ class Capability(CapabilityEngine):
         if self._fk is None:  # the arm's own model, as the planner plans on it (/arm/robot_description)
             self._fk = Chain(self.arm.robot_description())
         world = self._planner_world()
-        planner = Planner(self.arm, world, self._fk, ctx.checkpoint, budget_s=constants.PLAN_BUDGET_S)
+        planner = Planner(
+            self.arm, world, self._fk, ctx.checkpoint, budget_s=constants.PLAN_BUDGET_S, door_checks=self._door_checks()
+        )
         if step_through:
             planner.confirm_phase = partial(self._confirm_open_phase, ctx)
             planner.confirm_phase("look")
@@ -1261,6 +1541,9 @@ class Capability(CapabilityEngine):
         dc.set_camera(camera)
         dc.set_output(self.get_logger().info)
         shared_open.configure(CHECKPOINT=ctx.checkpoint)  # a cancel stops a long plan, not only a motion
+        line_up_ui, self._line_up_ui = getattr(self, "_line_up_ui", None), None
+        if action_id == "open" and execute and line_up_ui is not None:
+            self._line_up(ctx, line_up_ui, camera)  # at the start pose, before the open's own looks
         stage = getattr(self, "_stage", None) if action_id == "open" else None
         if stage is not None:  # the live view: it listens, nothing else changes
             dc.set_output(stage.tee(self.get_logger().info))
@@ -1268,6 +1551,20 @@ class Capability(CapabilityEngine):
             world.on_push = stage.on_world
             stage.begin(self.arm, open_door, self.base if drive_base else None)
             stage.watch_planner(planner)
+        view = None
+        if action_id == "open" and self.cfg.get("ui_planning_view") and getattr(self, "_ui", None) is not None:
+            view = ui_view.view(  # the UI's view of the open: it listens too
+                self._ui,
+                {k: self.cfg[k] for k in constants.MEASURED},
+                1 if self.cfg["hinge_side"] == "left" else -1,
+                log=self.get_logger().warning,
+            )
+            dc.set_output(view.tee(stage.tee(self.get_logger().info) if stage else self.get_logger().info))
+            looks = [h for h in (stage and stage.on_look, view.on_look) if h]
+            shared_open.configure(LOOK_HOOK=lambda *a: [h(*a) for h in looks])
+            view.begin(self, dc.camera)
+            view.watch_legs(planner)
+            handling = sys.exc_info()[1]  # an exception this goal runs inside the handler of is not its own failure
         ctx.progress(action_id, 0.0, note or ("executing" if execute else "dry run"))
         log_args = {**params, "execute": execute}
         # a dry run gets it too, for its messages; it refuses to drive unless the goal executes
@@ -1466,8 +1763,17 @@ class Capability(CapabilityEngine):
                 payload["checks"] = dict(open_door.LAST_CHECKS)
             if self.cfg.get("motion_stop_details") and planner.last_motion_stop:
                 payload["motion_stop"] = planner.last_motion_stop
+            latch = self._contact_latch() if execute and planner.last_motion_stop else ""
+            if latch:
+                payload["contact_stop"] = latch
+            let_go = self._let_go_error(action_id, str(e), latch, payload)
+            if let_go is not None:
+                raise let_go from e
             raise EngineError(
-                "refused", f"{e} -- the arm holds where it is", recoverable=True, payload=payload or None
+                "refused",
+                f"{e} -- the arm holds where it is{self._latch_words(latch)}",
+                recoverable=True,
+                payload=payload or None,
             ) from e
         except BaseError as e:  # a wheelchair move stopped part way (or the MIB refused it): the base commanded still
             raise EngineError(
@@ -1482,33 +1788,76 @@ class Capability(CapabilityEngine):
             dc.set_output(None)
             dc.set_camera(None)
             shared_open.configure(CHECKPOINT=None)
-            if stage is not None:
+            if stage is not None or view is not None:
                 shared_open.configure(LOOK_HOOK=None)
+            if stage is not None:
                 stage.end()
+            if view is not None:  # a failure keeps its last picture up beside the failure notice; a Stop does not
+                error = sys.exc_info()[1]
+                view.end(failed=error is not None and error is not handling and not isinstance(error, Cancelled))
         if not ok:
             payload = None
             if self.cfg.get("motion_stop_details") and planner.last_motion_stop:
                 payload = {"motion_stop": planner.last_motion_stop}
             if action_id == "open" and getattr(open_door, "LAST_CHECKS", None):
                 payload = {**(payload or {}), "checks": dict(open_door.LAST_CHECKS)}
+            latch = self._contact_latch() if execute else ""
+            if latch:
+                payload = {**(payload or {}), "contact_stop": latch}
+            let_go = self._let_go_error(action_id, f"the {action_id} stopped", latch, payload)
+            if let_go is not None:
+                raise let_go
+            short = (getattr(open_door, "LAST_CHECKS", None) or {}).get("hook_short") if action_id == "open" else None
+            if short and short.get("backed_off") and not latch:
+                # the hook let go short of the open band and the arm backed off (and went home): not at the handle
+                raise EngineError(
+                    "door_short",
+                    f"the hook pull ended with the door ~{short['door_deg']:.0f} deg open, outside the 90 to "
+                    f"{open_door.HOOK_ANGLE_DEG + 2:g} deg an open counts"
+                    + (" (the grip on the bar was lost)" if short.get("grip_lost") else "")
+                    + ": the hand let go and the arm backed off the handle",
+                    recoverable=True,
+                    payload=payload,
+                )
             raise EngineError(
                 "stopped",
-                f"the {action_id} stopped short -- the arm holds where it is",
+                f"the {action_id} stopped short -- the arm holds where it is{self._latch_words(latch)}",
                 recoverable=True,
                 payload=payload,
             )
         # the post-condition (UI_DOOR_NEEDS): the door open after an open. An open that stopped for a wheelchair move
         # left the door part way, the push still to come: not opened yet (the chair_moved goal that pushes it reports
-        # that). A close writes nothing: its trajectory finishing doesn't show the door shut (WS11-CLOSE: reported
-        # closed at 59 deg), and nothing here measures the seal. A recovery release only clears the hand.
+        # that). A close never writes the door closed: its trajectory finishing doesn't show the door shut (WS11-CLOSE:
+        # reported closed at 59 deg), and nothing here measures the seal. It clears the record instead, so the door it
+        # did shut can be opened again and one it left ajar can be closed again (_ui_unavailable has no objection
+        # without a record). A recovery release only clears the hand.
         if execute and action_id == "open" and not release_only and not push_open.NEXT_STEP:
             ctx.update_object(self.instance_id, opened=True)
+        elif execute and action_id == "close":
+            ctx.update_object(self.instance_id, opened=None)
         result = {"executed": execute, "note": note, "runs_dir": str(dc.RUNS_DIR)}
         if action_id == "open" and push_open.FINAL_ANGLE_DEG is not None:
             result["push_final_angle_deg"] = push_open.FINAL_ANGLE_DEG
         if action_id == "open" and getattr(open_door, "LAST_CHECKS", None):
             result["checks"] = dict(open_door.LAST_CHECKS)
         return result
+
+    def _let_go_error(self, action_id, why, latch, payload):
+        """The error of an open that failed after the hook's jaws closed on the bar and then let go
+        (open_door.let_go): let_go when the arm backed off the handle, stopped (the hand may be at the handle) when the
+        back-off didn't run. None for any other failure."""
+        record = (getattr(open_door, "LAST_CHECKS", None) or {}).get("let_go") if action_id == "open" else None
+        if not record:
+            return None
+        text = why if record["words"] in why else f"{why}. Then: {record['words']}"
+        if record["backed_off"]:
+            return EngineError("let_go", text, recoverable=True, payload=payload or None)
+        return EngineError(
+            "stopped",
+            f"{text} -- the arm holds where it is{self._latch_words(latch)}",
+            recoverable=True,
+            payload={**(payload or {}), "possibly_holding": not record["released"]},
+        )
 
     def _check_open_camera(self, camera):
         if camera.frame_age_s() > self.cfg["motion_camera_timeout_s"]:
@@ -1518,6 +1867,38 @@ class Capability(CapabilityEngine):
                 recoverable=True,
                 payload={"possibly_holding": True},
             )
+
+    def _plan_library(self):
+        """open_hook_library, if it was built with this configuration; None otherwise (the open plans unseeded)."""
+        path = self.cfg["open_hook_library"]
+        if not path or self.cfg["open_profile"] != "hook":
+            return None
+        if path == "packaged":
+            path = str(Path(__file__).with_name("hook_library.jsonl"))
+        try:
+            expected = plan_library.settings(self.cfg, self.cfg["planner_sweep_config"])
+        except OSError as e:
+            self.get_logger().warning(f"hook plan library: not used, the planner config is unreadable ({e})")
+            return None
+        logger = self.get_logger()
+        return plan_library.PlanLibrary.load(path, expected, log=logger.info, warn=logger.warning)
+
+    def _door_checks(self):
+        """open_swing_checks local: the swing's door checks on the CPU with the planner's collision model (door_checks),
+        built once from planner_sweep_config and the arm's model. None (cuRobo checks every stretch) for another mode,
+        without the 30 deg mount's planner config, or when that config can't be read."""
+        if self.cfg["open_swing_checks"] != "local" or self.cfg["mount_tilt_deg"] != 30:
+            return None
+        if getattr(self, "_door_checker", None) is None:
+            try:
+                self._door_checker = DoorChecks(self.cfg["planner_sweep_config"], self.arm.robot_description())
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError) as e:
+                self.get_logger().error(
+                    f"open_swing_checks local: the planner's collision model is unavailable ({e}); cuRobo checks "
+                    "every stretch of the swing instead"
+                )
+                return None
+        return self._door_checker
 
     def _planner_world(self):
         """Include the chair stand-in on the level mount."""
@@ -1529,9 +1910,10 @@ class Capability(CapabilityEngine):
 
     def _go_to_start(self, ctx, execute, speed, note, step=""):
         """Action go_to_start: the arm to start_joints_deg by cuRobo's joint-space plan from where it is, against the
-        robot's world (no fridge: it isn't detected yet). Planned here first, so a dry run says whether it would go
-        and a refusal names the obstacle before anything moves; executing, the driver plans it again from the measured
-        joints and runs it (go_to_joint_config). A refusal or a stop leaves the arm holding where it is."""
+        robot's world (no fridge: it isn't detected yet). A dry run plans it here and says whether it would go;
+        executing, the driver plans it from the measured joints and runs it (go_to_joint_config), with no plan of the
+        node's own first (12-09: one cuRobo plan, ~0.35 s offline, before a move the driver plans again anyway). A
+        refusal names what blocked the plan; a refusal or a stop leaves the arm holding where it is."""
         action_id = "go_to_start"
         target = np.radians(np.asarray(self.cfg["start_joints_deg"], float))
         ctx.checkpoint()
@@ -1549,30 +1931,28 @@ class Capability(CapabilityEngine):
                 world.push([], "go_to_start: the robot's world, no fridge (not detected yet)")
             if self.cfg.get("go_to_start_stepped") and not self.mock:
                 return self._go_to_start_stepped(ctx, execute, target, note, step)
-            ctx.progress(action_id, 0.0, f"planning to the fridge start pose (furthest joint {gap:.0f} deg away)")
-            plan = self.arm.plan_to_joints(list(map(float, target)), list(map(float, q_now)))
-            if not plan.success:
-                msg = " ".join(str(plan.message).split())
-                hint = (
-                    " The arm's start is inside an obstacle of the planner's world (the boxes it names): teleop it "
-                    "clear first."
-                    if "START_STATE" in msg
-                    else ""
-                )
-                raise EngineError(
-                    "refused",
-                    f"cuRobo found no collision-free path to the fridge start pose: {msg}.{hint} -- the arm holds "
-                    "where it is",
-                    recoverable=True,
-                )
-            planned_s = float(plan.t[-1]) if len(plan.t) else 0.0
             if not execute:
+                ctx.progress(action_id, 0.0, f"planning to the fridge start pose (furthest joint {gap:.0f} deg away)")
+                plan = self.arm.plan_to_joints(list(map(float, target)), list(map(float, q_now)))
+                if not plan.success:
+                    raise _start_refused(plan.message)
+                planned_s = float(plan.t[-1]) if len(plan.t) else 0.0
                 done = f"dry run: the fridge start pose plans ({planned_s:.1f} s at full speed); nothing moved"
                 ctx.progress(action_id, 1.0, f"{note}. {done}" if note else done)
                 return {"executed": False, "note": f"{note}. {done}" if note else done}
-            ctx.progress(action_id, 0.1, "moving to the fridge start pose")
-            scale = max(0.01, rammp_arm.GO_TO_SPEED_SCALE * speed)  # `speed` scales it, as in every fridge run
-            if not self.arm.go_to_joint_config(target, label="go_to_start", speed_scale=scale):
+            ctx.progress(action_id, 0.1, f"moving to the fridge start pose (furthest joint {gap:.0f} deg away)")
+            # As fast as the hook's approach at the same `speed` (its free legs: open_door's hook_free_speed), not
+            # GO_TO_SPEED_SCALE x `speed`: at the UI's 1 that was 0.3, a third of the approach's joint speed (12-09)
+            scale = max(0.01, min(1.0, speed / open_door.HOOK_DEFAULT_SPEED))
+            try:
+                reached = self.arm.go_to_joint_config(target, label="go_to_start", speed_scale=scale)
+            except ArmRefused as e:  # the driver's plan or its move: the arm holds where it is
+                if "PLANNING_FAILED" in str(e):
+                    raise _start_refused(e) from e
+                raise EngineError(
+                    "stopped", f"the move to the fridge start pose: {e} -- the arm holds where it is", recoverable=True
+                ) from e
+            if not reached:
                 raise EngineError(
                     "stopped",
                     f"the move to the fridge start pose stopped short ({self.arm.last_error}) -- the arm holds where "

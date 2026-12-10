@@ -1678,8 +1678,10 @@ def fly_way_in(ctx, runner, legs, stroke, top_z, lookahead=None):
 # first stops with the hand turned down as the press turns it and the wrist lens over the aimed button,
 # measures the button's centre in colour frames there (perception/button_sight: no depth, which reads nothing
 # that close) and moves the real pad ends over it, level, before the stroke: what is left is the mount's
-# lens-to-pads vector. Not flown. False: the way in of 5eeecf0, as it was sent.
-SIGHT_BEFORE_PRESS = True
+# lens-to-pads vector. False: the way in of 5eeecf0, as it was sent. Off since 2026-12-09 (the owner's
+# call): on the chair the sight moved the pads at most 3.6 mm from the aim, and its stop, frames and level
+# line cost some 1.5-2 s of every press
+SIGHT_BEFORE_PRESS = False
 # The point the heights go by this far over the top the press goes by, at the sight: the recorded tops have
 # read up to 45 mm low and the real pads end FINGERS_PAST_MODEL_M (20 mm) past it, which leaves them 15 mm
 # clear of the real lid in the worst recorded case, over its rim or outside it. The level line from there
@@ -3515,12 +3517,14 @@ def _under_look(xy, aimed_xy, m):
     return math.hypot(float(xy[0]) - float(aimed_xy[0]), float(xy[1]) - float(aimed_xy[1])) < 0.5 * lid_m
 
 
-def _frame_from_here(node, watcher, runner, m, tag, timeout_s=None):
+def _frame_from_here(node, watcher, runner, m, tag, timeout_s=None, net=None):
     """One wrist frame shot from where the arm stands (survey.grab_frame, `tag` its wait for a still arm,
     `timeout_s` how long it waits for frames, unset survey.SURVEY_FRAME_S) and the wrist's finder on it,
     geometry alone (no button asked of it), the frame kept for inspection (survey.save_frame): (the frame,
     its WristFind, None, (the frame's s, the finder's s)), or (None, None, why, (the s waited, None)) with
-    no frame."""
+    no frame. With `net` (perception/lid_net: the node's, served) the net is the finder, and its lids
+    (lid_net.lid_tops) come back in the WristFind's place."""
+    from box_opening.perception import lid_net
     from box_opening.perception import wrist_finder as wf
     from box_opening.tasks import survey as sv
 
@@ -3530,10 +3534,15 @@ def _frame_from_here(node, watcher, runner, m, tag, timeout_s=None):
     t1 = time.monotonic()
     if frame is None:
         return None, None, why, (t1 - t0, None)
-    find = wf.find_container([frame], m, check_buttons=False)
+    if net is not None:
+        find = lid_net.lid_tops(net, frame)
+        caption = "lid net: %d lids" % len(find)
+    else:
+        find = wf.find_container([frame], m, check_buttons=False)
+        caption = find.why
     t2 = time.monotonic()
     try:
-        sv.save_frame(watcher, snap, pose, frame, find.why)
+        sv.save_frame(watcher, snap, pose, frame, caption)
     except Exception as e:  # noqa: BLE001 - a frame kept for inspection only
         log.info("[press_demo] (the look pose's frame was not kept: %s)" % e)
     return frame, find, None, (t1 - t0, t2 - t1)
@@ -3553,25 +3562,42 @@ def _frame_from_here(node, watcher, runner, m, tag, timeout_s=None):
 # wrist against that table, as ever); the run's box, its table, its worlds and what the press starts from
 # are untouched. The frame waits no longer than the aim itself may (LOOK_LID_FRAME_S): with no wrist
 # frames the aim cannot aim either.
+# The finder is grab_container's lid net where it is ready (perception/lid_net: 2026-12-09), and it takes the
+# one lid it finds anywhere in the frame: half a lid from the aimed point refused the lid on 2026-12-07 and
+# 12-08 (the scene camera 60 and 84 mm off), and the look's frame shows one container. Two lids, or none,
+# and there is no height by the look, as with the geometry finder, which is used where the net is not ready.
 LOOK_LID_TAG = "reach-look-lid"
 LOOK_LID_FRAME_S = REACH_AIM_S
 
 
 def lid_under_look(node, ctx, runner, watcher, aimed):
-    """The lid under the look by the look pose's own frame (the note above): its top z where the wrist's
-    finder has exactly one lid-sized top within half a lid of `aimed` (the look's prior button, its z the
-    find's top) in one frame shot from where the arm stands, else None: no frame, none there, two there,
-    one with no height over a counter, or a finder that raised. Says which in one LOOK line and a
-    'look_lid' row, the frame's top and counter beside the find's top and the run's table. Changes
-    nothing: the run's box, its table and its worlds stay what they are."""
+    """The lid under the look by the look pose's own frame (the note above): its top z where the lid net finds
+    exactly one lid in one frame shot from where the arm stands, or, where the net is not ready, where the
+    wrist's finder has exactly one lid-sized top within half a lid of `aimed` (the look's prior button, its z
+    the find's top), else None: no frame, none there, two there, one with no height over a counter, or a
+    finder that raised. Says which in one LOOK line and a 'look_lid' row, the frame's top and counter beside
+    the find's top and the run's table. Changes nothing: the run's box, its table and its worlds stay what
+    they are."""
+    from box_opening.perception import lid_net
+
     m = ctx.model
     given_top = float(aimed[2])
     given_table = getattr(watcher, "table_z", None)
     got, why, near_m, took = None, None, None, (None, None)
+    net, net_why = lid_net.ready()
     try:
-        frame, find, why, took = _frame_from_here(node, watcher, runner, m, LOOK_LID_TAG, LOOK_LID_FRAME_S)
+        frame, find, why, took = _frame_from_here(node, watcher, runner, m, LOOK_LID_TAG, LOOK_LID_FRAME_S, net=net)
         if frame is None:
             why = "no wrist frame from the look pose (%s)" % why
+        elif net is not None:
+            if find:
+                near_m = min(math.hypot(xy[0] - aimed[0], xy[1] - aimed[1]) for _c, _z, xy in find)
+            if len(find) > 1:
+                why = "%d lids in the look pose's frame (lid net)" % len(find)
+            elif not find:
+                why = "no lid in the look pose's frame (lid net)"
+            else:
+                got = (find[0][1], float("nan"))
         else:
             tops = [q for q in find.places if q.button != "none"]
             if tops:
@@ -3590,10 +3616,17 @@ def lid_under_look(node, ctx, runner, watcher, aimed):
     except Exception as e:  # noqa: BLE001 - never the run's end: the look's aims go by the find's heights
         why = "the look pose's frame or finder failed: %s" % e
     table = float("nan") if given_table is None else float(given_table)
+    by = "the lid net" if net is not None else "the geometry finder (lid net: %s)" % net_why
     if got is None:
         log.info(
-            "[press_demo] LOOK: no lid by the look pose's own frame (%s) — the aim goes by the find's top at %.3f "
-            "over the table at %.3f" % (why, given_top, table)
+            "[press_demo] LOOK: no lid by the look pose's own frame (%s; %s) — the aim goes by the find's top at "
+            "%.3f over the table at %.3f" % (why, by, given_top, table)
+        )
+    elif net is not None:
+        log.info(
+            "[press_demo] LOOK: the lid net has the lid %.0f mm from the aimed point, its top at %.3f; the find had "
+            "its top at %.3f over the table at %.3f (the frame's top %+.0f mm from it) — the aim judges the lid by "
+            "this frame's top" % (1000 * near_m, got[0], given_top, table, 1000 * (got[0] - given_top))
         )
     else:
         log.info(
@@ -3616,8 +3649,10 @@ def lid_under_look(node, ctx, runner, watcher, aimed):
             "look_lid",
             found=got is not None,
             why=why,
+            by="net" if net is not None else "geometry",
+            net_why=net_why,
             top_z=None if got is None else round(got[0], 4),
-            table_z=None if got is None else round(got[1], 4),
+            table_z=None if got is None or not math.isfinite(got[1]) else round(got[1], 4),
             find_top_z=round(given_top, 4),
             table_given=None if given_table is None else round(float(given_table), 4),
             from_aimed_mm=None if near_m is None else round(1000 * near_m, 1),
@@ -4165,7 +4200,14 @@ def _reach_press(node, ctx, cfg, runner, watcher, args, scene_fix, locator):
             why="no steady joint efforts at the rest pose — the reach-out's guards cannot be referenced",
         )
         return 1
-    if lid_off:
+    if lid_off and getattr(ctx, "hand_carry", False):
+        # the user carries the lid with the joystick and says where it goes (tasks/hand_carry): no spot is looked
+        # for, only the height of the table the box stands on, for the set-down where Place here is pressed
+        _node, watcher, scene_fix, _q = eyes
+        ctx.hand_table_z = rlo._table_z(watcher, scene_fix, ctx.cpose)
+        runner.note("hand_carry", stage="table", table_z=None if ctx.hand_table_z is None else float(ctx.hand_table_z))
+        log.info("[press_demo] the lid goes where the joystick takes it: no spot is looked for before the press")
+    elif lid_off:
         # the lid's spot, mapped and checked on the scene camera's map before the arm reaches out (owner
         # 2026-12-03): none, and the run ends here, the box shut
         none = rlo.choose_spot_before_press(ctx, cfg, runner, eyes, plan.stroke, float(prior_button[2]))

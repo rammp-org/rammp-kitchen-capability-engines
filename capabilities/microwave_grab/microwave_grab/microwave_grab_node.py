@@ -24,7 +24,7 @@ Action:
                 the transit clear_min from the microwave box, the tilt within tilt_max_deg everywhere, the line
                 in ending on the target, the line down, the release tilt and the back-out planned (none of
                 them collision-checked). The first that passes wins. A dry run stops here and returns the plan
-                (also written to state_dir/plans);
+                (also written to state_dir/plans with debug_files);
              4. with execute (place_motion.run_place): the side shift, cuRobo's transit and the line in as ONE
                 motion (insert_speed peak), the impedance lowering until the glass stops it, the gripper opened
                 to RELEASE_OPEN in place (still in impedance), the hand pitched RELEASE_TILT_DEG nose-down
@@ -38,7 +38,8 @@ Action:
              `grasp_up` from that point (position control, the last `impedance_in` in joint impedance), the gripper
              closed in position control, a `take_lift` raise and the level line back out. cuRobo plans the approach
              against flatbot collision layers; the insertion onward is planned on the arm model
-             first; a dry run stops there and returns the plan (also written to state_dir/plans).
+             first; a dry run stops there and returns the plan (also written to state_dir/plans with
+             debug_files).
 
 SAFETY: the arm moves only if the node runs with `allow_execute:=true` AND the goal sets `execute`.
 Otherwise every goal is a dry run that locates, plans and checks, and returns the plan. Someone stands at
@@ -62,21 +63,22 @@ hand was left holding.
     make action CAP=microwave_grab ACTION=place PARAMS='{"execute": false}'
 """
 
+import contextlib
 import json
 import threading
 import time
 from contextlib import contextmanager
-from math import hypot
+from math import atan2
 from pathlib import Path
 
 import numpy as np
 import rammp_arm
-from capability_engine import Action, CapabilityEngine, EngineError, run
+from capability_engine import Action, Cancelled, CapabilityEngine, EngineError, run
 from capability_engine.arm import HOLD_LEVEL
 from capability_engine.base import ODOM_TOPIC
 from capability_engine.driver_state import ArmError
 from capability_engine.driver_state import Refused as ArmRefused
-from capability_ui import RunUI, cancel_own_run
+from capability_ui import PROMPT_TIMEOUT_S, STOP, STOPPED_MESSAGE, RunUI, cancel_own_run
 from nav_msgs.msg import Odometry
 from rclpy.qos import qos_profile_sensor_data
 
@@ -84,6 +86,7 @@ from . import (
     collision_world,
     dock_guide,
     dock_zone,
+    manual_pick,
     microwave_detection,
     place_motion,
     rim_detection,
@@ -154,7 +157,8 @@ PARAMS = {
     "cavity_height_offset_m": 0.0,
     # ... the line in along the oven's axis ("oven") or the hand's heading at take_home_joints ("home")
     "cavity_heading": "oven",
-    "record_bag": True,
+    # the per-run bag (runs/); off for demos: no recording on the robot's disk
+    "record_bag": False,
     "bag_frame_hz": 1.0,
     "bag_state_hz": 25.0,
     # a run's bag stops taking camera sets and overlays at this size (MB); state, TF and logs still go in
@@ -178,6 +182,10 @@ PARAMS = {
     "lower_speed": 0.12,
     # the plans (plans/, last_plan.json) and the descent recordings (descents/)
     "state_dir": "/config/microwave_grab",
+    # write the diagnostic files to state_dir: plans/, last_plan.json, descents/, last_microwave_scene.json,
+    # last_dock.json, last_cavity_obstacles.json, last_clearance*.json. Off: only the files an action reads back
+    # (plans/first_insertion_latest.json) and the diagnostic actions' own outputs are written
+    "debug_files": False,
     # locate: the scene camera's depth and intrinsics (the 3D detections are not used)
     "depth_topic": "/scene_camera/depth/image_rect_raw",
     "camera_info_topic": "/scene_camera/color/camera_info",
@@ -267,6 +275,24 @@ PARAMS = {
     "reach_in": 0.30,
     # the gripper's opening for the reach in (0 = fully open .. 1 closed)
     "grip_open": 0.0,
+    # Pick up from microwave (manual_pick.py): the driver lines the open hand up with the brim. Its ready pose (rad):
+    # the open hand out in front of the chair at the brim's height, as set on gen_1_5 on 2026-12-10 (tool at
+    # 0.83, -0.19, 0.33 m in arm_mount)
+    "manual_pick_joints": [0.1624, 0.2947, -2.7847, -1.4292, -2.5210, -0.6276, 2.4066],
+    "manual_pick_speed_scale": 0.3,  # cuRobo's move there (position control)
+    "manual_pick_lift_m": 0.024,  # up after the close: the container off the turntable (the cavity take-out's rise)
+    # ... turning the hand this much about its level left axis on the way (-: nose-up, raising the container's far
+    # side), as the cavity take-out's lift (cavity_lift_pitch_deg in the deployed yaml)
+    "manual_pick_lift_pitch_deg": -22.0,
+    # before the reach (back_up.py): the scene camera locates the opening once, then odometry alone; with the chair
+    # too close, a top-down floor box on the UI until it has backed up. The opening's centre must be this far in front
+    # of the pick pose's tool (m): the fingers past the tool, the opening's recess behind the front, and a margin
+    "manual_pick_back_up": True,
+    "manual_pick_clear_m": 0.12,
+    "manual_pick_back_up_timeout_s": 300.0,
+    # Stow waits until the opening's centre is this far in front of the pick pose's tool (m): manual_pick_clear_m's
+    # empty hand plus the tupperware held ahead of it (its ~18 cm length). Not measured on the robot yet
+    "manual_pick_stow_clear_m": 0.30,
     # the last this far (m) of the line in, in joint impedance (a short stop to switch); position control before it, and
     # from the gripper's close on
     "impedance_in": 0.10,
@@ -308,17 +334,44 @@ MICROWAVE_CLASSES = ["microwave"]
 # that viewing pose looks); the fridge site stays a direct take_out goal, not a button.
 UI_ACTIONS = {
     "retrieve": ("take_out", "Grab Tupperware", {"execute": True}, MICROWAVE_CLASSES),
+    # the driver lines the open hand up with the brim (manual_pick.py): pick_ready, then pick_close
+    "manual_pick_from_microwave": ("pick_close", "Pick up from microwave", {"execute": True}, MICROWAVE_CLASSES),
 }
 UI_TITLE = {
     "retrieve": "Grab tupperware",
+    "manual_pick_from_microwave": "Pick up from microwave",
 }
 UI_MOVING = {
     "retrieve": "Grabbing the tupperware: the arm is moving.",
+    "pick_ready": "The arm is reaching out in front of the chair, the gripper open.",
+    "manual_pick_from_microwave": "Closing on the tupperware and lifting it.",
+    "pick_stow": "Stowing the tupperware for the table: the arm is moving.",
 }
 UI_DONE = {
     "retrieve": "Holding the tupperware.",
+    "manual_pick_from_microwave": "Holding the tupperware, stowed for the table.",
 }
-UI_RETRY = {"retrieve": "Grab Tupperware"}
+UI_NOT_STOWED = "Holding the tupperware where it is: no way to stow it was found."
+UI_RETRY = {"retrieve": "Grab Tupperware", "manual_pick_from_microwave": "Try Again"}
+# the manual pick's two questions: the path out in front, then the line-up
+CLEAR = {"button_id": "clear", "label": "Path is clear"}
+UI_ASK_CLEAR = "The arm will reach out in front of the chair with the gripper open. Is the path clear?"
+GRAB_NOW = {"button_id": "grab", "label": "Grab"}
+UI_ASK_LINE_UP = (
+    "Drive the chair until the tupperware's rim is between the open fingers, and stop. Then tap Grab: the gripper "
+    "closes and lifts it 2 cm."
+)
+UI_OPEN_FRONT = "The arm is out in front of the chair, the gripper open."
+STOW = {"button_id": "stow", "label": "Stow"}
+UI_ASK_STOW = (
+    "Holding the tupperware. Drive straight back, slowly, until it is out of the microwave. Then tap Stow: the arm "
+    "brings it in for the table."
+)
+UI_STILL_IN = "The tupperware may still be in the microwave: back out about {cm} cm more, then tap Stow."
+UI_HOLDING_OUT = "The arm is out in front of the chair, holding the tupperware."
+UI_LOOKING = "Looking at the microwave. Keep the chair still."
+UI_UNSEEN = "The arm couldn't see the microwave: make sure the chair is far enough back for the arm to reach out."
+BEAT_S = 20.0  # ctx.progress while waiting on the user: the orchestrator cancels a run silent for 120 s
 # error codes a UI action offers again (when not "STOPPED ..."): checks that refused before the arm started
 UI_RETRYABLE = ("refused", "home_failed", "recording")
 
@@ -338,6 +391,16 @@ def _site_words(text, site):
 
 def _hand_note(action_id, phase, site="microwave"):
     """What the hand holds after a stop or failure in `phase` (the last ctx.progress phase of the run)."""
+    if action_id in ("pick_ready", "pick_close", "pick_stow"):  # the manual pick (manual_pick.py)
+        notes = {
+            "reach": "The open hand is on its way out in front of the chair; nothing is held.",
+            "close": "The gripper was closing on the tupperware: it may be holding it.",
+            "lift": "The hand is holding the tupperware in the microwave.",
+            "return": "The hand is holding the tupperware, on its way to stow it.",
+        }
+        # pick_stow runs holding it: a stop before its "return" phase leaves the hand holding it where it was
+        held = "The hand is holding the tupperware." if action_id == "pick_stow" else "Nothing has been grasped."
+        return notes.get(phase, held)
     where = "fridge" if site == "fridge" else "microwave"
     if action_id == "take_out" and site == "any":  # the UI's one grab: wherever the tupperware is
         notes = {
@@ -382,6 +445,20 @@ def _started(what, inside_dock=False):
             else str(e)
         )
         raise place_motion.Refused(f"STOPPED during the {what}: {detail}") from e
+
+
+def _goal_camera(node, key, make):
+    """The camera `make()` builds, built once per UI goal. A UI goal (_ui_goal) retries a refused attempt
+    inside one action, and a camera's subscriptions, TF buffer and SAM3 client live until that action ends:
+    a camera made per attempt left every earlier attempt's still receiving raw images. Under a UI goal each
+    attempt gets the goal's one camera for `key` (its class and arguments); a direct action, with no retries,
+    builds its own as before. A camera that could not be built is not kept."""
+    cameras = getattr(node, "_goal_cameras", None)
+    if cameras is None:
+        return make()
+    if key not in cameras:
+        cameras[key] = make()
+    return cameras[key]
 
 
 class _PhaseCtx:
@@ -435,6 +512,9 @@ class Capability(CapabilityEngine):
             params_schema=EXECUTE,
         ),
         Action("take_out", "Take the container out of the open microwave (or the fridge)", params_schema=TAKE_OUT),
+        Action("pick_ready", "Open the gripper and reach out to the manual pick pose", params_schema=EXECUTE),
+        Action("pick_close", "At the manual pick pose: close on the brim and lift it", params_schema=EXECUTE),
+        Action("pick_stow", "Holding it out of the microwave: the level carry to near home", params_schema=EXECUTE),
         *(
             Action(ui_id, label, perception_classes=list(classes))
             for ui_id, (_, label, _, classes) in UI_ACTIONS.items()
@@ -472,6 +552,7 @@ class Capability(CapabilityEngine):
         }
         self.state_dir = Path(self.cfg["state_dir"])
         self._stopped_grasp = None
+        self._take_reach = None  # the cavity stand-off of the last take-out planned: tried first the next time
         self.get_logger().info(
             f"allow_execute={self.cfg['allow_execute']}: "
             + ("the arm WILL move on execute goals" if self.cfg["allow_execute"] else "every goal is a dry run")
@@ -488,7 +569,7 @@ class Capability(CapabilityEngine):
 
     def execute(self, action_id, params, ctx):
         if action_id in UI_ACTIONS:
-            return self._ui_run(action_id, ctx)
+            return self._ui_goal(action_id, ctx)
         if not self.cfg["record_bag"]:
             return self._execute_behavior(action_id, params, ctx)
         # Lazy imports keep the pure planning helpers usable without ROS bag tools.
@@ -536,6 +617,15 @@ class Capability(CapabilityEngine):
         if run is not None:
             run.save(name, data)
 
+    def _ui_goal(self, ui_id, ctx):
+        """_ui_run with one set of cameras for all its attempts (_goal_camera), dropped as the goal ends."""
+        self._goal_cameras = {}
+        try:
+            return self._ui_run(ui_id, ctx)
+        finally:
+            self._goal_cameras = None
+            self._pick_clear = None  # the manual pick's microwave in odom (its tf buffer): this goal's only
+
     def _ui_run(self, ui_id, ctx):
         """One UI press runs the whole action (UI_ACTIONS) with its fixed params, under capability_ui.RunUI: a progress
         panel with Stop while it runs (Stop cancels this run: the motion in flight stops), then Done, failed or
@@ -557,6 +647,8 @@ class Capability(CapabilityEngine):
             message = f"{title} is disabled: {FRIDGE_DOOR_GAP}."
             ui.refuse(ui_text.fridge_unmodeled(title))
             raise EngineError("fridge_door_unmodeled", message, recoverable=True)
+        if ui_id == "manual_pick_from_microwave":
+            return self._manual_pick_ui(ui, ctx, ui_id)
         while True:
             ctx.checkpoint()
             run_ctx.phase, run_ctx.dock_press = "", None
@@ -587,6 +679,195 @@ class Capability(CapabilityEngine):
                 raise
             ui.done(UI_DONE[ui_id], mock=bool(result.get("mock")))
             return result
+
+    def _manual_pick_ui(self, ui, ctx, ui_id):
+        """Pick up from microwave: "Path is clear?", pick_ready, "line up, then tap Grab", pick_close, Done."""
+        title = UI_TITLE[ui_id]
+        checked = self._pick_back_up(ui, ctx)  # None: not checked; True: the person tapped Reach out on the floor box
+        if checked is not True:
+            ask = UI_ASK_CLEAR if checked is False else f"{UI_UNSEEN} {UI_ASK_CLEAR}"
+            self._ask(ui, ctx, ask, CLEAR, "Nothing moved.")
+        self._ui_step(ui, ctx, ui_id, "pick_ready", UI_MOVING["pick_ready"])
+        try:
+            with self._wrist_feed(ui, ctx):  # the driver lines the fingers up on the wrist camera
+                self._ask(ui, ctx, UI_ASK_LINE_UP, GRAB_NOW, UI_OPEN_FRONT)
+        except Cancelled:
+            if ui.user_stopped:  # RunUI's Stop shows nothing here: say where the arm is
+                ui.notice(f"{STOPPED_MESSAGE} {UI_OPEN_FRONT}", title=f"{title}: stopped", style="warning")
+            raise
+        result = self._ui_step(ui, ctx, ui_id, "pick_close", UI_MOVING[ui_id])
+        ask = UI_ASK_STOW
+        while True:  # the driver backs out, then Stow; with the microwave in odom, not while the hand may be in it
+            try:
+                self._ask(ui, ctx, ask, STOW, UI_HOLDING_OUT, pct=0.8)  # after the lift's 0.7: not backwards
+            except Cancelled:
+                if ui.user_stopped:
+                    ui.notice(f"{STOPPED_MESSAGE} {UI_HOLDING_OUT}", title=f"{title}: stopped", style="warning")
+                raise
+            short = self._stow_short()
+            if short is None or short <= 0:
+                break
+            ask = UI_STILL_IN.format(cm=max(1, round(short * 100)))
+        stowed = self._ui_step(ui, ctx, ui_id, "pick_stow", UI_MOVING["pick_stow"])
+        done = UI_DONE[ui_id] if stowed.get("stowed", True) else UI_NOT_STOWED
+        ui.done(done, mock=bool(result.get("mock")))
+        return {**result, "stowed": stowed.get("stowed")}
+
+    def _stow_short(self):
+        """How much further back the chair must go before the stow (m; <= 0: clear), from the microwave the back-up
+        check fixed in odom; None when it wasn't (not seen, no odom: the driver judges)."""
+        pick = getattr(self, "_pick_clear", None)
+        if pick is None:
+            return None
+        clearance, odom = pick
+        chair = odom()
+        return None if chair is None else float(self.cfg["manual_pick_stow_clear_m"]) - clearance.clear(chair)
+
+    def _wrist_feed(self, ui, ctx):
+        """pick_view.wrist_feed on the wrist camera; nothing without ramms_ui_tools (or in the mock)."""
+        log = self.get_logger().info
+        if self.mock:
+            return contextlib.nullcontext()
+        try:
+            from . import pick_view  # ramms_ui_tools: only for this
+        except ImportError as error:
+            log(f"wrist feed: not shown ({error!r})")
+            return contextlib.nullcontext()
+        return pick_view.wrist_feed(self, ctx, ui, self.cfg["wrist_topics"][0], log)
+
+    def _pick_back_up(self, ui, ctx):
+        """Before the reach (back_up.py): None when the microwave wasn't seen (or the check is off), False when the
+        chair is already clear, True once the person tapped Reach out on the floor box. Nothing moves; a timeout is a
+        recoverable refusal, Stop a cancel."""
+        c, log = self.cfg, self.get_logger().info
+        self._pick_clear = None  # (Clearance, odom) for the stow's check, once the microwave is fixed in odom
+        if self.mock or not c.get("manual_pick_back_up", True):
+            return False
+        try:
+            from . import back_up  # ramms_ui_tools: only for this
+        except ImportError as error:
+            log(f"back up: no floor box ({error!r})")
+            return None
+        topics = (c["depth_topic"], c["camera_info_topic"], c["detections_topic"])
+
+        def look():
+            camera = _goal_camera(
+                self, ("scene", *topics), lambda: microwave_detection.SceneCamera(self, rammp_arm.FRAME, topics)
+            )
+            loc = microwave_detection.locate(
+                self,
+                rammp_arm.FRAME,
+                topics,
+                int(c["frames"]),
+                c["timeout_s"],
+                c["agree_m"],
+                c["agree_deg"],
+                log,
+                camera=camera,
+                checkpoint=ctx.checkpoint,
+            )
+            return camera, loc
+
+        try:
+            camera, loc = ui.motion(UI_LOOKING, look)
+        except microwave_detection.NotLocated as error:
+            log(f"back up: the microwave not located ({error}) -- the driver checks the distance")
+            return None
+        tf, odom = back_up.tf_fns(camera._tf)
+        T_odom_arm, T_base_arm = tf("odom", rammp_arm.FRAME), tf("base_link", rammp_arm.FRAME)
+        if T_odom_arm is None or T_base_arm is None:
+            log("back up: no odom or base_link TF -- the driver checks the distance")
+            return None
+        try:
+            tool = place_motion.Model(c["flange_to_tip"]).fk(manual_pick.ready_joints(c))[:3, 3]
+        except place_motion.Refused as error:  # pick_ready refuses it with its reason
+            log(f"back up: {error}")
+            return None
+        clearance = back_up.Clearance(loc["fit"], T_odom_arm, T_base_arm, tool, c["manual_pick_clear_m"])
+        self._pick_clear = (clearance, odom)
+        chair = odom() or clearance.chair_at_fit
+        short = clearance.short(chair)
+        log(
+            f"back up: the opening {clearance.clear(chair) * 100:.0f} cm in front of the pick pose's tool (needs "
+            f"{c['manual_pick_clear_m'] * 100:.0f}): {'clear' if short <= 0 else f'{short * 100:.0f} cm to back up'}"
+        )
+        if short <= 0:
+            return False
+        try:
+            back_up.run(
+                self,
+                ctx,
+                ui,
+                tf,
+                odom,
+                clearance,
+                c,
+                microwave_detection.SAM3_IMAGE_TOPIC,
+                c["manual_pick_back_up_timeout_s"],
+                log,
+            )
+        except back_up.NoUI as error:
+            raise EngineError("no_ui", f"{error} -- nothing moved", recoverable=True) from None
+        except TimeoutError as error:
+            ui.error(f"{error}. Nothing moved.")
+            raise EngineError("refused", f"{error} -- nothing moved", recoverable=True) from None
+        except Cancelled:
+            if ui.user_stopped:
+                ui.notice("Stopped. The arm did not move.", title=f"{ui.title}: stopped", style="warning")
+            raise
+        return True
+
+    def _ui_step(self, ui, ctx, ui_id, action_id, moving):
+        """`action_id` (execute) under ui's Stop panel; pick_ready offered again after a refusal before the arm
+        started (pick_close's refusals, off the pose or its settings, would refuse the same again)."""
+        title = UI_TITLE[ui_id]
+
+        def run(run_ctx):
+            result = self.execute(action_id, {"execute": True}, run_ctx)
+            run_ctx.checkpoint()  # a Stop as the step ended (self.arm checks only until then) is a cancel
+            return result
+
+        while True:
+            ctx.checkpoint()
+            run_ctx = _PhaseCtx(ctx)
+            try:
+                return ui.motion(
+                    moving,
+                    lambda run_ctx=run_ctx: run(run_ctx),
+                    stopped_note=lambda run_ctx=run_ctx: _hand_note(action_id, run_ctx.phase),
+                )
+            except EngineError as error:
+                self.get_logger().error(f"{ui_id}: {error}")
+                if ui.user_stopped or ctx.cancelled():
+                    raise  # Stop showed its own notice; an orchestrator cancel has taken the UI back
+                hand = _hand_note(action_id, run_ctx.phase)
+                retryable = error.recoverable and error.error_code in UI_RETRYABLE and action_id == "pick_ready"
+                if retryable and not str(error).startswith("STOPPED"):
+                    if ui.retry(ui_text.retry(str(error), "microwave"), UI_RETRY[ui_id], title=f"{title}: not done"):
+                        continue
+                    raise  # no UI session, no answer in time
+                ui.error(ui_text.failure(str(error), "microwave", hand))
+                raise
+            except Exception as error:  # Cancelled, an arm error, a bug
+                self.get_logger().error(f"{ui_id}: {error!r}")
+                if not (ui.user_stopped or ctx.cancelled()):
+                    ui.error(ui_text.unexpected(error, _hand_note(action_id, run_ctx.phase)))
+                raise
+
+    def _ask(self, ui, ctx, message, button, left, pct=0.0):
+        """`message` with `button` and Stop, until `button` is tapped. Stop cancels the action (RunUI raises); no UI,
+        or no tap in PROMPT_TIMEOUT_S, fails it, saying what the arm was `left` like."""
+        if not ui.send(message, [button, STOP]):
+            raise EngineError("no_ui", f"Pick up from microwave needs the touchscreen. {left}", recoverable=True)
+        start = time.monotonic()
+        while time.monotonic() - start < PROMPT_TIMEOUT_S:
+            ctx.progress("wait", pct, f"waiting for {button['label']} on the UI", pausable=False)
+            if ui._wait({button["button_id"]}, BEAT_S) == button["button_id"]:
+                return
+        ui.error(f"No {button['label']} tap in {PROMPT_TIMEOUT_S / 60:.0f} minutes. {left}")
+        raise EngineError(
+            "no_answer", f"no {button['label']} within {PROMPT_TIMEOUT_S:.0f} s. {left}", recoverable=True
+        )
 
     def availability(self, instance_id, world_state):
         """Offer retrieve on a microwave tap. `place` / `take_out` remain direct actions only."""
@@ -619,6 +900,19 @@ class Capability(CapabilityEngine):
                 return self._finish_grasp(model, execute, ctx, log)
             if action_id == "move_to_grasp":
                 return self._move_to_grasp(model, execute, ctx, log)
+            if action_id == "pick_ready":
+                return {**manual_pick.pick_ready(self.arm, self.cfg, execute, ctx, log), "note": note}
+            if action_id == "pick_close":
+                return {**manual_pick.pick_close(self.arm, model, self.cfg, execute, ctx, log), "note": note}
+            if action_id == "pick_stow":
+                shape = self.cfg.get("take_return_joints")
+                if shape is None:
+                    log("stow: take_return_joints unset -- holding the container in place")
+                    return {"executed": False, "stowed": False, "note": note}
+                if not execute:
+                    return {"executed": False, "stowed": None, "note": note or "dry run: nothing planned"}
+                stowed = self._return_home(model, shape, self.cfg["take_exit_speed_scale"], ctx, log)
+                return {"executed": True, "stowed": stowed, "note": note}
             if action_id == "take_out":
                 if site == "microwave":
                     with self._grab_collision_world(
@@ -787,7 +1081,7 @@ class Capability(CapabilityEngine):
         normal = np.cross(edge, [0, 0, 1])
         saved_yaw = float(np.degrees(np.arctan2(normal[1], normal[0])))
         result["saved_scene_yaw_deg_mod_180"] = saved_yaw % 180
-        self._save("camera_alignment/comparison.json", result)
+        self._save("camera_alignment/comparison.json", result, keep=True)
         return result
 
     def _staged_plan(self):
@@ -865,7 +1159,7 @@ class Capability(CapabilityEngine):
             result["curobo_joint_goal"] = dict(success=joint_plan.success, message=joint_plan.message)
             pose_plan = self.arm.plan_to_pose(target, cand["quat"], q)
             result["curobo_free_pose_goal"] = dict(success=pose_plan.success, message=pose_plan.message)
-        self._save("grasp_diagnostics.json", result)
+        self._save("grasp_diagnostics.json", result, keep=True)
         log(f"grasp diagnostics: {json.dumps(result, default=_json_default)}")
         return result
 
@@ -1090,7 +1384,7 @@ class Capability(CapabilityEngine):
                     model, q0, loc, oven, world_info, boxes, cand, plan, res, attempts, c
                 )
                 path = self._save_plan(record, stamp)
-                summary["plan_file"] = str(path)
+                summary["plan_file"] = str(path) if path else ""
                 log(
                     f"plan: side shift {cand['shift_cm']:+.0f} cm, heading {cand['offset_deg']:+.0f} deg, clearance "
                     + ", ".join(f"{k} {v[0]:.1f} cm" for k, v in summary["clearance_cm"].items())
@@ -1112,7 +1406,7 @@ class Capability(CapabilityEngine):
                         {**c, "before_command": self._clear_stopped_grasp},
                         ctx,
                         log,
-                        self.state_dir / "descents",
+                        self.state_dir / "descents" if c["debug_files"] else None,
                         res,
                     )
                 return {**result, "plan": summary}
@@ -1145,6 +1439,8 @@ class Capability(CapabilityEngine):
             **c,
             "straight_insertion": bool(motion_params.get("straight_insertion", bool(cavity))),
             "before_command": self._clear_stopped_grasp,
+            # the take-out ends with a carry home (_return_home): a route must end where that can start
+            "carry_home": scene is not None and c.get("take_return_joints") is not None,
         }
         if "motion_speed_scale" in motion_params:
             scale = float(motion_params["motion_speed_scale"])
@@ -1181,15 +1477,20 @@ class Capability(CapabilityEngine):
         if scene:
             c = {**c, "collision_check": scene["check_path"]}
         ctx.progress("detect", 0.0)
-        wrist = rim_detection.WristCamera(
+        wrist = _goal_camera(
             self,
-            rammp_arm.FRAME,
-            c["wrist_topics"],
-            c["container_detector"],
-            c["brim_model_path"],
-            ctx.checkpoint,
-            c["brim_engine_dir"],
+            ("wrist", *c["wrist_topics"], c["container_detector"], c["brim_model_path"], c["brim_engine_dir"]),
+            lambda: rim_detection.WristCamera(
+                self,
+                rammp_arm.FRAME,
+                c["wrist_topics"],
+                c["container_detector"],
+                c["brim_model_path"],
+                ctx.checkpoint,
+                c["brim_engine_dir"],
+            ),
         )
+        wrist._checkpoint = ctx.checkpoint  # (a camera kept from an earlier attempt: this attempt's Stop)
         rim = rim_detection.detect_container(
             wrist,
             c["container_prompt"],
@@ -1220,11 +1521,21 @@ class Capability(CapabilityEngine):
                 minimum = collision_world.minimum_withdrawal(
                     cavity["oven"], np.asarray(rim["point"]), cand["heading"], place_motion.END_TOL + 0.005
                 )
-                cand, legs = take_out.plan_cavity_take_out(self.arm, model, q0, cand, c, minimum, ctx.checkpoint, log)
+                # the deep pre-grasp: MOUTH_STAND_OFF_M in front of the front face (RECESS in front of the frame plane)
+                mouth = collision_world.stand_off_outside(
+                    cavity["oven"],
+                    cand["target"],
+                    cand["heading"],
+                    microwave_detection.RECESS + take_out.MOUTH_STAND_OFF_M,
+                )
+                cand, legs = take_out.plan_cavity_take_out(
+                    self.arm, model, q0, cand, c, minimum, ctx.checkpoint, log, self._take_reach, mouth
+                )
+                self._take_reach = cand["reach_m"]
             else:
                 legs = take_out.plan_take_out(self.arm, model, q0, cand, c)
         except place_motion.Refused as error:
-            if inside_dock:
+            if inside_dock and not str(error).startswith("Move the chair "):
                 raise place_motion.Refused(f"The chair is in the zone; the planner refused: {error}") from error
             raise
         if cavity and execute:
@@ -1259,9 +1570,10 @@ class Capability(CapabilityEngine):
                 # the staged actions (diagnose_grasp, move_to_grasp, finish_grasp) refuse a cavity-model plan
                 cavity_model=cavity_info,
             )
-            self._save(
+            self._save(  # read back by the staged actions (_staged_plan)
                 "plans/first_insertion_latest.json",
                 dict(summary=summary, q0=q0, **{key: value for key, value in legs.items() if key != "insertion_plans"}),
+                keep=True,
             )
             if not execute:
                 return {"executed": False, "plan": summary}
@@ -1321,22 +1633,40 @@ class Capability(CapabilityEngine):
         if not execute:
             log("DRY RUN -- planned, nothing commanded")
             return {"executed": False, "plan": summary}
+        ahead = {}
+        if c["carry_home"]:
+
+            def carry_goal():  # while the approach runs: the carry's goal for the hand's tilt at the planned end
+                try:
+                    ahead.update(end=legs["out"][-1], goal=take_out.near_home(model, legs["out"][-1], home_shape))
+                except Exception as error:  # noqa: BLE001 -- _return_home solves it from the measured joints
+                    log(f"carry goal not solved ahead ({type(error).__name__}: {error})")
+
+            home_shape = c["take_return_joints"]
+            c["during_approach"] = carry_goal
         with _started("take-out", inside_dock):
             result = take_out.run_take_out(self.arm, model, q0, cand, legs, c, ctx, log)
         # the oven and its open door are still in the planner's world
-        if scene is not None and c.get("take_return_joints") is not None:
-            result["returned"] = self._return_home(model, c["take_return_joints"], c["take_exit_speed_scale"], ctx, log)
+        if c["carry_home"]:
+            result["returned"] = self._return_home(
+                model, c["take_return_joints"], c["take_exit_speed_scale"], ctx, log, ahead
+            )
         ctx.progress("done", 1.0)
         return {**result, "plan": summary}
 
-    def _return_home(self, model, shape, speed_scale, ctx, log):
+    def _return_home(self, model, shape, speed_scale, ctx, log, ahead=None):
         """After the withdrawal, with the container: a level carry planned by cuRobo (HOLD_LEVEL: the hand
         keeps the tilt it left the oven with) to near `shape` (take_return_joints: the home preset's joints), see
         take_out.near_home. The preset itself is refused from here: the hand's tilt at it is not this one. True if
         the arm got there. No such pose, or the planner refuses: the arm holds the container where the withdrawal
-        left it and the take-out still stands."""
+        left it and the take-out still stands. `ahead`: {end, goal} solved during the approach for the planned
+        withdrawal's end joints, used when the hand's tilt now is that one's (else solved again, ~2.5 s on the Orin)."""
         ctx.checkpoint()
-        goal = take_out.near_home(model, self.arm.raw_joints(), shape)
+        q = self.arm.raw_joints()
+        if ahead and "goal" in ahead and model.fk(q)[2, :3] @ model.fk(ahead["end"])[2, :3] > np.cos(np.radians(1)):
+            goal = ahead["goal"]
+        else:
+            goal = take_out.near_home(model, q, shape)
         if goal is None:
             log("return skipped (no wrist turn at take_return_joints gives the hand's tilt) -- holding in place")
             return False
@@ -1622,8 +1952,10 @@ class Capability(CapabilityEngine):
         shown = None
 
         def observe_odometry(msg):
-            twist = msg.twist.twist
-            stillness.observe(time.monotonic(), hypot(twist.linear.x, twist.linear.y), twist.angular.z)
+            pose = msg.pose.pose
+            q = pose.orientation
+            yaw = atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+            stillness.observe(time.monotonic(), pose.position.x, pose.position.y, yaw)
 
         self.create_action_subscription(Odometry, ODOM_TOPIC, observe_odometry, qos_profile_sensor_data)
 
@@ -1690,7 +2022,9 @@ class Capability(CapabilityEngine):
 
         show(dock_guide.LOOKING)
         try:
-            camera = microwave_detection.SceneCamera(self, rammp_arm.FRAME, topics)
+            camera = _goal_camera(
+                self, ("scene", *topics), lambda: microwave_detection.SceneCamera(self, rammp_arm.FRAME, topics)
+            )
         except microwave_detection.NotLocated as error:
             log(f"dock camera unavailable: {error}")
             raise EngineError("refused", dock_guide.FAULT, recoverable=True) from error
@@ -1727,6 +2061,8 @@ class Capability(CapabilityEngine):
             ready = guide.accepts(press, now) if press is not None else False
             no_odometry = fit_only(now)
             message = guide.update(now, pose, still=still or no_odometry, fit_only=no_odometry, stamp=stamp)
+            if message != shown:
+                log(f"dock fit: {np.round(pose, 3).tolist()}, inside {record['inside']}, chair still {still}")
             show(message)
             if message != dock_guide.READY or (ui is not None and not ready):
                 continue
@@ -1739,6 +2075,7 @@ class Capability(CapabilityEngine):
             final, fault, waiting = locate(camera, final_frames, cfg["timeout_s"], final_span)
             now = time.monotonic()
             stationary = stillness.still_since(now, final_started) or (no_odometry and fit_only(now))
+            final_pose = None
             if final is not None and now < guide.deadline and stationary:
                 final_record = self._check_dock(final["fit"], log, refuse=False, persist=False)
                 final_pose = tuple(final_record["pose"].values())
@@ -1750,6 +2087,11 @@ class Capability(CapabilityEngine):
                 ):
                     self._save("last_dock.json", final_record)
                     return final, final_record
+            log(
+                f"dock fit: the check after Take out did not pass (fit {final is not None}, chair still {stationary}, "
+                f"before {np.round(pose, 3).tolist()}, now "
+                f"{None if final_pose is None else np.round(final_pose, 3).tolist()}): back to lining up"
+            )
             # Confirmation never carries over to a different or lost dock.
             guide.update(time.monotonic(), fault=fault, locating=waiting)
 
@@ -2012,7 +2354,9 @@ class Capability(CapabilityEngine):
         # 2. locate
         ctx.progress("locate", 0.0)
         topics = (c["depth_topic"], c["camera_info_topic"], c["detections_topic"])
-        camera = microwave_detection.SceneCamera(self, rammp_arm.FRAME, topics)
+        camera = _goal_camera(
+            self, ("scene", *topics), lambda: microwave_detection.SceneCamera(self, rammp_arm.FRAME, topics)
+        )
         loc = microwave_detection.locate(
             self,
             rammp_arm.FRAME,
@@ -2048,21 +2392,32 @@ class Capability(CapabilityEngine):
     # -- state files -----------------------------------------------------------------------------
 
     def _save_plan(self, record, stamp):
+        """The plan as plans/plan_<stamp>.json and last_plan.json (debug files); its path, or None when not written."""
         path = self.state_dir / "plans" / f"plan_{stamp}.json"
         self._save(f"plans/plan_{stamp}.json", record)
         self._save("last_plan.json", record)
-        return path
+        return path if self.cfg["debug_files"] else None
 
-    def _save(self, name, record):
-        try:
-            path = self.state_dir / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            text = json.dumps(record, indent=1, default=_json_default)
-            path.write_text(text)
-        except OSError as e:
-            raise place_motion.Refused(f"can't save {name} in {self.state_dir} ({e}) -- set state_dir") from e
-        if getattr(self, "_run", None) is not None:  # recording hook: every save of the run, in order
-            self._run.save_text(name, text)
+    def _save(self, name, record, keep=False):
+        """`record` as state_dir/name. keep: a file an action reads back or exists to produce, always written, and a
+        failed write refuses. Otherwise a diagnostic file: written only with debug_files, and a failed write is
+        logged, never a refusal. Either way it goes into the running action's bag record, if any."""
+        run = getattr(self, "_run", None)
+        write = keep or self.cfg["debug_files"]
+        if not write and run is None:
+            return
+        text = json.dumps(record, indent=1, default=_json_default)
+        if write:
+            try:
+                path = self.state_dir / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+            except OSError as e:
+                if keep:
+                    raise place_motion.Refused(f"can't save {name} in {self.state_dir} ({e}) -- set state_dir") from e
+                self.get_logger().warning(f"debug file {name} not saved in {self.state_dir}: {e}")
+        if run is not None:  # recording hook: every save of the run, in order
+            run.save_text(name, text)
 
 
 def main():

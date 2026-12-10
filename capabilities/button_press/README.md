@@ -26,8 +26,8 @@ run that needs staging stops after gating the staging goal, because the press is
 re-detect there. Someone stands at the e-stop whenever `allow_execute` is on. The first motion:
 `{"presses": 0, "no_return": true}`, attended, before any press.
 
-How a run ends: back at the start joints, also when it fails its own checks (straight out from the panel
-first when close to it; a press its own checks stopped goes back to the pre-press spot before that). A
+How a run ends: at the driver's `home` preset after the presses (straight out from the panel first), and
+back at the start joints when it fails its own checks (straight out from the panel first when close to it; a press its own checks stopped goes back to the pre-press spot before that). A
 motion the driver fails (an e-stop, control taken, a tracking abort), a cancel, or bad arm state leaves
 the arm holding where it stopped. The
 approach, press and return report `pausable: false`.
@@ -124,8 +124,10 @@ in 2 of 46 still looks and fitted the door handle in 16. Weights, training data 
 
 The model runs on the GPU (`runtime: nvidia` in the fragment). It runs a TensorRT FP16 engine when one
 is in `button_engine_dir`, and the weights on torch when there is none (the log says which). An engine
-is specific to the machine's GPU and the TensorRT version, so it is not in the image: build it once per
-robot, into the mounted directory (about 6 minutes on an AGX Orin):
+is specific to the machine's GPU and the TensorRT version, so it is not in the image: the node builds
+it into the mounted directory when it starts without one (about 6 minutes on an AGX Orin, the GPU shared
+with everything else; presses meanwhile use the weights on torch), then switches to it. The engine is
+kept for every later start. To build it by hand instead:
 
 ```bash
 docker exec <container> bash -c 'source /module_ws/install/setup.bash && ros2 run button_press build_button_engine'
@@ -142,7 +144,7 @@ a new image the node runs on torch until the engine is rebuilt. The node loads t
 | `get_state()["ee_pos"]` (Kortex tool pose)       | `/ee_state` + 0.134 m along the flange z (`/ee_state` is the flange, `end_effector_link`; 0.120 before the sensor puck)                             |
 | `get_state()["gripper_pos"]`                     | `/gripper_state.position` (0 open … 1 closed)                                                                                                       |
 | `get_arm_state()` (`SERVOING_READY`)             | `/control_status` (e-stop, arbitration, owner) + `/diagnostics` (`Arm` task)                                                                        |
-| `get_speed()` low/medium                         | none. Each leg is timed here: min-jerk, peak 6 cm/s tool, 0.35 rad/s per joint                                                                      |
+| `get_speed()` low/medium                         | none. Each leg is timed here: min-jerk, peak 6 cm/s tool (12 cm/s to the pre-press spot), 0.35 rad/s per joint                                      |
 | `CartesianTrajectoryCommand` (Kortex's own IK)   | `execute_joint_trajectory`: **the exact joint solutions the sim gates checked**, 20 ms samples, driver-side `path_tolerance` 0.15 rad               |
 | full `FeedingDeploymentPyBulletSimulator` for IK | `urdf/gen3_tool_frame_kinematic.urdf` alone (same chain, same `tool_frame`; FK/IK identical to the full sim, tested); loads in 10 ms instead of 2 s |
 | camera `/camera/...`, frame `arm_base_link`      | `/wrist_camera/...` (`camera_ns`), frame `arm_mount`                                                                                                |
@@ -172,7 +174,7 @@ cuRobo plans from the measured joints and the driver
 executes. The target is `tool_frame` in `base_link`, the same frame as `ee_pose()`. What that gives up:
 the path can't be previewed or gated before it runs (only the goal's reach and z band are checked,
 and a dry run checks only the goal). These moves run at `self.arm`'s
-`arm.go_to_speed_scale` (0.3 by default; 1.0 before the port): on
+`CUROBO_SPEED_SCALE` (0.6; the deployment's `arm.go_to_speed_scale` is 0.3, and 1.0 before the port): on
 2026-10-14 a 51 cm staging move from HOME took 1.2 s at full speed and hit the microwave. Since then
 cuRobo's world has the microwave and its counter (`collision.py`, from each panel estimate; the
 wheelchair and user are the planner config's own layers on flatbot), and the approach and the straight
