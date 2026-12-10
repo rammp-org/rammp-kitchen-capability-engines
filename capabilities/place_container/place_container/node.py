@@ -508,6 +508,8 @@ class _PanelContext:
         """No phase can be paused: a pause is only taken between motions, so one pressed during a carry or the
         lowering would do nothing until it ended."""
         self._ctx.progress(phase, pct, message, pausable)
+        if phase == "line_up":
+            return  # the line-up's keep-alive beat (table_line_up.run): its own panel, Place and Stop, stays up
         self.phase = phase
         if self.bag is not None:
             self.bag.event("phase", dict(phase=phase, pct=pct, message=message))
@@ -655,6 +657,8 @@ class Capability(CapabilityEngine):
                 tolerance=tolerance,
             )
         except TimeoutError as error:
+            raise EngineError("refused", f"{error} -- nothing moved", recoverable=True) from None
+        except RuntimeError as error:  # no TF to the camera, or no odom: the guide cannot follow the chair
             raise EngineError("refused", f"{error} -- nothing moved", recoverable=True) from None
         finally:
             ui.hide_overlay()

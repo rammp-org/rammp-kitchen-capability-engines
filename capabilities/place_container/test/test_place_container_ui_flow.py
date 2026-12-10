@@ -793,3 +793,16 @@ def test_no_phase_is_offered_as_pausable(make):
     pctx.progress("carry", 0.0)
     pctx.progress("look", 0.0, pausable=True)  # a step that says so still can
     assert seen == [("carry", False), ("look", True)]
+
+
+def test_the_line_ups_keep_alive_beat_leaves_its_panel_up(make):
+    """PR #223 review: table_line_up.run's progress beat while the person drives (phase line_up) goes to the
+    orchestrator alone: the line-up's own panel, Place and Stop, is not replaced by the moving one (Stop alone)."""
+    node, ctx = make()
+    seen, moving = [], []
+    ctx.progress = lambda phase, pct, message="", pausable=True: seen.append(phase)
+    pctx = type(node)._place_here.__globals__["_PanelContext"](ctx, "place_here")
+    pctx.ui_run = SimpleNamespace(moving=lambda *a: moving.append(a))
+    pctx.progress("line_up", 0.0, "lining up the chair")
+    pctx.progress("carry", 0.0)
+    assert seen == ["line_up", "carry"] and [a[-1] for a in moving] == ["carry"] and pctx.phase == "carry"

@@ -520,6 +520,8 @@ class Capability(CapabilityEngine):
             )
         except TimeoutError as error:
             raise EngineError("refused", f"{error} -- nothing moved", recoverable=True) from None
+        except RuntimeError as error:  # no TF to the camera, or no odom: the guide cannot follow the chair
+            raise EngineError("refused", f"{error} -- nothing moved", recoverable=True) from None
         finally:
             ui.hide_overlay()
         return spot
