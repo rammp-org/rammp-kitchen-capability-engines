@@ -560,7 +560,7 @@ def test_the_container_is_opened_as_the_lid_is_let_go_whatever_follows(engine, m
     assert e.value.error_code == "arm_holds"
     assert ctx.objects == {"food_container_1": {"opened": True}}
     world = {"objects": {"food_container_1": {"opened": True}}}
-    assert not engine.availability("food_container_1", world)[0].available
+    assert engine.availability("food_container_1", world)[0].available  # its lid may be put back by hand
     # a run that never let go of the lid on the table (the carry stopped) does not
     given(
         monkeypatch, FULL_RUN[:9], ["[press_demo] STOP: the lid's way to the table stopped — the arm holds the lid"], 1
@@ -1370,13 +1370,16 @@ def test_the_class_has_a_name_without_a_space_for_a_list_typed_by_hand(engine):
     assert typed[2] in classes and len(typed) == 3 and not any(" " in c for c in classes[1:])
 
 
-def test_open_box_is_offered_until_the_world_state_holds_the_container_opened(engine):
+def test_open_box_is_offered_again_on_a_container_the_world_state_holds_opened(engine):
+    """The record is written and never cleared (nothing sees the lid put back): refusing on it kept a container
+    closed again by hand refused until the orchestrator restarted."""
+
     def offered(record):
         world = {"objects": {"c1": record}} if record is not None else {}
         return {a.action_id: a.available for a in engine.availability("c1", world)}
 
     assert offered({"opened": False}) == offered({"opened": None}) == offered(None) == {"open_box": True}
-    assert offered({"opened": True}) == {"open_box": False}
+    assert offered({"opened": True}) == {"open_box": True}
 
 
 def test_open_box_is_not_offered_while_the_gripper_holds_anything(engine):
@@ -1505,7 +1508,7 @@ def test_the_mock_walks_the_runs_phases_and_moves_nothing(ros):
         assert ctx.world == [{"gripper": {"holding": "c1:lid"}}, {"gripper": {"holding": None}}]
         assert ctx.objects == {"c1": {"opened": True}}
         world = {"gripper": {"holding": None}, "objects": {"c1": {"opened": True}}}
-        assert not cap.availability("c1", world)[0].available  # flipped, as in an all-mock profile
+        assert cap.availability("c1", world)[0].available  # offered again: the lid may be put back
         ctx = FakeCtx()
         ctx.cancel = True
         with pytest.raises(Cancelled):
