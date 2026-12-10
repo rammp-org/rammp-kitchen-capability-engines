@@ -169,10 +169,10 @@ def level_start(model, q0):
 
 def to_start(model, chair, q_from, q_to, up_tool, speed_scale, over_table, slack_deg=3.0):
     """(t, q, qd) from q_from to the level start q_to, every sample checked: what is held (its up at the start, up_tool
-    in the tool frame) never tilted more than it is now (+ slack_deg), the arm outside the chair and user boxes (or no
-    nearer than it is now), joint limits, and over_table(q), the height (m) of what is held over the table, at least a
-    carry's (or no lower than it is now). Straight in the joints; else the hand straight to the start's pose, then the
-    elbow to the start's. Refused if neither does."""
+    in the tool frame) never tilted more than it is now (+ slack_deg); the arm, and what chair.set_container holds,
+    outside the chair and user boxes (or no nearer than now); joint limits; and over_table(q), the height (m) of what
+    is held over the table, at least a carry's (or no lower than it is now). Straight in the joints; else the hand
+    straight to the start's pose, then the elbow to the start's. Refused if neither does."""
     q_from, q_to = np.asarray(q_from, dtype=float), np.asarray(q_to, dtype=float)
     q_to = rammp_arm._unwrap_from(q_from, [q_to])[0]
     T_to = model.fk(q_to)

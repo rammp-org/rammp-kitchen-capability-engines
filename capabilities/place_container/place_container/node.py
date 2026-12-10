@@ -1010,6 +1010,7 @@ class Capability(CapabilityEngine):
                         trouble(now.problem)
                     note = "" if now.problem else ui.MAP_GONE
                     continue
+                self._map_view = now  # what a nearby spot (place_mug) must be clear in: not what was there on opening
                 log.info(
                     f"place_here: map spot x={pmap.x[k]:.3f} y={pmap.y[k]:.3f} (hand {pmap.hand[k]}), table z "
                     f"{pmap.table_z:.3f} as planned (the camera's {now.table_z:.3f} + "

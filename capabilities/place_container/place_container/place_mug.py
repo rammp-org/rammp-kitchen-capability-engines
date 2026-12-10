@@ -138,14 +138,14 @@ class PlaceMug(Capability):
             return
         ctx.checkpoint()
         chair = self._chair(model)
-        chair.set_container(None)
+        up = level_path.up_in_tool(R_goal)
+        chair.set_container(up)  # the drink too stays clear of the chair and user, not only the arm
         if model.fk(q)[2, 3] < table_z:
             raise plan.Refused("can't get level from here: the hand is lower than the table -- nothing moved")
 
         def over_table(at):
             return float(model.fk(at)[2, 3]) - mug_path.BELOW - table_z
 
-        up = level_path.up_in_tool(R_goal)
         samples = mug_path.to_start(model, chair, q, goal, up, LEVEL_SPEED, over_table)
         down = float(-np.degrees(np.arcsin(np.clip(R[2, 2], -1.0, 1.0))))
         log(

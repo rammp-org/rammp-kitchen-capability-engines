@@ -112,7 +112,7 @@ def test_the_map_is_run_with_the_wrist_as_it_is(flip, quarter, turns):
 
 def test_it_goes_to_the_level_start_first(monkeypatch):
     pmap, _ = a_map()
-    sent = []
+    sent, held = [], []
     monkeypatch.setattr(
         mug_path, "to_start", lambda m, c, a, b, up, s, over: (np.array([0.0, 1.0]), np.array([a, b]), np.zeros((2, 7)))
     )
@@ -125,10 +125,11 @@ def test_it_goes_to_the_level_start_first(monkeypatch):
         ),
     )
     node.base_map = pmap
-    node._chair = lambda model: SimpleNamespace(set_container=lambda up: None)
+    node._chair = lambda model: SimpleNamespace(set_container=held.append)
     ctx = SimpleNamespace(progress=lambda *a, **k: None, checkpoint=lambda: None)
     node._get_level(SimpleNamespace(fk=wrist), -1.0, True, ctx, print)
     np.testing.assert_allclose(sent[0][-1][1], node._place_map().q0)  # what the plans run from
+    assert len(held) == 1 and held[0] is not None  # the drink is checked against the chair and user too
     assert node._place_map().start_off_deg(at) == pytest.approx(10.0)  # not half a turn away
 
 
