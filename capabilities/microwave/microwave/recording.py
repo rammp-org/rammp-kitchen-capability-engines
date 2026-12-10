@@ -41,6 +41,11 @@ def start_bag(run_dir):
     """BAG's recorder into `run_dir`/bag, or None (says why). A recorder that fails must not stop the run."""
     if BAG is None:
         return None
+    try:
+        run_dir.mkdir(parents=True, exist_ok=True)  # RunLog makes it only with debug files on
+    except OSError as e:
+        say(f"  (no rosbag this run: {e!r})")
+        return None
     free_gb = shutil.disk_usage(run_dir).free / 1e9
     if free_gb < BAG_MIN_FREE_GB:
         say(f"  (no rosbag this run: {free_gb:.1f} GB free under {run_dir}, under {BAG_MIN_FREE_GB:g} GB)")
