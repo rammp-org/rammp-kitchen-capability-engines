@@ -1,7 +1,7 @@
 """Offline dock line-up with a scripted camera and a fake clock."""
 
 import sys
-from math import hypot
+from math import atan2
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -115,10 +115,11 @@ class Cancelled(Exception):
 def scripted(poses, *, panel=False, cancel_at=None, duration=120, speeds=(), period=None):
     clock = SimpleNamespace(now=0)
     speeds = iter(speeds)
+    odometry_x = [0.0]
     cls = load_node(
         {"_grab_collision_world", "_check_dock", "_line_up_dock"},
         dock_guide=G,
-        hypot=hypot,
+        atan2=atan2,
         Odometry=object,
         ODOM_TOPIC="/base/odom",
         qos_profile_sensor_data=object(),
@@ -150,14 +151,17 @@ def scripted(poses, *, panel=False, cancel_at=None, duration=120, speeds=(), per
         # Planning can start only once line-up gave back a fresh final fit.
         assert node.arm.mock_calls == []
         speed = next(speeds, 0.0)
-        velocity = SimpleNamespace(linear=SimpleNamespace(x=speed, y=0.0), angular=SimpleNamespace(z=0.0))
-        odom = SimpleNamespace(twist=SimpleNamespace(twist=velocity))
         callback = node.create_action_subscription.call_args.args[2]
         wait = 1.0 if period is None else period * args[3]
         for _ in range(round(wait * 4)):
             clock.now += 0.25
             if speed is not None:
-                callback(odom)
+                odometry_x[0] += speed * 0.25  # the chair driving at `speed` (m/s)
+                position = SimpleNamespace(x=odometry_x[0], y=0.0)
+                level = SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0)
+                callback(
+                    SimpleNamespace(pose=SimpleNamespace(pose=SimpleNamespace(position=position, orientation=level)))
+                )
         assert wait <= args[4] or duration < 5
         kwargs["checkpoint"]()
         pose = next(poses)
@@ -239,7 +243,7 @@ def test_moved_after_confirmation_cannot_reach_planner():
 def test_crawl_below_camera_agreement_does_not_start_motion():
     # Camera poses agree to 1 cm, but the chair creeps at 3 mm/s.
     poses = [POSE_B, (0.880, 0.25, 0), (0.877, 0.25, 0), (0.874, 0.25, 0), *[TARGET] * 4]
-    speeds = [0.0, 0.003, 0.003, 0.003]
+    speeds = [0.0, 0.02, 0.02, 0.02]
     node, ctx, log, detector = scripted(iter(poses), speeds=speeds)
     with node._grab_collision_world(ctx, log, check_dock=True):
         pass
@@ -250,7 +254,7 @@ def test_crawl_below_camera_agreement_does_not_start_motion():
 
 def test_odometry_motion_during_refit_blocks_arm_even_when_fits_match():
     node, ctx, log, _ = scripted(
-        iter([POSE_B, TARGET, TARGET, TARGET, TARGET]), speeds=[0.0, 0.0, 0.0, 0.003, 0.0], duration=4.5
+        iter([POSE_B, TARGET, TARGET, TARGET, TARGET]), speeds=[0.0, 0.0, 0.0, 0.02, 0.0], duration=4.5
     )
     with pytest.raises(EngineError, match=G.TIMEOUT), node._grab_collision_world(ctx, log, check_dock=True):
         pytest.fail("world loaded while the chair was moving")
@@ -260,13 +264,28 @@ def test_odometry_motion_during_refit_blocks_arm_even_when_fits_match():
 def test_stillness_requires_fresh_odometry():
     odom = G.ChairStillness()
     assert not odom.still_since(5, 4)
-    odom.observe(5, 0.003, 0.0)
-    odom.observe(5.1, 0.0, 0.0)
-    assert not odom.still_since(5.1, 4)
-    assert odom.still_since(5.1, 5.01)
-    assert not odom.still_since(6, 5.01)
-    odom.observe(6.1, 0.0, 0.0)
-    assert not odom.still_since(6.1, 5.01)
+    odom.observe(5.0, 0.0, 0.0, 0.0)
+    odom.observe(5.05, 0.006, 0.0, 0.0)  # 6 mm: moving
+    assert not odom.still_since(5.05, 4)
+    for k in range(1, 8):  # parked at the new spot, 10 Hz
+        odom.observe(5.0 + k / 10, 0.006, 0.0, 0.0)
+    assert not odom.still_since(5.6, 5.55)  # the move is still inside the 0.6 s window
+    assert odom.still_since(5.7, 5.61)
+    assert not odom.still_since(6.3, 5.61)  # stale
+    odom.observe(6.3, 0.006, 0.0, 0.0)
+    assert not odom.still_since(6.3, 5.61)
+
+
+def test_stillness_from_the_pose_not_the_twist():
+    odom = G.ChairStillness()
+    for k in range(10):  # 50 Hz, a parked chair's 0.7 mm jitter
+        odom.observe(1 + k / 50, 0.0007 * (k % 2), 0.0, 0.0)
+    assert odom.still_since(1.18, 1.03)
+    odom.observe(1.2, 0.006, 0.0, 0.0)  # 6 mm within 0.6 s: moving
+    assert not odom.still_since(1.2, 1.03)
+    odom.observe(1.9, 0.006, 0.0, 0.0)
+    odom.observe(1.92, 0.006, 0.0, G.radians(1.2))  # turning 1.2 deg
+    assert not odom.still_since(1.92, 1.91)
 
 
 def headed(monkeypatch, headings_deg, frames, **kwargs):

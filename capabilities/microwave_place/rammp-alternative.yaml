@@ -208,6 +208,7 @@ subscribes:
   - /joint_states
   - /ee_state
   - /gripper_state
+  - /stream_status
   - /diagnostics
   - /rosout
   - /arm/robot_description

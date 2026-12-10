@@ -26,8 +26,8 @@ run that needs staging stops after gating the staging goal, because the press is
 re-detect there. Someone stands at the e-stop whenever `allow_execute` is on. The first motion:
 `{"presses": 0, "no_return": true}`, attended, before any press.
 
-How a run ends: back at the start joints, also when it fails its own checks (straight out from the panel
-first when close to it; a press its own checks stopped goes back to the pre-press spot before that). A
+How a run ends: at the driver's `home` preset after the presses (straight out from the panel first), and
+back at the start joints when it fails its own checks (straight out from the panel first when close to it; a press its own checks stopped goes back to the pre-press spot before that). A
 motion the driver fails (an e-stop, control taken, a tracking abort), a cancel, or bad arm state leaves
 the arm holding where it stopped. The
 approach, press and return report `pausable: false`.
@@ -124,8 +124,10 @@ in 2 of 46 still looks and fitted the door handle in 16. Weights, training data 
 
 The model runs on the GPU (`runtime: nvidia` in the fragment). It runs a TensorRT FP16 engine when one
 is in `button_engine_dir`, and the weights on torch when there is none (the log says which). An engine
-is specific to the machine's GPU and the TensorRT version, so it is not in the image: build it once per
-robot, into the mounted directory (about 6 minutes on an AGX Orin):
+is specific to the machine's GPU and the TensorRT version, so it is not in the image: the node builds
+it into the mounted directory when it starts without one (about 6 minutes on an AGX Orin, the GPU shared
+with everything else; presses meanwhile use the weights on torch), then switches to it. The engine is
+kept for every later start. To build it by hand instead:
 
 ```bash
 docker exec <container> bash -c 'source /module_ws/install/setup.bash && ros2 run button_press build_button_engine'

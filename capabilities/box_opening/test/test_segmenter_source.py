@@ -646,3 +646,25 @@ def test_a_row_does_not_reach_across_a_time_nothing_of_the_kind_was_seen_in():
         _feed(rung, one, 10.0 + 0.6 * i)
         _feed(rung, [], 10.3 + 0.6 * i)
     assert rung.alias == "food_container_5"
+
+
+def test_the_selected_containers_tracked_pose_is_kept_and_no_other():
+    """SegFrame.tracked: the tracker's pose of the box read as the selected container (visible, has_pose),
+    what the scene locator places the box by first; none of a neighbour, a hidden one or one with no pose."""
+
+    def posed(instance_id, xyz=(0.1, 0.2, 0.6), state=0, has_pose=True):
+        o = _obj(instance_id=instance_id, state=state)
+        o.has_pose, o.pose = has_pose, SimpleNamespace(position=SimpleNamespace(x=xyz[0], y=xyz[1], z=xyz[2]))
+        return o
+
+    m = _msg([posed("food_container_1", (0.3, 0.1, 0.9)), posed("food_container_2")])
+    assert sg.frame_of(m, FOOD, now_s=0.0, instance_id="food_container_2").tracked == pytest.approx((0.1, 0.2, 0.6))
+    assert sg.frame_of(m, FOOD, now_s=0.0).tracked is None  # no selection: nothing is placed by the tracker
+    for other in (posed("food_container_2", state=1), posed("food_container_2", has_pose=False)):
+        assert sg.frame_of(_msg([other]), FOOD, now_s=0.0, instance_id="food_container_2").tracked is None
+    assert sg.frame_of(_msg([_obj(instance_id="food_container_2")]), FOOD, 0.0, "food_container_2").tracked is None
+    # the box read for the selected one under another id (perception gave it a new one): that one's pose
+    got = sg.frame_of(
+        _msg([posed("food_container_9", (0.2, 0.1, 0.7))]), FOOD, 0.0, "food_container_2", alias="food_container_9"
+    )
+    assert got.adopted == "food_container_9" and got.tracked == pytest.approx((0.2, 0.1, 0.7))

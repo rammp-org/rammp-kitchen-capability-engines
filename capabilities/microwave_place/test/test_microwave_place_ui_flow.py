@@ -61,7 +61,7 @@ GLOBALS = {
     "BEAT_S",
 }
 FUNCTIONS = {"_site_words", "_hand_note", "_started", "_PhaseCtx"}
-METHODS = {"_ui_run", "_ui_step", "_ask", "availability", "_take_out", "execute"}
+METHODS = {"_ui_goal", "_ui_run", "_ui_step", "_ask", "availability", "_take_out", "execute"}
 
 
 class Cancelled(Exception):

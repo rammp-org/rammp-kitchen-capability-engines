@@ -460,6 +460,15 @@ class PressContact:
             if s[0] >= least[0] and s[1] - least[1] <= CONTACT_ONSET_M:
                 onset = s
         t_c, g_c, z_c = onset
+        believes = getattr(self.ceiling, "believes_rise", None)
+        if how != "force" and believes is not None and not believes(t, z_c):
+            # the touch's ceiling does not believe a touch there (depth_press.TOUCH_BAND_M): the lag of the approach
+            # read as a rise, or nothing the driver feels. Watched on, both rules started again
+            self._win.clear()
+            self._cand, self._n_above = None, 0
+            self._slow_least, self._n_slow = None, 0
+            self.unbelieved_rises = getattr(self, "unbelieved_rises", 0) + 1
+            return
         self.contact = (t_c, z_c, g_c)
         self.detected_t, self.how = t, how
         if self.early_m is not None and z_c > self.top_z + self.early_m:

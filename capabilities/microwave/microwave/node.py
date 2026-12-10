@@ -16,9 +16,12 @@ result says so. Someone stands at the e-stop whenever allow_execute is on.
     make action CAP=microwave ACTION=close PARAMS='{"execute": false}'
 """
 
+import json
 import math
+import sys
 import threading
 
+import numpy as np
 import rammp_arm
 import yaml
 from capability_engine import Action, Cancelled, CapabilityEngine, EngineError, run
@@ -29,7 +32,7 @@ from door_common.contact import ContactThresholds
 from door_common.contact import parameter as contact_parameter
 from rammp_orchestrator_interfaces.msg import ActionAvailability
 
-from . import close_door, handle_model, open_door, recording, ui_text
+from . import close_door, handle_model, open_door, recording, ui_text, ui_view
 from .kinematics import Chain
 from .perception import WristCamera
 from .tee_logger import TeeLogger
@@ -53,6 +56,10 @@ def _schema(default):
 PARAMS = {
     "allow_execute": False,
     "data_dir": "/microwave_data",
+    # each run's debug files in data_dir: the run log (runs/<time>_<what>/: run.json, arm.npz, camera frames,
+    # console.log, a dry run's plan.json), every detection frame (detections/) and placements.jsonl. Off by default:
+    # the demo writes only door.json, which the close reads back
+    "debug_files": False,
     # mock (mock:=true) only: force the plan/gate stage's result (the reconfiguration check and whatever the
     # capability chains after it, e.g. push-open plannability -- door_common.open_door.MOCK_AFTER_SWING) instead of
     # asking cuRobo for real against a test URDF that wasn't built to agree with it. Both outcomes land on the same
@@ -111,15 +118,40 @@ PARAMS = {
     # ... and the grasp itself (m, arm base to the grasp point): the farthest point of the open, since the handle
     # swings toward the arm as the door opens. Raise it with max_reach_m (the swing's first waypoint is the grasp)
     "grasp_max_reach_m": shared_open.MAX_REACH,
-    # every run also records a rosbag into its run folder (bag.RunBag): the wrist and scene cameras' colour, depth
-    # and intrinsics bag_frame_hz times a second, and TF. A 640x400 frame (colour + depth) is ~1.3 MB, so at 0.5 Hz
-    # the two cameras are ~75 MB a minute; past bag_max_mb no more frames (TF still). The arm's joints are in the
-    # run's arm.npz (RunLog), what the node logs (errors too) in its console.log
+    # record_bag: each run records a rosbag into its run folder (bag.RunBag): the wrist and scene cameras' colour,
+    # depth and intrinsics bag_frame_hz times a second, and TF. A 640x400 frame (colour + depth) is ~1.3 MB, so at
+    # 0.5 Hz the two cameras are ~75 MB a minute; past bag_max_mb no more frames (TF still). Off by default: the demo
+    # writes no recordings
     # the open's plan search (door_common.open_door.plan_open: grasp tilts x arm configurations x swings, PyBullet IK)
     # in this many forked processes; 1: in the node's own, as before. The plan picked is the same either way.
     # 12-03/04 and 12-07/08 on gen_1_5 with 8: the open's whole planning 14-23 s, ~55 s in one process
     "plan_workers": 8,
-    "record_bag": True,
+    # PoC (12-09): an open from the UI waits at the view pose while the person lines the chair up with the microwave,
+    # guided on the UI's camera overlay by the wrist camera with the open's own handle detector (line_up.py), until
+    # they press Open the door (or Open anyway). Needs ramms_ui_tools in the image
+    "ui_line_up": False,
+    "ui_line_up_style": "ghost_top",  # line_up.STYLES: ghost_top (both), ghost, top, gauges, arrow
+    # how (12-10, try both floor boxes): floor_box_scene -- before the arm moves, the scene camera with a box on the
+    # floor to drive into, placed once from odom3d's microwave box (floor_box.py); floor_box_wrist -- the same box,
+    # placed once from the wrist camera's looks at the view pose; wrist_guide -- the wrist camera's ghost (line_up.py).
+    # The floor boxes move with the chair's odometry alone
+    "ui_line_up_mode": "floor_box_wrist",
+    # the close's floor box (floor_box.close_target), before the arm moves: the chair driven back to where it stood
+    # when the open took the handle (the close plans from that open's door file, in arm_mount), on the scene camera.
+    # Without that pose in the door file (an older open, no odom) the close runs as without it
+    "ui_close_line_up": False,
+    # lined up: the chair within these of the placement the open was tuned at (config/start_placement.json).
+    # Provisional, from 12-09's chair runs: opens worked from 2.5 and 3.2 cm further out and 8 cm further right of it;
+    # one 3.5 cm closer was refused (hinge fit 23 cm). The envelope itself is not measured
+    "line_up_along_m": 0.03,
+    "line_up_across_m": 0.08,
+    "line_up_yaw_deg": 6.0,
+    "line_up_timeout_s": 300.0,
+    # an open from the UI shows its steps on the Stop panel, and its looks and cuRobo's plans on the UI's camera
+    # overlay until the hand takes the handle (ui_view.py, door_common.ui_view). Off: the panel says only that the
+    # arm is moving until then
+    "ui_planning_view": False,
+    "record_bag": False,
     "bag_frame_hz": 0.5,
     "bag_max_mb": 300.0,
     # ... and the wrist camera's rectified stereo pair, for a learned stereo matcher later (+~15 MB a minute at 0.5):
@@ -297,6 +329,7 @@ class Capability(CapabilityEngine):
             self.cfg[name] = contact_parameter(name, self.cfg[name])
         self._contact = ContactThresholds(self, self.arm)
         open_door.configure(self.cfg["data_dir"])
+        dc.set_debug_files(self.cfg["debug_files"])
         dc.enable_chair_collision()  # the moves PyBullet plans stay out of the chair and user, as cuRobo's do
         open_door.VIEW_DISTS = tuple(float(v) for v in self.cfg["view_dists"])
         open_door.VIEW_HEIGHTS = tuple(float(v) for v in self.cfg["view_heights"])
@@ -331,6 +364,7 @@ class Capability(CapabilityEngine):
         if mock_plan is not None:
             self.get_logger().info(f"mock_plan={self.cfg['mock_plan']}: the plan/gate stage is forced, not real")
         self._fk = None  # the arm's forward kinematics, from its model (read in the first close)
+        self._view = None  # this open's planning view (ui_view), while one runs: it hears every line said
         self._mock_attempts = {}  # mock_fail_repeat's count, per action_id, across separate goals (_mock_outcome)
         if self.cfg["record_bag"] and not self.mock:
             self._set_up_bag()
@@ -391,12 +425,33 @@ class Capability(CapabilityEngine):
             self._holding_handle = None  # unknown until execute() says (on_hold)
             self._said = []  # this run's logged lines (execute's say output): what a "stopped short" panel names
             arm_error_before = getattr(getattr(self, "arm", None), "last_error", "")
+            line_up = action_id == "open" and self.cfg.get("ui_line_up") and not self.mock
+            close_box = action_id == "close" and self.cfg.get("ui_close_line_up") and not self.mock
+            mode = self.cfg["ui_line_up_mode"]
+            if line_up and mode != "floor_box_scene":
+                open_door.LINE_UP = lambda mode=mode: self._line_up(ctx, ui, label, mode)
+            # the line-up runs before the open's looks, the planning view's feed from the first look: one at a time
+            view = self._planning_view(ui) if action_id == "open" and self.cfg.get("ui_planning_view") else None
             try:
-                result = ui.motion(
-                    f"{label}: the arm is moving.",
-                    lambda: self.execute(action_id, dict(params), _PanelCtx(ctx, ui, label, self.get_logger())),
-                    stopped_note=lambda: self._ui_stopped_note(action_id),
-                )
+                try:
+                    if line_up and mode == "floor_box_scene":
+                        self._floor_box(ctx, ui)
+                    elif close_box:
+                        self._floor_box(ctx, ui, close=True)
+                    result = ui.motion(
+                        f"{label}: the arm is moving.",
+                        lambda: self.execute(action_id, dict(params), _PanelCtx(ctx, ui, label, self.get_logger())),
+                        stopped_note=lambda: self._ui_stopped_note(action_id),
+                    )
+                finally:
+                    if line_up:
+                        open_door.LINE_UP = None
+                    if view is not None:  # a failure keeps its last picture up beside its notice; a Stop does not
+                        self._view = None
+                        shared_open.configure(LOOK_HOOK=None)
+                        error = sys.exc_info()[1]
+                        stopped = isinstance(error, Cancelled) or ui.user_stopped or ctx.cancelled()
+                        view.end(failed=error is not None and not stopped)
             except EngineError as error:
                 # stopped on the UI: the "Stopped" notice has said so; an orchestrator cancel has taken the UI back
                 if ui.user_stopped or ctx.cancelled():
@@ -415,6 +470,8 @@ class Capability(CapabilityEngine):
                     ui_text.retry(action_id, str(error), said, arm_error), label, title=f"Unable to {title.lower()}"
                 ):
                     raise
+                if view is not None:
+                    ui.hide_overlay()  # the failed try's last picture: not this try's
                 continue
             except Cancelled:
                 raise  # Stop showed its own notice; an orchestrator cancel has taken the UI back
@@ -438,6 +495,158 @@ class Capability(CapabilityEngine):
             said.append(str(text))
             del said[:-200]
         self.get_logger().info(text)
+        view = getattr(self, "_view", None)
+        if view is not None:
+            view.say(text)
+
+    def _planning_view(self, ui):
+        """The open's view on the UI (ui_view) while it looks and plans, begun on this thread and hooked to the looks
+        and self.arm's plans. The caller ends it."""
+        view = ui_view.view(ui, log=self.get_logger().warning)
+        fk = None
+        try:
+            if self._fk is None:  # the arm's own model, as the planner plans on it (/arm/robot_description)
+                self._fk = Chain(self.arm.robot_description())
+            fk = lambda qs: self._fk.poses(qs)[0]  # noqa: E731
+        except Exception as error:  # noqa: BLE001 -- the view draws each plan's goal instead
+            self.get_logger().warning(f"UI planning view: no arm model, plans drawn by their goals: {error!r}")
+        view.watch_arm(self.arm, fk)
+        shared_open.configure(LOOK_HOOK=view.on_look)
+        self._view = view
+        view.begin(self, dc.camera)
+        return view
+
+    def _floor_box(self, ctx, ui, close=False):
+        """Before the arm moves: the chair driven to the microwave on the scene camera, the box placed from odom3d's
+        (the open's floor_box_scene) or, `close`, where the chair stood when the open took the handle (the door file's;
+        without it the close goes on as it would have). Nothing moves; a timeout is a refusal the UI offers again,
+        Stop a cancel with its notice."""
+        from . import floor_box, line_up  # here: ramms_ui_tools is only needed with ui_line_up on
+
+        cfg, log = self.cfg, self.get_logger().info
+        tolerance = line_up.Tolerance(cfg["line_up_along_m"], cfg["line_up_across_m"], cfg["line_up_yaw_deg"])
+        scope = self._floor_box_scope()
+        try:
+            tf_buffer = scope.create_tf_buffer()
+            target, words = None, {}
+            if close:
+                door = json.loads(dc.DOOR_FILE.read_text()) if dc.DOOR_FILE.exists() else {}
+                T_base_arm = line_up.tf_fns(tf_buffer)[0]("base_link", "arm_mount")
+                if T_base_arm is None:
+                    T_base_arm = line_up._T(*line_up.T_BASE_ARM_GEN15)
+                width = line_up.start_front().door_span()[1]
+                target = floor_box.close_target(door, T_base_arm, width, tolerance)
+                if target is None:
+                    log(
+                        f"close floor box: no chair pose in {dc.DOOR_FILE} (the open's) -- the close goes on without it"
+                    )
+                    return
+                words = dict(button=floor_box.BUTTON_CLOSE, anyway=floor_box.BUTTON_CLOSE_ANYWAY, action="close")
+            floor_box.run(
+                self, ctx, ui, tf_buffer, cfg, tolerance, cfg["line_up_timeout_s"], log, target, scope=scope, **words
+            )
+        except TimeoutError as error:
+            raise EngineError("floor_box_timeout", f"{error} -- nothing moved.", recoverable=True) from None
+        except Cancelled:
+            if ui.user_stopped:
+                ui.notice("Stopped. The arm did not move.", title=f"{ui.title}: stopped", style="warning")
+            raise
+        finally:
+            ui.hide_overlay()
+            scope.close()  # the scene camera and TF off before the open or close plans
+
+    def _floor_box_scope(self):
+        """An ActionScope of the floor box's own: the engine's class and callback group, so its subscriptions are
+        made and destroyed as safely as the action's, but closed as soon as the floor box ends (the caller's finally)
+        instead of with the action. The close's plan search runs about twice as long with camera callbacks sharing
+        the interpreter (execute's comment), so nothing of the floor box's may still be subscribed when it plans."""
+        from capability_engine.action_scope import ActionScope
+
+        return ActionScope(self, self._group, default_callbacks=self._action_subscription_default_callbacks)
+
+    def _line_up(self, ctx, ui, label, mode):
+        """At the view pose, before the open's looks (open_door.LINE_UP): until Open is pressed, the floor box placed
+        from the wrist camera's looks (floor_box_wrist) or the wrist guide (wrist_guide, line_up.run). The chair drove
+        meanwhile, so the door the scene camera saw before the arm came here (it blocks that camera now) is carried by
+        the chair's odometry; then the open goes on as it would have."""
+        from . import floor_box, line_up  # here: ramms_ui_tools is only needed with ui_line_up on
+
+        cfg, log = self.cfg, self.get_logger().info
+        tolerance = line_up.Tolerance(cfg["line_up_along_m"], cfg["line_up_across_m"], cfg["line_up_yaw_deg"])
+        cam = dc.camera()
+        tf, odom = line_up.tf_fns(cam.tf_buffer)
+        before = tf("odom", cam.base_frame)
+        try:
+            if mode == "wrist_guide":
+                line_up.run(
+                    self,
+                    ctx,
+                    ui,
+                    cam,
+                    shared_open.MAKE_DETECTOR(),
+                    line_up.start_front(),
+                    cfg["ui_line_up_style"],
+                    tolerance,
+                    cfg["line_up_timeout_s"],
+                    log,
+                )
+            else:
+                T_base_arm = tf("base_link", cam.base_frame)
+                if T_base_arm is None:
+                    T_base_arm = line_up._T(*line_up.T_BASE_ARM_GEN15)
+                width = line_up.start_front().door_span()[1]
+                face = floor_box.wrist_face(cam, shared_open.MAKE_DETECTOR(), odom, T_base_arm, width, log)
+                if face is None:
+                    raise dc.Refused("floor box: the wrist camera found no handle from the view pose")
+                target = floor_box.wrist_target(face, T_base_arm, width, tolerance)
+                scope = self._floor_box_scope()  # the scene camera's subscriptions: off before the open plans
+                try:
+                    floor_box.run(
+                        self, ctx, ui, cam.tf_buffer, cfg, tolerance, cfg["line_up_timeout_s"], log, target, scope=scope
+                    )
+                finally:
+                    scope.close()
+        except TimeoutError as error:
+            raise dc.Refused(f"{error} -- nothing moved since the view pose.") from None
+        finally:
+            ui.hide_overlay()
+        after = tf("odom", cam.base_frame)
+        if before is None or after is None:
+            log("line-up: no odom TF: the scene camera's door is NOT moved with the chair")
+        else:
+            M = np.linalg.inv(after) @ before
+            drove = np.linalg.norm(M[:2, 3]) * 100
+            log(f"line-up: the chair drove {drove:.1f} cm: the scene camera's door is moved with it")
+            open_door.chair_moved(M)
+        ui.moving(f"{label}: the arm is moving.")
+
+    def _before_grasp(self, tf_buffer):
+        """Right after the open wrote the closed door's geometry (arm_mount), before the hand closes on the handle:
+        where the chair stands in odom, next to it in the door file (floor_box.CHAIR_KEY; None without odom, so an
+        older one can't linger) for the close's floor box; then the grasp's contact thresholds."""
+        try:
+            self._save_chair_pose(tf_buffer)
+        except Exception as error:  # noqa: BLE001 -- only the close's floor box needs it: the grasp goes on
+            self.get_logger().warning(f"open: chair pose not saved for the close: {error!r}")
+        self._contact.raise_to(self.cfg["open_contact_thresholds"])
+
+    @staticmethod
+    def _save_chair_pose(tf_buffer):
+        from rclpy.time import Time
+
+        try:
+            t = tf_buffer.lookup_transform("odom", "base_link", Time()).transform
+        except Exception:  # noqa: BLE001 -- tf2's exceptions: no odom
+            pose = None
+        else:
+            q = t.rotation
+            yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+            pose = [t.translation.x, t.translation.y, yaw]
+        dc.save_door_geometry(chair_in_odom=pose)  # floor_box.CHAIR_KEY (floor_box needs ramms_ui_tools)
+        where = (
+            "none (no odom TF)" if pose is None else f"({pose[0]:.3f}, {pose[1]:.3f}, {math.degrees(pose[2]):.1f} deg)"
+        )
+        dc.say(f"open: the chair in odom at the grasp: {where}")
 
     def _mock_outcome(self, action_id):
         """mock_fail_repeat's own cycle (box_opening's convention): this action_id's next MOCK_FAILURE_CYCLE entry,
@@ -578,7 +787,7 @@ class Capability(CapabilityEngine):
                     mock=self.mock,
                     before_grasp=None  # the mock has no driver to ask
                     if self.mock
-                    else lambda: self._contact.raise_to(self.cfg["open_contact_thresholds"]),
+                    else lambda: self._before_grasp(camera.tf_buffer),
                 )
                 returned_home = open_door.RETURNED_HOME
             else:

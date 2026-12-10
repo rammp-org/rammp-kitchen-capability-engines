@@ -136,6 +136,9 @@ params:
   return_speed_scale: 0.3
   # A rosbag + run.json for every action run in <state_dir>/runs/ (place_container/bag.py).
   record_bag: false
+  # Debug files: each place's descent CSV in <state_dir>/descents/. The spot and the start position
+  # are kept either way.
+  debug_files: false
   bag_state_hz: 25.0
   bag_frame_hz: 1.0
   # The scene camera's colour, camera_info and depth in the bag, for context.
