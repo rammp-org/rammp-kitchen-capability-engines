@@ -180,3 +180,13 @@ def test_once_the_chair_is_still_the_table_is_taken_again():
     assert not g.wants_looks
     (x, _, _), it = g.fixed
     assert x == pytest.approx(1.4 - 0.03) and it[0] == pytest.approx(1.75 - 0.03)  # the 3 cm, now in the fix
+
+
+def test_a_zone_is_cut_at_the_tables_front_edge_on_the_chairs_side():
+    import numpy as np
+
+    zone = [[0.2, -0.3, 0.7], [0.9, -0.3, 0.7], [0.9, 0.3, 0.7], [0.2, 0.3, 0.7]]
+    cut = G.clip_beyond(zone, (0.5, -1.0), (0.5, 1.0))  # the table's edge across x = 0.5, the chair at the origin
+    assert len(cut) == 4 and np.allclose(sorted(set(np.round(cut[:, 0], 6))), [0.5, 0.9])
+    assert np.allclose(cut[:, 2], 0.7)  # the table's height kept
+    assert len(G.clip_beyond(zone, (1.0, -1.0), (1.0, 1.0))) == 0  # all of it in front of the edge: nothing

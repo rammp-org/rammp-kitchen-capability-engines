@@ -205,9 +205,9 @@ def run(
             if zone is not None and g.fixed is not None:
                 key = (key, lined)
                 if lined:
-                    text = f"{task.item.capitalize()} is inside the square. Press {task.button} to open it here."
+                    text = f"{task.item.capitalize()} is inside the green area. Press {task.button} to open it here."
                 else:
-                    text = f"Drive until {task.item} is inside the square: anywhere in it, the arm can open it."
+                    text = f"Drive until {task.item} is inside the green area: anywhere in it, the arm can open it."
             if key != said and time.monotonic() - said_at >= PANEL_MIN_S:
                 # a task with no "anyway" (box opening) offers its button only once the chair is lined up
                 label = task.button if lined else task.anyway

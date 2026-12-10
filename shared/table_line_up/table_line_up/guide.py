@@ -393,6 +393,51 @@ class Outline:
 
 
 @dataclass(frozen=True)
+class Area:
+    """A filled polygon in source pixels on the camera image: a colour token, see-through, with a solid edge."""
+
+    pts: tuple
+    rgb: tuple
+    alpha: float = 0.3
+    width: int = 4
+    z: float = Z_LAYER
+
+    def draw(self, canvas, layout) -> None:
+        x0, y0, x1, y1 = layout.area
+        roi = canvas.img[y0:y1, x0:x1]
+        poly = np.round([np.asarray(layout.to_frame(p)) - (x0, y0) for p in self.pts]).astype(np.int32)
+        over = roi.copy()
+        cv2.fillPoly(over, [poly], canvas.c(self.rgb), cv2.LINE_AA)
+        roi[:] = cv2.addWeighted(over, self.alpha, roi, 1.0 - self.alpha, 0.0)
+        cv2.polylines(roi, [poly], True, canvas.c(self.rgb), canvas.px(self.width), cv2.LINE_AA)
+
+
+def clip_beyond(poly, a, b, away_from=(0.0, 0.0)):
+    """`poly` (x, y[, z] rows) cut by the line through a and b (x, y), the side `away_from` is not on kept
+    (Sutherland-Hodgman): the zone on the table's side of its front edge, the chair at base_link's origin."""
+    pts = np.asarray(poly, float)
+    ax, ay, bx, by = float(a[0]), float(a[1]), float(b[0]), float(b[1])
+
+    def side(p):
+        return (bx - ax) * (p[1] - ay) - (by - ay) * (p[0] - ax)
+
+    s0 = side(away_from)
+    if abs(s0) < 1e-9:
+        return pts
+    keep = [side(p) * s0 < 0 for p in pts]
+    out = []
+    for i in range(len(pts)):
+        p, q = pts[i], pts[(i + 1) % len(pts)]
+        kp, kq = keep[i], keep[(i + 1) % len(pts)]
+        if kp:
+            out.append(p)
+        if kp != kq:
+            sp, sq = side(p), side(q)
+            out.append(p + (q - p) * (sp / (sp - sq)))
+    return np.asarray(out, float)
+
+
+@dataclass(frozen=True)
 class TopCard:
     """A card (bottom right) from above, chair-fixed, its forward up: the table's edge and the item where they have
     to be (yellow, dashed) and where they are (blue; green once lined up), the chair as a chevron and the arm's base
@@ -515,7 +560,9 @@ def overlay(view: View, task: Task, panel_side: str = "right") -> Overlay:
     p = view.parking
     lined = p.state == PARKED if view.lined is None else view.lined
     layers = [OwnerChip(CHAIR, "", title=task.title)]
-    if view.target_px:
+    if view.target_px and view.lined is not None:
+        layers += [Area(line, style.SUCCESS) for line, _closed in view.target_px]  # a zone: the area to be in
+    elif view.target_px:
         lines, closed = zip(*view.target_px, strict=True)
         layers.append(Outline(lines, style.ACCENT_YELLOW, dashed=not lined, closed=closed))
     if view.live_px:
@@ -529,7 +576,7 @@ def overlay(view: View, task: Task, panel_side: str = "right") -> Overlay:
     elif lined:
         layers += [StatusPill("Lined up" if view.lined is None else "In reach"), PressBand(task.button, panel_side)]
     elif view.lined is not None:
-        hints = ("Drive until it is inside the square",)
+        hints = ("Drive until it is inside the green area",)
     elif p.state == SETTLING:
         hints = ("Hold still",)
     else:
@@ -738,7 +785,7 @@ class Guide:
         target_px = self._px(edge_t, ring_t)
         zone = self.zone_base is not None
         if zone:
-            target_px = self._px(None, np.asarray(self.zone_base, float))  # the zone alone: no exact spot
+            target_px = ()  # the zone alone, no exact spot: drawn below, cut at the table's front edge as it is now
         live_px = card_live = card_item = None
         if pose is not None:
             inv = pose.inverse()
@@ -747,6 +794,10 @@ class Guide:
             edge_n, ring_n = self._edge_and_ring(face_n, item_n, z)
             live_px = self._px(edge_n, ring_n) or None
             card_live, card_item = tuple(map(tuple, edge_n[:, :2])), item_n
+            if zone:
+                on_table = clip_beyond(self.zone_base, edge_n[0], edge_n[1])
+                if len(on_table) >= 3:
+                    target_px = self._px(None, on_table)
         far = max(float(edge_t[:, 0].max()), 0.9)  # the card frames the chair (x ~ 0) to just past the table's edge
         card = TopCard(
             card_live if zone and card_live is not None else tuple(map(tuple, edge_t[:, :2])),
