@@ -13,12 +13,25 @@ from test_dock_zone import EngineError, apply_instruction, fit_at, node_method
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from microwave_place import dock_guide as G  # noqa: E402
-from microwave_place import dock_zone, microwave_detection  # noqa: E402
+from microwave_place import dock_zone, fit_worker, microwave_detection  # noqa: E402
 
 BOUNDS = ((0.80, 0.90), (0.20, 0.30), (-5, 5))
 POSE_B = (0.790, -0.252, 1.2)
 TARGET = (0.85, 0.25, 0)
 MOVE = "Move the chair to the right, about 50 cm"
+
+
+@pytest.fixture(autouse=True)
+def fit_here(monkeypatch):
+    """locate's fits in this process, not fit_worker's: the fits here are fakes."""
+    monkeypatch.setattr(fit_worker, "start", lambda: None)
+    monkeypatch.setattr(
+        fit_worker,
+        "fit",
+        lambda shot, checkpoint=None: microwave_detection.fit_interior(
+            shot["depth_m"], shot["K"], shot["world_T_cam"], shot["mask"]
+        ),
+    )
 
 
 def guide():

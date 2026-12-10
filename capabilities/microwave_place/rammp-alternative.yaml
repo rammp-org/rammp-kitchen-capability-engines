@@ -22,16 +22,16 @@ container:
   # executable itself: never `ros2 launch`, which rejects them, nor `ros2 run`,
   # which as PID 1 swallows the stop signal and leaves the node to be SIGKILLed.
   command: ["/module_ws/install/microwave_place/lib/microwave_place/microwave_place_node"]
-  # state_dir: the plans, the start position and the descent recordings, kept across restarts.
+  # state_dir: the plans and the run bags, kept across restarts. /config/robot: the planner's config (planner_config).
   volumes:
     - ./config/robots/current:/config/robot:ro
     - /config/microwave_place:/config/microwave_place
-    - /tmp/microwave_data:/microwave_data
 # Defaults for every value a deployment may change per robot or from the sheppy
 # TUI; a profile can override only keys listed here. Hosts, ports and file
 # paths go here too, never hard-coded in the node.
 params:
-  pre_insert_back_m: 0.15
+  # in mock mode: each of its canned failures this many times before it succeeds (0: always succeeds)
+  mock_fail_repeat: 1
   ui_bridge_node_name: ui_bridge_node
   record_bag: true
   bag_frame_hz: 1.0
@@ -43,25 +43,16 @@ params:
   ui_test_mode: false
   # closed fingertips past the tool frame (m): the 2F-85 alone, so the sensor puck does not change it
   tip_past_tool: 0.05955
-  # contact: vz (m/s, + up) back up to this after moving down; 0.0 came 4.5 s late on the flatbot
-  vz_stop: -0.01
-  # the hold after contact, this far (m) below the contact point, while the gripper opens
-  hold_press: 0.003
-  # held in impedance at the start of the lowering this long (s); must end still
+  # take_out: held in impedance at the start of its last stretch in this long (s)
   settle_s: 0.2
-  # release_above_m < 0 only: contact more than this (m) above where the box's bottom meets the glass = not the glass
-  early_stop: 0.03
-  # joint impedance for the settle, lowering, hold, back-out and reset (one set: the stiffness never
-  # changes mid-place). Default: the driver's documented starting point (rammp_arm.IMPEDANCE)
-  impedance_kq: [80.0, 80.0, 80.0, 80.0, 30.0, 30.0, 30.0]
-  impedance_zeta: 0.5
+  # take_out's joint impedance torque limits (its stiffness: take_impedance_kq)
   impedance_torque_limit: [39.0, 39.0, 39.0, 39.0, 9.0, 9.0, 9.0]
-  # the hand's speed where the glass should be (m/s): what the contact test was tuned at
-  lower_speed: 0.12
-  # the plans (plans/, last_plan.json), the start position and the descent recordings (descents/)
+  # the lowering's speed (m/s), steady: the container meets the glass at it (over 0.03 is refused)
+  lowering_speed: 0.015
+  # the place's other streamed lines (over, in, out, and Get Ready's pull back): m/s on average
+  stream_speed: 0.15
+  # the plans (plans/, last_plan.json), the last dock check and the run bags
   state_dir: /config/microwave_place
-  # Must match the microwave capability's data_dir so door_common reads its door.json.
-  door_data_dir: /microwave_data
   # locate: the scene camera's depth and intrinsics (the 3D detections are not used)
   depth_topic: /scene_camera/depth/image_rect_raw
   camera_info_topic: /scene_camera/color/camera_info
@@ -69,51 +60,49 @@ params:
   # detect continuously until `frames` consecutive detected frames lie within agree_m / agree_deg of their
   # median (at most timeout_s)
   frames: 3
-  timeout_s: 20.0
-  agree_m: 0.01
-  agree_deg: 2.0
-  # SAM3's prompt for the whole oven (its outside, for the obstacles)
-  microwave_prompt: microwave
+  timeout_s: 10.0
+  agree_m: 0.02
+  agree_deg: 3.0
+  # added to the located opening and its glass (m, arm_mount x, y, z): this robot's scene camera's calibration error, and
+  # how low the place goes in. Per robot; gen_1_5's: the gripper's top goes in 5 cm under the top edge the camera sees
+  scene_offset_m: [0.0, 0.0, -0.038]
   # the tool this far (m) over the turntable glass on the line in, then lowered from there. The slot is tight:
   # the hand's upper finger reaches 7.3 cm above the tool frame under a 17.5 cm ceiling, a level container hangs
   # 5.9 cm under the tool and a sagging one 8.6 cm. 0.09: the finger 1.2 cm under the top, the level container
   # 3.1 cm and the sagging one 0.4 cm over the glass
   above: 0.09
-  # the line down is aimed this far (m) below the target; the contact stop ends it (0: down to 2 cm over the glass)
-  descent_m: 0.20
-  # the lowering ends with the container's base (5.9 cm under the tool) this far (m) over the glass and lets go
-  # there; the contact stop only ends it early. A sagging container's far edge is on the glass 1.5 to 2 cm before;
-  # the hand's underside stays 2 cm over the glass. < 0: lower until the contact stop instead (descent_m)
-  release_above_m: 0.01
-  # before the transit the hand pitches this far (deg) nose-up about the tool frame, and stays so until the release:
-  # a container sagging in the fingers (11 deg in the twin) then has its far edge 1.8 cm over the glass on the line
-  # in (at 6) instead of 0.4 cm. The release tilt takes it back out. 0: the hand as the grasp left it
-  pitch_up_deg: 0.0
   # the container's spot this far (m) back from the turntable's middle toward the opening, along the oven's axis
-  closer: 0.02
+  closer: 0.0
   # the hand's heading off the oven's axis (deg, + = left), tried in this order; the first that passes wins
-  heading_offsets_deg: [0.0]
-  # before the transit, the hand moved this far (cm) level to its left (- = right), tried in this order
-  # (each with every heading); the first that passes wins
-  side_shifts_cm: [3.0, -3.0, 6.0, -6.0, 9.0, -9.0]
+  heading_offsets_deg: [0.0, 5.0, -5.0, 10.0, -10.0]
   # the pre-insert pose's stand-off: the container's box this far (m) outside the oven's outer front (- = already
-  # in the mouth), tried in this order, each with every side shift and heading; the first that passes wins
+  # in the mouth), tried in this order, each with every heading; the first that passes wins
   insert_out_m: [0.03]
-  # the whole oven from the cavity fit (collision_world): the hollow cavity and the open door at true size on the
-  # arm model, every leg from the side shift to the back-out checked against them with the container in the hand;
-  # cuRobo gets the oven's body and the door. false: the scene's microwave box and door.json's door, first motion only
-  cavity_model: true
+  # ... and this far (m) further back
+  pre_insert_back_m: 0.15
+  # the place moves the hand at most this far (m) to the oven's left of where it starts: the open door is there
+  max_left_m: 0.02
+  # the lowering goes on this far (m) under where the container should meet the glass: a touch ends it, the tool's force
+  # this far (N) off what it was as the lowering began
+  touch_below_m: 0.03
+  touch_n: 6.0
+  # after the place: the joints the arm goes home to (rad; the gen_1_5 driver's home preset), at this much of cuRobo's
+  # speed
+  home_joints: [0.4711, -2.0048, 3.1208, -2.1846, 0.0614, -1.1793, 1.2785]
+  home_speed_scale: 0.5
+  # the search for a way in takes at most this long (s), then refuses with why nothing passed
+  plan_deadline_s: 5.0
+  # the active planner's config: the chair's and its user's collision boxes, which the place's moves keep clear of
   planner_config: /config/robot/curobo/planner.yaml
-  # ... the door's opening angle (deg): assumed, not observed
-  door_open_deg: 90.0
-  # ... cuRobo also gets the door swept this far (m) out of the oven, so its transit ends in a posture that keeps
-  # the forearm clear of the door on the line in; 0: the door only
-  door_sweep_m: 0.0
+  # the oven's shell around the cavity (m): the control panel right of it, the border over and under it, the walls
+  microwave_panel_width_m: 0.127
+  microwave_border_m: 0.0254
+  microwave_wall_m: 0.02
   # where the chair must stand: the located mouth's centre x (depth) and y (lateral, + = left of the arm) and the
-  # oven's inward heading (yaw), in arm_mount: the validated Gen 1.5 grab dock, with the mouth right of the arm; previously
-  # the left-side zone was twin-only. Outside the zone the place refuses before
-  # anything is planned. dock_check false: recorded, never refused
-  dock_check: true
+  # oven's inward heading (yaw), in arm_mount (microwave_grab's zone). true: outside it the place refuses before
+  # planning; false: recorded only -- the place starts straight in front of the hand wherever the chair stands, and its
+  # own checks refuse what doesn't fit
+  dock_check: false
   # the live line-up's time limit (s): the instruction on the panel follows the chair, then "Ready. Put the
   # container in?"; 0: refuse once with how to move the chair
   dock_line_up_s: 0.0
@@ -124,12 +113,12 @@ params:
   dock_depth_m: [0.85, 0.95]
   dock_lateral_m: [-0.30, -0.05]
   dock_yaw_deg: [-5.0, 5.0]
-  # the side shift and the transit: every arm and gripper link at least this far (m) from the microwave box
-  clear_min: 0.01
-  # the hand's tilt vs the start, anywhere on the transit and the lines (deg)
+  # every arm and gripper link and the held container at least this far (m) from the oven, the chair and its user, and
+  # what is left of the start, on every leg
+  clear_min: 0.005
+  # the hand's tilt vs the start, anywhere on the place's way in (deg)
   tilt_max_deg: 2.0
-  # the hand's peak speed (m/s; position control, min-jerk: about half of it on average) on the approach
-  # (side shift + transit + line in, one motion) and the back-out
+  # take_out: the hand's peak speed (m/s; position control, min-jerk: about half of it on average) on its lines
   insert_speed: 0.16
   # cuRobo approach and exit speeds as fractions of planned speed.
   take_approach_speed_scale: 0.3
@@ -226,6 +215,7 @@ publishes: [/microwave_place/status, /microwave_place/sam3_overlay]
 subscribes:
   - /tf
   - /tf_static
+  - /scene_camera/color/image_raw
   - /scene_camera/depth/image_rect_raw
   - /scene_camera/color/camera_info
   - /perception/object_detections_3d

@@ -116,6 +116,53 @@ def execute(motion, arm, model, plan, *, speed, max_scale=1.0, label, checkpoint
         raise motion.Refused(f"{label}: measured joints miss the checked endpoint")
 
 
+def _clearance_each(motion, model, held, name, samples, fingers, bodies, clear_min, checkpoint):
+    """check_route's smallest clearance of one leg, each box by itself: a joint step dq moves no point of the arm, the
+    gripper or the held container more than |dq| @ joint_radii, so a box with clearance d at one sample is at least
+    clear_min away at every later one until those bounds add up to d - clear_min, and is not computed there. The first
+    and last sample compute every box; the far boxes cost little else."""
+    Q = np.asarray(samples, dtype=float)
+    radii = motion.joint_radii_each(model, Q)
+    step = np.sum(np.abs(motion.wrap(np.diff(Q, axis=0))) * np.maximum(radii[:-1], radii[1:]), axis=1)
+    way = np.r_[0.0, np.cumsum(step)]  # the most any point can have moved by each sample
+    good_to = np.full(len(bodies), -1.0)  # per box: no need to look until `way` passes this
+    best = (9.0, "")
+    for k, q in enumerate(Q):
+        due = range(len(bodies)) if k in (0, len(Q) - 1) else np.nonzero(way[k] > good_to)[0]
+        if len(due) == 0:
+            continue
+        checkpoint()
+        these = [bodies[i] for i in due]
+        near = motion.finger_distances(model.rb, q, these, fingers)
+        if held is not None:
+            near = [min(pair) for pair in zip(near, held.distances(model.fk(q), these), strict=True)]
+        for i, here in zip(due, near, strict=True):
+            if not np.isfinite(here[0]):
+                raise motion.Refused(f"{name}: non-finite clearance")
+            best = min(best, here)
+            good_to[i] = way[k] + here[0] - clear_min
+        if best[0] < clear_min:
+            break  # refused already
+    return best
+
+
+def _clearance(motion, model, held, name, samples, fingers, bodies, checkpoint):
+    """check_route's smallest clearance of one leg, every box at every sample."""
+    best = (9.0, "")
+    for q in samples:
+        checkpoint()
+        d = motion.finger_clearance(model.rb, q, bodies, fingers)
+        if not np.isfinite(d[0]):
+            raise motion.Refused(f"{name}: non-finite arm clearance")
+        best = min(best, d)
+        if held is not None:
+            d = held.clearance(model.fk(q), bodies)
+            if not np.isfinite(d[0]):
+                raise motion.Refused(f"{name}: non-finite payload clearance")
+            best = min(best, d)
+    return best
+
+
 def check_route(motion, model, checker, held, legs, clear_min, checkpoint=lambda: None):
     """True-size checks shared by both directions. Only contact legs may omit floor boxes."""
     if not np.isfinite(clear_min) or clear_min < 0:
@@ -124,21 +171,15 @@ def check_route(motion, model, checker, held, legs, clear_min, checkpoint=lambda
     hard = [b for b in checker.bodies if b[1] not in floor]
     worst = {}
     for name, qs, fingers, carrying, on_floor in legs:
-        best = (9.0, "")
         bodies = hard if on_floor else checker.bodies
         if carrying and held is None:
             raise motion.Refused(f"{name}: held-container model missing")
-        for q in motion.dense(qs, motion.LINE_STEP_DEG):
-            checkpoint()
-            d = motion.finger_clearance(model.rb, q, bodies, fingers)
-            if not np.isfinite(d[0]):
-                raise motion.Refused(f"{name}: non-finite arm clearance")
-            best = min(best, d)
-            if carrying:
-                d = held.clearance(model.fk(q), bodies)
-                if not np.isfinite(d[0]):
-                    raise motion.Refused(f"{name}: non-finite payload clearance")
-                best = min(best, d)
+        samples = motion.dense(qs, motion.LINE_STEP_DEG)
+        payload = held if carrying else None
+        if hasattr(motion, "joint_radii_each") and (payload is None or hasattr(payload, "distances")):
+            best = _clearance_each(motion, model, payload, name, samples, fingers, bodies, clear_min, checkpoint)
+        else:
+            best = _clearance(motion, model, payload, name, samples, fingers, bodies, checkpoint)
         worst[name] = [float(best[0]), best[1]]
         if best[0] < clear_min:
             raise motion.StageFailed(

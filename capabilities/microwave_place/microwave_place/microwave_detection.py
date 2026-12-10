@@ -28,9 +28,11 @@ Steps
      is, its turn about vertical) to overlap the mask best (intersection over union, from several
      starting turns). Nothing picks edges or sides: whatever stands in front of part of the opening only
      takes that part out of the mask.
-  3. Depth checks that one fit: the frame around the opening lies on its plane, and what is seen
+  3. Its turn and the frame's depth from the front face just above the opening, in depth: the mask's
+     outline reads the turn several degrees off. Then its place across and up from the mask again.
+  4. Depth checks that one fit: the frame around the opening lies on its plane, and what is seen
      through it lies within the oven's depth behind it.
-  4. The point: centred sideways, half-way from the frame plane to the back wall, on the floor
+  5. The point: centred sideways, half-way from the frame plane to the back wall, on the floor
      (the turntable glass).
 Any requirement that fails: not detected. Nothing is guessed.
 """
@@ -114,44 +116,56 @@ def _upright_rect(yaw, cx, cy, cz):
 
 PANEL_GAP = 0.038  # m: the control panel's face starts this far right of the opening's right edge, RECESS proud of
 # the frame (the strip between is at the frame's depth; the robot's scene depth, 2026-12-06)
-PANEL = (PANEL_GAP + 0.01, 0.11)  # m: the face is looked for from this to this right of the opening's right edge
-PANEL_NEAR = 0.06  # ... within this (m) of where the mask fit has it (RECESS in front of the frame plane) ...
-PANEL_TOL = 0.004  # ... as the plane most depth points lie within this (m) of ...
-PANEL_MIN = 150  # ... at least this many, or the mask fit stands as it is
-PANEL_MAX_TILT_DEG = 3.0  # that plane must be upright ...
-PANEL_MAX_TURN_DEG = 12.0  # ... and within this of the mask fit's heading
+RIM = 0.035  # m: the front face is looked for this far above the opening, over the opening's width (below it the
+# robot's depth has no face: it smears between the lip, the table and the cavity floor; 2026-12-07)
+RIM_INSET = 0.01  # ... less this (m) at each side, clear of the corners ...
+RIM_HINGE = 0.08  # ... and less this (m) at the hinge end (the oven's left): the open door's depth smears into it
+# (6 mm near by the opening's edge, from 5 cm in, on the robot, 2026-12-07)
+RIM_NEAR = (0.06, 0.02)  # ... within this (m) of the fit's frame plane: on the first pass, then on the later ones
+RIM_TOL = 0.003  # ... as the straight line most depth points lie within this (m) of, seen from above ...
+RIM_MIN = 120  # ... at least this many (the robot sees 120 to 800 in one frame, fewer from further away; with the
+# depth thinned to that many the turn is as good: 8 parked chairs against the closed door's front, 2026-12-09) ...
+RIM_SPAN = 0.15  # ... and spread at least this far (m) across the opening
+RIM_MAX_TURN_DEG = 12.0  # and its turn must be within this of the mask fit's heading
 
 
-def _panel_plane(P, p):
-    """The control panel's face from depth, for the opening pose p of the mask fit: (the level unit normal into the
-    oven, a point on the face, the number of depth points on it), or None when it isn't seen well enough. P: the
-    frame's depth points in world. The face is parallel to the opening's frame and RECESS in front of it."""
-    _, n, w = _upright_rect(*p)
-    rel = P - np.asarray(p[1:])
-    a, s, z = rel @ w, rel @ n, rel[:, 2]
-    right = -OPENING[0] / 2
-    near = (a < right - PANEL[0]) & (a > right - PANEL[1]) & (z > 0.03) & (z < OPENING[1] - 0.03)
-    Q = P[near & (np.abs(s + RECESS) < PANEL_NEAR)]
-    if len(Q) < PANEL_MIN:
+def _rim_plane(P, p):
+    """The front face just above the opening, from depth, for the opening pose p of the mask fit: (the
+    level unit normal into the oven, a point on the frame plane, the number of depth points used), or None when it
+    isn't seen well enough. P: depth points in world outside the cavity mask. The face spans the opening's width
+    (30 cm), so its turn about vertical is far steadier than the panel's (a 6 cm patch): depth along the axis is
+    regressed on the position across."""
+    yaw, b = float(p[0]), np.asarray(p[1:], float)
+    used = 0
+    for near in (RIM_NEAR[0], RIM_NEAR[1], RIM_NEAR[1]):
+        n = np.array([np.cos(yaw), np.sin(yaw), 0.0])
+        w = np.array([-np.sin(yaw), np.cos(yaw), 0.0])
+        rel = P - b
+        a, s, z = rel @ w, rel @ n, rel[:, 2]
+        strip = (z > OPENING[1]) & (z < OPENING[1] + RIM) & (np.abs(s) < near)
+        strip &= (a > RIM_INSET - OPENING[0] / 2) & (a < OPENING[0] / 2 - max(RIM_INSET, RIM_HINGE))
+        if strip.sum() < RIM_MIN:
+            return None
+        a, s = a[strip], s[strip]
+        rng, keep = np.random.default_rng(0), None
+        for _ in range(200):  # the line s = slope * a + offset with the most points on it
+            i, j = rng.choice(len(a), 2, replace=False)
+            if abs(a[i] - a[j]) < 0.05:
+                continue
+            slope = (s[i] - s[j]) / (a[i] - a[j])
+            on = np.abs(s - slope * a - (s[i] - slope * a[i])) < RIM_TOL
+            if keep is None or on.sum() > keep.sum():
+                keep = on
+        if keep is None or keep.sum() < RIM_MIN or np.ptp(a[keep]) < RIM_SPAN:
+            return None
+        slope, offset = np.polyfit(a[keep], s[keep], 1)
+        used = int(keep.sum())
+        # the face lies at s = slope * a + offset: turned -atan(slope) from this pass's heading, `offset` along it
+        b = b + n * offset
+        yaw = yaw - float(np.arctan(slope))
+    if abs(np.degrees(yaw - float(p[0]))) > RIM_MAX_TURN_DEG:
         return None
-    rng, best = np.random.default_rng(0), None
-    for _ in range(100):
-        t = Q[rng.choice(len(Q), 3, replace=False)]
-        m = np.cross(t[1] - t[0], t[2] - t[0])
-        if np.linalg.norm(m) < 1e-9:
-            continue
-        on = np.abs((Q - t[0]) @ (m / np.linalg.norm(m))) < PANEL_TOL
-        if best is None or on.sum() > best.sum():
-            best = on
-    if best is None or best.sum() < PANEL_MIN:
-        return None
-    c = Q[best].mean(axis=0)
-    m = np.linalg.svd(Q[best] - c)[2][-1]
-    m = m if m @ n > 0 else -m
-    level = np.r_[m[:2], 0.0] / np.linalg.norm(m[:2])
-    if abs(m[2]) > np.sin(np.radians(PANEL_MAX_TILT_DEG)) or level @ n < np.cos(np.radians(PANEL_MAX_TURN_DEG)):
-        return None
-    return level, c, int(best.sum())
+    return np.array([np.cos(yaw), np.sin(yaw), 0.0]), b, used
 
 
 AREA_STARTS_DEG = tuple(range(-60, 61, 15))  # the fit's starting turns, about facing the camera
@@ -181,9 +195,9 @@ def fit_interior(depth_m, K, world_T_cam, cavity_mask):
 
     The opening is a rectangle of known size (OPENING) standing upright. Its pose (the middle of its bottom
     edge, and its turn about vertical) is the one whose projection overlaps the cavity mask best
-    (intersection over union, from each of AREA_STARTS_DEG); nothing else picks it. Depth then checks that
-    one fit: the frame around the opening must lie on its plane, and what is seen through it must lie inside
-    the oven's depth behind it.
+    (intersection over union, from each of AREA_STARTS_DEG), then turned and moved along its axis onto the
+    front face depth sees above the opening (_rim_plane). Depth then checks that one fit: the frame around the
+    opening must lie on its plane, and what is seen through it must lie inside the oven's depth behind it.
 
     Returns, in world: point (where the container goes), insertion_axis, lateral_axis_left, opening_corners
     (bottom-right, bottom-left, top-left, top-right in the frame plane, as seen from the front), floor_z,
@@ -264,29 +278,30 @@ def fit_interior(depth_m, K, world_T_cam, cavity_mask):
             f"the known-size opening overlaps the cavity mask {best_overlap:.2f} at best (need {AREA_MIN_OVERLAP})"
         )
 
-    # 1b. where depth sees the control panel's face, it gives the oven's turn and the frame's depth: the mask's
-    # outline gives them poorly (on the robot's frames of 2026-12-06 its turn was 2 to 6 deg off the face's, the
-    # panel's edge hiding the opening's right side). Then only the opening's place across and up is left to the mask.
-    yaw_mask, panel = float(p[0]), _panel_plane(Pw[valid].astype(float), p)
-    if panel is not None:
-        n1, face, panel_points = panel
-        yaw1 = float(np.arctan2(n1[1], n1[0]))
-        w1 = np.array([-np.sin(yaw1), np.cos(yaw1), 0.0])
-        b1 = p[1:] + n1 * (RECESS - n1 @ (p[1:] - face))  # onto the frame plane, RECESS behind the face
+    # 1b. the front face above the opening gives the oven's turn and the frame's depth, from depth; then only the
+    # opening's place across and up is left to the mask, whose outline, 70 px wide, reads the turn 3 to 5 deg off (the
+    # panel's edge hides the opening's right side; 2026-12-09). Not seen well enough: not detected, nothing stands in.
+    yaw_mask = float(p[0])
+    rim = _rim_plane(Pw[valid & (out_px >= RING[0])].astype(float), p)
+    if rim is None:
+        raise NotDetected("the oven's front face above the opening isn't seen well enough for its turn")
+    n1, on_frame, rim_points = rim
+    yaw1 = float(np.arctan2(n1[1], n1[0]))
+    w1 = np.array([-np.sin(yaw1), np.cos(yaw1), 0.0])
+    b1 = p[1:] - n1 * (n1 @ (p[1:] - on_frame))  # onto the frame plane
 
-        def placed(q):
-            return np.r_[yaw1, b1 + q[0] * w1 + np.array([0.0, 0.0, q[1]])]
+    def placed(q):
+        return np.r_[yaw1, b1 + q[0] * w1 + np.array([0.0, 0.0, q[1]])]
 
-        r = minimize(
-            lambda q: 1.0 - overlap(placed(q), panel_edge=True),
-            np.zeros(2),
-            method="Nelder-Mead",
-            options=dict(initial_simplex=np.array([[0.0, 0.0], [0.02, 0.0], [0.0, 0.02]]), xatol=1e-4, fatol=1e-5),
-        )
-        if 1.0 - r.fun >= AREA_MIN_OVERLAP:
-            p, best_overlap = placed(r.x), 1.0 - float(r.fun)
-        else:
-            panel = None
+    r = minimize(
+        lambda q: 1.0 - overlap(placed(q), panel_edge=True),
+        np.zeros(2),
+        method="Nelder-Mead",
+        options=dict(initial_simplex=np.array([[0.0, 0.0], [0.02, 0.0], [0.0, 0.02]]), xatol=1e-4, fatol=1e-5),
+    )
+    if 1.0 - r.fun < AREA_MIN_OVERLAP:
+        raise NotDetected(f"the opening turned as the front face is overlaps the cavity mask {1.0 - r.fun:.2f} at best")
+    p, best_overlap = placed(r.x), 1.0 - float(r.fun)
 
     # 2. depth checks that fit
     C, n, w = _upright_rect(*p)
@@ -329,8 +344,8 @@ def fit_interior(depth_m, K, world_T_cam, cavity_mask):
             behind_share=share,
             frame_off_cm=None if frame_off is None else round(frame_off * 100, 2),
             frame_depth_points=int(on.sum()),
-            # the control panel's face (None: not seen, the mask fit stands) and the turn the mask alone gave
-            panel_points=None if panel is None else panel_points,
+            # depth points on the front face above the opening, and the turn the mask alone gave
+            rim_points=rim_points,
             mask_yaw_deg=round(float(np.degrees(yaw_mask)), 2),
         ),
         edges=[],
@@ -348,6 +363,8 @@ SAM3_IMAGE_TOPIC = "/scene_camera/color/image_raw"
 SAM3_THRESHOLD = 0.5  # SAM3 keeps objects scoring at least this (the cavity scored 0.82-0.95 in the recordings)
 SAM3_WAIT_S = 2.0  # the SAM3 service must be up within this
 PAIR_MAX_S = 0.01  # the depth frame paired with SAM3's color frame: stamps this close (the camera stamps both alike)
+NOT_OPEN_FRAMES = 4  # SAM3 finding no cavity at all in this many frames running, none found before: not open
+DEPTH_POOL = 4  # depth frames up to SAM3's (0.3 s), their median per pixel: the turn then spreads 0.4 deg, not 0.9
 DEPTH_KEEP = 180  # retain up to 6 s at 30 Hz for pairing with a slow detector reply
 
 
@@ -373,6 +390,14 @@ def cavity_mask_from_detect(response, prompt=None):
     labels = labels.reshape(img.height, img.step // 2)[:, : img.width]
     top = max(objects, key=lambda o: o.score)
     return labels == top.mask_id
+
+
+def _pooled(frames):
+    """The median per pixel of the depth frames that see anything there (0: none does), float32."""
+    a = np.sort(np.stack(frames), axis=0)  # the unseen (0) first
+    seen = np.count_nonzero(a, axis=0)
+    middle = len(a) - seen + np.maximum(seen - 1, 0) // 2
+    return np.take_along_axis(a, np.minimum(middle, len(a) - 1)[None], axis=0)[0].astype(np.float32)
 
 
 class SceneCamera:
@@ -471,7 +496,11 @@ class SceneCamera:
         T = np.eye(4)
         T[:3, :3] = _Rot.from_quat([t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w]).as_matrix()
         T[:3, 3] = [t.translation.x, t.translation.y, t.translation.z]
-        depth_m = self._bridge.imgmsg_to_cv2(depth).astype(np.float32) * DEPTH_SCALE[depth.encoding]
+        with self._lock:
+            pool = [m for m in self._depths if _stamp(m) <= _stamp(depth) and m.encoding == depth.encoding][
+                -DEPTH_POOL:
+            ]
+        depth_m = _pooled([self._bridge.imgmsg_to_cv2(m) for m in pool]) * DEPTH_SCALE[depth.encoding]
         if depth_m.shape != mask.shape:
             raise NotLocated(f"SAM3's mask is {mask.shape[::-1]} px, the depth image {depth_m.shape[::-1]}")
         K = np.array(info.k, float).reshape(3, 3)
@@ -492,10 +521,10 @@ def locate(
     sam3_threshold=SAM3_THRESHOLD,
     sam3_image_topic=SAM3_IMAGE_TOPIC,
     camera=None,
-    extra_prompt=None,
     checkpoint=lambda: None,
     min_span_s=0.0,
     max_sample_gap_s=None,
+    offset_m=None,
 ):
     """The interior in `frame` (gravity-aligned, z up: arm_mount) from the scene camera, inside a
     running action of `engine`. topics: (depth, camera_info, object_detections_3d); the 3D detections
@@ -504,16 +533,20 @@ def locate(
     from TF at the stamp (fit_interior). When more frames are needed, the next call can overlap fitting. It
     stops at the first `frames` consecutive detected frames that agree: every point within agree_m of
     their median, every insertion axis within agree_deg of their median heading. Frames that are not
-    detected are skipped. None such within timeout_s: NotLocated. With extra_prompt (the oven's body,
-    "microwave", for the obstacles): one frame of it first (SAM3 can't return it in the same call: the
-    cavity lies inside it), returned as "body". camera: a SceneCamera to use (None: one is made).
+    detected are skipped. None such within timeout_s, or no cavity at all in the first NOT_OPEN_FRAMES:
+    NotLocated. The fits run in fit_worker's process. camera: a SceneCamera to use (None: one is made).
     With min_span_s > 0, require fits over that span and compare each against the first fit's pose.
     Samples can miss a frame; with max_sample_gap_s set, a longer gap restarts the agreement window.
+    offset_m: the opening and its glass moved by this (x, y, z in `frame`), the camera's calibration error.
 
     Returns {point, insertion_axis, floor_z (medians of the frames used), frames (used), detected,
     spread_m, spread_deg, fit (the used frame's fit_interior result nearest the median point), scene (that
-    frame: depth_m, K, world_T_cam, mask, stamp), body}; raises NotLocated."""
+    frame: depth_m, K, world_T_cam, mask, stamp)}; raises NotLocated."""
     import time
+
+    from . import fit_worker
+
+    fit_worker.start()
 
     def medians(items):
         pts = np.array([r["point"] for r, _ in items])
@@ -529,21 +562,7 @@ def locate(
     prompts = [sam3_prompt]
     found, misses, asked = [], [], 0
     deadline = time.monotonic() + timeout_s
-    body_shot = None
-    if extra_prompt:
-        body_pending = camera.request([extra_prompt])
-        pending = camera.request(prompts)
-        while body_shot is None:
-            checkpoint()
-            body_shot, why = camera.collect(body_pending, [extra_prompt], deadline)
-            if body_shot is None:
-                if why is None:
-                    camera.cancel(pending)
-                    raise NotLocated(f"no SAM3 {extra_prompt!r} frame in {timeout_s:.0f} s")
-                misses.append(why)
-                body_pending = camera.request([extra_prompt])
-    else:
-        pending = camera.request(prompts)
+    pending = camera.request(prompts)
     window = None
     while time.monotonic() < deadline:
         checkpoint()
@@ -554,6 +573,12 @@ def locate(
         asked += 1
         if shot is None:
             misses.append(why)
+            if (
+                not found
+                and len(misses) >= NOT_OPEN_FRAMES
+                and all(m.startswith("SAM3 found no") for m in misses[-NOT_OPEN_FRAMES:])
+            ):
+                raise NotLocated(f"can't see inside the microwave in {NOT_OPEN_FRAMES} frames: is its door open?")
             pending = camera.request(prompts)
             continue
         if min_span_s and found:
@@ -568,7 +593,7 @@ def locate(
         if len(found) + 1 < frames:
             pending = camera.request(prompts)
         try:
-            found.append((fit_interior(shot["depth_m"], shot["K"], shot["world_T_cam"], shot["mask"]), shot))
+            found.append((fit_worker.fit(shot, checkpoint), shot))
         except NotDetected as e:
             misses.append(str(e))
             log(f"frame not detected: {e}")
@@ -608,8 +633,8 @@ def locate(
         f"located: {frames} consecutive frames agree (detected {len(found)} of {asked}), cm from their median: "
         f"{np.round(off_m * 100, 1).tolist()}, deg: {np.round(off_deg, 1).tolist()}"
     )
-    fit, shot = window[int(np.argmin(off_m))]
-    return dict(
+    fit, shot = window[int(np.argmin(off_deg))]  # the median turn's own frame: the turn is the noisier
+    loc = dict(
         point=mid.tolist(),
         insertion_axis=[float(np.cos(yaw)), float(np.sin(yaw)), 0.0],
         floor_z=float(np.median([r["floor_z"] for r, _ in window])),
@@ -620,5 +645,20 @@ def locate(
         spread_deg=float(np.max(off_deg)),
         fit=fit,
         scene=shot,
-        body=body_shot,
     )
+    return loc if offset_m is None or not np.any(offset_m) else moved(loc, offset_m)
+
+
+def moved(loc, offset_m):
+    """locate's result with the opening and its glass moved by `offset_m` (x, y, z)."""
+    off = np.asarray(offset_m, dtype=float)
+    fit = dict(loc["fit"])
+    fit["point"] = (np.asarray(fit["point"], dtype=float) + off).tolist()
+    fit["opening_corners"] = (np.asarray(fit["opening_corners"], dtype=float) + off).tolist()
+    fit["floor_z"] = float(fit["floor_z"]) + float(off[2])  # the glass too: every height is taken from it
+    return {
+        **loc,
+        "fit": fit,
+        "floor_z": float(loc["floor_z"]) + float(off[2]),
+        "point": (np.asarray(loc["point"], dtype=float) + off).tolist(),
+    }

@@ -164,104 +164,39 @@ def test_stand_off_search_is_ordered_and_only_shortens_the_configured_reach():
         planner.stand_offs(float("nan"))
 
 
-def test_measured_state_place_refuses_new_descent_collision_before_lowering(monkeypatch, tmp_path):
-    """Load the production action with only ROS imports stubbed; execute on a numerical fake arm."""
-    import importlib.util
-    from pathlib import Path
-    from types import ModuleType
+@pytest.mark.parametrize("seed", range(6))
+def test_checking_only_the_boxes_that_may_be_near_finds_the_same_clearance(motion, seed):
+    """check_route with joint_radii_each skips a box until the joints have moved far enough to be near it: on a point
+    moved by two joints past random boxes, the refusals are the same as with every box at every sample, and an accepted
+    leg is clear by clear_min everywhere."""
+    rng = np.random.default_rng(seed)
+    at = lambda q: np.array([np.cos(q[0]) * q[1], np.sin(q[0]) * q[1], 0.0])  # noqa: E731
+    boxes = [(rng.uniform(-1.0, 1.0, 2), f"box_{k}") for k in range(8)]
+    asked = []
 
-    engine = ModuleType("capability_engine")
-    engine.sim = SimpleNamespace(JOINT_LIMIT_MARGIN_RAD=0.1)
-    interface = ModuleType("capability_engine.arm")
-    for index, name in enumerate(("HOLD_LEVEL", "IMPEDANCE", "LATEST_WINS", "POSITION", "SUCCESSFUL")):
-        setattr(interface, name, index)
-    driver = ModuleType("capability_engine.driver_state")
-    driver.EStopped = Refused
-    driver.Refused = Refused
-    robot = ModuleType("rammp_arm")
-    robot.CONTINUOUS = [0, 2, 4, 6]
-    robot.JOINTS = [f"j{i}" for i in range(7)]
-    robot._unwrap_from = lambda q, qs: np.asarray(qs)
-    robot.IMPEDANCE = {}
-    robot.CART_SPEED = 0.16
-    parent = ModuleType("measured_place_test")
-    parent.__path__ = []
-    parent.microwave_detection = SimpleNamespace(RECESS=0.0286)
-    for name, module in [
-        ("capability_engine", engine),
-        ("capability_engine.arm", interface),
-        ("capability_engine.driver_state", driver),
-        ("rammp_arm", robot),
-        (parent.__name__, parent),
-    ]:
-        monkeypatch.setitem(sys.modules, name, module)
-    path = Path(__file__).parents[3] / "capabilities/microwave_place/microwave_place/place_motion.py"
-    spec = importlib.util.spec_from_file_location("measured_place_test.place_motion", path)
-    pm = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, spec.name, pm)
-    spec.loader.exec_module(pm)
-    monkeypatch.setattr(pm, "SETTLE_AFTER_S", 0.0)
-    q0 = np.array([0.0, 0, 0.1, 0, 0, 0, 0])
-    pre = np.array([0.02, 0, 0.1])
-    target = np.array([0.06, 0, 0.1])
-    arm = SimpleNamespace(q=q0.copy(), not_ready=lambda: None)
-    arm.raw_joints = lambda: arm.q.copy()
+    def distances(rb, q, bodies, fingers):
+        asked.extend(name for _, name in bodies)
+        return [(float(np.linalg.norm(at(q)[:2] - where)) - 0.05, f"point vs {name}") for where, name in bodies]
 
-    def transit(goal, quat, seed, **kwargs):
-        assert kwargs["hold"] == interface.HOLD_LEVEL
-        np.testing.assert_array_equal(seed, arm.q)
-        qs = np.array([seed, np.r_[goal, seed[3:]]])
-        return SimpleNamespace(success=True, q=qs, t=[0.0, 1.0], qd=np.zeros_like(qs))
+    motion.finger_clearance = lambda rb, q, bodies, fingers: min(distances(rb, q, bodies, fingers))
+    motion.finger_distances = distances
+    motion.wrap = lambda d: d
+    motion.StageFailed = type("StageFailed", (Refused,), {"__init__": lambda self, *a: Refused.__init__(self, *a)})
+    t = np.linspace(0.0, 1.0, 200)[:, None]
+    legs = [("leg", np.hstack([rng.uniform(-2, 2) + 2.0 * t, 0.4 + 0.5 * t]), True, False, False)]
+    model, checker = SimpleNamespace(rb=None, fk=lambda q: q), SimpleNamespace(bodies=boxes)
 
-    def execute(names, points, **kwargs):
-        arm.q = np.array(list(points)[-1][1])
-        return SimpleNamespace(error_code=interface.SUCCESSFUL)
+    def verdict():
+        asked.clear()
+        try:
+            return planner.check_route(motion, model, checker, None, legs, 0.02)["leg"]
+        except Refused as error:
+            return str(error).split()[0], None
 
-    arm.plan_to_pose = Mock(side_effect=transit)
-    arm.execute_joint_trajectory = Mock(side_effect=execute)
-    model = SimpleNamespace(fk=pose, ik=lambda pos, quat, seed, **kwargs: np.r_[pos, seed[3:]])
-    down_starts = []
-
-    def down(model, q, *args):
-        down_starts.append(q.copy())
-        qs = [q.copy(), q - [0, 0, 0.02, 0, 0, 0, 0]]
-        return (([0.1, 0.08], qs), qs, 1)
-
-    monkeypatch.setattr(pm, "plan_down", down)
-    monkeypatch.setattr(pm, "lower", Mock())
-    monkeypatch.setattr(pm, "release_and_back_out", Mock())
-    phases = []
-
-    def check(phase, qs, carrying, fingers, on_floor):
-        phases.append(phase)
-        if phase == "descent":
-            raise pm.Refused("measured descent hits microwave_top")
-
-    cand = dict(
-        heading=np.array([1.0, 0, 0]),
-        pre=pre,
-        target=target,
-        quat=Rotation.from_matrix(pose(q0)[:3, :3]).as_quat(),
-        shift=[q0],
-    )
-    nominal = transit(pre, cand["quat"], q0, hold=interface.HOLD_LEVEL)
-    cfg = dict(insert_speed=0.1, tilt_max_deg=5.0, check_actual=check)
-    with pytest.raises(pm.Refused, match="measured descent hits"):
-        pm.run_place(
-            arm,
-            model,
-            q0,
-            SimpleNamespace(floor_z=0.0),
-            cand,
-            nominal,
-            cfg,
-            SimpleNamespace(checkpoint=lambda: None, progress=lambda *args: None),
-            lambda text: None,
-            tmp_path,
-            {"line": [q0]},
-        )
-    np.testing.assert_allclose(down_starts[0][:3], target)
-    assert "transit" in phases and "line in" in phases and "descent" in phases
-    pm.lower.assert_not_called()
-    pm.release_and_back_out.assert_not_called()
-    assert arm.execute_joint_trajectory.call_count == 2
+    every, n_every = verdict(), len(asked)
+    motion.joint_radii_each = lambda model, Q: np.c_[np.abs(Q[:, 1]) + 0.01, np.ones(len(Q))]
+    skipped, n_skipped = verdict(), len(asked)
+    assert (skipped[1] is None) == (every[1] is None)
+    if every[1] is not None:
+        assert skipped[0] >= every[0] - 1e-12 and every[0] >= 0.02
+        assert n_skipped < n_every / 2

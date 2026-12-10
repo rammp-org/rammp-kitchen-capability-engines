@@ -45,24 +45,54 @@ spec.loader.exec_module(T)
             "straight ahead",
         ),
         (
-            "nothing passed: shift +0 heading +0 transit: x; shift +5 heading +0 line: y",
+            "no way in found in 5 s: transit: the arm can't go straight to the opening (40% of the way) (5 of 9 "
+            "tries); route: line in clearance 0.1 cm < 0.5 (the container vs microwave_top) (4 of 9 tries)",
             "microwave",
             "No safe way to put the container in the microwave",
             "door fully open",
         ),
         (
-            "STOPPED: the hand stopped at tool z=0.210, 4 cm above where the bottom meets the table -- it hit "
-            "something else; NOT letting go (holding in impedance)",
+            "no way in found: the way in goes left of where the arm starts, and it only moves right: route: line in "
+            "clearance 0.1 cm < 0.5 (the container vs left_of_start_door_5) (9 of 9 tries)",
             "microwave",
-            "touched something 4 cm above the turntable",
-            "inside the microwave",
+            "too far to the left",
+            "to the left",
         ),
         (
-            "STOPPED, nothing moved: the driver did not take the approach (FAULTED). The driver rejects goals while "
-            "the arm is FAULTED: clear the fault on the arm, then re-run the place",
+            "can't see inside the microwave in 4 frames: is its door open?",
             "microwave",
-            "may have a fault",
-            "Clear the fault",
+            "couldn't see inside the microwave",
+            "door is fully open",
+        ),
+        (
+            "STOPPED holding the container: approach: force 13.1 N off its start at 62% -- stopped, HOLDING HERE",
+            "microwave",
+            "unexpected push (13.1 N)",
+            None,
+        ),
+        (
+            "STOPPED holding the container: approach: 31 mm / 2.0 deg off at 62% -- stopped, HOLDING HERE",
+            "microwave",
+            "strayed from its path",
+            None,
+        ),
+        (
+            "STOPPED in the oven, holding the container, not let go: route: opening clearance 0.2 cm < 0.5 (x vs y)",
+            "microwave",
+            "isn't room to open the gripper",
+            None,
+        ),
+        (
+            "STOPPED, gripper open, hand NOT backed out: back-out: the arm can't go straight 6 cm of 8 cm",
+            "microwave",
+            "can't come straight back out",
+            "Bring the hand out",
+        ),
+        (
+            "STOPPED, hand NOT backed out: the gripper only opened to 0.80 (asked 0.50)",
+            "microwave",
+            "only opened part way (0.80)",
+            None,
         ),
         (
             "STOPPED: the approach did not complete (swing: STOPPED (-11 halted: unexpected contact))",

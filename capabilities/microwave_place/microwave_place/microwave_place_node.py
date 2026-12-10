@@ -1,34 +1,31 @@
 """The microwave_place capability: put the held container into the open microwave, and take it out again.
 
-  microwave_detection.py   where the microwave is, from the scene camera (SAM3 masks + depth)
-  place_motion.py          planning, checking and running the arm (Walter Hsieh's place_container motion,
-                           with the transit, the straight lines and the release the microwave needs)
-  rim_detection.py         take_out: where the container's rim is, from the wrist camera (grab_container's SAM3
-                           rim detection)
+  microwave_detection.py   where the microwave is, from the scene camera (SAM3's mask + depth)
+  place_motion.py          the place: planning, checking and running the arm
+  left_wall.py             what the place may not go left of; the chair's and its user's boxes
+  stream.py                the place's streamed motions, the force watched
+  ready.py                 Get Ready for Microwave: the arm to where the place starts
+  fit_worker.py, plan_worker.py  the fit and the search, each in a process of its own
+  rim_detection.py         take_out: where the container is, from the wrist camera
   take_out.py              take_out: planning and running the arm
   microwave_place_node.py  this action server: parameters, the actions, the plan and state files
 
 Everything is in arm_mount (x forward, y left, z up).
 
-Action:
-  place    the tupperware, gripped by its side (after grab_container), into the open microwave:
-             1. locate (microwave_detection.locate): the opening's known size fitted to SAM3's cavity mask,
-                frame after frame until `frames` consecutive detected frames agree (agree_m / agree_deg);
-             2. obstacles: the microwave box from SAM3's "microwave" mask and the shared open-door/body model
-                from the microwave's door.json; only the side shift and transit are collision-checked;
-             3. plan (place_motion.search_place): for each of side_shifts_cm (the hand moved level to its
-                left first) and each of heading_offsets_deg: the side shift, the target and pre-insert pose
-                reachable, the straight line in, cuRobo's level transit to the pre-insert pose;
-                then check the side shift and
-                the transit clear_min from the microwave box, the tilt within tilt_max_deg everywhere, the line
-                in ending on the target, the line down, the release tilt and the back-out planned (none of
-                them collision-checked). The first that passes wins. A dry run stops here and returns the plan
-                (also written to state_dir/plans);
-             4. with execute (place_motion.run_place): the side shift, cuRobo's transit and the line in as ONE
-                motion (insert_speed peak), the impedance lowering until the glass stops it, the gripper opened
-                to RELEASE_OPEN in place (still in impedance), the hand pitched RELEASE_TILT_DEG nose-down
-                (impedance) so the container slides off, a stop, then position control and the level line back
-                out, the hand kept tilted, to above the pre-insert pose.
+Actions:
+  get_ready the held container to where the place starts (ready.py), the gripper not touched.
+
+  place    the held tupperware, from where get_ready leaves it, into the open microwave:
+             1. locate (microwave_detection.locate): the opening's known size fitted to SAM3's cavity mask and depth,
+                until `frames` consecutive detected frames agree (agree_m / agree_deg);
+             2. plan (place_motion.search_place), at most plan_deadline_s: for each heading and reach, straight over
+                to in front of the opening, straight in, down, let go, and back out; every leg checked on the arm
+                model against the oven, everything more than max_left_m left of the start (the open door is there:
+                left_wall), and the chair and its user. The first that passes wins. A dry run stops here and returns
+                the plan (also written to state_dir/plans);
+             3. with execute (place_motion.run_place): over, in and down as one streamed motion, the lowering at
+                lowering_speed until the force says the container touched the glass; the gripper opens to
+                RELEASE_OPEN while cuRobo plans the way home; then off the glass, out and home as one streamed motion.
 
   take_out the container out of the open microwave, from the take-out start pose (the wrist camera looking at
              it, the gripper open; take_out.py has the steps): the container's nearest point from the wrist camera
@@ -42,9 +39,7 @@ Action:
 SAFETY: the arm moves only if the node runs with `allow_execute:=true` AND the goal sets `execute`.
 Otherwise every goal is a dry run that locates, plans and checks, and returns the plan. Someone stands at
 the e-stop whenever allow_execute is on. Take-out checks the cuRobo approach and exit against flatbot layers;
-insertion and lift remain local IK.
-For place, only the first motion (side shift, transit) is checked against the
-microwave; from the line in on nothing is collision-checked. Any check that fails refuses with the reason.
+insertion and lift remain local IK. Any check that fails refuses with the reason.
 
   take_out with `"site": "fridge"`: the same take-out with the fridge's settings (fridge_take_home_joints,
              fridge_grasp_up, fridge_reach_in). The planner has no model of the fridge, shelves
@@ -52,8 +47,9 @@ microwave; from the line in on nothing is collision-checked. Any check that fail
              Direct goals only: the UI has no fridge grab.
 
 UI actions (one press each, fixed settings, panels with Stop on the UI bridge: capability_ui.RunUI):
-  retrieve              (tupperware tap: food_container) take_out, executing (take_home_joints' view)
-  place_in_microwave    (microwave tap)                  place, executing
+  grab_from_microwave      (tupperware tap: food_container) take_out, executing (take_home_joints' view)
+  get_ready_for_microwave  (microwave tap)                  get_ready, executing
+  place_in_microwave       (microwave tap)                  place, executing
 A recoverable refusal before the arm started (no "STOPPED" in front of it) offers the same action again; anything
 after the arm started is shown with Done only. Stop cancels the run (the motion in flight stops) and says what the
 hand was left holding.
@@ -64,9 +60,10 @@ hand was left holding.
 
 import json
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from math import hypot
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import rammp_arm
@@ -74,17 +71,19 @@ from capability_engine import Action, CapabilityEngine, EngineError, run
 from capability_engine.base import ODOM_TOPIC
 from capability_engine.driver_state import Refused as ArmRefused
 from capability_ui import RunUI, cancel_own_run
-from door_common import common as door_common
-from microwave import constants as microwave_constants
+from microwave_common import collision_world
 from nav_msgs.msg import Odometry
 from rclpy.qos import qos_profile_sensor_data
 
 from . import (
-    collision_world,
     dock_guide,
     dock_zone,
+    fit_worker,
+    left_wall,
     microwave_detection,
     place_motion,
+    plan_worker,
+    ready,
     rim_detection,
     take_out,
     ui_text,
@@ -117,41 +116,22 @@ PARAMS = {
     "bag_state_hz": 25.0,
     # flange face to the closed fingertips (m)
     "tip_past_tool": place_motion.TIP_PAST_TOOL,
-    # contact: vz (m/s, + up) back up to this after moving down; 0.0 came 4.5 s late on the flatbot
-    "vz_stop": -0.01,
-    # the hold after contact, this far (m) below the contact point, while the gripper opens
-    "hold_press": 0.003,
-    # held in impedance at the start of the lowering this long (s); must end still
+    # take_out: held in impedance at the start of its last stretch in this long (s)
     "settle_s": 0.2,
-    # contact more than this (m) above where the box's bottom meets the glass = not the glass
-    "early_stop": 0.03,
-    # joint impedance for the settle, lowering, hold, gripper opening and release tilt (one set: the stiffness never
-    # changes mid-place). Default: the driver's documented starting point (rammp_arm.IMPEDANCE)
-    "impedance_kq": list(rammp_arm.IMPEDANCE["kq"]),
-    "impedance_zeta": rammp_arm.IMPEDANCE["zeta"],
+    # take_out's joint impedance torque limits (its stiffness: take_impedance_kq)
     "impedance_torque_limit": list(rammp_arm.IMPEDANCE["torque_limit"]),
-    # the hand's speed where the glass should be (m/s): what the contact test was tuned at
-    "lower_speed": 0.12,
-    # the plans (plans/, last_plan.json) and the descent recordings (descents/)
+    # the lowering's speed (m/s), steady: the container meets the glass at it. At most LOWERING_MAX_MPS
+    "lowering_speed": 0.015,
+    # the place's other streamed lines (over, in, out, and Get Ready's pull back): m/s on average
+    "stream_speed": 0.15,
+    # the plans (plans/, last_plan.json), the last dock check and the run bags
     "state_dir": "/config/microwave_place",
-    # microwave/open_door's shared door.json; must use the same persistent directory.
-    "door_data_dir": "/microwave_data",
-    # false: plan the side shift and transit against the scene's microwave box only, without door.json's door model
-    "use_door_model": True,
-    # place: the whole microwave from the cavity fit (collision_world): the hollow cavity and the open door at true
-    # size on the arm model, every leg from the side shift to the back-out checked against them with the container in
-    # the hand; cuRobo gets the compensated hollow cavity and the door. door.json supplies its size only.
-    # false: the scene's microwave box and door.json's door model (use_door_model), the first motion only
-    "cavity_model": True,
+    # the active planner's config: the chair's and its user's collision boxes, which the place's moves keep clear of
     "planner_config": "/config/robot/curobo/planner.yaml",
-    # ... the door's opening angle (deg): assumed, not observed
-    "door_open_deg": 90.0,
-    # ... the oven's shell around the cavity (m): the control panel right of it, the border over and under it, the walls
+    # the oven's shell around the cavity (m): the control panel right of it, the border over and under it, the walls
     "microwave_panel_width_m": 0.127,
     "microwave_border_m": 0.0254,
     "microwave_wall_m": 0.02,
-    # Retained for configuration compatibility; cavity planning uses only physical shell and door boxes.
-    "door_sweep_m": 0.0,
     # place: where the chair must stand, as the located mouth in arm_mount: its centre's x (depth) and y (lateral, +
     # = left of the arm) and the heading of the oven's inward axis (yaw). Outside it the place refuses before planning
     # and says how to move the chair (dock_zone, microwave_grab's). dock_check false: recorded, never refused
@@ -168,37 +148,43 @@ PARAMS = {
     # detect continuously until `frames` consecutive detected frames lie within agree_m / agree_deg of their
     # median (at most timeout_s)
     "frames": 3,
-    "timeout_s": 20.0,
-    "agree_m": 0.01,
-    "agree_deg": 2.0,
-    # SAM3's prompt for the whole oven (its outside, for the obstacles)
-    "microwave_prompt": "microwave",
+    "timeout_s": 10.0,
+    "agree_m": 0.02,
+    "agree_deg": 3.0,
+    # added to the located opening and its glass (m, arm_mount x, y, z): this robot's scene camera's calibration error,
+    # and how low the place goes in. gen_1_5: [0, 0, -0.038], the gripper's top 5 cm under the top edge the camera sees
+    "scene_offset_m": [0.0, 0.0, 0.0],
     # the tool this far (m) over the turntable glass on the line in, then lowered from there. The slot is tight: the
     # hand's upper finger reaches 7.3 cm above the tool frame and the cavity is 17.5 cm tall, a level container hangs
     # 5.9 cm under the tool and a sagging one (place_motion.SAG_DEG) 8.6 cm. 0.09: the finger 1.2 cm under the top,
     # the level container 3.1 cm and the sagging one 0.4 cm over the glass
     "above": 0.09,
-    # the line down is aimed this far (m) below the target; the contact stop ends it (0: down to line_floor, ~5 cm)
-    "descent_m": 0.20,
-    "release_above_m": 0.01,
-    "pitch_up_deg": 0.0,
     # the container's spot this far (m) back from the turntable's middle toward the opening, along the oven's axis
-    "closer": 0.02,
+    "closer": 0.0,
     # the hand's heading off the oven's axis (deg, + = left), tried in this order; the first that passes wins
-    "heading_offsets_deg": [0.0],
-    # before the transit, the hand moved this far (cm) level to its left (- = right), tried in this order
-    # (each with every heading); the first that passes wins
-    "side_shifts_cm": [3.0, -3.0, 6.0, -6.0, 9.0, -9.0],
+    "heading_offsets_deg": [0.0, 5.0, -5.0, 10.0, -10.0],
     # the pre-insert pose's stand-off: the container's box this far (m) outside the oven's outer front (- = already in
-    # the mouth), tried in this order, each with every side shift and heading; the first that passes wins
+    # the mouth), tried in this order, each with every heading; the first that passes wins
     "insert_out_m": [0.03],
+    # ... and this far (m) further back
     "pre_insert_back_m": 0.15,
-    # the side shift and the transit: every arm and gripper link at least this far (m) from the microwave box
-    "clear_min": 0.01,
-    # the hand's tilt vs the start, anywhere on the transit and the lines (deg)
+    # m, the place moves the hand at most this far to the oven's left of where it starts
+    "max_left_m": 0.02,
+    # m, the lowering goes on this far under where the container should meet the glass: a touch ends it, the tool's
+    # force this far (N) off what it was as the lowering began
+    "touch_below_m": 0.03,
+    "touch_n": 6.0,
+    # after the place: home (the driver's gen_1_5 home preset, rad), at this much of cuRobo's speed
+    "home_joints": [0.4711, -2.0048, 3.1208, -2.1846, 0.0614, -1.1793, 1.2785],
+    "home_speed_scale": 0.5,
+    # s, the place's search for a way in: then it refuses with why nothing passed
+    "plan_deadline_s": 5.0,
+    # every arm and gripper link and the held container at least this far (m) from the oven, the chair and its user,
+    # and what is left of the start, on every leg
+    "clear_min": 0.005,
+    # the hand's tilt vs the start, anywhere on the place's way in (deg)
     "tilt_max_deg": 2.0,
-    # the hand's peak speed (m/s; position control, min-jerk: about half of it on average) on the approach
-    # (side shift + transit + line in, one motion) and the back-out
+    # take_out: the hand's peak speed (m/s; position control, min-jerk: about half of it on average) on its lines
     "insert_speed": 0.16,
     "take_approach_speed_scale": rammp_arm.GO_TO_SPEED_SCALE,
     "take_exit_speed_scale": rammp_arm.GO_TO_SPEED_SCALE,
@@ -258,7 +244,7 @@ PARAMS = {
     # from the gripper's close on
     "impedance_in": 0.10,
     # take_out's joint impedance: the driver's cap (kq <= 400); the place's (impedance_*, kq 80/30) let the arm sag
-    # under its own weight (2026-11-03). The torque limits are the place's (impedance_torque_limit)
+    # under its own weight (2026-11-03). The torque limits: impedance_torque_limit
     "take_impedance_kq": [400.0, 400.0, 400.0, 400.0, 200.0, 200.0, 200.0],
     "take_impedance_zeta": 0.7,
     # the hand's peak speed (m/s) on that impedance part of the line in: half the approach's insert_speed
@@ -266,6 +252,7 @@ PARAMS = {
     # after closing: straight up this far (m), then the place's level retract
     "take_lift": 0.03,
 }
+LOWERING_MAX_MPS = 0.03  # the container meets the turntable's glass at lowering_speed: faster is refused
 EXECUTE = {"type": "object", "properties": {"execute": {"type": "boolean", "default": False}}}
 PLACE = EXECUTE
 TAKE_OUT = {
@@ -281,28 +268,39 @@ TAKE_OUT = {
 # without its space, for a selection typed by hand (as box_opening's perception_classes)
 CONTAINER_CLASSES = ["food_container", "food container"]
 
-# The UI's buttons (the orchestrator labels them with the id): what each runs, with fixed params, and on which tapped
-# class it is offered. The grab is offered on the tupperware itself and runs take_out from take_home_joints (wherever
-# that viewing pose looks); the fridge site stays a direct take_out goal, not a button.
+# The UI's buttons (the touchscreen shows the id, underscores as spaces: the id IS the button's text): what each runs,
+# with fixed params, and on which tapped class it is offered. The grab is offered on the tupperware itself and runs
+# take_out from take_home_joints (wherever that viewing pose looks); the fridge site stays a direct take_out goal, not
+# a button.
 UI_ACTIONS = {
-    "retrieve": ("take_out", "Grab Tupperware", {"execute": True}, CONTAINER_CLASSES),
+    "grab_from_microwave": ("take_out", "Grab from Microwave", {"execute": True}, CONTAINER_CLASSES),
+    # the held container to the place's start pose (ready.py), so Place Tupperware in Microwave starts there
+    "get_ready_for_microwave": ("get_ready", "Get Ready for Microwave", {"execute": True}, ["microwave"]),
     "place_in_microwave": ("place", "Place Tupperware in Microwave", {"execute": True}, ["microwave"]),
 }
 UI_TITLE = {
-    "retrieve": "Grab tupperware",
+    "grab_from_microwave": "Grab from microwave",
+    "get_ready_for_microwave": "Get ready for microwave",
     "place_in_microwave": "Place in microwave",
 }
 UI_MOVING = {
-    "retrieve": "Grabbing the tupperware: the arm is moving.",
+    "grab_from_microwave": "Grabbing the tupperware from the microwave: the arm is moving.",
+    "get_ready_for_microwave": (
+        "Getting ready for the microwave: the arm is bringing the tupperware to the microwave. The arm is moving."
+    ),
     "place_in_microwave": "Placing the tupperware in the microwave: the arm is moving.",
 }
 UI_TEST_MOVING = "Touchscreen route test running. No robot motion will be commanded."
 UI_DONE = {
-    "retrieve": "Holding the tupperware.",
+    "grab_from_microwave": "Holding the tupperware.",
+    "get_ready_for_microwave": (
+        "The arm is ready at the microwave, holding the tupperware. Tap the microwave and press Place Tupperware in "
+        "Microwave."
+    ),
     "place_in_microwave": "Tupperware placed in the microwave.",
 }
 UI_TEST_DONE = "Touchscreen test passed: request reached microwave_place. No placement was performed."
-UI_RETRY = {"retrieve": "Grab Tupperware", "place_in_microwave": "Place"}
+UI_RETRY = {"grab_from_microwave": "Grab", "get_ready_for_microwave": "Get Ready", "place_in_microwave": "Place"}
 # error codes a UI action offers again (when not "STOPPED ..."): checks that refused before the arm started
 UI_RETRYABLE = ("refused", "home_failed", "recording")
 
@@ -314,46 +312,46 @@ UI_RETRYABLE = ("refused", "home_failed", "recording")
 # that's reproduced here directly in the message text rather than as a separate flag.
 #
 # Why both "place" and "take_out" stay a fully-separated canned branch here, unlike grab_container/microwave's
-# woven mock (real pipeline run with only perception/camera swapped): both of this engine's actions plan transit
-# moves with cuRobo (arm.plan_to_pose/plan_to_joints, via search_place()/take_out.plan_take_out()), and
+# woven mock (real pipeline run with only perception/camera swapped): this engine's actions plan moves
+# with cuRobo (arm.plan_to_pose/plan_to_joints, via take_out.plan_take_out() and the place's way home), and
 # capability_engine.arm's mock stub for those planner actions (_plan_goal) always returns a "successful" Plan with
 # NO trajectory samples ("mock: not sent"). Every real caller here checks len(plan.q) >= 2 right after planning, so
 # running the real planning code under mock would deterministically hit "cuRobo returned no executable trajectory"
-# every time, not a usable weave. "place" also has a second, independent blocker: run_place's descent
-# (place_motion.lower()) stops on a live contact-detection monitor (a velocity reversal on /ee_state) -- the mock
-# arm backend has no simulated force/contact physics at all, so that check could never pass either. Fixing this for
-# real would mean teaching capability_engine/arm.py's shared mock stub to synthesize trajectory samples (and, for
-# "place", simulated contact) -- a cross-engine change with a much bigger blast radius than this one capability,
-# deliberately left out of scope here.
+# every time, not a usable weave. "place" also has a second, independent blocker: it streams its motions against the
+# measured joints and force, which the mock arm doesn't simulate. Fixing this for real would mean teaching
+# capability_engine/arm.py's shared mock stub to synthesize trajectory samples (and, for "place", the stream's feedback)
+# -- a cross-engine change with a much bigger blast radius than this one capability, deliberately left out of scope
+# here.
 MOCK_FAILURE_CYCLE = {
     "place": (
-        ("refused", "no SAM3 'microwave' mask on the scene frame"),
-        ("refused", "12 depth points on SAM3's 'microwave' mask (need 40)"),
-        ("refused", "cuRobo refused microwave obstacles: scene rejected"),
-        ("refused", "nothing passed: shift +3 heading +0 cuRobo: no plan; shift -3 heading +0 cuRobo: no plan"),
-        ("refused", "the arm is 3.4 deg from where the plan starts (max 2): re-plan"),
-        ("refused", "STOPPED, nothing moved: the arm is e-stopped (fault)"),
-        ("refused", "STOPPED: the approach did not complete (driver fault)"),
+        ("refused", "SAM3 service /perception/sam3/detect not available within 2 s"),
+        ("refused", "can't see inside the microwave in 4 frames: is its door open?"),
+        ("refused", "no way in found in 5 s: transit: the arm can't go straight to the opening (40% of the way)"),
         (
             "refused",
-            "STOPPED in the oven, holding the container: the hand is 2.1 cm / 3.0 deg from the target -- not lowering",
+            "no way in found: the way in goes left of where the arm starts, and it only moves right: route: line in "
+            "clearance 0.1 cm < 0.5 (the container vs left_of_start_door_5)",
+        ),
+        ("refused", "the arm is 3.4 deg from where the plan starts (max 1): re-plan"),
+        (
+            "refused",
+            "STOPPED holding the container: approach: force 13.1 N off its start at 62% -- stopped, HOLDING HERE",
         ),
         (
             "refused",
-            "STOPPED in the oven, holding the container, not lowering: went down 8 cm without stopping on anything",
+            "STOPPED in the oven, holding the container, not let go: route: opening clearance 0.2 cm < 0.5 "
+            "(arm_robotiq_85_left_finger_tip_link vs microwave_top)",
+        ),
+        ("refused", "STOPPED, hand NOT backed out: the gripper only opened to 0.80 (asked 0.50)"),
+        (
+            "refused",
+            "STOPPED, gripper open, hand NOT backed out: back-out: the arm can't go straight 6 cm of 8 cm",
         ),
         (
             "refused",
-            "STOPPED: the hand stopped at tool z=0.210, 4 cm above where the bottom meets the table -- it "
-            "hit something else; NOT letting go (holding in impedance)",
+            "STOPPED, gripper open, on the way out: out and home: force 14.2 N off its start at 30% -- stopped, "
+            "HOLDING HERE",
         ),
-        ("refused", "STOPPED, hand NOT backed out: the gripper only opened to 0.03 (asked 0.08)"),
-        ("refused", "STOPPED, gripper open, in the oven (position control): the tilt failed (driver fault)"),
-        (
-            "refused",
-            "STOPPED, gripper open, hand NOT backed out (position control): the arm can't go straight 6 cm of 8 cm",
-        ),
-        ("refused", "STOPPED, gripper open: the back-out ended 3.2 cm from its planned end (max 2 cm)"),
     ),
     "take_out": (
         ("home_failed", "take-out home failed: driver fault"),
@@ -371,47 +369,6 @@ MOCK_FAILURE_CYCLE = {
         ("refused", "STOPPED holding the container: local retreat endpoint tracking error"),
     ),
 }
-
-
-def _shared_door_model(door_file, common):
-    """The recorded microwave door's shared collision boxes at its recorded open angle."""
-    try:
-        door = json.loads(door_file.read_text())
-    except (OSError, json.JSONDecodeError) as error:
-        raise place_motion.Refused(f"can't read microwave door record {door_file}: {error}") from error
-    if not isinstance(door, dict) or "door_open_deg" not in door:
-        raise place_motion.Refused(f"microwave door record {door_file} has no door_open_deg")
-    try:
-        frame = common.DoorFrame(door, float(door.get("open_sign", 1.0)))
-        open_grasp_pos = frame.bodies_point(float(door["door_open_deg"]))
-        boxes, info = common.door_model_boxes(door, open_grasp_pos)
-    except (KeyError, TypeError, ValueError) as error:
-        raise place_motion.Refused(f"microwave door record {door_file} is invalid: {error}") from error
-    return door, open_grasp_pos, boxes, info
-
-
-def _shared_curobo_boxes(scene_boxes, door_boxes):
-    """Convert the existing scene boxes to door_common's box format and append its door model."""
-    return [
-        (
-            box["name"],
-            box["position"],
-            [float(dimension) / 2 for dimension in box["dims"]],
-            np.radians(float(box["rpy_deg"][2])),
-        )
-        for box in scene_boxes
-    ] + list(door_boxes)
-
-
-@contextmanager
-def _place_obstacles(obstacles):
-    """Report a planner transport refusal at setup as a refusal before motion."""
-    with ExitStack() as stack:
-        try:
-            loaded = stack.enter_context(obstacles)
-        except ArmRefused as error:
-            raise place_motion.Refused(f"could not set microwave planner obstacles: {error}") from error
-        yield loaded
 
 
 def _site_words(text, site):
@@ -446,12 +403,12 @@ def _hand_note(action_id, phase, site="microwave"):
             "retract": f"The hand is holding the container, part way out of the {where}.",
         }
         return notes.get(phase, "Nothing has been grasped.")
+    if action_id == "get_ready":
+        return "The hand is still holding the container, where it stopped."
     notes = {
-        "approach": "The hand is holding the container, at or in the microwave's opening.",
-        "lower": "The hand is holding the container in the microwave.",
+        "approach": "The hand is holding the container, in front of or in the microwave.",
         "open": "The container is on the turntable; the gripper may be open, still in the microwave.",
-        "tilt": "The gripper is open in the microwave; the container is on the turntable.",
-        "back-out": "The container is in the microwave; the open hand is part way out.",
+        "back-out": "The container is in the microwave; the open hand is on its way out.",
     }
     return notes.get(phase, "The hand is still holding the container.")
 
@@ -502,12 +459,14 @@ def _json_default(o):
 
 class Capability(CapabilityEngine):
     display_name = "Place in microwave"
-    # a microwave tap offers place_in_microwave, a tupperware tap retrieve (each UI action's own perception_classes)
+    # a microwave tap offers get_ready_for_microwave and place_in_microwave, a tupperware tap grab_from_microwave (each
+    # UI action's own perception_classes)
     perception_classes = ["microwave", *CONTAINER_CLASSES]
     required_resources = ["arm", "gripper"]
     actions = [
         Action("place", "Place the held container in the open microwave", params_schema=PLACE),
         Action("take_out", "Take the container out of the open microwave (or the fridge)", params_schema=TAKE_OUT),
+        Action("get_ready", "Bring the held container to where the place starts", params_schema=EXECUTE),
         *(
             Action(ui_id, label, perception_classes=list(classes))
             for ui_id, (_, label, _, classes) in UI_ACTIONS.items()
@@ -524,19 +483,15 @@ class Capability(CapabilityEngine):
             Image, rim_detection.OVERLAY_TOPIC, QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         )
         self.cfg = {name: self.declare_parameter(name, default).value for name, default in PARAMS.items()}
-        microwave_constants.configure(self.cfg["door_data_dir"])
         self._mock_attempts = {}  # mock_fail_repeat's count, per action_id, across separate goals (_mock_outcome)
-        self.cfg["gains"] = {
-            "kq": [float(v) for v in self.cfg["impedance_kq"]],
-            "zeta": float(self.cfg["impedance_zeta"]),
-            "torque_limit": [float(v) for v in self.cfg["impedance_torque_limit"]],
-        }
         self.cfg["take_gains"] = {
             "kq": [float(v) for v in self.cfg["take_impedance_kq"]],
             "zeta": float(self.cfg["take_impedance_zeta"]),
             "torque_limit": [float(v) for v in self.cfg["impedance_torque_limit"]],
         }
         self.state_dir = Path(self.cfg["state_dir"])
+        if not self.mock:
+            fit_worker.start()  # seconds to come up: before the first place asks for it
         self.get_logger().info(
             f"allow_execute={self.cfg['allow_execute']}: "
             + ("the arm WILL move on execute goals" if self.cfg["allow_execute"] else "every goal is a dry run")
@@ -653,8 +608,9 @@ class Capability(CapabilityEngine):
 
     def availability(self, instance_id, world_state):
         """The UI is offered only the one-press actions (UI_ACTIONS), each on its own tapped class (a microwave:
-        place_in_microwave; the tupperware, food_container: retrieve). `place` / `take_out` stay callable directly
-        (their params need setting: from the UI they would only dry-run)."""
+        get_ready_for_microwave and place_in_microwave; the tupperware, food_container: grab_from_microwave). `place`,
+        `take_out` and `get_ready` stay callable directly (their params need setting: from the UI they would only
+        dry-run)."""
         return [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
 
     def _mock_outcome(self, action_id):
@@ -689,97 +645,110 @@ class Capability(CapabilityEngine):
             model = place_motion.Model(self.cfg["tip_past_tool"])
             if action_id == "take_out":
                 return {**self._take_out(model, execute, ctx, log, site), "note": note}
+            if action_id == "get_ready":
+                return {**self._get_ready(model, execute, ctx, log), "note": note}
             return {**self._place(model, execute, ctx, log), "note": note}
         except (place_motion.Refused, microwave_detection.NotLocated, rim_detection.NotDetected) as e:
             raise EngineError("refused", _site_words(str(e), site), recoverable=True) from e
 
+    def _get_ready(self, model, execute, ctx, log):
+        """get_ready (ready.py): the held container to the place's start pose, planned and checked first. The gripper is
+        not touched. Refused before moving: the reason (the UI offers it again). A move that fails once started holds
+        where the arm is ("STOPPED ...")."""
+        from capability_engine.arm import HOLD_LEVEL
+        from capability_engine.arm import Refused as DriverRefused
+        from scipy.spatial.transform import Rotation
+
+        def fk(q):
+            T = model.fk(q)
+            return T[:3, 3], Rotation.from_matrix(T[:3, :3])
+
+        ctx.progress("ready", 0.0, pausable=False)
+        pulled = execute and ready.reaching(fk, self.arm.raw_joints())
+        if pulled:
+            place_motion.pull_back(self.arm, model, ready.REACHING_M - 0.10, self.cfg, log)
+        try:
+            legs = ready.plan(self.arm, fk, HOLD_LEVEL, log)
+        except ready.NotReady as e:
+            if pulled:
+                raise place_motion.Refused(f"STOPPED after coming straight back, holding the container: {e}") from e
+            raise place_motion.Refused(f"{e} -- nothing moved") from e
+        if not execute:
+            return {"executed": False, "legs": [name for name, _, _ in legs]}
+        for k, (name, leg, scale) in enumerate(legs):
+            ctx.checkpoint()
+            ctx.progress("ready", k / len(legs), name, pausable=False)
+            try:
+                res = self.arm.execute_joint_trajectory(
+                    rammp_arm.JOINTS, zip(leg.t, leg.q, leg.qd, strict=True), speed_scale=scale
+                )
+            except DriverRefused as e:
+                if k == 0 and not pulled:
+                    raise place_motion.Refused(f"the driver refused the {name} ({e}) -- nothing moved") from e
+                raise place_motion.Refused(f"STOPPED before the {name}, holding the container: {e}") from e
+            if res.error_code != 0:
+                raise place_motion.Refused(
+                    f"STOPPED in the {name}, holding the container: {res.error_string or res.error_code} -- the arm "
+                    "holds where it is"
+                )
+        q = np.asarray(self.arm.raw_joints(), dtype=float)
+        off = ready.off_deg(q)
+        log(
+            f"get ready: joints {np.round(np.degrees(q), 1).tolist()} deg, {off:.1f} deg off the start at most, holding"
+        )
+        if off > ready.END_TOL_DEG:
+            raise place_motion.Refused(
+                f"STOPPED {off:.1f} deg from the microwave start, holding the container -- the arm holds where it is"
+            )
+        return {"executed": True, "joints_deg": np.degrees(q).round(1).tolist()}
+
     def _place(self, model, execute, ctx, log):
         c = {**self.cfg, "checkpoint": ctx.checkpoint}
+        if not 0.0 < c["lowering_speed"] <= LOWERING_MAX_MPS:
+            raise place_motion.Refused(
+                f"lowering_speed {c['lowering_speed']:g} m/s: must be in (0, {LOWERING_MAX_MPS:g}]: the container "
+                "meets the glass at it -- nothing moved"
+            )
         q0 = np.asarray(self.arm.raw_joints(), dtype=float)
-        oven, loc, boxes, curobo_boxes, world_info, stamp = self._oven_obstacles(ctx, log)
-        outgoing = [{**box, "name": f"microwave_place_{box['name']}"} for box in curobo_boxes]
-        with _place_obstacles(door_common.planner_obstacles(self.arm, outgoing, "microwave place")) as (ok, message):
-            if not ok:
-                raise place_motion.Refused(f"cuRobo refused microwave obstacles: {message}")
-            checker = place_motion.Checker(model, boxes)
-            held = None
-            try:
-                if c["cavity_model"]:
-                    held = place_motion.Held(model, q0)
+        oven, loc, boxes, world_info, stamp = self._oven_obstacles(ctx, log)
+        checker, held = place_motion.Checker(model, boxes), None
+        try:
+            held = place_motion.Held(model, q0)
+            self._left_wall(model, held, q0, oven, c, checker, world_info, log)
 
-                    def check_actual(phase, qs, carrying, fingers=True, on_floor=False):
-                        return place_motion.check_route(
-                            model,
-                            checker,
-                            held,
-                            [(phase, qs, fingers, carrying, on_floor)],
-                            c["clear_min"],
-                            ctx.checkpoint,
-                        )
+            def check_actual(phase, qs, carrying, fingers=True, on_floor=False):
+                legs = [(phase, qs, fingers, carrying, on_floor)]
+                return place_motion.check_route(model, checker, held, legs, c["clear_min"], ctx.checkpoint)
 
-                    c["check_actual"] = check_actual
-                    c["prepare_candidate"] = self._cavity_candidate(model, oven, held, c, world_info, log)
-                    ctx.progress("plan", 0.0)
-                    cand, plan, res, attempts = place_motion.search_place(
-                        self.arm, model, checker, q0, oven, c, log, held
-                    )
-                elif c["use_door_model"]:
-                    door, open_grasp_pos, door_boxes, door_info = _shared_door_model(door_common.DOOR_FILE, door_common)
-                    world_info["door_open_deg"] = door_info["open_deg"]
-                    world_info["door_boxes"] = [box[0] for box in door_boxes]
-                    bodies, _ = door_common.add_door_model(model.scene, model.rb, door, open_grasp_pos)
-                    checker.bodies.extend(bodies)
-                    # 4-5. the first heading that passes every stage
-                    ctx.progress("plan", 0.0)
-                    with _place_obstacles(
-                        door_common.door_in_curobo(
-                            self.arm, _shared_curobo_boxes(boxes, door_boxes), "microwave place transit"
-                        )
-                    ) as door_loaded:
-                        if not door_loaded:
-                            raise place_motion.Refused("cuRobo refused microwave door obstacles")
-                        cand, plan, res, attempts = place_motion.search_place(
-                            self.arm, model, checker, q0, oven, c, log
-                        )
-                else:
-                    world_info["door_model"] = "off"
-                    log("door model OFF (use_door_model false): side shift and transit checked against the scene box")
-                    ctx.progress("plan", 0.0)
-                    cand, plan, res, attempts = place_motion.search_place(self.arm, model, checker, q0, oven, c, log)
-                summary, record = place_motion.summarize(
-                    model, q0, loc, oven, world_info, boxes, cand, plan, res, attempts, c
-                )
-                path = self._save_plan(record, stamp)
-                summary["plan_file"] = str(path)
-                log(
-                    f"plan: side shift {cand['shift_cm']:+.0f} cm, heading {cand['offset_deg']:+.0f} deg, clearance "
-                    + ", ".join(f"{k} {v[0]:.1f} cm" for k, v in summary["clearance_cm"].items())
-                    + f", tilt {summary['max_tilt_deg']:.1f} deg, approach (shift + transit + line in "
-                    f"{cand['insert_m'] * 100:.0f} cm) in {summary['duration_s']['approach']:.1f} s -> {path}"
-                )
-                if not execute:
-                    log("DRY RUN -- all checks passed, nothing commanded")
-                    return {"executed": False, "plan": summary}
-                # 6. execute
-                with _started("place"):
-                    result = place_motion.run_place(
-                        self.arm,
-                        model,
-                        q0,
-                        oven,
-                        cand,
-                        plan,
-                        c,
-                        ctx,
-                        log,
-                        self.state_dir / "descents",
-                        res,
-                    )
-                return {**result, "plan": summary}
-            finally:
-                checker.close()
-                if held is not None:
-                    held.close()
+            def check_home(qs, fingers):
+                """The way home, empty: the oven, its door's side and the chair (not what is left of the start behind
+                the door, where home itself may be)."""
+                seen = SimpleNamespace(bodies=[b for b in checker.bodies if not b[1].endswith("_behind")])
+                place_motion.check_route(model, seen, held, [("home", qs, fingers, False, False)], 0.0, ctx.checkpoint)
+
+            c["check_actual"], c["check_home"] = check_actual, check_home
+            c["lower_oven"] = lambda by: checker.lower("microwave_", by)
+            ctx.progress("plan", 0.0, pausable=False)
+            cand, plan, res, attempts = place_motion.search_place(model, checker, q0, oven, c, log, held)
+            summary, record = place_motion.summarize(model, q0, loc, oven, world_info, boxes, cand, plan, res, attempts)
+            path = self._save_plan(record, stamp)
+            summary["plan_file"] = str(path)
+            log(
+                f"plan: heading {cand['offset_deg']:+.0f} deg, clearance "
+                + ", ".join(f"{k} {v[0]:.1f} cm" for k, v in summary["clearance_cm"].items())
+                + f", tilt {summary['max_tilt_deg']:.1f} deg, over, in {cand['insert_m'] * 100:.0f} cm and down in "
+                f"{summary['duration_s']['approach']:.1f} s -> {path}"
+            )
+            if not execute:
+                log("DRY RUN -- all checks passed, nothing commanded")
+                return {"executed": False, "plan": summary}
+            with _started("place"):
+                result = place_motion.run_place(self.arm, model, q0, oven, cand, c, ctx, log, res)
+            return {**result, "plan": summary}
+        finally:
+            checker.close()
+            if held is not None:
+                held.close()
 
     def _take_out(self, model, execute, ctx, log, site="microwave"):
         """Find the nearest container-mask point, approach, insert, close, lift and retract. `site` "fridge": with the
@@ -863,10 +832,10 @@ class Capability(CapabilityEngine):
         return {**result, "plan": summary}
 
     def _oven_obstacles(self, ctx, log):
-        """Locate the oven and build its local and planner obstacle boxes."""
+        """Locate the oven and build its obstacle boxes."""
         c = self.cfg
+        plan_worker.start(c["tip_past_tool"])  # the search's process comes up while the oven is located
 
-        # 2. locate
         ctx.progress("locate", 0.0)
         topics = (c["depth_topic"], c["camera_info_topic"], c["detections_topic"])
         if self._live_dock():
@@ -886,8 +855,8 @@ class Capability(CapabilityEngine):
                 c["agree_deg"],
                 log,
                 camera=camera,
-                extra_prompt=None if c["cavity_model"] else c["microwave_prompt"],
                 checkpoint=ctx.checkpoint,
+                offset_m=c["scene_offset_m"],
             )
             self._check_dock(loc["fit"], log)
         oven = place_motion.Oven(loc["fit"])
@@ -897,28 +866,12 @@ class Capability(CapabilityEngine):
             f"within {loc['spread_m'] * 100:.1f} cm, {loc['spread_deg']:.1f} deg)"
         )
 
-        # 3. obstacles
         ctx.progress("obstacles", 0.0)
-        stamp = time.strftime("%Y%m%d_%H%M%S")
-        if c["cavity_model"]:
-            boxes, curobo_boxes, world_info = self._cavity_obstacles(oven)
-            log(
-                f"world: the cavity and the open door ({c['door_open_deg']:g} deg, {world_info['door_width_cm']} cm "
-                "wide) from the fit; true-size local checks and a compensated hollow cavity in cuRobo"
-            )
-            return oven, loc, boxes, curobo_boxes, world_info, stamp
-        shot = loc["body"]  # the locate's frame of SAM3's "microwave" (the oven's body)
-        boxes, curobo_boxes, world_info = place_motion.microwave_obstacles(
-            oven, shot["depth_m"], shot["K"], shot["world_T_cam"], shot["mask"]
-        )
-        log(
-            f"world: the microwave as one box from {world_info['points']} depth points, in oven coordinates (cm) "
-            f"along {world_info['along_cm']}, across {world_info['across_cm']}, up {world_info['up_cm']}"
-        )
-        return oven, loc, boxes, curobo_boxes, world_info, stamp
+        boxes, world_info = self._cavity_obstacles(oven)
+        return oven, loc, boxes, world_info, time.strftime("%Y%m%d_%H%M%S")
 
     def _live_dock(self):
-        return self.cfg.get("cavity_model") and self.cfg.get("dock_check") and self.cfg.get("dock_line_up_s", 0) > 0
+        return self.cfg.get("dock_check") and self.cfg.get("dock_line_up_s", 0) > 0
 
     def _check_dock(self, fit, log, *, refuse=True):
         """Refuse, with how to move the chair, when the located mouth is outside the dock zone (microwave_grab's
@@ -1009,6 +962,7 @@ class Capability(CapabilityEngine):
                     checkpoint=checkpoint,
                     min_span_s=min_span,
                     max_sample_gap_s=guide.freshness,
+                    offset_m=cfg.get("scene_offset_m"),
                 )
             except microwave_detection.NotLocated as error:
                 log(f"dock fit unavailable: {error}")
@@ -1086,112 +1040,40 @@ class Capability(CapabilityEngine):
         raise EngineError("refused", message, recoverable=True)
 
     def _cavity_obstacles(self, oven):
-        """The cavity model's boxes for the located oven: (the hollow cavity and the open door at true size, for
-        the arm model; the hollow cavity and the door, for cuRobo; info). The door's width and height come from
-        door.json (the microwave capability's record of the closed door), its place from the fit."""
+        """The hollow cavity's boxes at true size for the located oven, and what they are. The open door is not among
+        them: left_wall keeps the place right of where it starts."""
         c = self.cfg
         det = microwave_detection
         try:
             outer = collision_world.fixed_outer_bounds(
                 det.OPENING, c["microwave_panel_width_m"], c["microwave_border_m"], c["microwave_wall_m"]
             )
-            door = collision_world.door_box(
-                oven,
-                collision_world.read_door(door_common.DOOR_FILE),
-                c["door_open_deg"],
-                det.OPENING,
-                outer,
-                det.RECESS,
-            )
             cavity = collision_world.cavity_boxes(
                 oven, det.OPENING, det.DEPTH, det.RECESS, det.FLOOR, outer, c["microwave_wall_m"]
             )
+        except (TypeError, ValueError) as error:
+            raise place_motion.Refused(f"can't build the microwave's collision model from the fit: {error}") from error
+        return cavity, dict(boxes_true_size=[box["name"] for box in cavity])
 
-        except (OSError, KeyError, TypeError, ValueError) as error:
-            raise place_motion.Refused(
-                f"can't build the microwave's collision model from the fit and {door_common.DOOR_FILE}: {error}"
-            ) from error
-        info = dict(
-            cavity_model=True,
-            door_open_deg=float(c["door_open_deg"]),
-            door_width_cm=place_motion.cm(door["dims"][1]),
-            boxes_true_size=[box["name"] for box in [*cavity, door]],
+    def _left_wall(self, model, held, q0, oven, cfg, checker, world_info, log):
+        """What the cavity place may not touch besides the oven, added to `checker`: everything left of the start
+        pose (left_wall), and the chair and its occupant (the planner's own boxes)."""
+        walls, info = left_wall.walls(
+            model, held, q0, oven, microwave_detection.RECESS, cfg["clear_min"], cfg["max_left_m"]
         )
-        return [*cavity, door], [*cavity, door], info
-
-    def _cavity_candidate(self, model, oven, held, cfg, world_info, log):
-        """Prepare a hollow cuRobo world for this hand pitch and the carrying height band."""
-        import sys
-
-        det = microwave_detection
         try:
-            padding, robot_yaml, no_pad = collision_world.planner_settings(cfg["planner_config"])
-            spheres = collision_world.robot_spheres(robot_yaml)
+            padding, _, _ = collision_world.planner_settings(cfg["planner_config"])
+            chair = left_wall.chair_boxes(cfg["planner_config"], padding)
         except (OSError, KeyError, TypeError, ValueError) as error:
-            raise place_motion.Refused(f"cannot read the active cuRobo collision model: {error}") from error
-        outer = collision_world.fixed_outer_bounds(
-            det.OPENING, cfg["microwave_panel_width_m"], cfg["microwave_border_m"], cfg["microwave_wall_m"]
+            raise place_motion.Refused(f"cannot read the chair's collision boxes: {error}") from error
+        for box in [*walls, *chair]:
+            checker.bodies.append((place_motion._box_body(model, box), box["name"]))
+        world_info.update(left_of_start=info, left_walls=walls)
+        log(
+            f"nothing goes more than {cfg['max_left_m'] * 100:g} cm left of the start: the container is "
+            f"{info['container_left_edge_m'] * 100:+.1f} cm left of the opening's middle (its left edge "
+            f"{microwave_detection.OPENING[0] * 50:.1f}); the open door is not modelled"
         )
-        door = collision_world.door_box(
-            oven, collision_world.read_door(door_common.DOOR_FILE), cfg["door_open_deg"], det.OPENING, outer, det.RECESS
-        )
-        motion = sys.modules[place_motion.__name__]
-
-        def prepare(cand, seed):
-            cand = {**cand, "target": np.asarray(cand["target"]).copy()}
-            # Payload pitch is relative to the actual grab_container hand pose captured by Held.
-            # Raising the candidate uses the loaded envelope, not the empty hand's brim height.
-            for _ in range(3):
-                cfg["checkpoint"]()
-                q = model.ik(cand["target"], cand["quat"], seed)
-                if q is None:
-                    raise place_motion.StageFailed("height band", "no IK at the carrying pose")
-                extent = collision_world.hand_extent(model, q, place_motion.GRIPPER_FULL_RAD, spheres, motion)
-                payload = held.extent(model.fk(q))
-                lo, hi = collision_world.tool_band(
-                    oven.floor_z,
-                    oven.b0[2] + det.OPENING[1],
-                    extent,
-                    cfg["clear_min"],
-                    carrying=True,
-                    payload_extent=payload,
-                )
-                if lo > hi:
-                    raise place_motion.StageFailed("height band", "hand and held container do not fit the cavity")
-                height = max(float(cand["target"][2]), lo)
-                if height > hi:
-                    raise place_motion.StageFailed("height band", "carrying height exceeds the cavity ceiling band")
-                if abs(height - cand["target"][2]) < 1e-6:
-                    break
-                cand["target"][2] = height
-            else:
-                raise place_motion.StageFailed("height band", "carrying envelope did not converge")
-            cand["pre"] = cand["target"] - cand["insert_m"] * cand["heading"]
-            comp_down, comp_up = collision_world.sphere_compensation(extent)
-            boxes = collision_world.cavity_boxes(
-                oven, det.OPENING, det.DEPTH, det.RECESS, det.FLOOR, outer, cfg["microwave_wall_m"], comp_down, comp_up
-            )
-            pushed = collision_world.pre_shrink(
-                collision_world.planner_boxes(boxes, "microwave_place"), padding, no_pad
-            ) + collision_world.planner_boxes([door], "microwave_place")
-            try:
-                collision_world.install_obstacles(self.arm, pushed)
-            except ValueError as error:
-                raise place_motion.StageFailed("world", str(error)) from error
-            record = dict(
-                pitch_deg=place_motion.nose_down_deg(model.fk(q)),
-                tool_band_m=[lo, hi],
-                payload_extent_m=list(payload),
-                sphere_compensation_m=[comp_down, comp_up],
-                planner_padding_m=padding,
-                planner_obstacles=pushed,
-            )
-            cand["cavity"] = record
-            world_info.update(record)
-            log(f"carrying cavity: tool band {lo:.3f}..{hi:.3f} m, pitch {record['pitch_deg']:.1f} deg")
-            return cand
-
-        return prepare
 
     # -- state files -----------------------------------------------------------------------------
 

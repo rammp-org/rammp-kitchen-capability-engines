@@ -67,6 +67,42 @@ def reason(raw, where="microwave"):
                 "An operator has to check the recording setup (disk space, the bag folder).",
             ),
         ),
+        # the place, whole messages: the reasons inside them match the rules below
+        (
+            r"is its door open\?",
+            lambda m: (
+                "The scene camera couldn't see inside the microwave.",
+                "Make sure the microwave door is fully open and the microwave is in the scene camera's view.",
+            ),
+        ),
+        (
+            r"where the arm is now: every plan starts here",
+            lambda m: (
+                "The container is too close to something where the arm is now.",
+                "Move the wheelchair a little away from it.",
+            ),
+        ),
+        (
+            r"goes left of where the arm starts",
+            lambda m: (
+                "The microwave is too far to the left: the arm only goes right from its start, clear of the door.",
+                "Move the wheelchair a little to the left.",
+            ),
+        ),
+        (
+            r"no way in found",
+            lambda m: (
+                "No safe way to put the container in the microwave was found from here.",
+                "Move the wheelchair so the microwave is straight ahead and within reach, with its door fully open.",
+            ),
+        ),
+        (
+            r"hand NOT backed out: (?!the gripper)|can't go straight back|straight back isn't known to be clear",
+            lambda m: (
+                "The arm can't come straight back out of the microwave from here, so it stopped.",
+                "Bring the hand out by hand or with teleop.",
+            ),
+        ),
         (
             r"SAM3 service \S+ not available within ([\d.]+) s",
             lambda m: (
@@ -98,13 +134,6 @@ def reason(raw, where="microwave"):
             ),
         ),
         (
-            r"no SAM3 'microwave' mask|depth points on SAM3's 'microwave' mask|'microwave' depth points at or behind",
-            lambda m: (
-                "The scene camera couldn't see the microwave's outline well enough.",
-                "Make sure the whole microwave is in the scene camera's view.",
-            ),
-        ),
-        (
             r"the container not seen in (\d+) agreeing frames within ([\d.]+) s \((\d+) tries",
             lambda m: (
                 f"The wrist camera couldn't find the container{at['in']} ({m[3]} tries in {m[2]} s).",
@@ -120,13 +149,6 @@ def reason(raw, where="microwave"):
             lambda m: (
                 "The scene camera's images don't match what the detector expects.",
                 "An operator has to check the scene camera's settings.",
-            ),
-        ),
-        (
-            r"cuRobo refused microwave(?: door)? obstacles|update_scene",
-            lambda m: (
-                "The planner couldn't load the microwave's collision boxes.",
-                "An operator has to check the collision model and planner.",
             ),
         ),
         (
@@ -180,42 +202,25 @@ def reason(raw, where="microwave"):
             ),
         ),
         (
-            r"nothing passed: (.*)",
-            lambda m: (
-                "No safe way to put the container in the microwave was found from here (every side shift and "
-                "heading tried failed).",
-                "Move the wheelchair so the microwave is straight ahead and within " "reach, with its door fully open.",
-            ),
-        ),
-        (
             r"the arm is ([\d.]+) deg from where the plan starts",
             lambda m: (f"The arm moved after planning ({m[1]} degrees off), so nothing was sent.", None),
         ),
         # after the arm started
         (
-            r"driver did not take the approach",
-            lambda m: (
-                "The arm driver refused the move; the arm may have a fault.",
-                "Clear the fault on the arm, then try again.",
-            ),
+            r"force ([\d.]+) N off its start",
+            lambda m: (f"The hand felt an unexpected push ({m[1]} N), so the arm stopped.", None),
         ),
         (
-            r"the hand is ([\d.]+) cm / ([\d.]+) deg from the target -- not lowering",
-            lambda m: (
-                f"The hand ended {m[1]} cm / {m[2]} degrees off its target, so it didn't lower the container.",
-                None,
-            ),
+            r"(?:approach|out|out and home|pull back): [\d.]+ mm / [\d.]+ deg off",
+            lambda m: ("The arm strayed from its path, so it stopped.", None),
         ),
         (
-            r"went down (\d+) cm without stopping on anything",
-            lambda m: (f"The hand went down {m[1]} cm without touching the turntable, so it didn't let go.", None),
+            r"holding the container, not let go",
+            lambda m: ("There isn't room to open the gripper in the microwave, so the hand didn't let go.", None),
         ),
         (
-            r"(\d+) cm above where the bottom meets the table -- it hit something else",
-            lambda m: (
-                f"The container touched something {m[1]} cm above the turntable, so the hand didn't let go.",
-                "Check what is inside the microwave.",
-            ),
+            r"the gripper opened to ([\d.]+), not",
+            lambda m: (f"The gripper didn't open as far as it should ({m[1]}), so the hand didn't back out.", None),
         ),
         (
             r"the gripper only opened to ([\d.]+)",
@@ -240,12 +245,8 @@ def reason(raw, where="microwave"):
             ),
         ),
         (
-            r"impedance hold (?:at the start )?ended ?(.*)|not still in impedance",
-            lambda m: ("The arm didn't settle before lowering, so it stopped.", None),
-        ),
-        (
-            r"the back-out ended ([\d.]+) cm from its planned end",
-            lambda m: (f"Backing out ended {m[1]} cm from where it should have, so the arm stopped.", None),
+            r"impedance hold ended ?(.*)",
+            lambda m: ("The arm didn't settle, so it stopped.", None),
         ),
         (
             r"(?:the tilt|the approach|cuRobo approach|cuRobo exit|[\w -]+) (?:failed|did not complete) \((.*)\)",

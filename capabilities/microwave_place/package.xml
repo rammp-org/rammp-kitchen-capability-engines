@@ -3,15 +3,13 @@
 <package format="3">
   <name>microwave_place</name>
   <version>0.1.0</version>
-  <description>Put the held container into the open microwave: locate its interior with the scene camera, reach in, impedance lowering with contact, open, back out</description>
+  <description>Put the held container into the open microwave: locate its interior with the scene camera, over, in and down until it touches the glass, open, out and home</description>
   <maintainer email="yuchengli008@gmail.com">Sean Li</maintainer>
   <license>Proprietary</license>
 
   <exec_depend>capability_engine</exec_depend>
   <exec_depend>microwave_common</exec_depend>
   <exec_depend>capability_ui</exec_depend>
-  <exec_depend>door_common</exec_depend>
-  <exec_depend>microwave</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>rclpy</exec_depend>

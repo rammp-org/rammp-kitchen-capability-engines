@@ -1,5 +1,6 @@
-"""The cavity fit on rendered frames of an oven of known pose: the control panel's face, where depth sees it, gives
-the oven's turn and the frame's depth. Needs PyBullet (its software renderer) and OpenCV."""
+"""The cavity fit on rendered frames of an oven of known pose: the front face above the opening, in depth, gives the
+oven's turn and the frame's depth, and without enough of it nothing is detected. Needs PyBullet (its software renderer)
+and OpenCV."""
 
 import importlib.util
 from pathlib import Path
@@ -94,24 +95,56 @@ def errors(fit, centre, yaw_deg):
         (0.85, 0.15, -10.0),  # the mouth left of the arm: 60 deg off
     ],
 )
-def test_panel_face_gives_the_turn_and_depth(x, y, yaw_deg):
+def test_front_face_gives_the_turn_and_depth(x, y, yaw_deg):
     centre = np.array([x, y, 0.2126])
     depth, mask = render(centre, yaw_deg)
     fit = det.fit_interior(depth, K, T_CAM, mask)
     off, turn = errors(fit, centre, yaw_deg)
-    assert fit["fit"]["panel_points"] >= det.PANEL_MIN
+    assert fit["fit"]["rim_points"] >= det.RIM_MIN
     assert off < 0.005 and abs(turn) < 0.5
     assert fit["floor_z"] == pytest.approx(centre[2] + det.FLOOR, abs=0.004)
 
 
-def test_without_the_panel_in_view_the_mask_fit_stands():
+def test_the_control_panel_is_not_needed():
     centre = np.array([0.80, -0.25, 0.2126])
     depth, mask = render(centre, -5.0, panel=False)
-    fit = det.fit_interior(depth, K, T_CAM, mask)
-    assert fit["fit"]["panel_points"] is None
-    turn = np.degrees(np.arctan2(fit["insertion_axis"][1], fit["insertion_axis"][0]))
-    assert turn == pytest.approx(fit["fit"]["mask_yaw_deg"], abs=0.01)
-    assert errors(fit, centre, -5.0)[0] < 0.03
+    off, turn = errors(det.fit_interior(depth, K, T_CAM, mask), centre, -5.0)
+    assert off < 0.01 and abs(turn) < 0.5
+
+
+def above_opening(depth, centre, yaw_deg):
+    """The pixels of `depth` on the oven's front face above its opening."""
+    yaw = np.radians(yaw_deg)
+    n, w = np.array([np.cos(yaw), np.sin(yaw), 0.0]), np.array([-np.sin(yaw), np.cos(yaw), 0.0])
+    v, u = np.mgrid[0:H, 0:W]
+    points = np.stack([(u - K[0, 2]) / K[0, 0] * depth, (v - K[1, 2]) / K[1, 1] * depth, depth], -1)
+    rel = points @ T_CAM[:3, :3].T + T_CAM[:3, 3] - centre
+    return (np.abs(rel @ w) < W2 + 0.02) & (np.abs(rel @ n) < 0.05) & (rel[..., 2] > TALL)
+
+
+@pytest.mark.parametrize("keep", [0, 12])  # points of the face left: none, and under RIM_MIN
+def test_too_little_of_the_front_face_is_not_detected(keep):
+    """The mask alone reads the turn degrees off: it never stands in for the face."""
+    centre = np.array([0.80, -0.25, 0.2126])
+    depth, mask = render(centre, -5.0)
+    face = np.flatnonzero(above_opening(depth, centre, -5.0))
+    assert len(face) > det.RIM_MIN
+    hidden = np.random.default_rng(0).permutation(face)[keep:]
+    depth.ravel()[hidden] = 0.0
+    with pytest.raises(det.NotDetected, match="front face above the opening"):
+        det.fit_interior(depth, K, T_CAM, mask)
+
+
+def test_the_front_face_must_span_the_opening():
+    """Enough points, but all in a few cm of it: their turn is not trusted."""
+    rng = np.random.default_rng(0)
+    across = rng.uniform(-0.05, 0.0, 400)
+    face = np.c_[rng.normal(0.0, 0.001, 400), across, rng.uniform(TALL + 0.005, TALL + 0.03, 400)]
+    assert det._rim_plane(face, np.zeros(4)) is None
+    wide = np.c_[rng.normal(0.0, 0.001, 400), rng.uniform(-0.14, 0.07, 400), face[:, 2]]
+    normal, _, used = det._rim_plane(wide, np.zeros(4))
+    assert used >= det.RIM_MIN and normal[1] == pytest.approx(0.0, abs=0.01)
+    assert det._rim_plane(wide[: det.RIM_MIN - 1], np.zeros(4)) is None
 
 
 def test_frame_depth_is_where_most_of_the_ring_lies():

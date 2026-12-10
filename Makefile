@@ -59,7 +59,6 @@ MICROWAVE_TEST = PYTHONPATH=$(CURDIR)/shared/microwave_common:$$PYTHONPATH \
 	--with opencv-python-headless python3 -m pytest -q
 test-microwave:
 	$(MICROWAVE_TEST) shared/microwave_common/test capabilities/microwave_place/test
-	$(MICROWAVE_TEST) capabilities/microwave_grab/test/test_take_out.py capabilities/microwave_grab/test/test_collision_world.py
 
 smoke:
 	uv run --no-project --with pyyaml python3 scripts/smoke.py $(CAP) $(IMAGE):$(TAG)
