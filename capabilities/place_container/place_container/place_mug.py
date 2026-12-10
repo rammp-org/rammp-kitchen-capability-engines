@@ -118,10 +118,10 @@ class PlaceMug(Capability):
         if float(self.arm.gripper_state().position) < 0.05 and not params.get("allow_empty_gripper", False):
             raise plan.Refused("the gripper is open: it isn't holding a drink -- nothing moved")
         self._check_tool_frame(model, self._joints(), log)  # before the arm goes anywhere on the model's word
-        self._get_level(model, execute, ctx, log)
+        self._get_level(model, self._spot(params, log)[1], execute, ctx, log)
         return super()._place(model, params, execute, ctx, log)
 
-    def _get_level(self, model, execute, ctx, log):
+    def _get_level(self, model, table_z, execute, ctx, log):
         """The hand perfectly level, always at the same pose: the map's start, which its plans run from. Anywhere else
         the arm goes there first, checked (mug_path.to_start)."""
         self._map_as = None
@@ -139,7 +139,14 @@ class PlaceMug(Capability):
         ctx.checkpoint()
         chair = self._chair(model)
         chair.set_container(None)
-        samples = mug_path.to_start(model, chair, q, goal, level_path.up_in_tool(R_goal), LEVEL_SPEED)
+        if model.fk(q)[2, 3] < table_z:
+            raise plan.Refused("can't get level from here: the hand is lower than the table -- nothing moved")
+
+        def over_table(at):
+            return float(model.fk(at)[2, 3]) - mug_path.BELOW - table_z
+
+        up = level_path.up_in_tool(R_goal)
+        samples = mug_path.to_start(model, chair, q, goal, up, LEVEL_SPEED, over_table)
         down = float(-np.degrees(np.arcsin(np.clip(R[2, 2], -1.0, 1.0))))
         log(
             f"the hand points {down:.1f} deg down, {off:.1f} deg of joints from the level start: going there first "

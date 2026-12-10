@@ -167,10 +167,11 @@ def level_start(model, q0):
     return level_path.wrap_continuous(q)
 
 
-def to_start(model, chair, q_from, q_to, up_tool, speed_scale, slack_deg=3.0):
+def to_start(model, chair, q_from, q_to, up_tool, speed_scale, over_table, slack_deg=3.0):
     """(t, q, qd) from q_from to the level start q_to, every sample checked: what is held (its up at the start, up_tool
     in the tool frame) never tilted more than it is now (+ slack_deg), the arm outside the chair and user boxes (or no
-    nearer than it is now), joint limits. Straight in the joints; else the hand straight to the start's pose, then the
+    nearer than it is now), joint limits, and over_table(q), the height (m) of what is held over the table, at least a
+    carry's (or no lower than it is now). Straight in the joints; else the hand straight to the start's pose, then the
     elbow to the start's. Refused if neither does."""
     q_from, q_to = np.asarray(q_from, dtype=float), np.asarray(q_to, dtype=float)
     q_to = rammp_arm._unwrap_from(q_from, [q_to])[0]
@@ -192,6 +193,7 @@ def to_start(model, chair, q_from, q_to, up_tool, speed_scale, slack_deg=3.0):
 
     most = max(level_path.tilt_from(model.fk(q_from)[:3, :3], up_tool), level_path.MAX_TILT_DEG) + slack_deg
     least = min(level_path.CLEAR_MIN_M, chair.clearance(q_from)[0] - 1e-3)
+    lowest = min(level_path.MIN_BOTTOM_ABOVE_TABLE, over_table(q_from)) - 1e-3
     first = None
     for way in (straight, by_the_hand):
         try:
@@ -200,6 +202,8 @@ def to_start(model, chair, q_from, q_to, up_tool, speed_scale, slack_deg=3.0):
                 tilt, (c, link, box) = level_path.tilt_from(model.fk(q)[:3, :3], up_tool), chair.clearance(q)
                 if tilt > most:
                     raise Refused(f"it would tilt {tilt:.0f} deg on the way")
+                if (high := over_table(q)) < lowest:
+                    raise Refused(f"it would come down to {high * 100:.1f} cm over the table on the way")
                 if c < least:
                     raise Refused(f"{link} {c * 100:.1f} cm from {box}")
                 bad = model.limit_violations(level_path.wrap_continuous(q))
