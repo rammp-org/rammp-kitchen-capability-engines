@@ -305,25 +305,24 @@ CHAIR_BACK_DIR = (1.0, 0.0)  # ... which moves the recorded fridge this way in t
 # chair's forward): the node's chair_back_dir parameter. The plan uses the door from the open, shifted by this
 CLOSE_TO_DEG = 45.0  # swing the door shut until it is open this far, then back out (no torque push)
 
-# --- re-detecting the fridge before the close (relocalize.py): the wheelchair is moved by hand between the open and
-# the close, so the door file (true when the open ended) is carried by the move the wrist camera measures. Tuned
-# offline on the 11-13 close-start frames (depth only) ---
-RELOC_SAM3_PROMPTS = ("refrigerator",)  # SAM 3's mask of these keeps only the fridge's pixels (untested: on the robot)
-RELOC_DEPTH_M = (0.25, 2.5)  # depth used, from the camera
-RELOC_HAND_CLEAR_M = 0.30  # points this close to the tool point are the hand or the container it holds: left out
-RELOC_VOXEL_M = 0.01  # one point per this cube
-RELOC_REF_MARGIN_M = 0.10  # the reference: the points within this of the door file's cabinet, door and handle
-RELOC_SEARCH_M = (0.60, 0.35)  # the move searched: up to this along the arm's x (back / forward), y (sideways) ...
-RELOC_SEARCH_YAW_DEG = 12.0  # ... and turned up to this
-RELOC_STARTS = 5  # the best distinct moves of that search refined
-RELOC_INLIER_M = 0.02  # a point lines up when within this of the points seen now ...
-RELOC_MIN_INLIER_FRAC = 0.35  # ... and the fit is trusted with at least this many lined up (11-13: 41-80% when
-# right, 21% for the one wrong fit) ...
-RELOC_MAX_MEDIAN_M = 0.035  # ... the median gap at most this (6-29 mm when right, 109 wrong) ...
-RELOC_MIN_POINTS = 1500  # ... and at least this many points on the fridge in each view (11-13: 6000-9000)
+# --- measuring the wheelchair's move before the close (relocalize.py): the chair may be moved by hand between the open
+# and the close, so the door file (true when the open ended) is carried by the move the scene camera measures
+# (close_base's look on a frame kept when the open ended and one now). 12-09 runs replayed offline: a parked chair
+# 0.4-2.8 cm and 0.1-1.9 deg, a ~35 cm move by hand within 3.1 cm and 2.3 deg over 6 frames ---
+RELOC_FRAME_WAIT_S = 3.0  # a scene frame comes within this, or the look says so
+RELOC_MAX_MOVE_M = 0.80  # a measured move further than this is not trusted ...
+RELOC_MAX_TURN_DEG = 20.0  # ... nor turned more than this ...
+RELOC_MAX_DOOR_SWING_DEG = 15.0  # ... nor the door's angle changed more than this (12-09: 0-7 deg)
 CLOSE_PLAN_ATTEMPTS = 3  # the after-move close is planned afresh up to this many times before it refuses: cuRobo's
 # routes are random and it doesn't see the held container (11-12: identical dry runs, one refused, one planned)
 CLOSE_SPEED = 0.7  # the close goal's default speed: slower, the swing doesn't carry the door shut from CLOSE_TO_DEG
+# The flick: holding the container, the push leg runs at this fraction of its full speed (Planner.join's legs solved
+# here: LOCAL_JOINT_SPEED) at the goal's default speed, CLOSE_SPEED, and in proportion below it; the door, let go at
+# CLOSE_TO_DEG, coasts shut. The empty-hand push stays at the contact cap (JOINT_SPEED x contact_speed_scale: 0.48 at
+# any goal speed >= 0.56). The Nov 5 holding closes (2064876, legacy move_joints at JOINT_SPEED x speed) swung the door
+# shut from CLOSE_TO_DEG: 0.29 m/s peak hand at speed 0.7 on the arm (20261106_021030_close's arm.npz). 1.0 gave
+# 0.28 m/s in the twin (12-03), the contact cap 0.13
+CLOSE_FLICK_SCALE = 1.0
 CLOSE_Z_MARGIN_M = 0.08  # without a push_z the close searches push heights over the whole door, this far in from its
 CLOSE_Z_STEP_M = 0.05  # top and bottom, every this far (nearest the hand first)
 CLOSE_YAWS_DEG = (0, 45, -45, 90, -90, 135, -135, 180)  # the close may turn the hand about vertical by these (tried
@@ -340,6 +339,10 @@ CLOSE_START_GAP_M = 0.02  # the push start: the hand and the container this clea
 # 11-09, with no stated reason)
 CLOSE_START_STEP_DEG = 2.0  # the push start: round the hinge past the open door, every this much ...
 CLOSE_START_MAX_DEG = 175.0  # ... up to this (180: flat against the cabinet's side)
+# The close's search as the code checks it, beyond the constants here: a change to a check (or to the handle box,
+# world.py) that refuses or allows other push starts changes this, so a close plan library built before it is ignored
+# (close_library.SEARCH_CONSTANTS). 12-09: holding, the container kept off the handle; the handle box 40 cm tall
+CLOSE_SEARCH_REVISION = "12-09 container off the 40 cm handle"
 CLOSE_TRIES = (
     12  # per wheelchair move, at most this many push starts (that pass the geometry) are planned by cuRobo ...
 )
@@ -368,7 +371,8 @@ CONTAINER_CENTRE_TOOL_M = 0.043 + CONTAINER_M / 2  # ... held sticking out ~6.5 
 # shifted to stand in for it (until 11-12 the whole fridge was planned 17.8 cm nearer the arm instead, which put the
 # push-open's end pose inside the door, 11-11)
 CLOSE_HOLDING_GRIPPER = 0.2  # the close carries the container exactly when the gripper reads more closed than this at
-# its start (0 open, 1 closed: 11-11, 0.004 with an empty open hand, 0.965 holding the container); the open never does
+# its start (0 open, 1 closed: 11-11, 0.004 with an empty open hand, 0.965 holding the container); the open never does.
+# It also picks the close's strategy: holding, the flick (CLOSE_FLICK_SCALE); empty, the push at the contact cap
 CLOSE_SETTINGS = dict(  # the close's fixed settings; a goal may set the GOAL_SETTINGS among them
     push_radius=None,  # the tool's distance from the hinge in the push (m); None: CLOSE_RADII_FROM_EDGE_M,
     # furthest first
