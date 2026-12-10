@@ -29,8 +29,8 @@ PARAMS = {
 CLEAR = {"button_id": "clear", "label": "Path is clear"}
 CLOSED = {"button_id": "closed", "label": "Closed"}
 STILL_OUT = (
-    "The arm is out in front of the chair. To bring it home, back away from the door, run Close Door Manually again "
-    "and tap Closed."
+    "The arm is out in front of the chair. To bring it home, back away from the door, run Close Door Manually again, "
+    "tap Path is clear, then Closed."
 )
 BEAT_S = 20.0  # ctx.progress while waiting on the user: the orchestrator cancels a run silent for 120 s
 # action id: (appliance, its joints parameter)
@@ -93,7 +93,7 @@ class Capability(CapabilityEngine):
 
     def _ask(self, ui, ctx, message, button, left):
         """`message` with `button` and Stop, until `button` is tapped. Stop cancels the action (RunUI raises); no tap
-        in PROMPT_TIMEOUT_S fails it, saying what the arm was `left` like. A panel the bridge dropped is re-sent."""
+        in PROMPT_TIMEOUT_S fails it, saying what the arm was `left` like. A panel whose UI goal ended is re-sent."""
         ui.send(message, [button, STOP])
         start = time.monotonic()
         while time.monotonic() - start < PROMPT_TIMEOUT_S:

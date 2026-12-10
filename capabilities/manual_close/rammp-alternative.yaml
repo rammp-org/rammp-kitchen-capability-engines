@@ -86,4 +86,9 @@ params:
   # this rather than editing the manifest.
   "ui_bridge_node_name": "ui_bridge_node"
 publishes: [/manual_close/status]
-subscribes: []
+subscribes:
+  # self.arm, for the moves (go_to_joint_config, go_to_preset)
+  - /joint_states
+  - /ee_state
+  - /gripper_state
+  - /control_status

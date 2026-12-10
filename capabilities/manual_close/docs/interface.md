@@ -32,7 +32,8 @@ joystick throughout.
 - Stop on either question or during a move: cancelled. Nothing has moved if it
   came on the path question; otherwise the arm holds where it is. A Stop while
   waiting for Closed says how to bring the arm home: back away from the door,
-  run Close Door Manually again (the arm is already there) and tap Closed. A
+  run Close Door Manually again, tap Path is clear (the arm is sent to the pose
+  it is already at), then Closed. A
   Stop as a move ends is still a cancel, not a success.
 - A move that fails (no plan, a fault): `stopped`. If it is the move home, the
   door has already been reported closed.
@@ -40,8 +41,9 @@ joystick throughout.
 - Standalone (`use_orchestrator:=false`, no UI): no questions; the arm goes out
   and the action ends there, without going home.
 
-A panel the UI bridge drops is re-sent: a run under the orchestrator always
-waits for its taps.
+Under the orchestrator a question is always waited on, never skipped: a panel
+whose UI goal has ended is re-sent (a failed update to a still-open panel is
+not yet, #213).
 
 ## Publishes
 
@@ -51,9 +53,12 @@ waits for its taps.
 
 ## Subscribes
 
-| Topic | Type | Required | Meaning                      |
-| ----- | ---- | -------- | ---------------------------- |
-| —     | —    | —        | This module consumes nothing |
+| Topic             | Type                                    | Required | Meaning                                                            |
+| ----------------- | --------------------------------------- | -------- | ------------------------------------------------------------------ |
+| `/joint_states`   | `sensor_msgs/JointState`                | yes      | The arm's joints: `self.arm` checks a move reached its target      |
+| `/ee_state`       | `rammp_arm_interfaces/EeState`          | yes      | The tool's state: `self.arm` waits for it before the first move    |
+| `/gripper_state`  | `rammp_arm_interfaces/GripperState`     | yes      | The gripper's state: `self.arm` waits for it before the first move |
+| `/control_status` | `rammp_common_interfaces/ControlStatus` | yes      | The driver's control status: tells an e-stop from other halts      |
 
 ## Orchestrator interface
 

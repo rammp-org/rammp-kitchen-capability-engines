@@ -12,4 +12,9 @@ container:
   command: ["ros2", "launch", "manual_close", "manual_close.launch.py", "mock:=true"]
 # No `params:` here: they would need the node's executable as the command, and this fragment uses `ros2 launch` for mock:=true.
 publishes: [/manual_close/status]
-subscribes: []
+subscribes:
+  # self.arm, for the moves (go_to_joint_config, go_to_preset)
+  - /joint_states
+  - /ee_state
+  - /gripper_state
+  - /control_status
