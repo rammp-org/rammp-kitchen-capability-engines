@@ -191,7 +191,10 @@ PARAMS = {
     # the UI's camera overlay by the open's own handle looks (line_up.py: the microwave's guide, #173), until they press
     # Open the door (or Open anyway). Off by default; needs ramms_ui_tools in the image
     "ui_line_up": False,
-    "ui_line_up_style": "ghost_top",  # line_up.STYLES: ghost_top (both), ghost, top, gauges, arrow
+    # line_up.STYLES: ghost_top (both), ghost, top, gauges, arrow on the wrist camera; floor_box: the scene camera
+    # with a box on the floor where the chair has to be and a map (floor_box.py, the microwave's #173 view), the same
+    # measurement and words
+    "ui_line_up_style": "ghost_top",
     # lined up: the chair within these of where the 2026-12-09 20:08 open stood (line_up.REF). Provisional and loose:
     # the 12-08 19:49 open opened the door 6.4 cm further out; one 12 cm further left failed (the hook pull didn't
     # plan). Loose as the microwave's guide found on the chair (12-09: 3-4 cm / 4 deg made the chair hard to line up,
@@ -877,6 +880,7 @@ class Capability(CapabilityEngine):
                 tolerance,
                 cfg["line_up_timeout_s"],
                 self.get_logger().info,
+                scene_topics=(cfg["scene_color_topic"], cfg["scene_camera_info_topic"]),
             )
         except (TimeoutError, RuntimeError) as error:  # not lined up in time; no TF for the camera: nothing moved
             raise EngineError("refused", f"{error} -- nothing moved since the start pose.", recoverable=True) from None
