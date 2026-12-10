@@ -405,7 +405,7 @@ PARAMS = {
     # grab's window (up to approach_grab_range_m deep, short of the pre-grasp distance and of
     # contact) and stopped there; the panel says how far forward, and how far at most
     "approach_auto_grab": True,
-    "approach_grab_range_m": 0.05,
+    "approach_grab_range_m": 0.08,
     "approach_speed_mps": 0.10,
     "approach_accel_mps2": 0.3,
     "approach_deadzone": 0.15,
@@ -1180,7 +1180,16 @@ class Capability(UiGoalRetry, CapabilityEngine):
             T_S_base = _matrix(tf_buf.lookup_transform(rammp_arm.FRAME, base_frame, Time()))
         except Exception:  # noqa: BLE001 -- falls back to arm_mount pivot
             T_S_base = None
-        measure = FrontMeasure(self, cfg, self.fpm_sam3, tf_buf, log, ctx.cancelled)
+        stop_ev = threading.Event()
+        measure_bg = FrontMeasure(
+            self,
+            cfg,
+            self.fpm_sam3,
+            tf_buf,
+            log,
+            lambda: ctx.cancelled() or stop_ev.is_set(),
+        )
+        measure_fg = FrontMeasure(self, cfg, self.fpm_sam3, tf_buf, log, ctx.cancelled)
         odom = OdomBuffer(self, cfg["approach_odom_topic"], log)
         btns = deque(maxlen=32)
         btn_lock = threading.Lock()
@@ -1201,8 +1210,9 @@ class Capability(UiGoalRetry, CapabilityEngine):
 
         def measure_once(moving: bool = False):
             p = self.fpm_front.prior()
-            f, rep = measure.measure(axes, p, moving=moving)
-            return f, rep, measure.last_stamp_ns
+            m = measure_fg if stop_ev.is_set() else measure_bg
+            f, rep = m.measure(axes, p, moving=moving)
+            return f, rep, m.last_stamp_ns
 
         front, report = run_drive_confirm(
             ctx=ctx,
@@ -1210,6 +1220,7 @@ class Capability(UiGoalRetry, CapabilityEngine):
             feed=feed,
             axes=axes,
             T_S_base=T_S_base,
+            stop_ev=stop_ev,
             odom=odom,
             measure_once=measure_once,
             enter_base=enter_base,
@@ -1371,6 +1382,7 @@ class Capability(UiGoalRetry, CapabilityEngine):
             views = VIEWS[cfg["row_views"]](
                 self, ctx, cfg, front, scanner, world, tf, self._fpm_base_ok, lookat_target=target
             )
+            views._set_scanning = feed.set_scanning
             if cfg["approach_enabled"]:  # Grab becomes an approach (base_follow.py)
                 views = self._fpm_approach_views(views, io)
             try:

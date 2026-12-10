@@ -88,7 +88,7 @@ class ApproachParams:
     blend: float = 0.05  # the chair starts this far before the hand-off
     base_enabled: bool = True
     auto_grab: bool = True  # the drive-in grabs by itself in the grab's window (one Grab press)
-    grab_range: float = 0.05  # m, the window's depth (ChairDrive.grab_window)
+    grab_range: float = 0.08  # m, the window's depth (ChairDrive.grab_window)
     # the drive-in's cap, slow-down and fences (False: the stick drives the chair as in normal
     # operation, the user stops it; snorlax 12-08 night, Alex: the limits spoil the drive)
     drive_limits: bool = False
@@ -603,7 +603,7 @@ class ChairDrive:
     # auto_grab (Alex 12-09: Grab pressed once, in the menu): the chair driving forward into the
     # grab's window (grab_window) is held still there and the grab starts once it is
     auto_grab: bool = False
-    grab_range: float = 0.05
+    grab_range: float = 0.08
     # False: the stick's speed as in ENABLED, both ways, no fence (ready once still from b_need on)
     limits: bool = True
 

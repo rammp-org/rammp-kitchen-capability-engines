@@ -29,9 +29,11 @@ STOP_BTN = {"button_id": "stop", "label": "Stop"}
 
 STILL_LIN_MPS = 0.03  # chair considered still below this linear speed
 STILL_ANG_RADPS = 0.05  # ... and below this yaw rate
-SETTLED_MOVE_M = 0.02  # reuse stationary lock with 0 s wait if odom shifted less than this
-SETTLED_YAW_DEG = 1.5
-SETTLED_AGE_S = 3.5
+# Reuse the user-confirmed odom-shifted lock with 0 s refine when parked and odom drift is small
+# (snorlax 12-10: 13.8 cm / 0.3 deg straight roll was triggering a redundant 5.1 s SAM 3 scan).
+SETTLED_MOVE_M = 0.18
+SETTLED_YAW_DEG = 3.0
+SETTLED_AGE_S = 6.0
 LOOP_DT_S = 0.05  # 20 Hz UI + odom projection refresh
 RETRY_SLEEP_S = 0.25  # pause between failed FrontMeasure retries while driving up
 PANEL_REFRESH_S = 1.5
@@ -170,6 +172,7 @@ def run_drive_confirm(
     log,
     prior_front=None,
     T_S_base=None,
+    stop_ev: threading.Event | None = None,
     ui_button_poll=lambda: None,
     clock=time.monotonic,
     sleep=time.sleep,
@@ -195,7 +198,8 @@ def run_drive_confirm(
         "tries": 0,
         "last_err": "",
     }
-    stop_ev = threading.Event()
+    if stop_ev is None:
+        stop_ev = threading.Event()
 
     def worker():
         while not stop_ev.is_set() and not ctx.cancelled():
@@ -305,6 +309,15 @@ def run_drive_confirm(
             elif btn in ("confirm", "grab") and has_lock:
                 confirmed = True
                 log.info("fridge model (drive-up): user confirmed model looks good")
+                # Immediately replace the button panel (<50 ms) so nobody double-taps while
+                # base SHARED engages and the arm starts moving.
+                ui.send(
+                    "Model confirmed — moving arm to look inside…",
+                    buttons=(STOP_BTN,),
+                    title=MODEL_TITLE,
+                )
+                if feed is not None:
+                    feed.say("Model confirmed — moving arm…", title=MODEL_TITLE)
                 break
             elif ev and ev.get("type") == "button":
                 # Any button tap closes the UI bridge's RequestUserInput goal; re-send immediately
@@ -316,8 +329,6 @@ def run_drive_confirm(
 
     assert confirmed
     # Lock the wheelchair into SHARED now that the user confirmed the model
-    if feed is not None:
-        feed.say("Locking fridge model…", title=MODEL_TITLE)
     enter_base()
 
     o_after = odom.latest()
@@ -331,12 +342,14 @@ def run_drive_confirm(
     live_front = shift_front_odom(f_raw, o_cap, o_after, T_S_base=T_S_base)
     dist, dyaw = odom_moved(o_cap, o_after)
     age = clock() - at
+    parked = o_after is None or not o_after.moving
     already_settled = (
-        was_stat
-        and age <= SETTLED_AGE_S
+        age <= SETTLED_AGE_S
         and o_cap is not None
+        and parked
         and dist < SETTLED_MOVE_M
         and dyaw < SETTLED_YAW_DEG
+        and (was_stat or dist < SETTLED_MOVE_M)
     )
     if already_settled:
         log.info(

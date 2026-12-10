@@ -527,6 +527,7 @@ class ShelfFeed:
         self._sparkles = bool(cfg.get("feed_scan_sparkles", False))
         self._guide = None  # a drive_guide.DriveGuide drawn over the screen (set_guide)
         self._grab = None  # a grab_progress.GrabTracker: the grab's progress (set_grab)
+        self._scan_line = False  # golden scan sweep: True only while wrist points at fridge
         self._sweep = False  # the grab's camera being read (its hud): the scan line this frame
         self._badges = {}  # item_id -> a word on its label ("drive +12 cm": set_badge)
         self._ripple = None  # (frame point, hit, monotonic) of the last tap
@@ -544,10 +545,16 @@ class ShelfFeed:
         """The fridge front the items are boxed in (the feed starts before it is measured)."""
         self._front = front
 
-    def say(self, text: str, title: str = READY_TITLE) -> None:
-        """Before the session (the action's start: homing, measuring the fridge): the live wrist
-        image, the scan line and `text` in the message pill, so the feed is live from the tap
-        (reviewer-10 §1.1) instead of blank until the scan."""
+    def set_scanning(self, on: bool) -> None:
+        """Turn the golden scan line + sparkles on/off (on only when wrist faces the fridge)."""
+        with self._lock:
+            self._scan_line = bool(on)
+
+    def say(self, text: str, title: str = READY_TITLE, *, scanning: bool = False) -> None:
+        """Before the session (homing, measuring, moving to look-at): the live wrist image and
+        `text` in the message pill. Golden scan line runs only when `scanning=True`."""
+        with self._lock:
+            self._scan_line = bool(scanning)
         self.set(Screen(SCANNING, title=title, message=text))
 
     def set_badge(self, item_id=None, text: str = "") -> None:
@@ -829,7 +836,7 @@ class ShelfFeed:
                 if screen.countdown is None
                 else annotate.countdown(*screen.countdown),
                 scanning=(now % SCAN_PERIOD_S) / SCAN_PERIOD_S
-                if screen.phase == SCANNING
+                if (screen.phase == SCANNING and self._scan_line)
                 else None,
                 scan_text=annotate.SCANNING_TEXT,
                 # gold glints along the edges the line passes: only drawn off the engine's process

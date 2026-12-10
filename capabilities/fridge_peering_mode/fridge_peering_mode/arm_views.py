@@ -1098,11 +1098,18 @@ class _ArmMoves:
         if cacheable and not kept:
             self._lookat_keep(plan, target, p0, boxes, times["plan"])
         lap("move")
-        time.sleep(self.settle_s)
-        lap("settle")
-        self._ctx.progress("scanning", 30.0, "detecting in the look at the fridge")
-        self._scanner.back_wall = None
-        got, parts, why, still = self._scanner.detect_parts()
+        set_scan = getattr(self, "_set_scanning", None)
+        if callable(set_scan):
+            set_scan(True)
+        try:
+            time.sleep(self.settle_s)
+            lap("settle")
+            self._ctx.progress("scanning", 30.0, "detecting in the look at the fridge")
+            self._scanner.back_wall = None
+            got, parts, why, still = self._scanner.detect_parts()
+        finally:
+            if callable(set_scan):
+                set_scan(False)
         lap("detect")
         self._cfg = apply_back_wall(self._cfg, getattr(self._scanner, "back_wall", None), self._log)
         times.update(getattr(self._scanner, "times", {}) or {})

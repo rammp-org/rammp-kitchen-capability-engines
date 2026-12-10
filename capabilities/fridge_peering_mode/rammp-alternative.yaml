@@ -224,7 +224,7 @@ params:
   approach_base_accel_mps2: 0.08
   approach_drive_limits: false
   approach_auto_grab: true
-  approach_grab_range_m: 0.05
+  approach_grab_range_m: 0.08
   approach_base_max_m: 0.40
   approach_trim_margin_m: 0.03
   approach_chair_margin_m: 0.08
