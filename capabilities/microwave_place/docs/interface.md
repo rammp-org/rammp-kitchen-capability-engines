@@ -65,14 +65,18 @@ The planner deployment supplies the robot collision scene.
 
 ## Orchestrator interface
 
-The UI is offered three one-press actions (`availability()` returns only these; the orchestrator sends no
+The UI is offered two one-press actions (`availability()` returns only these; the orchestrator sends no
 params). Each runs a whole action with fixed params under `capability_ui.RunUI` (`shared/capability_ui`):
 
-| Action id                 | Button                          | Offered on a tap of                                 | Runs                            |
-| ------------------------- | ------------------------------- | --------------------------------------------------- | ------------------------------- |
-| `retrieve`                | "Grab Tupperware"               | the tupperware: `food_container` / `food container` | `take_out` `{"execute": true}`  |
-| `get_ready_for_microwave` | "Get Ready for Microwave"       | `microwave`                                         | `get_ready` `{"execute": true}` |
-| `place_in_microwave`      | "Place Tupperware in Microwave" | `microwave`                                         | `set_down` `{"execute": true}`  |
+| Action id                   | Button                      | Offered on a tap of                                 | Runs                                                   |
+| --------------------------- | --------------------------- | --------------------------------------------------- | ------------------------------------------------------ |
+| `retrieve`                  | "Grab Tupperware"           | the tupperware: `food_container` / `food container` | `take_out` `{"execute": true}`                         |
+| `manual_place_in_microwave` | "Manual Place in Microwave" | `microwave`                                         | `get_ready`, then `set_down`, each `{"execute": true}` |
+
+The manual place asks "Path is clear?" before `get_ready`, then waits for the user to drive the container into the
+microwave and tap **Place** before `set_down`. Each question has Stop (a Stop on the second says the arm is out in front,
+holding the tupperware), reports progress every 20 s while it waits, and fails `no_answer` (recoverable) after 10
+minutes. With no UI session it fails `no_ui` before anything moves.
 
 The capability's `perception_classes` is `["microwave", "food_container", "food container"]` ("food container"
 is the scene segmenter's class; "food_container" the same without its space, for a selection typed by hand). Each
@@ -82,7 +86,7 @@ The grab runs `take_out` from `take_home_joints`, wherever that viewing pose loo
 to the UI.
 
 `ui_test_mode` is an explicit no-motion test switch, not a placement dry-run. It permits only the mapped
-`place_in_microwave` UI action when `allow_execute` is false, and that action returns before recording, detection,
+`manual_place_in_microwave` UI action when `allow_execute` is false; its questions are asked, and both steps return before recording, detection,
 planning or hardware commands with `executed: false`, `placed: false`, and `ui_test_only: true`. The UI shows
 test-only progress and completion text. Other UI actions, including retrieval, remain disabled; never use this mode
 for placement.
@@ -97,7 +101,7 @@ Every UI action, in `execute()`:
   hand was left holding (from the run's last progress phase, e.g. "The hand is holding the container in the
   microwave.").
 - A recoverable refusal (`refused`, `home_failed`, `recording`): the reason, with the same action again (button
-  `retry`, labelled Grab Tupperware / Get Ready / Place) and Stop, for at most 90 s (the orchestrator cancels an action
+  `retry`, labelled Grab Tupperware / Try Again; in the manual place only `get_ready` is offered again: `set_down` would refuse the same again, so it is shown with Done) and Stop, for at most 90 s (the orchestrator cancels an action
   that reports no progress for 120 s). A
   tap re-runs it from the start (fresh run bag, detection and plan). These are checks that refused before the
   arm started on the take-out or place proper (HOME may have moved).
@@ -139,7 +143,7 @@ Served under `/microwave_place/`, types from `rammp_orchestrator_interfaces`:
 | Name                                                       | Default                                       | Meaning                                                                                                                                                                                     |
 | ---------------------------------------------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `allow_execute`                                            | `false`                                       | `true` lets `execute` goals move the arm (attended runs only)                                                                                                                               |
-| `ui_test_mode`                                             | `false`                                       | Only tests the `place_in_microwave` UI route; reports no placement and sends no hardware commands                                                                                           |
+| `ui_test_mode`                                             | `false`                                       | Only tests the `manual_place_in_microwave` UI route; reports no placement and sends no hardware commands                                                                                    |
 | `state_dir`                                                | `/config/microwave_place`                     | Plans and the descent recordings                                                                                                                                                            |
 | `frames`                                                   | `3`                                           | Locate: this many consecutive detected frames must agree                                                                                                                                    |
 | `agree_m`, `agree_deg`                                     | `0.01`, `2.0`                                 | ... within this of their median                                                                                                                                                             |
