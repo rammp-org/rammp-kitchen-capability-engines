@@ -16,6 +16,7 @@ from capability_ui import explain as plain_explain
 
 OK = "ok"  # the error panel's button
 PLACE_HERE = "Place Tupperware on Table"  # the one-tap action's label on the UI's action list
+PLACE_MUG = "Place Mug on Table"  # the same tap-to-place, the hand not turned (place_mug)
 
 # place_here's spot picker: its buttons (RunUI adds Stop)
 PLACE = {"button_id": "place", "label": "Place here"}
@@ -50,6 +51,7 @@ REFUSED_OFF_UI = (
 
 TITLES = {
     "place_here": "Placing the container",
+    "place_mug": "Placing the mug",
     "place": "Placing the container",
     "mark": "Marking the spot",
     "retreat": "Backing the hand away",
@@ -57,6 +59,7 @@ TITLES = {
 }
 FAILED_TITLES = {
     "place_here": "Couldn't place the container",
+    "place_mug": "Couldn't place the mug",
     "place": "Couldn't place the container",
     "mark": "Couldn't mark the spot",
     "retreat": "Couldn't back the hand away",

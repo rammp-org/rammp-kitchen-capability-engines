@@ -299,3 +299,35 @@ def test_the_spread_reach_filter_keeps_only_the_green_near_checks_that_plan():
 def test_no_spot_that_plans_is_said():
     v = view(feasible=lambda xs, ys, zs: [(False, "past a joint limit")] * len(xs), feasible_greedy=True)
     assert v.spot is None and "can't put the container down" in v.problem
+
+
+def test_scene_boxes_the_table_and_each_object_on_it():
+    """place_mug's cuRobo world: the table's seen cells as one slab under its top, each blob of obstacle cells a box
+    from the table up to its highest point."""
+    from types import SimpleNamespace
+
+    from place_container import table_view as tv
+
+    table = np.zeros((40, 60), bool)
+    table[5:35, 5:55] = True
+    obstacles = np.zeros_like(table)
+    obstacles[10:14, 10:14] = True  # a cup, 4 x 4 cells
+    top = np.where(obstacles, 0.12, 0.0)
+    view = SimpleNamespace(
+        plane=(0.0, 0.0, 0.70), table=table, obstacles=obstacles, obstacle_top=top, lo=(0.5, -0.3), cell=0.01
+    )
+    boxes = tv.scene_boxes(view)
+    assert [b["name"] for b in boxes] == ["table", "on_table_0"]
+    t, cup = boxes
+    assert t["position"][2] + t["dims"][2] / 2 == pytest.approx(0.70 - 0.005)  # its top just under the plane
+    assert t["dims"][:2] == pytest.approx([0.30, 0.50])
+    assert cup["dims"] == pytest.approx([0.04, 0.04, 0.12])
+    assert cup["position"] == pytest.approx([0.5 + 0.12, -0.3 + 0.12, 0.70 + 0.06])
+
+
+def test_scene_boxes_none_without_a_table():
+    from types import SimpleNamespace
+
+    from place_container import table_view as tv
+
+    assert tv.scene_boxes(SimpleNamespace(plane=None)) == []

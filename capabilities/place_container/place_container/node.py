@@ -231,6 +231,15 @@ PARAMS = {
     # grab, most of the table the camera calls free could not be placed on (J4's limit, the descent's reach, the
     # person's boxes). false: the green is every free spot, as before
     "reach_filter": True,
+    # place_mug's carry: "curobo" -- one cuRobo plan to above the spot (the hand level, not turned) with the table and
+    # what stands on it (the picker's view: table_view.scene_boxes) in its world, then our line down, lowering and
+    # back-out as for the container, every sample of the carry still checked (tilt, chair and user boxes, limits). No
+    # reach filter for the mug: the picker offers its spot at once and cuRobo decides at the place. "level": our own
+    # level-path search, as place_here
+    "mug_planner": "curobo",
+    # ... the held mug's bottom this far (m) over the tallest object within mug_clear_radius_m of the spot on the carry
+    "mug_clear_above_m": 0.05,
+    "mug_clear_radius_m": 0.30,
     # greedy: check the free spots nearest the arm first and stop at the first that plans; the green is that spot and
     # the place goes exactly there (a spot a few cm from one that plans can still be refused). One check took ~25 s on
     # the Jetson. false: spread the checks over the green, reach_filter_budget_s in all, each free cell taking the
@@ -441,6 +450,9 @@ class Capability(CapabilityEngine):
     actions = [
         # The UI's tap on a table: pick a spot on the scene camera's view, then the place for real, back to the start
         Action("place_here", ui.PLACE_HERE),
+        # The same tap-to-place for a mug: the hand keeps the heading it holds the mug at (no turn about vertical on
+        # the way to the spot), so the mug arrives as it was picked up
+        Action("place_mug", ui.PLACE_MUG),
         Action("place", "Place the container on the table", params_schema=PLACE),
         Action("mark", "Save the fingertip position as the spot", params_schema={"type": "object"}),
         Action("retreat", "Back the hand straight out", params_schema=EXECUTE),
@@ -469,6 +481,8 @@ class Capability(CapabilityEngine):
         place_here is the UI's tap-to-place (_place_here)."""
         if action_id == "place_here":
             return self._place_here(params, ctx)
+        if action_id == "place_mug":
+            return self._place_here(params, ctx, mug=True)
         ctx = _PanelContext(ctx, action_id, panel=self.orchestrated)
         first = {"place": "plan", "reset": "reset", "retreat": "retreat"}
         first = first.get(action_id, action_id)
@@ -497,13 +511,22 @@ class Capability(CapabilityEngine):
 
     # -- place_here: the UI's tap-to-place ---------------------------------------------------------
 
-    def _place_here(self, params, ctx):
+    def _place_here(self, params, ctx, mug=False):
+        """place_here, or place_mug (`mug`): the same flow with the hand kept at the heading it holds the mug at
+        (_hand_headings), the picker's reach filter included."""
+        self._keep_heading = bool(mug)
+        try:
+            return self._place_here_flow(params, ctx, "place_mug" if mug else "place_here")
+        finally:
+            self._keep_heading = False
+
+    def _place_here_flow(self, params, ctx, ui_id):
         """The spot picker (_pick_spot), then the place there for real under a progress panel with Stop, then
         a Done notice. A refusal before anything moved goes back to the picker with the reason; a failure after
         the arm moved ("STOPPED ...") is shown and ends the action; Stop shows what was left where. Goal params
         x, y, table_z (all three) skip the picker (driving it by CLI)."""
         pctx = _PanelContext(ctx, "place_here", panel=self.orchestrated)
-        run_ui = RunUI(pctx, ui.title("place_here"), cancel=lambda: cancel_own_run(self), logger=self.get_logger())
+        run_ui = RunUI(pctx, ui.title(ui_id), cancel=lambda: cancel_own_run(self), logger=self.get_logger())
         pctx.ui_run = run_ui
         if not self.mock and not self.cfg["allow_execute"]:
             run_ui.refuse(ui.REFUSED_OFF_UI)
@@ -676,6 +699,7 @@ class Capability(CapabilityEngine):
                     view = self._look(pctx, marked, run_ui.moving)
                 finally:
                     run_ui.quiet()
+                self._place_view = view  # place_mug's cuRobo carry: the table and what is on it, as boxes
                 spot = None if view.problem else view.spot
                 radius = plan.BOWL_RADIUS + plan.LIP_WIDTH
                 if view.image is not None:
@@ -877,6 +901,8 @@ class Capability(CapabilityEngine):
 
     def _fuse(self, scenes, avoid=None):
         feasible = self._can_place if self.cfg.get("reach_filter") and not self.mock else None
+        if self._mug_curobo():  # place_mug on cuRobo: the spot at once, the plan decides at the place
+            feasible = None
         greedy = bool(self.cfg.get("reach_filter_greedy"))
         view = table_view.fuse(
             scenes,
@@ -1064,7 +1090,7 @@ class Capability(CapabilityEngine):
         """The UI is offered only place_here (one tap, no params). place / mark / retreat / reset stay
         callable directly: from the UI, with no params, they would only dry-run (microwave's UI actions
         do the same, feature/14-microwave-close)."""
-        return [a for a in super().availability(instance_id, world_state) if a.action_id == "place_here"]
+        return [a for a in super().availability(instance_id, world_state) if a.action_id in ("place_here", "place_mug")]
 
     # -- actions -------------------------------------------------------------------------------
 
@@ -1104,7 +1130,7 @@ class Capability(CapabilityEngine):
             q_now,
             spot,
             table_z,
-            max_adjust=self.cfg["max_adjust_deg"],
+            max_adjust=0.0 if getattr(self, "_keep_heading", False) else self.cfg["max_adjust_deg"],
             allow_reconfigure=self.cfg["allow_reconfigure"],
             reach=(lo, hi),
             lower_from=self.cfg["lower_from"],
@@ -1466,7 +1492,7 @@ class Capability(CapabilityEngine):
         # toward the base, which folds the elbow far less (gen_1_5 offline model, 2026-11-19: 77 -> ~174 of 195
         # spots on the table 0.50-0.92 m out, 10 cm right to 50 cm left of the arm).
         tried = []
-        for name, heading in self._hand_headings(spot):
+        for name, heading in self._hand_headings(spot, T0[:3, :3]):
             ctx.checkpoint()
             try:
                 p = self._plan_level_at(model, chair, q0, up, spot, table_z, heading, speed, log)
@@ -1554,10 +1580,17 @@ class Capability(CapabilityEngine):
         info = {"floor_z": floor_z}
         return self._lower_and_let_go(model, spot, table_tool, q_now, descent, info, ctx, log, up_tool=up)
 
-    def _hand_headings(self, spot):
+    def _hand_headings(self, spot, R0=None):
         """[(name, unit horizontal heading)]: hand_angles_deg in order (deg about vertical in arm_mount, 0 =
         straight forward, - = toward the arm's right), then straight out from the arm's base unless a listed angle
-        is within 5 deg of it."""
+        is within 5 deg of it. place_mug (_keep_heading): only the heading the hand has at the start (R0, the tool's
+        rotation there), so the carry moves the hand without turning it."""
+        if getattr(self, "_keep_heading", False) and R0 is not None:
+            h = np.array([R0[0, 2], R0[1, 2], 0.0])
+            if np.linalg.norm(h) < 0.3:
+                raise plan.Refused("the hand points too steeply up or down to tell which way it faces -- nothing moved")
+            h /= np.linalg.norm(h)
+            return [(f"{np.degrees(np.arctan2(h[1], h[0])):+.0f} deg (as the hand holds the mug)", h)]
         radial = plan.approach_direction(spot)
         radial_deg = float(np.degrees(np.arctan2(radial[1], radial[0])))
         out = []
@@ -1568,12 +1601,69 @@ class Capability(CapabilityEngine):
             out.append((f"{radial_deg:+.0f} deg (straight out from the base)", radial))
         return out
 
+    def _mug_curobo(self):
+        return bool(getattr(self, "_keep_heading", False)) and self.cfg.get("mug_planner", "curobo") == "curobo"
+
+    def _curobo_carry(self, model, q0, spot, table_z, heading, speed, log):
+        """place_mug's carry by cuRobo: one plan_to_pose to above the spot, the hand level (HOLD_LEVEL) and not turned
+        (heading: the start's), with the table and what stands on it (the picker's last view, table_view.scene_boxes)
+        in cuRobo's world for that plan only (cleared after: the line down ends at the table, and its own checks
+        run without them). The height: the mug's bottom MIN_BOTTOM_ABOVE_TABLE over the table, or mug_clear_above_m
+        over the tallest object within mug_clear_radius_m of the spot. (height over the table, [the plan's last
+        joints], (t, q, qd)); Refused if cuRobo has no plan. The held mug is not in cuRobo's model (the arm API
+        attaches nothing): the height keeps it over what it passes near the spot."""
+        c = self.cfg
+        T0 = model.fk(q0)
+        R_to = level_path.turned_to(T0[:3, :3], heading)
+        tip = R_to @ np.array([0.0, 0.0, model.tip_past_tool])
+        centre = tip + plan.BOWL_RADIUS * np.asarray(heading)
+        view = getattr(self, "_place_view", None)
+        boxes = [] if view is None else table_view.scene_boxes(view)
+        tallest = 0.0
+        for b in boxes[1:]:
+            if np.hypot(b["position"][0] - spot[0], b["position"][1] - spot[1]) <= float(c["mug_clear_radius_m"]):
+                tallest = max(tallest, b["position"][2] + b["dims"][2] / 2 - table_z)
+        bottom = max(level_path.MIN_BOTTOM_ABOVE_TABLE, tallest + float(c["mug_clear_above_m"]))
+        height = bottom + plan.BOWL_DEPTH - tip[2]  # tool height over the table
+        p_to = np.array([spot[0] - centre[0], spot[1] - centre[1], table_z + height])
+        quat = Rotation.from_matrix(R_to).as_quat()
+        t0 = time.monotonic()
+        try:
+            ok, msg = self.arm.set_obstacles([{**b, "name": f"place_mug_{b['name']}"} for b in boxes])
+            if not ok:
+                raise plan.Refused(f"cuRobo refused the table's boxes ({msg}) -- nothing moved")
+            res = self.arm.plan_to_pose(p_to.tolist(), quat.tolist(), list(q0), hold=HOLD_LEVEL)
+        finally:
+            try:
+                self.arm.set_obstacles([], even_if_cancelled=True)
+            except Exception as e:  # noqa: BLE001 -- clearing is best effort; the orchestrator resets the world too
+                log(f"place_mug: couldn't clear cuRobo's table boxes ({e})")
+        log(
+            f"place_mug: cuRobo carry to tool {np.round(p_to, 3).tolist()} (the mug's bottom {bottom * 100:.0f} cm "
+            "over "
+            f"the table; {len(boxes)} box(es): the table + {len(boxes) - 1} on it) in {time.monotonic() - t0:.1f} s: "
+            + ("planned" if res.success else f"no plan ({res.message})")
+        )
+        if not res.success or res.q is None or len(res.q) < 2:
+            raise plan.Refused(f"cuRobo has no carry to above the spot ({res.message}) -- nothing moved")
+        q, t, qd = np.asarray(res.q, dtype=float), np.asarray(res.t, dtype=float), np.asarray(res.qd, dtype=float)
+        # cuRobo times its own plan: slowed (stretched in time) to the place's speed, which check_samples holds it to
+        peak, vmax = float(np.max(np.abs(qd))), rammp_arm.JOINT_SPEED * speed
+        if peak > vmax:
+            k = peak / vmax
+            t, qd = t * k, qd / k
+            log(f"place_mug: cuRobo's carry slowed x{k:.2f} to the place's speed ({t[-1]:.1f} s)")
+        return height, [q[-1]], (t, q, qd)
+
     def _plan_level_at(self, model, chair, q0, up, spot, table_z, heading, speed, log):
         """The level place's whole plan with the hand pointing `heading` over the spot: the carry, the line down,
         the approach, the back-out, every sample checked, and cuRobo's check of the contact zone. Refused with the
         reason if any part doesn't plan. A namespace of the pieces _place_level logs and runs."""
-        height, knots = level_path.carry(model, chair, q0, spot, table_z, heading)
-        carry = level_path.timed(q0, knots, model, speed)[0]
+        if self._mug_curobo():
+            height, knots, carry = self._curobo_carry(model, q0, spot, table_z, heading, speed, log)
+        else:
+            height, knots = level_path.carry(model, chair, q0, spot, table_z, heading)
+            carry = level_path.timed(q0, knots, model, speed)[0]
         s_carry = level_path.check_samples(model, chair, carry, up, table_z, "carry", speed)
         # The lip is at the fingertips, below the tool frame by the hand's pitch: the tool-frame heights the
         # line down and the lowering use (table_z + BOWL_DEPTH where the bottom meets the table) move up by it
