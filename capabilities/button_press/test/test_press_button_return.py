@@ -81,13 +81,20 @@ def run_at(p, execute=True, fail=()):
         run.speeds[name] = speed_scale
         run.arm.p, run.arm.q = HOME, np.asarray(q, float)
 
+    def go_to_preset(preset, name, log, speed_scale=None):
+        if run.arm.refuse:
+            raise MotionFailed(run.arm.refuse.pop(0))
+        run.sent.append(("curobo preset", name, preset))
+        run.speeds[name] = speed_scale
+        run.arm.p = HOME
+
     def turn_off_limit(error, name, log):
         if "START_IN_LIMIT_MARGIN" not in error:
             return False
         run.sent.append(("turn off limit", name, None))
         return True
 
-    run.arm.go_to_joints, run.arm.turn_off_limit = go_to_joints, turn_off_limit
+    run.arm.go_to_joints, run.arm.go_to_preset, run.arm.turn_off_limit = go_to_joints, go_to_preset, turn_off_limit
     run.q0, run.panel, run.world = Q_HOME, (BUTTON, N_OUT), SimpleNamespace(loaded=[{"name": "microwave"}])
     run.move, run.long_move, run.log = move, long_move, lambda rec: None
     run.collide = {}  # leg name -> whether run.move was asked to clearance-check it
@@ -282,6 +289,31 @@ def test_after_the_last_press_the_back_out_goes_straight_out_from_the_button():
     kinds = [(k, n) for k, n, _ in run.sent if k != "reseed"]
     assert kinds == [("straight", "back out from the panel"), ("curobo joints", "back to start")]
     assert np.allclose(run.sent[1][2][-1][0], pressed_at + pb.RETREAT_OUT_M * N_OUT)
+
+
+def test_after_the_presses_the_run_ends_at_the_home_preset_not_its_start():
+    # 2026-12-10: in Operate Microwave the run starts at the microwave's view pose; it must end at home
+    run = _pressing_run(1)
+    run.press(SPOT, np.eye(3), N_OUT)
+    run.go_home(preset=pb.HOME_PRESET)
+    kinds = [(k, n, x) for k, n, x in run.sent if k not in ("reseed", "straight")]
+    assert [k for k, _, _ in run.sent if k != "reseed"] == ["straight", "curobo preset"]  # backed straight out first
+    assert kinds == [("curobo preset", "to 'home'", "home")]
+    assert run.speeds["to 'home'"] == pb.CUROBO_SPEED_SCALE
+
+
+def test_the_home_preset_is_gone_to_even_from_the_start_joints():
+    run = run_at(HOME)
+    run.arm.q = Q_HOME  # e.g. presses 0 from home: still sent (the driver's preset, not this run's start)
+    run.go_home(preset="home")
+    assert [(k, x) for k, _, x in run.sent] == [("curobo preset", "home")]
+
+
+def test_the_way_to_the_home_preset_turns_a_joint_off_its_limit_and_tries_again():
+    run = run_at(BUTTON + 0.30 * N_OUT)
+    run.arm.refuse = [LIMIT_REFUSAL]
+    run.go_home(preset="home")
+    assert [(k, n) for k, n, _ in run.sent] == [("turn off limit", "to 'home'"), ("curobo preset", "to 'home'")]
 
 
 def test_no_return_ends_at_the_spot():
