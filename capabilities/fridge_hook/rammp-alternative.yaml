@@ -109,7 +109,7 @@ params:
   base_profile: low
   open_timing_enabled: true
   stage_viz_enabled: true
-  ui_planning_view: false
+  ui_planning_view: true
   motion_stop_details: false
   motion_camera_timeout_s: 0.0
   go_to_start_stepped: false
@@ -151,7 +151,7 @@ params:
   # the UI by the wrist camera's handle looks (style: ghost_top, ghost, top, gauges or arrow on the wrist camera;
   # floor_box: the scene camera with a box on the floor where the chair has to be and a map), until they press Open
   # the door.
-  ui_line_up: false
+  ui_line_up: true
   ui_line_up_style: ghost_top
   # ... lined up within these of where the 2026-12-09 20:08 open stood (line_up.REF); provisional
   line_up_along_m: 0.05
