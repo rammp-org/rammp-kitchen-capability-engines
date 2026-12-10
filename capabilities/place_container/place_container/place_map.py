@@ -14,8 +14,11 @@ white outline, the rest dimmed, the container's outline where the user tapped. `
 """
 
 import hashlib
+import io
+import json
 import lzma
 import pickle
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -30,6 +33,17 @@ RING_BAD = np.array([235, 60, 50], np.uint8)
 OUTLINE = np.array([255, 255, 255], np.uint8)
 DIM = 0.35  # brightness of what can't be picked (greyscale)
 OUT_SIZE = (960, 600)  # the overlay picture (w, h)
+# what reading a missing, truncated or foreign map or plan raises
+UNREADABLE = (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile, lzma.LZMAError, pickle.UnpicklingError)
+# the node's parameters a plan depends on (beside go_to_speed_scale): a stored plan runs only with its own
+PLAN_PARAMS = ("tip_past_tool", "pitch_deg", "lower_from", "back_out_back_m", "back_out_up_m")
+
+
+class _PlainUnpickler(pickle.Unpickler):
+    """encode()'s plans hold plain Python values only: a file naming anything else is not one, and runs nothing."""
+
+    def find_class(self, module, name):
+        raise pickle.UnpicklingError(f"not a stored plan: it names {module}.{name}")
 
 
 class PlaceMap:
@@ -40,10 +54,9 @@ class PlaceMap:
 
     def __init__(self, path):
         path = Path(path)
-        raw = (path / "map.npz").read_bytes()
         d = np.load(path / "map.npz", allow_pickle=False)
         self.path = str(path)
-        self.id = hashlib.sha256(raw).hexdigest()[:16]
+        self.id = _file_id(path / "map.npz")
         self.x, self.y = np.asarray(d["x"], float), np.asarray(d["y"], float)
         self.ok = np.asarray(d["ok"], bool)
         self.hand = np.asarray(d["hand"]).astype(str)
@@ -55,6 +68,8 @@ class PlaceMap:
         self.speed = float(d["speed"]) if "speed" in d.files else None
         self.chair_id = str(d["chair_id"]) if "chair_id" in d.files else None
         self.urdf_id = str(d["urdf_id"]) if "urdf_id" in d.files else None
+        # PLAN_PARAMS' values; {}: a map from before they were recorded, always planned with the node's defaults
+        self.params = json.loads(str(d["params"])) if "params" in d.files else {}
         if not self.ok.any():
             raise ValueError(f"{path}: no spot in the map plans")
         # the grid as a lookup table: cell (i, j) -> spot index (-1: none), so a point finds its spot in O(1)
@@ -83,22 +98,34 @@ class PlaceMap:
 
     def plan(self, i):
         """Spot i's stored plan (a fresh copy: the caller may change it), or None when the map has none for it.
-        Read from disk once, then kept."""
+        Read from disk once, then kept. ValueError when the map on disk is no longer the one loaded (its plans are
+        for other spots)."""
         i = int(i)
         if i not in self._plans:
             f = Path(self.path) / "plans" / f"{i}.pkl.xz"
             if not f.exists():
                 return None
+            if _file_id(Path(self.path) / "map.npz") != self.id:
+                raise ValueError("the map on disk was replaced since this node loaded it: restart the node")
             self._plans[i] = lzma.decompress(f.read_bytes())
-        return decode(pickle.loads(self._plans[i]))
+        return decode(_PlainUnpickler(io.BytesIO(self._plans[i])).load())
 
     def start_off_deg(self, q):
         """The largest joint difference (deg, continuous joints wrapped) between q and the map's start."""
         d = (np.asarray(q, float)[: len(self.q0)] - self.q0 + np.pi) % (2 * np.pi) - np.pi
         return float(np.degrees(np.max(np.abs(d))))
 
+    def turned(self, q):
+        """Whether a joint of q, as the driver reports it, is whole turns from the map's start: a stored plan's
+        joints, run as they are, would unwind it."""
+        return bool(np.max(np.abs(np.asarray(q, float)[: len(self.q0)] - self.q0)) > np.pi)
+
     def bounds(self, pad=0.0):
         return (self.x.min() - pad, self.y.min() - pad), (self.x.max() + pad, self.y.max() + pad)
+
+
+def _file_id(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
 
 
 def load(path):
@@ -116,7 +143,6 @@ def urdf_id(text):
     """The arm model a plan's joints mean something in, as an id: every joint (type, parent, child, origin, axis,
     limits) and every link's collision shapes (mesh file names, not their paths: the same model resolves its meshes
     elsewhere offline), so a different URDF file of the same model gets the same id."""
-    import json
     import xml.etree.ElementTree as ET
 
     def num(el, attr, default="0 0 0"):
@@ -271,7 +297,8 @@ def look(
             f"counter the places were planned for ({expected:.2f} m): the chair or the camera's calibration has moved"
         )
         return view
-    view.pick = pick
+    # each spot by itself too: across a table tilted within max_tilt_deg the height differs by centimetres
+    view.pick = pick & (np.abs(spots.plane_z(plane, pmap.x, pmap.y) - expected) <= z_tol)
     return view
 
 

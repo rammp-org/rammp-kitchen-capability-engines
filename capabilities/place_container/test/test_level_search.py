@@ -8,6 +8,7 @@ python3 -m pytest -q capabilities/place_container/test/test_level_search.py
 
 import ast
 import contextlib
+import lzma
 import os
 import re
 import time
@@ -260,8 +261,10 @@ def with_map(tmp_path, spot=(0.8, 0.0), table_z=0.2):
         if lineup.refuse:
             raise plan.Refused(f"{label} at 50%: arm_forearm_link 0.5 cm from person/lap")
 
+    params = dict(tip_past_tool=0.06, pitch_deg=5.0, lower_from=0.06, back_out_back_m=0.03, back_out_up_m=0.05)
     Capability._place_level.__globals__.update(
         place_map=place_map,
+        PARAMS=params,
         level_path=SimpleNamespace(
             up_in_tool=LEVEL_PATH.up_in_tool,
             CHAIR_DIR=tmp_path,
@@ -284,7 +287,10 @@ def with_map(tmp_path, spot=(0.8, 0.0), table_z=0.2):
         speed=0.6,  # what the plans were made with: the node's own speed, chair boxes and arm model
         chair_id=place_map.chair_id(tmp_path, ("platform", "seat", "person")),
         urdf_id="urdf1",
+        params={},  # a map from before they were recorded: the node's defaults
+        turned=lambda q: bool(np.max(np.abs(np.asarray(q))) > np.pi),
     )
+    node.cfg.update(params)
     node.cfg.update(place_map="counter", place_map_plan_tol_deg=0.1, place_map_lineup_deg=3.0, curobo_check=True)
     node._map_spot = 3
     node._place_map = lambda: pmap
@@ -337,6 +343,38 @@ def test_a_map_planned_with_another_speed_chair_or_arm_model_is_not_used(tmp_pat
     result, logs, p, asked = run()
     assert state.planned == [-30]  # planned now, the map's hand first
     assert any("stored plan not used" in line and says in line for line in logs)
+
+
+def test_a_map_planned_with_the_nodes_other_parameters_is_not_used(tmp_path):
+    node, state, run, saved = with_map(tmp_path)
+    node.cfg["lower_from"] = 0.10
+    result, logs, p, asked = run()
+    assert state.planned == [-30] and any("planned with another lower_from" in line for line in logs)
+    node.pmap.params = dict(lower_from=0.10)  # a map planned with it: its plan runs
+    node._level_memo = None
+    state.planned.clear()
+    run()
+    assert state.planned == []
+
+
+def test_an_arm_a_full_turn_from_the_maps_start_is_planned_now(tmp_path):
+    """The wrapped difference is 0, but the stored joints would unwind the turn."""
+    node, state, run, saved = with_map(tmp_path)
+    state.q = np.r_[np.zeros(6), 2 * np.pi]
+    node.pmap.start_off_deg = lambda q: 0.0
+    result, logs, p, asked = run()
+    assert state.planned == [-30] and any("a full turn from the map's start" in line for line in logs)
+
+
+def test_a_stored_plan_that_cannot_be_read_is_planned_now(tmp_path):
+    node, state, run, saved = with_map(tmp_path)
+
+    def broken(i):
+        raise lzma.LZMAError("corrupt input data")
+
+    node.pmap.plan = broken
+    result, logs, p, asked = run()
+    assert state.planned == [-30] and any("can't be read (corrupt" in line for line in logs)
 
 
 def test_a_map_spot_a_little_off_its_start_lines_up_then_runs_the_stored_plan(tmp_path):

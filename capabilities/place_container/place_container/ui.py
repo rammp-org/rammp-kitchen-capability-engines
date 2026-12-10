@@ -137,8 +137,8 @@ VIEW_TAPPED = (
 
 LOOKING_MAP = "Looking at the table with the scene camera."
 MAP_PICK = (
-    "Tap where to put the container: the bright part of the table is where the arm can put it down. Then press "
-    "Place here."
+    "Tap where to put the container: the bright part of the table is where the arm can put it down. Pick a clear "
+    "spot: the robot doesn't check what is already there. Then press Place here."
 )
 MAP_TAPPED = (
     "The yellow circle is where the container will go. Press Place here, or tap somewhere else in the bright part."
@@ -268,6 +268,12 @@ def no_spot_message(problem, marked, note=""):
     else:
         other = MARK_INSTEAD if re.search(_CALIBRATION, str(problem)) else ""
     return f"{note}No spot to offer. {text} {todo}{other}"
+
+
+def no_map_spot_message(problem, marked):
+    """no_spot_message for the map picker, whose picture refreshes by itself: there is no Look again to press."""
+    text = no_spot_message(problem, marked)
+    return text.replace(f", {LOOK_AGAIN}.", ".").replace(" Press Look again to try again.", "")
 
 
 def table_note(why):

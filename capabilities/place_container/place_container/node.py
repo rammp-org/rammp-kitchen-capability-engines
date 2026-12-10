@@ -67,6 +67,8 @@ ARM_MOVED = 1794074180.0  # 2026-11-07T17:56:20Z
 # deg: after the carry, the planned line down is used if the arm is within this of its first joints
 # (lower() starts the line from the measured joints, so this much is a smooth start, not a jump)
 REPLAN_DEG = 1.0
+# place_here's map picker: no new picture for this long (s) and nothing can be picked until one comes
+MAP_STALE_S = 2.0
 
 # ROS parameter -> default: the flatbot's values (2026-10-26, unless noted).
 PARAMS = {
@@ -747,7 +749,7 @@ class Capability(CapabilityEngine):
         log = self.get_logger()
         try:
             pmap = self._place_map()
-        except (OSError, ValueError, KeyError) as e:
+        except place_map.UNREADABLE as e:
             msg = f"the place map {self.cfg['place_map']!r} can't be read ({e}) -- nothing moved"
             run_ui.error(ui.failure_message("place_here", msg))
             raise EngineError("refused", msg, recoverable=True) from e
@@ -810,26 +812,33 @@ class Capability(CapabilityEngine):
                 return True
             return False
 
-        def frame(last, wait):
+        def frame(last, wait, checkpoint=lambda: None):
             t0 = time.monotonic()
-            scene = camera.grab(wait, newer_than=last)
+            scene = camera.grab(wait, checkpoint, newer_than=last)
             view = place_map.look(scene, pmap, **kw)
             view.ms = (time.monotonic() - t0) * 1000
             return view
 
         def message():
             if st["problem"]:
-                return ui.no_spot_message(st["problem"], marked is not None)
+                return ui.no_map_spot_message(st["problem"], marked is not None)
             return ui.MAP_TAPPED if st["k"] is not None else ui.MAP_PICK
 
         def refresh():  # the live picture, until the picker ends
             last, period = None, 1.0 / max(float(self.cfg["place_map_hz"]), 0.1)
+            seen = time.monotonic()  # the newest frame's arrival
             while not quit_.is_set():
                 t0 = time.monotonic()
                 try:
                     view = frame(last, 1.0)
                 except RuntimeError as e:  # no newer frame in 1 s: keep showing the last
                     log.warning(f"place_here: map picker: no new frame ({e})", throttle_duration_sec=5.0)
+                    if time.monotonic() - seen > MAP_STALE_S and not st["problem"]:
+                        with lock:  # nothing can be picked on a picture this old, until a frame comes
+                            st["problem"] = "the scene camera isn't ready (no new picture)"
+                            if st["view"] is not None:
+                                st["view"].problem = st["problem"]
+                        run_ui.select_object(None, message=message())
                 except Exception as e:  # the picture can't be made: nothing can be picked until the next action
                     log.error(f"place_here: map picker: the live picture stopped ({type(e).__name__}: {e})")
                     with lock:
@@ -839,7 +848,7 @@ class Capability(CapabilityEngine):
                     run_ui.select_object(None, message=message())
                     return
                 else:
-                    last = view.stamp
+                    last, seen = view.stamp, time.monotonic()
                     if take(view):
                         run_ui.select_object(None, message=message())
                 quit_.wait(max(0.0, period - (time.monotonic() - t0)))
@@ -847,7 +856,7 @@ class Capability(CapabilityEngine):
         t0 = time.monotonic()
         run_ui.moving(ui.LOOKING_MAP)
         try:
-            first = frame(None, float(self.cfg["scene_wait_s"]))
+            first = frame(None, float(self.cfg["scene_wait_s"]), pctx.checkpoint)
         except RuntimeError as e:
             first = None
             problem = f"the scene camera isn't ready ({e})"
@@ -1896,7 +1905,7 @@ class Capability(CapabilityEngine):
             return None
         try:
             pmap = self._place_map()
-        except (OSError, ValueError, KeyError) as e:
+        except place_map.UNREADABLE as e:
             log(f"place map: can't be read ({e}): planning the spot now")
             return None
         off = pmap.start_off_deg(q_raw)
@@ -1913,6 +1922,10 @@ class Capability(CapabilityEngine):
             why = "the map was planned on another arm model (URDF)"
         elif not headings or headings[0][0] != pmap.hand[k]:
             why = "the hand isn't the map's"
+        elif other := [n for n in place_map.PLAN_PARAMS if self.cfg[n] != pmap.params.get(n, PARAMS[n])]:
+            why = f"the map was planned with another {', '.join(other)}"
+        elif pmap.turned(q_raw):
+            why = "a joint is a full turn from the map's start"
         elif off > float(self.cfg["place_map_lineup_deg"]):
             why = (
                 f"the arm is {off:.2f} deg from the map's start, past place_map_lineup_deg "
@@ -1922,7 +1935,11 @@ class Capability(CapabilityEngine):
             log(f"place map: spot {k}'s stored plan not used ({why}): planning it now, the map's hand first")
             return None
         t0 = time.monotonic()
-        p = pmap.plan(k)
+        try:
+            p = pmap.plan(k)
+        except place_map.UNREADABLE as e:
+            log(f"place map: spot {k}'s stored plan can't be read ({e}): planning it now, the map's hand first")
+            return None
         if p is None:
             log(f"place map: no stored plan for spot {k} in {pmap.path}/plans: planning it now, the map's hand first")
             return None

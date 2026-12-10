@@ -167,3 +167,50 @@ def test_start_offset_wraps(tmp_path):
     q = pmap.q0.copy()
     q[2] += 2 * np.pi + np.radians(0.2)
     assert pmap.start_off_deg(q) == pytest.approx(0.2, abs=1e-6)
+
+
+def test_a_replaced_maps_plans_are_refused(tmp_path):
+    pmap = make_map(tmp_path, plans=[(3, SimpleNamespace(a=1)), (4, SimpleNamespace(a=2))])
+    assert pmap.plan(3).a == 1
+    with np.load(tmp_path / "map" / "map.npz") as d:
+        np.savez(tmp_path / "map" / "map.npz", **{**d, "table_z": 0.5})
+    assert pmap.plan(3).a == 1  # already loaded: the loaded map's own
+    with pytest.raises(ValueError, match="was replaced"):
+        pmap.plan(4)
+
+
+def test_a_file_that_names_code_is_not_a_plan(tmp_path):
+    pmap = make_map(tmp_path)
+    (tmp_path / "map" / "plans" / "3.pkl.xz").write_bytes(lzma.compress(pickle.dumps(print, protocol=4)))
+    with pytest.raises(pickle.UnpicklingError, match="names builtins.print"):
+        pmap.plan(3)
+
+
+@pytest.mark.parametrize("name", ["map.npz", "plans/3.pkl.xz"])
+def test_a_truncated_file_is_unreadable(tmp_path, name):
+    pmap = make_map(tmp_path, plans=[(3, SimpleNamespace(a=1))])
+    f = tmp_path / "map" / name
+    f.write_bytes(f.read_bytes()[:40])
+    with pytest.raises(place_map.UNREADABLE):
+        place_map.load(tmp_path / "map") if name == "map.npz" else pmap.plan(3)
+
+
+def test_whole_turns_from_the_start_are_told_apart(tmp_path):
+    pmap = make_map(tmp_path)
+    q = pmap.q0.copy()
+    q[6] += 2 * np.pi
+    assert pmap.start_off_deg(q) < 1e-6 and pmap.turned(q) and not pmap.turned(pmap.q0)
+
+
+def test_spots_off_the_maps_height_on_a_table_tilted_within_the_limit_cannot_be_picked(tmp_path):
+    pmap = make_map(tmp_path)
+    scene = spots.synthetic_scene()
+    tilt = np.radians(2.5)
+    Rx = np.array([[1, 0, 0], [0, np.cos(tilt), -np.sin(tilt)], [0, np.sin(tilt), np.cos(tilt)]])
+    T, about = scene.T.copy(), np.array([0.85, 0.0, spots.MOCK_TABLE["z"]])  # the table turned about its own middle
+    T[:3, :3], T[:3, 3] = Rx @ T[:3, :3], Rx @ (T[:3, 3] - about) + about
+    scene.T = T
+    v = look(pmap, scene, z_tol=0.015)
+    assert v.problem == "" and v.pick.any()
+    z = spots.plane_z(v.plane, pmap.x[v.pick], pmap.y[v.pick])
+    assert (np.abs(z - (pmap.table_z - BIAS)) <= 0.015).all()

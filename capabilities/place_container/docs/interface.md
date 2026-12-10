@@ -354,13 +354,18 @@ the counter.
   table (`max_table_tilt_deg`) or one not at the map's height means the camera or the counter isn't the one the map
   was planned for: no spot can be picked, and the text says why. **What stands on the table is not checked**, by
   design: the user picks the spot, and only the robot's own collisions are checked. A spot on top of a cup shows as
-  pickable, and the descent stops on whatever it meets (contact detection). The arm's
+  pickable. Only the last `lower_from` (6 cm) over the table stops on contact: the way down to there is in position
+  control and does not feel what it meets, so the picker asks for a clear spot. No new picture for 2 s: no spot can
+  be picked until one comes. The arm's
   collisions are the map's (the chair, the person) and cuRobo's at Place here.
 - **A tap** on the picture (or the scene camera's own image) meets the fitted plane and snaps to the nearest
   pickable spot; the container's outline is drawn there. Place here checks that spot against the newest frame.
 - **The place** runs the spot's stored plan with no planning when the arm is within `place_map_plan_tol_deg` of the
-  map's start and the map was made with the node's own `go_to_speed_scale`, chair and user boxes and arm model (the
-  driver's URDF, compared by `urdf_id`); anything else, or a map from before these were recorded, is planned live.
+  map's start and the map was made with the node's own `go_to_speed_scale`, chair and user boxes, arm model (the
+  driver's URDF, compared by `urdf_id`) and `tip_past_tool`, `pitch_deg`, `lower_from`, `back_out_back_m` and
+  `back_out_up_m`; anything else, or a map from before the first three were recorded, is planned live (one from
+  before the others: taken as planned with their defaults). So is a spot whose plan can't be read, one of a map
+  replaced on disk since the node loaded it, and any spot with a joint a full turn from the map's start.
   Within `place_map_lineup_deg`, a minimum-jerk joint move to the start, checked like the plan, goes
   in front of it as one trajectory. Further, the spot is planned live from where the arm is, the map's hand first.
   cuRobo's end check runs as for any place; a stored plan that passed it once is not asked again for the rest of

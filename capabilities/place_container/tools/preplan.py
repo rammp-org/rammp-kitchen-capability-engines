@@ -19,6 +19,7 @@ reports them) the grab leaves the arm in.
 
 import argparse
 import ast
+import json
 import lzma
 import multiprocessing as mp
 import os
@@ -56,6 +57,19 @@ def _capability_class():
                 except ValueError:  # a default computed from a module (plan.MAX_ADJUST_DEG, ...)
                     pass
     return scope["Capability"], params
+
+
+def _plan_params(overrides):
+    """place_map.PLAN_PARAMS' values the plans are made with (_init's cfg)."""
+    from place_container import place_map, plan
+
+    cfg = {
+        "tip_past_tool": plan.TIP_PAST_TOOL,
+        "pitch_deg": plan.PLACE_PITCH_DEG,
+        **_capability_class()[1],
+        **overrides,
+    }
+    return {n: cfg[n] for n in place_map.PLAN_PARAMS}
 
 
 def _init(urdf, q0, table_z, overrides):
@@ -139,10 +153,11 @@ def main():
         q0=q0,
         table_z=args.table_z,
         step=args.step,
-        # what the plans were made with: the node runs a stored plan only when all three are its own
+        # what the plans were made with: the node runs a stored plan only when all of these are its own
         speed=args.speed,
         chair_id=place_map.chair_id(level_path.CHAIR_DIR, level_path.CHAIR_LAYERS),
         urdf_id=place_map.urdf_id(Path(args.urdf).read_text()),
+        params=json.dumps(_plan_params(overrides)),
     )
     print(f"{out}: {sum(r[1] for r in res)} of {len(res)} spots plan, {time.monotonic() - t0:.0f} s")
 
