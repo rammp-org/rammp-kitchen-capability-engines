@@ -120,7 +120,7 @@ on the arm's model before anything moves (`close_door.py`), in a forked process 
 search; the streamed lines are checked there against the chair's keep-out too (the stream doesn't check them), so a
 candidate that grazes the chair or its user gives way to the next. The way down passes the open door with the
 gripper's and its camera's boxes 1.5 cm clear of it (`HAND_CLEAR_M`), laid out 2-3 cm off beyond them (`HAND_PRE_M`);
-the seat goes on 8 cm past the deeper of the door file's face and the hinge pivot's (`EXT_M`, `seat_face`); on the
+the seat goes on 8 cm past the deeper of the door file's face and the hinge pivot's (`EXT_M`, `seat_face`); an empty hand pushes 4.5-6.5 cm under the door's top (`PUSH_ZS_BELOW_TOP_M`: the door files' tops agree, their bottoms don't) with the wrist camera 2 cm or more over it (`CAMERA_ABOVE_TOP_M`; placed from the middle of 12-10's short-measured doors, the camera pushed the door in the twin); on the
 stream, a joint that would pass `QD_MAX` slows every joint by the same factor, so the hand stays on its line (12-10 on
 the arm: clipped joint by joint from a near-straight elbow, it left the way down by 4-5 cm). It needs the door file
 the open saved, and the door not moved since. Its settings:
