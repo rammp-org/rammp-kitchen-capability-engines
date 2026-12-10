@@ -460,9 +460,11 @@ def _plan_procedural_ik(lv, T_cam_G, T_G_cam, q0, T_pre, out, checkpoint, elbow_
     t_c = t_c / max(float(np.linalg.norm(t_c)), 1e-6)
     span = float(np.linalg.norm(p_t - p_c))
     p1 = p_c + 0.35 * span * t_c
-    # Staging point directly ahead of T_pre so the entry tangent is straight along +x
+    # Staging point directly ahead of T_pre so the entry tangent is straight along +x; keep z just
+    # 1 cm over T_pre (floor 0.32 m to stay off J4's -141.4 deg limit on mid-shelf cups) without
+    # the old +4 cm / 0.40 m hump that hid mid-shelf items behind the upper shelf during approach.
     d_stage = min(0.18, 0.35 * max(0.05, float(p_t[0] - p_c[0])))
-    p2 = np.array([p_t[0] - d_stage, p_t[1], max(p_t[2] + 0.04, 0.40)])
+    p2 = np.array([p_t[0] - d_stage, p_t[1], max(p_t[2] + 0.01, 0.32)])
     R_mid = rolled(R_c)
     slerp1 = Slerp([0.0, 1.0], Rotation.from_matrix([R_c, R_mid]))
     slerp2 = Slerp([0.0, 1.0], Rotation.from_matrix([R_mid, R_t]))
@@ -497,7 +499,7 @@ def _plan_procedural_ik(lv, T_cam_G, T_G_cam, q0, T_pre, out, checkpoint, elbow_
         if u <= 0.35:
             R_k = slerp1(u / 0.35).as_matrix()
         else:
-            w = (u - 0.35) / 0.65
+            w = min(1.0, (u - 0.35) / 0.60)
             R_k = slerp2(3.0 * w * w - 2.0 * w * w * w).as_matrix()
         T_k = geo.make_transform(R_k, p_k) @ T_G_cam
         if has_chain:

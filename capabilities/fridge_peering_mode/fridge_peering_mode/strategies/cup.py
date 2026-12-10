@@ -31,6 +31,7 @@ drinking's own failures back out of the handle first).
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from types import SimpleNamespace
@@ -41,6 +42,11 @@ from .. import cup_grab
 from ..shelf_grab import CUP, PARAMS, GrabFailed, GrabRefused
 
 WARM_POLL_S = 0.05  # grasp() waits for warm() in steps this long, a checkpoint each
+# Wrist cam sits +6.33 cm along tool +Y (world +Z) and tilted +3 deg up, while drinking's pre sits
+# +3.4 cm above the handle window: drop tool 5 cm and pitch 12 deg nose-down (net cam -9 deg) so
+# the handle sits centered (~55% frame height) with zero bottom clipping (gengar demo-twin 12-10).
+CUP_LOOK_DOWN_M = 0.05
+CUP_LOOK_PITCH_DOWN_DEG = 12.0
 
 
 def look_from(wrist):
@@ -92,11 +98,20 @@ class CupStrategy:
         d = cup_grab.scene_offset(h, cfg)
         if d is not None:
             h.p = p + d
+        from scipy.spatial.transform import Rotation
+
         pre = self._lib().handle.grasp_poses(h)["pre"]
         p_pre, R_tool = (np.asarray(v, dtype=float) for v in pre)
+        R_pitch = Rotation.from_rotvec(
+            math.radians(CUP_LOOK_PITCH_DOWN_DEG) * R[:, 1]
+        ).as_matrix()
         T = np.eye(4)
-        T[:3, :3] = R_tool
-        T[:3, 3] = p_pre + float(cfg["grab_cup_look_back_m"]) * R[:, 2]
+        T[:3, :3] = R_pitch @ R_tool
+        T[:3, 3] = (
+            p_pre
+            + float(cfg["grab_cup_look_back_m"]) * R[:, 2]
+            - CUP_LOOK_DOWN_M * R[:, 0]
+        )
         return T
 
     # ---------------------------------------------------------------- step 2: while the arm moves

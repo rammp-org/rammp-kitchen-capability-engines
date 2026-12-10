@@ -94,8 +94,8 @@ LOOK_MARGIN_M = 0.02  # the sight line this far under the shelf over the contain
 # ROS parameter -> default (node.py's PARAMS repeats them literally)
 PARAMS = {
     "grab_container_brim_offset_m": [0.015, 0.0, 0.022],
-    "grab_container_look_back_m": 0.35,
-    "grab_container_look_up_m": 0.12,
+    "grab_container_look_back_m": 0.32,
+    "grab_container_look_up_m": 0.10,
 }
 
 
@@ -976,16 +976,28 @@ class ContainerStrategy:
         with sg.constants(
             scene, VIEW_BACK_M=float(cfg["grab_container_look_back_m"]), VIEW_UP_M=up
         ):
-            pos, quat = scene.view_pose(
+            _pos, quat = scene.view_pose(
                 brim_centre_scan(item, front, cfg),
                 grasp.grasp_orientation(yaw),
                 tool_T_cam(env.T_cam_tool),
             )
         from scipy.spatial.transform import Rotation
 
+        R_view = Rotation.from_quat(quat).as_matrix()
+        # scene.view_pose rolls the tool 90 deg toward R_grasp and only cancels the horizontal
+        # component of the camera lever swing, dropping the camera ~6.2 cm below p_cam. Recompute
+        # p_tool from R_view so the rolled camera lands at the requested back/up view point.
+        _, t_tc = tool_T_cam(env.T_cam_tool)
+        n_h = np.array([n[0], n[1], 0.0], dtype=float)
+        n_h /= max(float(np.linalg.norm(n_h)), 1e-6)
+        p_cam_want = (
+            brim_centre_scan(item, front, cfg)
+            - float(cfg["grab_container_look_back_m"]) * n_h
+            + np.array([0.0, 0.0, up], dtype=float)
+        )
         T = np.eye(4)
-        T[:3, :3] = Rotation.from_quat(quat).as_matrix()
-        T[:3, 3] = pos
+        T[:3, :3] = R_view
+        T[:3, 3] = p_cam_want - R_view @ t_tc
         return T
 
     def grasp(self, item, front, cfg, arm, ctx, log, env=None) -> dict:

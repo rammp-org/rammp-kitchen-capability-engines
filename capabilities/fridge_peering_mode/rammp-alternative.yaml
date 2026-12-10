@@ -285,8 +285,8 @@ params:
   grab_cup_look_back_m: 0.1
   grab_cup_as_can_extra_m: 0.01
   grab_container_brim_offset_m: [0.015, 0.0, 0.022]
-  grab_container_look_back_m: 0.35
-  grab_container_look_up_m: 0.12
+  grab_container_look_back_m: 0.32
+  grab_container_look_up_m: 0.10
 publishes:
   - /base/setpoint/twist
   - /fridge_peering_mode/status

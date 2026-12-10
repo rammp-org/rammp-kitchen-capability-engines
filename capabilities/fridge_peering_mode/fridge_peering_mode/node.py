@@ -578,8 +578,8 @@ PARAMS = {
     # grab_container_look_up_m (m) over it (less under a low shelf); the brim point nearest the
     # gripper moved grab_container_brim_offset_m (m: in, left, up of the front; a float demo's)
     "grab_container_brim_offset_m": [0.015, 0.0, 0.022],
-    "grab_container_look_back_m": 0.35,
-    "grab_container_look_up_m": 0.12,
+    "grab_container_look_back_m": 0.32,
+    "grab_container_look_up_m": 0.10,
 }
 
 
