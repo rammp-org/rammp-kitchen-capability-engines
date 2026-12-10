@@ -31,7 +31,10 @@ container:
 # paths go here too, never hard-coded in the node.
 params:
   ui_bridge_node_name: ui_bridge_node
-  record_bag: true
+  record_bag: false
+  # Debug files in state_dir: the plans (plans/, last_plan.json) and the descent recordings (descents/).
+  # Nothing reads them back.
+  debug_files: false
   bag_frame_hz: 1.0
   bag_state_hz: 25.0
   # The arm moves only with this true AND `execute` in the goal; otherwise every goal is a dry run.
