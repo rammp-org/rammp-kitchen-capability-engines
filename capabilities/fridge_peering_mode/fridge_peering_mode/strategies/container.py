@@ -78,8 +78,8 @@ LOOK_MARGIN_M = 0.02  # the sight line this far under the shelf over the contain
 # ROS parameter -> default (node.py's PARAMS repeats them literally)
 PARAMS = {
     "grab_container_brim_offset_m": [0.0, 0.0, 0.0],
-    "grab_container_look_back_m": 0.51,
-    "grab_container_look_up_m": 0.15,
+    "grab_container_look_back_m": 0.35,
+    "grab_container_look_up_m": 0.12,
 }
 
 

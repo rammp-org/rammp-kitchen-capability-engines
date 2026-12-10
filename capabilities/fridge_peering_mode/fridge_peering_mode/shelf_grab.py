@@ -150,7 +150,7 @@ PARAMS = {
     "grab_cup_handle_above_bottom_m": 0.058,
     "grab_cup_height_m": 0.170,
     "grab_cup_scene_offset_m": [0.008, -0.011, -0.005],  # jog4, 12-09 (node.py)
-    "grab_cup_look_back_m": 0.27,
+    "grab_cup_look_back_m": 0.10,
     "grab_cup_as_can_extra_m": 0.01,
 }
 GRAB_MODES = ("grasp", "view")

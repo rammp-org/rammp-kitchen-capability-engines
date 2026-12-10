@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
-from . import body_layers, forked
+from . import body_layers, demo_corridors, forked
 from . import geometry as geo
 
 # Alex's hand-guided path 12-09 (bag jog2, float): the look-at to the can on its shelf, the
@@ -150,11 +150,11 @@ CLEAR_FROM_M, CLEAR_RAMP_M = 0.15, 0.10
 # Alex 12-09 run 1 (lap 4.5 cm at the edge of reach): the extra 0.01 -> 0.21, the chair 20 cm
 # closer than the least drive so the move out ends short of full extension; still capped by
 # chair_room (approach_base_max_m) and the held arm's ride check, refused only short of the need
-# Alex 12-09: keep the arm compact and un-flipped by driving the chair in whenever the pre-grasp
-# is past COMFORT_REACH_X_M (0.88 m -> item center ~0.96 m; raised +10 cm from 0.78 m so the chair
-# drives 10 cm less far in), plus 8 cm extra margin.
-COMFORT_REACH_X_M = 0.88
-DIRECT_DRIVE_MIN_M, DIRECT_DRIVE_EXTRA_M = 0.02, 0.08
+# Alex 12-09 (float demos 01..04): demonstrated corridors keep J1 > 0 and reach tool.x = 1.06 m
+# cleanly with person >= 10.3 cm. Trigger chair drive-in only when pre-look is past 0.96 m, with
+# a small 4 cm extra margin so the chair is never pulled so close that the elbow folds into the lap.
+COMFORT_REACH_X_M = 0.96
+DIRECT_DRIVE_MIN_M, DIRECT_DRIVE_EXTRA_M = 0.02, 0.04
 AT_POSE_M, AT_POSE_DEG = 0.01, 3.0  # the arm this near the pre-look pose: it is there
 START_TOL_RAD = 0.03  # a cached route is sent only from within this of its start (move_guard's)
 # ... and from further, up to this (every joint), blended in from where the arm is (blended): the
@@ -180,18 +180,20 @@ class Variant:
     lead_m: float
     aim: bool = False
     procedural: bool = False
+    demo: bool = False
 
 
-# Procedural staging route's two reference postures (proven forearm-clear & elbow-out reach)
-PROC_CLEAR_Q = np.asarray(DIRECT_PATH_Q[25], dtype=float)
-PROC_COMFORT_Q = np.asarray(DIRECT_PATH_Q[52], dtype=float)
-PROC_REST_GAIN = 0.04  # gentle null-space elbow-out pole vector gain in kin.Chain.ik
+# Procedural staging route's two reference postures (from Alex's 12-09 float demo: J1 > 0, J3 ~ +3)
+PROC_CLEAR_Q = np.asarray(demo_corridors.DEMO_TOP_CAN_SEG1_Q[12], dtype=float)
+PROC_COMFORT_Q = np.asarray(demo_corridors.DEMO_TOP_CAN_SEG1_Q[-1], dtype=float)
+PROC_REST_GAIN = 0.12  # null-space elbow-out pole vector gain in kin.Chain.ik
 
 # the route and its alternatives (recovery: a route the body check refuses, or with no local IK,
 # is replaced by the next before Grab is pressed; each is planned and checked like the first):
-# procedural (2-stage C2 Bezier + elbow pole vector, max|qdd| ~ 1.3 rad/s^2, straight +x entry),
-# then aimed (lateral-blended guided route), then the original guided route fallbacks
+# demo (Alex's 12-09 height-matched demonstrated corridor + straight local-IK finish), then
+# procedural (2-stage C2 Bezier + elbow pole vector), then aimed and the original guided fallbacks
 VARIANTS = (
+    Variant("demo", DIRECT_LEVEL_FROM, DIRECT_ROLL_SPAN, PRE_LOOK_LEAD_M, demo=True),
     Variant("procedural", DIRECT_LEVEL_FROM, DIRECT_ROLL_SPAN, PRE_LOOK_LEAD_M, procedural=True),
     Variant("aimed", DIRECT_LEVEL_FROM, DIRECT_ROLL_SPAN, PRE_LOOK_LEAD_M, aim=True),
     Variant("guided", DIRECT_LEVEL_FROM, DIRECT_ROLL_SPAN, PRE_LOOK_LEAD_M),
@@ -328,6 +330,99 @@ class Route:
     tried: list = field(default_factory=list)  # [(variant, why)] of the ones refused before it
 
 
+def _plan_demo_ik(lv, T_cam_G, T_G_cam, q0, T_pre, out, checkpoint):
+    """Height-matched demonstrated corridor (Alex 2026-12-09 float demos):
+    1) Smoothly blend q0 onto the demonstrated home -> picture corridor (keeping J1 > 0 and J3 ~ +3
+       so the shoulder stays >= 10.3 cm off person/lap and >= 1.2 cm off the armrest).
+    2) Follow Alex's exact joint trajectory up to ~8 cm before T_pre along +x.
+    3) Finish with a short, straight Cartesian leg onto T_pre, with the null-space pole vector
+       pulled toward the demonstrated posture at matching x so J1 never flips toward the lap.
+    """
+    logs: list[str] = []
+    p_t, R_t = T_pre[:3, 3], T_pre[:3, :3]
+    if float(p_t[2]) < 0.34:
+        cname, raw_q = "mid_container", demo_corridors.DEMO_MID_CONTAINER_FULL_Q
+    elif float(p_t[2]) > 0.41:
+        cname, raw_q = "top_cup", demo_corridors.DEMO_TOP_CUP_FULL_Q
+    else:
+        cname, raw_q = "top_can", demo_corridors.DEMO_TOP_CAN_FULL_Q
+
+    demo_q = body_layers.unwrap(np.asarray(raw_q, dtype=float))
+    # Unwrap entire corridor relative to q0 so continuous joints take the short way
+    shift0 = _wrapped(demo_q[0] - q0) - (demo_q[0] - q0)
+    demo_q = demo_q + shift0
+    # Smooth cubic fade-out of the start offset (look-at vs home) over the first 8 knots
+    d0 = q0 - demo_q[0]
+    k_blend = min(8, len(demo_q) - 1)
+    q_corr = demo_q.copy()
+    for i in range(k_blend + 1):
+        u = i / max(k_blend, 1)
+        fade = 1.0 - (3.0 * u * u - 2.0 * u * u * u)
+        q_corr[i] = demo_q[i] + fade * d0
+
+    tools = lv.cameras(q_corr) @ T_cam_G
+    tx = tools[:, 0, 3]
+    # Stop on the corridor ~8 cm short of T_pre along +x (at least knot 10 so we clear the forearm)
+    stop_x = float(p_t[0]) - 0.08
+    below = np.where(tx <= stop_x)[0]
+    m = int(below[-1]) if len(below) else min(12, len(q_corr) - 1)
+    m = max(min(10, len(q_corr) - 1), min(m, len(q_corr) - 1))
+
+    pts1 = tools[: m + 1, :3, 3]
+    s1 = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(pts1, axis=0), axis=1))]
+    knots = [(float(s1[i]), q_corr[i].copy()) for i in range(m + 1)]
+
+    T_m = tools[m]
+    p_m, R_m = T_m[:3, 3], T_m[:3, :3]
+    dist = float(np.linalg.norm(p_t - p_m))
+    ang = math.degrees(Rotation.from_matrix(R_m.T @ R_t).magnitude())
+    n_leg = max(6, int(math.ceil(dist / FREE_KNOT_M)), int(math.ceil(ang / 3.0)))
+    slerp = Slerp([0.0, 1.0], Rotation.from_matrix([R_m, R_t]))
+    has_chain = (
+        hasattr(lv, "chain")
+        and hasattr(lv, "T_ee_cam")
+        and "goal" not in getattr(lv, "__dict__", {})
+    )
+
+    q, prev_p, arc = q_corr[m].copy(), p_m, float(s1[-1])
+    for k in range(1, n_leg + 1):
+        checkpoint()
+        u = k / n_leg
+        w = 3.0 * u * u - 2.0 * u * u * u
+        p_k = (1.0 - u) * p_m + u * p_t
+        R_k = slerp(w).as_matrix()
+        T_k = geo.make_transform(R_k, p_k) @ T_G_cam
+        if has_chain:
+            # Pull null-space toward Alex's demonstrated joint pose at matching x
+            j_ref = int(np.argmin(np.abs(tx - float(p_k[0]))))
+            q_rest = q + _wrapped(q_corr[j_ref] - q)
+            got_q, gwhy = lv.chain.ik(T_k, q, lv.T_ee_cam, q_rest=q_rest, rest_gain=0.18)
+        else:
+            got_q, gwhy = lv.goal(T_k, q)
+        if got_q is None:
+            out.why = f"the demo route ({cname}): no local IK {u:.0%} on the leg ({gwhy})"
+            break
+        got_q = q + _wrapped(np.asarray(got_q, dtype=float) - q)
+        jump = np.abs(got_q - q)
+        if math.degrees(float(jump.max())) > DIRECT_KNOT_JUMP_DEG:
+            out.why = (
+                f"the demo route ({cname}): J{int(jump.argmax()) + 1} jumps "
+                f"{math.degrees(float(jump.max())):.0f} deg {u:.0%} on the leg"
+            )
+            break
+        arc += float(np.linalg.norm(p_k - prev_p))
+        knots.append((arc, got_q))
+        q, prev_p = got_q, p_k
+
+    if not out.why:
+        out.at_pre_look = True
+    logs.append(
+        f"route: demo corridor ({cname}): {arc * 100:.0f} cm ({m} demo + {n_leg} leg knots, "
+        f"turning {ang:.0f} deg)" + (f": {out.why}" if out.why else "")
+    )
+    return out, knots, logs
+
+
 def _plan_procedural_ik(lv, T_cam_G, T_G_cam, q0, T_pre, out, checkpoint):
     """2-stage smooth procedural move-out:
     1) Joint-space glide q0 -> PROC_CLEAR_Q (clears the user's forearm/armrest cleanly).
@@ -429,7 +524,9 @@ def _plan_ik(lv, T_cam_G, q0, T_B_S, T_pre_S, fwd_S, checkpoint, var: Variant):
     path_q = body_layers.unwrap(np.asarray(DIRECT_PATH_Q, dtype=float))
     tools = lv.cameras(path_q) @ T_cam_G
     fwd_B = np.asarray(T_B_S, dtype=float)[:3, :3] @ np.asarray(fwd_S, dtype=float)
-    reach_x = min(float(tools[-1, 0, 3]) + lead, COMFORT_REACH_X_M)
+    reach_x = (
+        COMFORT_REACH_X_M if var.demo else min(float(tools[-1, 0, 3]) + lead, COMFORT_REACH_X_M)
+    )
     excess = (float(p_t[0]) - reach_x) / max(float(fwd_B[0]), 0.5)
     out = Route(q0=q0, excess_m=excess, variant=var.name)
     if excess > DIRECT_DRIVE_MIN_M:
@@ -438,6 +535,8 @@ def _plan_ik(lv, T_cam_G, q0, T_B_S, T_pre_S, fwd_S, checkpoint, var: Variant):
             f"chair drives in first"
         )
         return out, [], logs
+    if var.demo:
+        return _plan_demo_ik(lv, T_cam_G, T_G_cam, q0, T_pre, out, checkpoint)
     if var.procedural:
         return _plan_procedural_ik(lv, T_cam_G, T_G_cam, q0, T_pre, out, checkpoint)
     # run 11 (Alex): the guided path is the way there, not the grasp (its end sagged onto the
