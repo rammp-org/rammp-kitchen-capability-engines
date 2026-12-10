@@ -81,8 +81,9 @@ the run starts with the first two steps below and finds the container itself.
        pose goal let cuRobo take another IK solution, and the wrist swung J5 and J7 ~180 degrees right before the
        push. With no such pre-grasp at 8 cm it tries 6 and 4 cm. When the detected brim point has none, or cuRobo
        or the floor (below) refuses its plan, the other points round the brim are tried (`brim_points`: every 15
-       degrees up to 90 either side, nearest the hand first), at most 6 plans in 3 s (`APPROACH_PLAN_BUDGET_S`),
-       planned while the gripper opens. None: it holds at the view.
+       degrees up to 90 either side, nearest the hand first), all of them if need be, with no time limit. Their IK is
+       solved in one batch while cuRobo plans the detected point, and one whose push or lift goes under the floor is
+       dropped without asking cuRobo. This runs while the gripper opens. None: it holds at the view.
      - **Push.** A streamed straight line into the grasp (`ee_twist`), no turn, the 12 N force stop on: the one leg
        that can touch what cuRobo's world lacks (the container, the counter, a fork holder).
      - **Raise.** Streamed 15 cm straight up with the tool as it gripped (the container stays as it sat; cuRobo's

@@ -25,6 +25,7 @@ radius must be the brim's (RING_RADIUS_M), which rejects partial and wrong masks
 """
 
 import math
+import threading
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -642,44 +643,41 @@ _ROT_WEIGHT = 0.15  # rotation error's weight against position (m per rad), as r
 _SEED_WEIGHT = 0.001  # the pull toward each seed, as route_check.ToolModel._residual
 
 
-def _ik_many(model, p, R, seeds, lo, hi):
+def _ik_many(model, p, R, seeds, lo, hi, iterations=None):
     """IK on route_check.ToolModel from every row of `seeds` (n, 7) at once within [lo, hi]: the joints (n, 7) and
-    whether each row reached (p, R) within IK_POSITION_TOL_M / IK_ROTATION_TOL_RAD. Each row minimises
-    route_check.ToolModel._residual (position, weighted rotation, a small pull to its seed) by Levenberg-Marquardt
-    steps clipped to the bounds; all rows step together, so the cost is one numpy pass per step, not per seed."""
-    p = np.asarray(p, dtype=float)
-    target_inv = R.inv().as_matrix()
-    q = np.clip(np.asarray(seeds, dtype=float), lo + 1e-6, hi - 1e-6)
-    anchor = q.copy()
-    n = len(q)
+    whether each row reached (p, R), one for all or one per row, within IK_POSITION_TOL_M / IK_ROTATION_TOL_RAD. Each
+    row minimises route_check.ToolModel._residual (position, weighted rotation, a small pull to its seed) by
+    Levenberg-Marquardt steps clipped to the bounds; all rows step together, so the cost is one numpy pass per step, not
+    per seed, and a row that is done leaves the batch."""
+    q_all = np.clip(np.asarray(seeds, dtype=float), lo + 1e-6, hi - 1e-6)
+    n = len(q_all)
+    p_all = np.broadcast_to(np.asarray(p, dtype=float), (n, 3))
+    inv_all = np.broadcast_to(R.inv().as_matrix(), (n, 3, 3))
+    r_all = np.empty((n, 13))
     eye = np.eye(7)
 
-    def evaluate(q):
+    def evaluate(q, rows):
         position, rotation, linear, angular = model.fk_many(q)
         r = np.concatenate(
             (
-                position - p,
-                _ROT_WEIGHT * Rotation.from_matrix(rotation @ target_inv).as_rotvec(),
-                _SEED_WEIGHT * (q - anchor),
+                position - p_all[rows],
+                _ROT_WEIGHT * Rotation.from_matrix(rotation @ inv_all[rows]).as_rotvec(),
+                _SEED_WEIGHT * (q - anchor[rows]),
             ),
             axis=1,
         )
         J = np.concatenate(
-            (linear, _ROT_WEIGHT * angular, np.broadcast_to(_SEED_WEIGHT * eye, (n, 7, 7))),
+            (linear, _ROT_WEIGHT * angular, np.broadcast_to(_SEED_WEIGHT * eye, (len(q), 7, 7))),
             axis=1,
         )
         return r, J
 
-    def reached(r):
-        return (np.linalg.norm(r[:, :3], axis=1) <= IK_POSITION_TOL_M) & (
-            np.linalg.norm(r[:, 3:6], axis=1) <= _ROT_WEIGHT * IK_ROTATION_TOL_RAD
-        )
-
-    r, J = evaluate(q)
+    anchor, rows, q = q_all.copy(), np.arange(n), q_all.copy()
+    r, J = evaluate(q, rows)
     cost = np.einsum("ij,ij->i", r, r)
     damping = np.full(n, 1e-2)
     done = np.zeros(n, dtype=bool)
-    for _ in range(IK_ITERATIONS):
+    for _ in range(IK_ITERATIONS if iterations is None else iterations):
         JT = J.transpose(0, 2, 1)
         JTJ = JT @ J
         g = (JT @ r[:, :, None])[:, :, 0]
@@ -689,7 +687,7 @@ def _ik_many(model, p, R, seeds, lo, hi):
         A = np.where(both, JTJ + damping[:, None, None] * (JTJ * eye + 1e-9 * eye), eye)
         step = -np.linalg.solve(A, np.where(free, g, 0.0)[:, :, None])[:, :, 0]
         q_new = np.clip(q + step, lo, hi)
-        r_new, J_new = evaluate(q_new)
+        r_new, J_new = evaluate(q_new, rows)
         cost_new = np.einsum("ij,ij->i", r_new, r_new)
         better = (cost_new < cost) & ~done
         q[better], r[better], J[better] = q_new[better], r_new[better], J_new[better]
@@ -702,7 +700,16 @@ def _ik_many(model, p, R, seeds, lo, hi):
         done |= damping >= 1e7
         if done.all():
             break
-    return q, reached(r)
+        if 4 * done.sum() >= len(rows):
+            q_all[rows[done]], r_all[rows[done]] = q[done], r[done]
+            keep = ~done
+            rows, q, r, J, cost, damping = rows[keep], q[keep], r[keep], J[keep], cost[keep], damping[keep]
+            done = np.zeros(len(rows), dtype=bool)
+    q_all[rows], r_all[rows] = q, r
+    reached = (np.linalg.norm(r_all[:, :3], axis=1) <= IK_POSITION_TOL_M) & (
+        np.linalg.norm(r_all[:, 3:6], axis=1) <= _ROT_WEIGHT * IK_ROTATION_TOL_RAD
+    )
+    return q_all, reached
 
 
 def ik_near(model, p, quat, q_ref, seeds=PRE_SEEDS, rng=None, j2_max_deg=None, spread=0.6):
@@ -751,14 +758,11 @@ def nearest_pre(model, pre, quat, q_now, seeds=PRE_SEEDS, rng=None):
 # AROUND_STEP_DEG apart up to AROUND_MAX_DEG either side of the approach; the first one first, then the nearest the hand
 AROUND_STEP_DEG = 15.0
 AROUND_MAX_DEG = 90.0
-OPTION_SEEDS = 24  # IK seeds per push length for the detected brim point (the usual case: ~0.13 s on the Orin)
-ALTERNATIVE_SEEDS = 16  # ... and per (brim point, push length) for the others, all in ONE batch (_ik_many: ~0.7 s),
-#   solved only when the detected point has none or cuRobo refuses it
+OPTION_SEEDS = 24  # IK seeds for the detected brim point
+ALTERNATIVE_SEEDS = 16  # ... and per brim point for the others, all in ONE batch (_ik_many), solved while cuRobo plans
+#   the detected point's
+OPTION_ITERATIONS = 30  # the pre-grasps' IK steps: more find the same ones, only later
 PUSH_MAX_CHANGE_DEG = 30.0  # the grasp's joints within this of the pre-grasp's: the straight push stays on that shape
-MAX_PLAN_TRIES = 6  # cuRobo is asked for at most this many brim points, in order, until one plans ...
-# ... within this long from the first ask (the alternatives' batch included): another point is asked only while time is
-# left. cuRobo on gen_1_5, 2026-12-09: a plan 0.6-0.9 s, a refusal 0.5-1.5 s; so the detected point and 1 or 2 others
-APPROACH_PLAN_BUDGET_S = 3.0
 # cuRobo, while the gripper opens
 _BACKGROUND = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pre-grasp search")
 _ALTERNATIVES = ThreadPoolExecutor(max_workers=1, thread_name_prefix="brim points IK")  # ... and the other points' IK
@@ -786,7 +790,8 @@ def pre_grasp_options(model, points, q_now, standoffs=HYBRID_STANDOFFS_M, seeds=
     """The brim points (brim_points) that have a pre-grasp, in their order: for each, the longest of `standoffs` whose
     pre-grasp has IK joints in the grabbing shape (J2 <= PRE_J2_MAX_DEG, within PRE_LIMIT_DEG) within PRE_MAX_CHANGE_DEG
     of `q_now` (the nearest), and whose grasp is reached from them within PUSH_MAX_CHANGE_DEG (the push stays on that
-    shape). All of them solved together: one _ik_many batch for every (point, push length) and one for the pushes.
+    shape). All the points solved together, one _ik_many batch per push length, the longest first: a shorter one only
+    for the points that have none yet.
     [dict(around, yaw, p_grasp, R, standoff, q_pre, change)]."""
     rng = np.random.default_rng(0) if rng is None else rng
     hi = np.radians(PRE_LIMIT_DEG).copy()
@@ -794,108 +799,121 @@ def pre_grasp_options(model, points, q_now, standoffs=HYBRID_STANDOFFS_M, seeds=
     hi[1] = min(hi[1], np.radians(PRE_J2_MAX_DEG))
     q_now = np.asarray(q_now, dtype=float)
     span_lo, span_hi = np.where(np.isfinite(lo), lo, -np.pi), np.where(np.isfinite(hi), hi, np.pi)
-    jobs, targets, rots, starts = [], [], [], []
-    for i, (_, yaw, edge) in enumerate(points):
-        _, p_grasp, _, R = grasp_targets(edge, yaw)
-        for j, s in enumerate(standoffs):
-            jobs.append((i, j, p_grasp, R, s))
-            pre = p_grasp - s * R[:, 2]
-            for k in range(seeds):
-                targets.append(pre)
-                rots.append(R)
-                if k == 0:
-                    starts.append(q_now)
-                elif k < seeds * 2 // 3:
-                    starts.append(q_now + rng.normal(0.0, 0.6, 7))
-                else:
-                    starts.append(rng.uniform(span_lo, span_hi))
-    if not jobs:
-        return []
-    q, ok = _ik_many(model, np.array(targets), Rotation.from_matrix(np.array(rots)), np.array(starts), lo, hi)
-    q, ok = q.reshape(len(jobs), seeds, 7), ok.reshape(len(jobs), seeds)
-    best = {}  # (point, push) -> (joints, change)
-    for n, (i, j, *_rest) in enumerate(jobs):
-        if not ok[n].any():
+    aims = [grasp_targets(edge, yaw)[1::2] for _, yaw, edge in points]  # (grasp position, rotation)
+    found = {}  # point -> its option
+
+    def seed(k):
+        if k == 0:
+            return q_now
+        return q_now + rng.normal(0.0, 0.6, 7) if k < seeds * 2 // 3 else rng.uniform(span_lo, span_hi)
+
+    for s in standoffs:
+        left = [i for i in range(len(points)) if i not in found]
+        if not left:
+            break
+        starts = [seed(k) for _ in left for k in range(seeds)]
+        p, R = np.array([aims[i][0] for i in left]), np.array([aims[i][1] for i in left])
+        pre = np.repeat(p - s * R[:, :, 2], seeds, axis=0)
+        rot = Rotation.from_matrix(np.repeat(R, seeds, axis=0))
+        q, ok = _ik_many(model, pre, rot, np.array(starts), lo, hi, OPTION_ITERATIONS)
+        q, ok = q.reshape(len(left), seeds, 7), ok.reshape(len(left), seeds)
+        change = np.where(ok, np.max(np.abs(_wrap(q - q_now)), axis=2), np.inf)
+        nearest = np.argmin(change, axis=1)
+        near = [n for n in range(len(left)) if change[n, nearest[n]] <= np.radians(PRE_MAX_CHANGE_DEG)]
+        if not near:
             continue
-        change = np.max(np.abs(_wrap(q[n][ok[n]] - q_now)), axis=1)
-        b = int(np.argmin(change))
-        if change[b] <= np.radians(PRE_MAX_CHANGE_DEG):
-            best[(i, j)] = (q_now + _wrap(q[n][ok[n]][b] - q_now), float(change[b]))
-    if not best:
-        return []
-    # the pushes: the grasp's IK from each pre-grasp found (one seed each), one batch
-    keys = sorted(best)
-    by_job = {(i, j): (p_grasp, R) for i, j, p_grasp, R, _ in jobs}
-    qg, okg = _ik_many(
-        model,
-        np.array([by_job[k][0] for k in keys]),
-        Rotation.from_matrix(np.array([by_job[k][1] for k in keys])),
-        np.array([best[k][0] for k in keys]),
-        lo,
-        hi,
-    )
-    pushes = {
-        k: bool(okg[n]) and float(np.max(np.abs(_wrap(qg[n] - best[k][0])))) <= np.radians(PUSH_MAX_CHANGE_DEG)
-        for n, k in enumerate(keys)
-    }
-    options = []
-    for i, (around, yaw, _) in enumerate(points):
-        for j, s in enumerate(standoffs):  # the longest push first
-            if (i, j) in best and pushes[(i, j)]:
-                p_grasp, R = by_job[(i, j)]
-                q_pre, change = best[(i, j)]
-                options.append(
-                    dict(
-                        around=around,
-                        yaw=yaw,
-                        p_grasp=p_grasp,
-                        R=R,
-                        standoff=s,
-                        q_pre=[float(x) for x in q_pre],
-                        change=change,
-                    )
+        q_pre = np.array([q_now + _wrap(q[n, nearest[n]] - q_now) for n in near])
+        # the pushes: the grasp's IK from each pre-grasp found (one seed each)
+        q_grasp, ok = _ik_many(model, p[near], Rotation.from_matrix(R[near]), q_pre, lo, hi)
+        turned = np.max(np.abs(_wrap(q_grasp - q_pre)), axis=1)
+        for m, n in enumerate(near):
+            if ok[m] and turned[m] <= np.radians(PUSH_MAX_CHANGE_DEG):
+                around, yaw, _ = points[left[n]]
+                found[left[n]] = dict(
+                    around=around,
+                    yaw=yaw,
+                    p_grasp=p[n],
+                    R=R[n],
+                    standoff=s,
+                    q_pre=[float(x) for x in q_pre[m]],
+                    change=float(change[n, nearest[n]]),
                 )
-                break
-    return options
+    return [found[i] for i in sorted(found)]
+
+
+LINE_STEP_M = 0.01  # the push and the lift are solved at points this far apart ...
+LINE_STEP_MAX_DEG = 10.0  # ... and neighbours further apart than this in a joint are not one smooth move
 
 
 def _line_joints(model, q, start, end, R):
-    """The arm's joints on the straight line from `start` (where it is at joints `q`) to `end`, 1 cm apart, the tool's
-    rotation `R` kept, as the streamed moves go: a list, or None when the arm can't follow it."""
-    hi, qs = np.radians(PRE_LIMIT_DEG), [np.asarray(q, dtype=float)]
-    n = max(1, int(np.ceil(np.linalg.norm(np.asarray(end) - start) / 0.01)))
-    for k in range(1, n + 1):
-        at, ok = _ik_many(model, start + (end - start) * k / n, Rotation.from_matrix(R), qs[-1][None], -hi, hi)
-        if not ok[0]:
-            return None
-        qs.append(at[0])
-    return qs
-
-
-def _too_low(model, option, plan):
-    """Why cuRobo's `plan` to `option`'s pre-grasp (pre_grasp_options) may not run, or None. The hand may not go under
-    the lowest point it has at the pick-up itself (floor.py) on the plan, the push or the lift. That floor is put in
-    `option`."""
+    """The arm's joints along straight lines, the tool's rotation kept, as the streamed moves go: from `start` (m, 3),
+    where it is at joints `q` (m, 7), to `end` (m, 3), rotations `R` (m, 3, 3). One batch for every point of every line.
+    A list of (n, 7) arrays, None for a line the arm can't follow."""
+    q, start, end, R = (np.asarray(a, dtype=float) for a in (q, start, end, R))
     hi = np.radians(PRE_LIMIT_DEG)
-    p_grasp, R = np.asarray(option["p_grasp"], dtype=float), np.asarray(option["R"])
-    q_grasp, ok = _ik_many(
-        model, p_grasp, Rotation.from_matrix(R), np.asarray(option["q_pre"], dtype=float)[None], -hi, hi
+    n = max(1, int(np.ceil(np.max(np.linalg.norm(end - start, axis=1)) / LINE_STEP_M)))
+    part = np.arange(1, n + 1)[None, :, None] / n
+    goals = start[:, None] + (end - start)[:, None] * part
+    at, ok = _ik_many(
+        model, goals.reshape(-1, 3), Rotation.from_matrix(np.repeat(R, n, axis=0)), np.repeat(q, n, axis=0), -hi, hi
     )
-    if not ok[0]:
+    at, ok = at.reshape(len(q), n, 7), ok.reshape(len(q), n)
+    lines = [np.vstack([a, b]) for a, b in zip(q, at, strict=True)]
+    smooth = [np.degrees(np.max(np.abs(_wrap(np.diff(x, axis=0))))) <= LINE_STEP_MAX_DEG for x in lines]
+    return [x if o.all() and s else None for x, o, s in zip(lines, ok, smooth, strict=True)]
+
+
+def _add_pick_ups(model, options):
+    """`options` (pre_grasp_options), each with the joints of its pick-up: at the grasp (q_grasp, None when there are
+    none), on the push (from the grasp back to the pre-grasp) and on the lift (None: the arm can't follow it). All of
+    them solved together."""
+    if not options:
+        return options
+    hi = np.radians(PRE_LIMIT_DEG)
+    p = np.array([o["p_grasp"] for o in options], dtype=float)
+    R = np.array([o["R"] for o in options], dtype=float)
+    back = np.array([o["standoff"] for o in options])[:, None] * R[:, :, 2]
+    q, ok = _ik_many(model, p, Rotation.from_matrix(R), np.array([o["q_pre"] for o in options], dtype=float), -hi, hi)
+    m = len(options)
+    lines = _line_joints(
+        model,
+        np.vstack([q, q]),
+        np.vstack([p, p]),
+        np.vstack([p - back, p + [0.0, 0.0, HYBRID_RAISE_M]]),
+        np.concatenate([R, R]),
+    )
+    for i, o in enumerate(options):
+        o.update(q_grasp=q[i] if ok[i] else None, push=lines[i], lift=lines[m + i])
+    return options
+
+
+def _pick_up_low(o):
+    """Why option `o`'s pick-up (_add_pick_ups) may not be done, or None: the hand under the lowest point it has at the
+    grasp itself (floor.py), which is put in `o`, on the push or the lift."""
+    if o["q_grasp"] is None:
         return "no joints for the pick-up itself"
-    ahead = np.r_[R[:2, 2] / np.linalg.norm(R[:2, 2]), 0.0]
-    option["floor"] = dict(
-        z=floor.hand_low(q_grasp[0], GRIP_OPEN)[0], container=(p_grasp + floor.BASE_AHEAD_M * ahead).tolist()
-    )
-    push = _line_joints(model, q_grasp[0], p_grasp, p_grasp - option["standoff"] * R[:, 2], R)
-    lift = _line_joints(model, q_grasp[0], p_grasp, p_grasp + np.array([0.0, 0.0, HYBRID_RAISE_M]), R)
-    if push is None or lift is None:
+    if o["push"] is None or o["lift"] is None:
         return "no joints for the straight push and lift"
+    R = np.asarray(o["R"], dtype=float)
+    ahead = np.r_[R[:2, 2] / np.linalg.norm(R[:2, 2]), 0.0]
+    o["floor"] = dict(
+        z=floor.hand_low(o["q_grasp"], GRIP_OPEN)[0],
+        container=(np.asarray(o["p_grasp"], dtype=float) + floor.BASE_AHEAD_M * ahead).tolist(),
+    )
     try:
-        with floor.Floor(**option["floor"]) as lowest:
+        with floor.Floor(**o["floor"]) as lowest:
+            lowest.check(o["push"][::-1], GRIP_OPEN, "the push")
+            lowest.check(o["lift"], 1.0, "the lift", floor.held_points(R))
+    except floor.TooLow as e:
+        return str(e)
+    return None
+
+
+def _way_low(o, plan):
+    """Why cuRobo's `plan` to option `o`'s pre-grasp may not run, or None: the hand under o's floor (_pick_up_low)."""
+    try:
+        with floor.Floor(**o["floor"]) as lowest:
             lowest.check(plan.q, GRIP_OPEN, "the way to the brim")
-            lowest.check(push[::-1], GRIP_OPEN, "the push")
-            lowest.check(lift, 1.0, "the lift", floor.held_points(R))
     except floor.TooLow as e:
         return str(e)
     return None
@@ -905,10 +923,10 @@ def _grab_hybrid(arm, execute, log, progress, result, p_grasp, R, mock, mock_out
     """grab's hybrid route: cuRobo to the pre-grasp (a joint goal), a streamed straight push into the grasp, close, and
     a streamed raise HYBRID_RAISE_M straight up with the tool as it gripped. The pre-grasp: of the brim `points`
     (brim_points: the detected one first, then the others round the brim nearest the hand; None: the detected one only)
-    those with one (pre_grasp_options: all solved in one batch, the longest of HYBRID_STANDOFFS_M each), and cuRobo is
-    asked for them in that order, at most MAX_PLAN_TRIES, until one plans: a refused plan (the arm not moved) goes on
-    to the next. A move that fails once started, or a stop on the push, holds where the arm is; a stop on the raise
-    holds the grip where it stopped."""
+    those with one (pre_grasp_options: solved together, the longest of HYBRID_STANDOFFS_M each) are tried in that order
+    until one's pick-up and cuRobo's way to it stay over the floor: a refused one (the arm not moved) goes on to the
+    next. A move that fails once started, or a stop on the push, holds where the arm is; a stop on the raise holds the
+    grip where it stopped."""
     quat = Rotation.from_matrix(R).as_quat()
     pre, options, change, standoff = p_grasp - HYBRID_STANDOFF_M * R[:, 2], None, None, HYBRID_STANDOFF_M
     alternatives_done, model, t0 = points is None, None, time.monotonic()
@@ -946,66 +964,63 @@ def _grab_hybrid(arm, execute, log, progress, result, p_grasp, R, mock, mock_out
             "; in order: "
             + ", ".join(
                 f"{o['around']:+.0f} deg ({o['standoff'] * 100:.0f} cm, {np.degrees(o['change']):.0f} deg)"
-                for o in options[:MAX_PLAN_TRIES]
+                for o in options
             )
         )
 
+    quit_search = threading.Event()  # this grab ended some other way: the search stops at its next brim point
+
+    def others(q_now):
+        return _add_pick_ups(model, pre_grasp_options(model, points[1:], q_now, seeds=ALTERNATIVE_SEEDS))
+
     def search(options, alternatives_done):
-        """cuRobo asked for the pre-grasps in order until one plans a way that stays over the floor (_too_low), under
-        one deadline (runs while the gripper opens)."""
-        # cuRobo asked directly, every call under ONE deadline (plan_to_joints: nothing moves while it plans; a refusal
-        # or a slow planner costs at most what is left of the budget, never arm.PLAN_TIMEOUT_S), then exactly the plan
-        # it returned runs (execute_joint_trajectory)
-        refused, k, chosen, t_plan = [], 0, None, time.monotonic()
-        deadline = t_plan + APPROACH_PLAN_BUDGET_S
+        """The brim points' pre-grasps in order until cuRobo plans a way to one that stays over the floor (runs while
+        the gripper opens). Every point is tried, with no time limit on the whole search (each plan has
+        arm.PLAN_TIMEOUT_S; a Stop ends it). A point whose push or lift goes under the floor (_pick_up_low) costs no
+        cuRobo plan."""
+        # cuRobo asked directly (plan_to_joints: nothing moves while it plans), then exactly the plan it returned runs
+        # (execute_joint_trajectory)
+        refused, k, t_plan, options = [], 0, time.monotonic(), _add_pick_ups(model, list(options))
         # the other brim points' IK (this process's CPU) solved while cuRobo (the planner's GPU) plans the first: ready
         # at once if it is refused
-        alternatives = None
-        if not alternatives_done:
-            alternatives = _ALTERNATIVES.submit(
-                pre_grasp_options, model, points[1:], arm.raw_joints(), seeds=ALTERNATIVE_SEEDS
-            )
-        while k < len(options) and len(refused) < MAX_PLAN_TRIES and time.monotonic() < deadline:
-            o = options[k]
-            plan = arm.plan_to_joints(o["q_pre"], arm.raw_joints(), deadline=deadline)
-            planned = plan.success and len(plan.q) >= 2
-            low = _too_low(model, o, plan) if planned else None
-            if planned and low is None:
-                chosen = o
-                break
-            who, why = ("the floor", low) if planned else ("cuRobo", plan.message)
-            refused.append(f"{o['around']:+.0f} deg: {why}")
-            log(
-                f"approach: {who} refused the pre-grasp at {o['around']:+.0f} deg round the brim ({why}) "
-                f"-- {max(0.0, deadline - time.monotonic()):.1f} s of the planning budget left"
-            )
-            k += 1
-            if k == len(options) and not alternatives_done and time.monotonic() < deadline:
-                # the detected point refused: the others, one batch
+        alternatives = None if alternatives_done else _ALTERNATIVES.submit(others, arm.raw_joints())
+        while True:
+            if k == len(options) and alternatives is not None:  # the detected point refused: the others, one batch
                 t1 = time.monotonic()
-                more = alternatives.result()
-                alternatives_done = True
-                options = options + more
+                more, alternatives = alternatives.result(), None
+                options += more
                 log(
                     f"pre-grasps round the brim: {len(more)} of {len(points) - 1} other points have one "
                     f"(waited {time.monotonic() - t1:.2f} s: solved alongside cuRobo); in order: "
-                    + ", ".join(f"{m['around']:+.0f} deg ({m['standoff'] * 100:.0f} cm)" for m in more[:MAX_PLAN_TRIES])
+                    + ", ".join(f"{m['around']:+.0f} deg ({m['standoff'] * 100:.0f} cm)" for m in more)
                 )
-        if chosen is None:
-            spent = time.monotonic() >= deadline
-            log(
-                f"approach: no safe way to the pre-grasp of any of the {len(refused)} brim points tried in "
-                f"{time.monotonic() - t_plan:.1f} s ("
-                + "; ".join(refused)
-                + ")"
-                + (f", the {APPROACH_PLAN_BUDGET_S:.0f} s planning budget spent" if spent else "")
-            )
-            raise Abort("approach: no safe way to the brim from here -- move the container -- HOLDING HERE")
+            if k == len(options) or quit_search.is_set():
+                break
+            o, t1 = options[k], time.monotonic()
+            k += 1
+            who, why, planning = "the floor", _pick_up_low(o), 0.0
+            if why is None:
+                t2 = time.monotonic()
+                plan = arm.plan_to_joints(o["q_pre"], arm.raw_joints())
+                planning = time.monotonic() - t2
+                if not plan.success or len(plan.q) < 2:
+                    who, why = "cuRobo", plan.message
+                else:
+                    why = _way_low(o, plan)
+            took = f"cuRobo {planning:.2f} s, checks {time.monotonic() - t1 - planning:.2f} s"
+            if why is None:
+                log(
+                    f"approach: cuRobo planned the pre-grasp at {o['around']:+.0f} deg round the brim ({took}), "
+                    f"{time.monotonic() - t_plan:.2f} s in all ({len(refused)} refused before it)"
+                )
+                return o, plan, refused, time.monotonic() - t_plan
+            refused.append(f"{o['around']:+.0f} deg: {why}")
+            log(f"approach: {who} refused the pre-grasp at {o['around']:+.0f} deg round the brim ({why}) -- {took}")
         log(
-            f"approach: cuRobo planned the pre-grasp at {chosen['around']:+.0f} deg round the brim in "
-            f"{time.monotonic() - t_plan:.2f} s ({len(refused)} refused before it)"
+            f"approach: no safe way to the pre-grasp of any of the {len(refused)} brim points tried in "
+            f"{time.monotonic() - t_plan:.1f} s (" + "; ".join(refused) + ")"
         )
-        return chosen, plan, refused, time.monotonic() - t_plan
+        raise Abort("approach: no safe way to the brim from here -- move the container -- HOLDING HERE")
 
     push = stream.FilletPath(pre, None, p_grasp)
     result["approach_path"] = {"planned_to_pre_grasp": True, "push_m": push.length}
@@ -1027,7 +1042,8 @@ def _grab_hybrid(arm, execute, log, progress, result, p_grasp, R, mock, mock_out
         arm.gripper(GRIP_OPEN, timeout_s=GRIP_SETTLE_S, force=GRIP_FORCE, speed=GRIP_SPEED)
         pace()
     except BaseException:
-        if searched is not None:  # a Stop while opening: the search (at most the budget) ends first; its outcome unused
+        quit_search.set()
+        if searched is not None:  # a Stop while opening: the search ends first; its outcome unused
             try:
                 searched.result()
             except Exception:  # its refusal is not this run's error: the Stop is

@@ -61,11 +61,12 @@ def run(
     reachable=lambda i: True,
     standoff=grasp.HYBRID_STANDOFF_M,
     low=lambda i: None,
+    pick_up_low=lambda i: None,
     **motion,
 ):
     """grab, hybrid, executing, with pre_grasp_options faked: every brim point it is given has a pre-grasp (q_of(its
-    index)) unless `reachable(index)` says not, and whose plan is under the floor (grasp._too_low) when `low(index)`
-    gives a reason. (out, pushed, given points, options)."""
+    index)) unless `reachable(index)` says not, and whose plan (grasp._way_low) or pick-up (grasp._pick_up_low) is
+    under the floor when `low(index)` or `pick_up_low(index)` gives a reason. (out, pushed, given points, options)."""
     cam, pushed, seen = FakeCamera(frames([CENTRE] * grasp.N_FRAMES)), [], {"points": [], "options": [], "calls": 0}
     run.calls = 0
 
@@ -90,13 +91,18 @@ def run(
         seen["options"] += options
         return options
 
-    def too_low(model, option, plan):
+    def index(option):
+        return int(round(option["q_pre"][0] / 0.1)) - 1
+
+    def pick_up(option):
         option["floor"] = dict(z=0.2, container=[0.8, 0.0, 0.2])
-        return low(int(round(option["q_pre"][0] / 0.1)) - 1)
+        return pick_up_low(index(option))
 
     monkeypatch.setattr(grasp.stream, "stream_move", stream_move)
     monkeypatch.setattr(grasp, "pre_grasp_options", pre_grasp_options)
-    monkeypatch.setattr(grasp, "_too_low", too_low)
+    monkeypatch.setattr(grasp, "_add_pick_ups", lambda model, options: options)
+    monkeypatch.setattr(grasp, "_pick_up_low", pick_up)
+    monkeypatch.setattr(grasp, "_way_low", lambda option, plan: low(index(option)))
     monkeypatch.setattr(route_check, "ToolModel", lambda description: object())
     out = grasp.grab(arm, cam, FakeModel(cam), True, lambda s: None, lambda *a, **k: None, VIEW_POS, "hybrid", **motion)
     return out, pushed, seen["points"], seen["options"]
@@ -113,7 +119,7 @@ def test_hybrid_goes_to_the_detected_points_pre_grasp_pushes_straight_in_and_lif
     assert (a_label, a_q) == ("approach: view -> pre-grasp", q_of(0))
     assert a_kw == {**motion, "speed_scale": grasp.rammp_arm.GO_TO_SPEED_SCALE}
     ((goal, deadline),) = arm.planned
-    assert goal == q_of(0) and deadline is not None  # every plan under the budget's deadline
+    assert goal == q_of(0) and deadline is None  # no time limit of the search's own
     (p_label, push, p_quat, p_speed, p_kw, p_stop), (r_label, lift, r_quat, r_speed, r_kw, r_stop) = pushed
     assert (p_label, r_label, p_kw, r_kw) == ("push", "raise", {}, {})  # both ee_twist
     assert p_speed == pytest.approx(grasp.STREAM_SPEED_SCALE * grasp.STREAM_APPROACH_SPEED_MPS)
@@ -168,7 +174,6 @@ def test_a_refused_pre_grasp_goes_on_to_the_next_brim_point(monkeypatch):
     assert run.calls == 2  # the detected point, and the others in one batch (alongside cuRobo)
     assert [g for g, _ in arm.planned] == [q_of(0), q_of(1), q_of(2)]  # asked in order, the third planned
     assert [m[1] for m in arm.moves] == [q_of(2)]  # only it ran
-    assert len({d for _, d in arm.planned}) == 1  # one deadline for every ask
     assert out["around_deg"] == points[2][0] and np.allclose(out["grasp_point"], options[2]["p_grasp"])
     push = pushed[0][1]
     assert np.allclose(push.p1, options[2]["p_grasp"])  # pushed in at the point that planned, along its approach
@@ -185,7 +190,6 @@ def test_a_way_to_the_brim_under_the_floor_goes_on_to_the_next_brim_point(monkey
 
 def test_every_way_under_the_floor_holds_at_the_view(monkeypatch):
     arm = HybridArm()
-    monkeypatch.setattr(grasp, "APPROACH_PLAN_BUDGET_S", 1e9)
     with pytest.raises(grasp.Abort, match="no safe way to the brim.*HOLDING HERE"):
         run(monkeypatch, arm, low=lambda i: "down to 12 cm (the table)")
     assert arm.moves == []  # nothing ran
@@ -209,38 +213,34 @@ def test_a_pre_grasp_move_that_fails_once_moving_holds_and_tries_no_other(monkey
     assert len(arm.planned) == 1 and len(arm.moves) == 1 and arm.grips == [grasp.GRIP_OPEN]
 
 
-def test_a_refusal_stops_asking_once_the_budget_runs_out(monkeypatch):
-    """A slow refusal (cuRobo using up the time) ends the search: no other point is asked after the deadline."""
-    arm = HybridArm(refuse=set(range(50)))
+def test_slow_refusals_do_not_end_the_search(monkeypatch):
+    """No time limit: however long cuRobo takes to refuse them, the points after are still tried."""
+    arm = HybridArm(refuse={0, 1, 2, 3, 4, 5, 6, 7})
     clock = {"t": 0.0}
     monkeypatch.setattr(grasp.time, "monotonic", lambda: clock["t"])
     real = arm.plan_to_joints
 
     def slow(q, start, deadline=None):
-        clock["t"] += 1.4  # each refusal 1.4 s (IK_FAIL took 1.5 s on gen_1_5)
+        clock["t"] += 5.0
         return real(q, start, deadline)
 
     arm.plan_to_joints = slow
-    with pytest.raises(grasp.Abort, match="no safe way to the brim"):
-        run(monkeypatch, arm)
-    assert len(arm.planned) == 3 and arm.moves == []
+    out, _, points, _ = run(monkeypatch, arm)
+    assert len(arm.planned) == 9 and out["around_deg"] == points[8][0]
 
 
-def test_every_tried_point_refused_holds_and_says_so(monkeypatch):
+def test_a_pick_up_under_the_floor_costs_no_curobo_plan(monkeypatch):
+    arm = HybridArm()
+    out, _, points, _ = run(monkeypatch, arm, pick_up_low=lambda i: "the lift ... (the table)" if i < 3 else None)
+    assert [g for g, _ in arm.planned] == [q_of(3)] and out["around_deg"] == points[3][0]
+
+
+def test_every_point_refused_holds_and_says_so(monkeypatch):
     arm = HybridArm(refuse=set(range(50)))
-    monkeypatch.setattr(grasp, "APPROACH_PLAN_BUDGET_S", 1e9)  # the fake refuses at once: no budget limit here
     with pytest.raises(grasp.Abort, match="no safe way to the brim"):
         run(monkeypatch, arm)
-    assert len(arm.planned) == grasp.MAX_PLAN_TRIES and arm.moves == []  # nothing ran
+    assert len(arm.planned) == 13 and arm.moves == []  # every brim point asked, nothing ran
     assert arm.grips == [grasp.GRIP_OPEN]  # nothing streamed, never closed
-
-
-def test_no_other_brim_point_is_asked_once_the_planning_budget_is_spent(monkeypatch):
-    monkeypatch.setattr(grasp, "APPROACH_PLAN_BUDGET_S", 0.0)
-    arm = HybridArm(refuse={0})
-    with pytest.raises(grasp.Abort, match="no safe way to the brim"):
-        run(monkeypatch, arm)
-    assert arm.planned == [] and arm.moves == []  # the budget spent before any ask
 
 
 def test_hybrid_refuses_at_the_view_when_no_brim_point_has_a_pre_grasp(monkeypatch):
