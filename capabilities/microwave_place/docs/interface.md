@@ -6,6 +6,11 @@
 
 ## What it does
 
+On the touchscreen, with no camera (`microwave_place/drive_in.py`): `get_ready` holds the container out in front of the chair at
+the height of the microwave, the driver drives it in, and `set_down` lowers it until it stands on something and lets go.
+
+`place`, a direct goal:
+
 Puts the container the gripper is already holding (after `grab_container`) into the open microwave. It
 finds the microwave's opening with the scene camera (the known-size opening fitted to SAM3's cavity mask,
 checked with depth), models its body from the scene mask and uses the shared `door_common` collision model
@@ -58,19 +63,20 @@ The planner deployment supplies the robot collision scene.
 
 ## Orchestrator interface
 
-The UI is offered two one-press actions (`availability()` returns only these; the orchestrator sends no
+The UI is offered three one-press actions (`availability()` returns only these; the orchestrator sends no
 params). Each runs a whole action with fixed params under `capability_ui.RunUI` (`shared/capability_ui`):
 
-| Action id            | Button                          | Offered on a tap of                                 | Runs                           |
-| -------------------- | ------------------------------- | --------------------------------------------------- | ------------------------------ |
-| `retrieve`           | "Grab Tupperware"               | the tupperware: `food_container` / `food container` | `take_out` `{"execute": true}` |
-| `place_in_microwave` | "Place Tupperware in Microwave" | `microwave`                                         | `place` `{"execute": true}`    |
+| Action id                 | Button                          | Offered on a tap of                                 | Runs                            |
+| ------------------------- | ------------------------------- | --------------------------------------------------- | ------------------------------- |
+| `retrieve`                | "Grab Tupperware"               | the tupperware: `food_container` / `food container` | `take_out` `{"execute": true}`  |
+| `get_ready_for_microwave` | "Get Ready for Microwave"       | `microwave`                                         | `get_ready` `{"execute": true}` |
+| `place_in_microwave`      | "Place Tupperware in Microwave" | `microwave`                                         | `set_down` `{"execute": true}`  |
 
 The capability's `perception_classes` is `["microwave", "food_container", "food container"]` ("food container"
 is the scene segmenter's class; "food_container" the same without its space, for a selection typed by hand). Each
 UI action's own `perception_classes` picks where it is offered: a fridge tap offers nothing from this capability.
 The grab runs `take_out` from `take_home_joints`, wherever that viewing pose looks (the microwave by default).
-`place` and `take_out` (including `"site": "fridge"`) stay callable directly (dry runs, CLI) but are not offered
+`get_ready`, `set_down`, `place` and `take_out` (including `"site": "fridge"`) stay callable directly (dry runs, CLI) but are not offered
 to the UI.
 
 `ui_test_mode` is an explicit no-motion test switch, not a placement dry-run. It permits only the mapped
@@ -81,20 +87,20 @@ for placement.
 
 Every UI action, in `execute()`:
 
-- `allow_execute` false (not mock): a "not started" notice with Done, then `execution_disabled` (recoverable).
+- `allow_execute` false (not mock): offered as not available; run anyway, a "not started" notice with Done, then `execution_disabled` (recoverable).
   Nothing moves.
 - While it runs: one progress panel with **Stop** (sent once; re-sent only if the bridge dropped it, so it no
   longer flashes). Stop cancels the engine's own run, as the orchestrator's cancel does: `self.arm` stops the
   motion in flight and the next `ctx.checkpoint()` raises `Cancelled`. A "Stopped" notice then says what the
   hand was left holding (from the run's last progress phase, e.g. "The hand is holding the container in the
   microwave.").
-- A recoverable refusal (`refused`, `home_failed`, `recording`) whose message does **not** start with
-  `STOPPED`: the reason, with the same action again (button `retry`, labelled Grab Tupperware / Place) and Stop. A
+- A recoverable refusal (`refused`, `home_failed`, `recording`): the reason, with the same action again (button
+  `retry`, labelled Grab Tupperware / Get Ready / Place) and Stop, for at most 90 s (the orchestrator cancels an action
+  that reports no progress for 120 s). A
   tap re-runs it from the start (fresh run bag, detection and plan). These are checks that refused before the
   arm started on the take-out or place proper (HOME may have moved).
-- A refusal starting `STOPPED` (anything once the arm has started on the place or the take-out proper: the
-  node prefixes any refusal from `run_place` / `run_take_out` that doesn't already), any other error, or an
-  exception (e-stop, control taken): a "failed" notice with the reason and what the hand holds, Done only,
+- `stopped` (its message starts `STOPPED`: anything once the arm has started), `arm_error` (an e-stop, control taken),
+  neither recoverable, or any other error: a "failed" notice with the reason and what the hand holds, Done only,
   never retried.
 - Success: a Done notice. Mock: "Mock: ... No arm motion."
 - Every final notice is waited on for at most 60 s before `execute()` returns or raises. An orchestrator
@@ -165,6 +171,8 @@ Served under `/microwave_place/`, types from `rammp_orchestrator_interfaces`:
 | `impedance_in`, `impedance_speed`                          | `0.10`, `0.08`                                | take_out: the last this far (m) of the line in in joint impedance, at this peak speed (m/s)                                                                                                 |
 | `take_impedance_kq`, `take_impedance_zeta`                 | `[400]*4 + [200]*3`, `0.7`                    | take_out: that joint impedance (torque limits: `impedance_torque_limit`)                                                                                                                    |
 | `take_lift`                                                | `0.03`                                        | take_out: straight up this far after the close (m)                                                                                                                                          |
+| `drive_in_joints`                                          | gen_1_5's spot                                | get_ready: the pose the driver drives in from, arm_joint_1..7 (rad). Per robot and microwave                                                                                                |
+| `drive_in_lower_m`, `drive_in_lower_speed`                 | `0.08`, `0.015`                               | set_down: lowered at most this far (m; at most 0.15), at this speed (m/s; over 0.03 is refused)                                                                                             |
 
 The capability engine itself also reads `use_orchestrator` (default `true`; `false` runs standalone: no
 registration, drive it by CLI) and `mock` (default `false`; `true` skips hardware, the mock alternative

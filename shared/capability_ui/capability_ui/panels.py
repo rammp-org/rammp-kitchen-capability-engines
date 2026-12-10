@@ -366,10 +366,12 @@ class RunUI:
         wanted = {b["button_id"] for b in buttons} - {STOP["button_id"]}
         return self._wait(wanted, timeout_s, on_tap, on_image_tap=on_image_tap)
 
-    def retry(self, message, label, title=None, style="warning"):
-        """'<message> Press <label> to try again.' with <label> and Stop. True to try again."""
+    def retry(self, message, label, title=None, style="warning", timeout_s=PROMPT_TIMEOUT_S):
+        """'<message> Press <label> to try again.' with <label> and Stop. True to try again; False without an answer
+        within `timeout_s`."""
         text = f"{message} Press {label} to try again."
-        return self.ask(text, [{"button_id": "retry", "label": label}], title=title, style=style) == "retry"
+        buttons = [{"button_id": "retry", "label": label}]
+        return self.ask(text, buttons, timeout_s=timeout_s, title=title, style=style) == "retry"
 
     def notice(self, message, title=None, timeout_s=NOTICE_TIMEOUT_S, style=None):
         """A final message with Done, waited on for at most `timeout_s`. Never raises: by now the action's outcome

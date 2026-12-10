@@ -3,6 +3,8 @@
 Put the tupperware the gripper is already holding (after `grab_container`) into the open microwave
 (`place`), and take it out again (`take_out`).
 
+- `microwave_place/drive_in.py`, `stream.py`: the place on the touchscreen: the driver drives the container in, the arm
+  sets it down. The rest of this list is `take_out`, and `place`, a direct goal only.
 - `microwave_place/microwave_detection.py`: where the microwave is and where the container goes, from the
   **scene camera** (not the wrist camera: the held container blocks its view).
 - `microwave_place/place_motion.py`: planning, checking and running the arm: Walter Hsieh's
@@ -13,6 +15,27 @@ Put the tupperware the gripper is already holding (after `grab_container`) into 
 - `microwave_place/take_out.py`: `take_out`: planning and running the arm.
 - `microwave_place/microwave_place_node.py`: the `CapabilityEngine` action server: parameters, the actions, the plan and
   state files.
+
+## The driver drives it in: `drive_in.py`
+
+No camera, and no model of the microwave:
+
+1. **Get Ready for Microwave** (`get_ready`): cuRobo takes the arm to `drive_in_joints`, the held container out in front
+   of the chair at the height it goes into the microwave at. It knows the chair and its user, **not the microwave, its
+   door or the counter**: press it with the chair backed away.
+1. The driver drives the container into the microwave and stops.
+1. **Place Tupperware in Microwave** (`set_down`), only from that pose (every joint within 4 deg): straight down at
+   `drive_in_lower_speed`, streamed on the driver's `joint_velocity` controller, until the tool's upward force is 3.5 N
+   over what it was with the container hanging. Once the arm is still it must still be 2.5 N over, or that was no
+   bottom: it goes on down, three times at most, `drive_in_lower_m` in all. Then the gripper opens to 0.5, and the arm
+   stays there.
+1. The driver backs out.
+
+With nothing under the container it stops and keeps hold. 12 N of force in any direction, or 3 cm or 4 deg off its way,
+stops it, holding. A Get Ready from there comes straight up to the pose's height first.
+
+`drive_in_joints` is gen_1_5's for one microwave on one counter: found by jogging the arm. In it the hand is level, so a
+container grabbed with the hand 10 deg nose-down (`grab_container`'s) tips about 12 deg.
 
 ## Finding the spot: `microwave_detection.py`
 
@@ -205,7 +228,8 @@ The UI is offered two one-press actions, each running a whole action with fixed 
 
 - `retrieve`, **Grab Tupperware** (on a tap of the tupperware, class `food_container` or `food container`):
   `take_out` from `take_home_joints`, executing;
-- `place_in_microwave`, **Place Tupperware in Microwave** (on a microwave tap): `place`, executing.
+- `get_ready_for_microwave`, **Get Ready for Microwave** (on a microwave tap): `get_ready`, executing.
+- `place_in_microwave`, **Place Tupperware in Microwave** (on a microwave tap): `set_down`, executing.
 
 A fridge tap offers nothing from this capability. `take_out` with `"site": "fridge"` (the fridge's viewing pose,
 grasp height and line-in length) remains a direct goal, refused when executing unless
@@ -251,7 +275,8 @@ available during the wait.
 | `place`    | `execute` (false) | Locates the oven, plans and checks the whole place and returns it; with `execute`, runs it                        |
 | `take_out` | `execute` (false) | Finds the container grasp point from the wrist camera, plans the take-out and returns it; with `execute`, runs it |
 
-A refusal fails the goal with error code `refused` (recoverable).
+A refusal before the arm moves fails the goal with error code `refused` (recoverable); one after it has, `stopped`, and
+an e-stop or lost control, `arm_error` (neither recoverable).
 
 ## Running it standalone
 
@@ -313,6 +338,8 @@ All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 | `impedance_in`, `impedance_speed`                          | 0.10, 0.08                                  | take_out: the last this far (m) of the line in in joint impedance, at this peak speed (m/s)                                                                                                 |
 | `take_impedance_kq`, `take_impedance_zeta`                 | 400 x 4, 200 x 3; 0.7                       | take_out: that joint impedance (the driver caps kq at 400)                                                                                                                                  |
 | `take_lift`                                                | 0.03                                        | take_out: straight up this far (m) after the close                                                                                                                                          |
+| `drive_in_joints`                                          | gen_1_5's spot                              | get_ready: the pose the driver drives in from, arm_joint_1..7 (rad). Per robot and microwave                                                                                                |
+| `drive_in_lower_m`, `drive_in_lower_speed`                 | `0.08`, `0.015`                             | set_down: lowered at most this far (m; at most 0.15), at this speed (m/s; over 0.03 is refused)                                                                                             |
 
 ## SAM3 debug view
 
