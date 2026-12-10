@@ -261,6 +261,18 @@ door**, or **Close anyway** at any time; `close_base` then looks and plans from
 wherever the chair is. After 3 looks that found no open door, the panel says the
 camera can't see it.
 
+With `ui_planning_view` on (the switch the open's view uses), a close pressed on
+the touchscreen shows what `close_base` checks before the arm moves
+(`close_view.py`, on the shared `door_common.ui_view`). The overlay is the live
+scene camera. On it are drawn the open door's free edge (a ring) and each route
+checked, from the hand round the free edge to the pre-push and along the push
+line. A refused route fades out in grey with its reason, and the chosen one
+turns solid blue. A "From above" card shows the same routes with the door, and
+the panel's text and bar follow the steps (Look, Plan, Close). With the
+container in the hand, each turn of the hand is one option, and its route is the
+planner's own reach-round. The overlay comes down as the arm starts to reach
+round. A refused close leaves its last picture up beside the failure notice.
+
 The targets put the hinge 0.96 m ahead and 0.05 m left of `arm_mount` with the
 cabinet front square (empty hand), and 1.06 m ahead, 0.07 m right, with the
 front turned 4° (holding). Each is the middle of the region where `close_base`
@@ -295,44 +307,45 @@ motion. If a stop leaves the hand on the bar, an attended
 `open` with `{"release_only": true, "execute": true}` requests release
 and a planned straight withdrawal from the settled arm pose.
 
-| Parameter                                        | Default and purpose                                                                                        |
-| ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
-| `open_profile` / `open_hook_fallback`            | `hook` / `false`. A hook plan that fails is refused before motion.                                         |
-| `grasp` / `open_hook_tilt_deg`                   | `front` / `5`. Approach across the bar, tilted 5° nose-down.                                               |
-| `open_hook_firm_deg` / `open_hook_relax_force_n` | `8.0` / `13.0`. Pause at 8° and loosen only below the force limit in newtons.                              |
-| `open_hook_let_go`                               | `true`. A failure after the jaws close on the bar lets go and backs off. `false`: stop.                    |
-| `open_hook_force`                                | `0.02`. Gripper force setting after the seal breaks.                                                       |
-| `open_grasp_deeper_m` / `open_hook_lineup_m`     | `0.02` / `0.08`. Grasp 20 mm deeper and line up 8 cm out.                                                  |
-| `open_hook_lags_deg`                             | `[55, 45]`. Try those end angles between the hand and door in order.                                       |
-| `open_hook_approach_plan_s`                      | `4.0`. The approach's cuRobo plan is given up after this long; the hook refuses.                           |
-| `open_hook_library_refuse`                       | `false`. `true` refuses at once where the library's near handles all refused.                              |
-| `open_jaws_on_approach`                          | `true`. Closed jaws open while the approach runs; it stops 6 cm out if they are not open by then.          |
-| `open_pull_kq` / `open_pull_zeta`                | Stiffness 400 for joints 1–4, 60 for the wrist, damping ratio `1.5`.                                       |
-| `open_grasp_offset_m`                            | `0.10`. Grasp 10 cm above the middle of the bar.                                                           |
-| `open_speed`                                     | `0.5`. Default trajectory speed scale.                                                                     |
-| `close_speed`                                    | `0.7`. Speed scale of a `close` goal with no `speed` (sent directly).                                      |
-| `open_contact_thresholds`                        | `[24, 24, 18, 18, 7, 7, 7]`. The driver's contact thresholds (N·m) while an open is on the door.           |
-| `close_contact_thresholds`                       | `[16, 16, 12, 12, 6, 6, 4]`. The same for the close's arm motion.                                          |
-| `close_base_contact_thresholds`                  | `[16, 16, 12, 12, 6, 6, 4]`. The same for `close_base`'s push and back-off.                                |
-| `open_base_moves`                                | `false`. The open plans no wheelchair move.                                                                |
-| `open_hook_home_preset` / `cabinet_bay_file`     | `home` / empty. After the back-off the arm goes to the `home` preset; the standard collision world.        |
-| `open_hook_home_ahead`                           | `true`. The way to that preset is planned while the arm backs off, then run; else `go_to_preset`.          |
-| `open_hook_hold_before_release`                  | `false`. `true` holds the measured joints before the jaws open. Not cleared for use on the arm (below).    |
-| `look_from_scene`                                | `false`. `true` lets `go_to_start` choose the look pose from the scene camera's view of the handle.        |
-| `look_standoff_m` / `look_height_m`              | `0.45` / `0.20`. Where that look puts the wrist camera: out from the handle and above it, in metres.       |
-| `open_swing_checks`                              | `local`. The swing's door checks in the node, with cuRobo's spheres and test. `pose`: a request each.      |
-| `open_hook_library`                              | `packaged`. The plan library that orders the lags and seeds the approach. `""`: none.                      |
-| `close_library`                                  | `packaged`. The close's plan library, which orders its push starts and back-outs. `""`: none.              |
-| `close_plan_s`                                   | `40.0`. The close's search time limit (s): past it, it refuses with the moves it tried. `0`: none.         |
-| `open_fresh_start_frame`                         | `false`. `true` saves a start frame captured after the goal, not the camera's last from before.            |
-| `planner_poll_s`                                 | `0.0` (= `arm.poll_s`). How often a planner request polls for its answer, in seconds, up to 0.05.          |
-| `planner_fork_local_legs`                        | `true`. The node's own IK and door checks in a forked child, clear of its other threads.                   |
-| `detect_fork_fit`                                | `true`. Each look's handle fit in a forked child, clear of the node's other threads.                       |
-| `record_bag`                                     | `false`. `true` records a rosbag of the cameras and TF into each run's folder under `data_dir/runs`.       |
-| `ui_close_line_up`                               | `false`. `true`: **Close Fridge Door** first guides the chair to where the close plans (floor box).        |
-| `close_line_up_tolerance_empty` / `_holding`     | `[0.10, 0.12, 8.0]` / `[0.08, 0.10, 8.0]`. Parked within these (along m, across m, yaw deg) of the target. |
-| `debug_files`                                    | `false`. `true` writes each run's log, console, frames and `close_base` plan. Off: only state files.       |
-| `open_execute` / `allow_execute`                 | `true` / `false`. A default goal requests motion. The deployment gate makes it a dry run until enabled.    |
+| Parameter                                        | Default and purpose                                                                                         |
+| ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------- |
+| `open_profile` / `open_hook_fallback`            | `hook` / `false`. A hook plan that fails is refused before motion.                                          |
+| `grasp` / `open_hook_tilt_deg`                   | `front` / `5`. Approach across the bar, tilted 5° nose-down.                                                |
+| `open_hook_firm_deg` / `open_hook_relax_force_n` | `8.0` / `13.0`. Pause at 8° and loosen only below the force limit in newtons.                               |
+| `open_hook_let_go`                               | `true`. A failure after the jaws close on the bar lets go and backs off. `false`: stop.                     |
+| `open_hook_force`                                | `0.02`. Gripper force setting after the seal breaks.                                                        |
+| `open_grasp_deeper_m` / `open_hook_lineup_m`     | `0.02` / `0.08`. Grasp 20 mm deeper and line up 8 cm out.                                                   |
+| `open_hook_lags_deg`                             | `[55, 45]`. Try those end angles between the hand and door in order.                                        |
+| `open_hook_approach_plan_s`                      | `4.0`. The approach's cuRobo plan is given up after this long; the hook refuses.                            |
+| `open_hook_library_refuse`                       | `false`. `true` refuses at once where the library's near handles all refused.                               |
+| `open_jaws_on_approach`                          | `true`. Closed jaws open while the approach runs; it stops 6 cm out if they are not open by then.           |
+| `open_pull_kq` / `open_pull_zeta`                | Stiffness 400 for joints 1–4, 60 for the wrist, damping ratio `1.5`.                                        |
+| `open_grasp_offset_m`                            | `0.10`. Grasp 10 cm above the middle of the bar.                                                            |
+| `open_speed`                                     | `0.5`. Default trajectory speed scale.                                                                      |
+| `close_speed`                                    | `0.7`. Speed scale of a `close` goal with no `speed` (sent directly).                                       |
+| `open_contact_thresholds`                        | `[24, 24, 18, 18, 7, 7, 7]`. The driver's contact thresholds (N·m) while an open is on the door.            |
+| `close_contact_thresholds`                       | `[16, 16, 12, 12, 6, 6, 4]`. The same for the close's arm motion.                                           |
+| `close_base_contact_thresholds`                  | `[16, 16, 12, 12, 6, 6, 4]`. The same for `close_base`'s push and back-off.                                 |
+| `open_base_moves`                                | `false`. The open plans no wheelchair move.                                                                 |
+| `open_hook_home_preset` / `cabinet_bay_file`     | `home` / empty. After the back-off the arm goes to the `home` preset; the standard collision world.         |
+| `open_hook_home_ahead`                           | `true`. The way to that preset is planned while the arm backs off, then run; else `go_to_preset`.           |
+| `open_hook_hold_before_release`                  | `false`. `true` holds the measured joints before the jaws open. Not cleared for use on the arm (below).     |
+| `look_from_scene`                                | `false`. `true` lets `go_to_start` choose the look pose from the scene camera's view of the handle.         |
+| `look_standoff_m` / `look_height_m`              | `0.45` / `0.20`. Where that look puts the wrist camera: out from the handle and above it, in metres.        |
+| `open_swing_checks`                              | `local`. The swing's door checks in the node, with cuRobo's spheres and test. `pose`: a request each.       |
+| `open_hook_library`                              | `packaged`. The plan library that orders the lags and seeds the approach. `""`: none.                       |
+| `close_library`                                  | `packaged`. The close's plan library, which orders its push starts and back-outs. `""`: none.               |
+| `close_plan_s`                                   | `40.0`. The close's search time limit (s): past it, it refuses with the moves it tried. `0`: none.          |
+| `open_fresh_start_frame`                         | `false`. `true` saves a start frame captured after the goal, not the camera's last from before.             |
+| `planner_poll_s`                                 | `0.0` (= `arm.poll_s`). How often a planner request polls for its answer, in seconds, up to 0.05.           |
+| `planner_fork_local_legs`                        | `true`. The node's own IK and door checks in a forked child, clear of its other threads.                    |
+| `detect_fork_fit`                                | `true`. Each look's handle fit in a forked child, clear of the node's other threads.                        |
+| `record_bag`                                     | `false`. `true` records a rosbag of the cameras and TF into each run's folder under `data_dir/runs`.        |
+| `ui_planning_view`                               | `false`. `true`: the open and `close_base` from the UI show their routes on the camera until the arm moves. |
+| `ui_close_line_up`                               | `false`. `true`: **Close Fridge Door** first guides the chair to where the close plans (floor box).         |
+| `close_line_up_tolerance_empty` / `_holding`     | `[0.10, 0.12, 8.0]` / `[0.08, 0.10, 8.0]`. Parked within these (along m, across m, yaw deg) of the target.  |
+| `debug_files`                                    | `false`. `true` writes each run's log, console, frames and `close_base` plan. Off: only state files.        |
+| `open_execute` / `allow_execute`                 | `true` / `false`. A default goal requests motion. The deployment gate makes it a dry run until enabled.     |
 
 On December 1, 2026, the hook took 27–39 s from goal to result at speed scales
 0.3–0.7, with 6–12 s of planning and about 4.5 s of pulling. The

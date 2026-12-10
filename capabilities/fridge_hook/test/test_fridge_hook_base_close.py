@@ -545,7 +545,7 @@ class _Arm:
         return True
 
 
-def _run(monkeypatch, tmp_path, door, arm, container=False, backed_off=False):
+def _run(monkeypatch, tmp_path, door, arm, container=False, backed_off=False, view=None):
     """bc.run executed on `door`, its look, planning checks and push replaced; the node's own PlannerWorld."""
     from fridge_hook import base_drive, motion
     from fridge_hook._door import common as dc
@@ -576,9 +576,9 @@ def _run(monkeypatch, tmp_path, door, arm, container=False, backed_off=False):
     route = types.SimpleNamespace(t=np.zeros(2), q=np.zeros((2, 7)), qd=np.zeros((2, 7)))
     monkeypatch.setattr(bc, "holding_prepushes", lambda *args: iter([held]))
 
-    def holding_plan(*args):
-        args[-2].checkpoint()
-        args[0].speeds["reach"] = args[8]  # the speed_scale the level reach-round is planned at
+    def holding_plan(arm_, fk, door_, q0, quat0, push_z, base_max, base_speed, arm_speed, ctx, report, view_=None):
+        ctx.checkpoint()
+        arm_.speeds["reach"] = arm_speed  # the speed_scale the level reach-round is planned at
         return held, pre[:3, 3], pre[:3, 3] + [0.3, 0.0, 0.0], 0.3, 0.1, 1.0, route
 
     monkeypatch.setattr(bc, "_holding_plan", holding_plan)
@@ -596,7 +596,7 @@ def _run(monkeypatch, tmp_path, door, arm, container=False, backed_off=False):
     )
     fk = types.SimpleNamespace(pose=lambda q: (pre[:3, 3].copy(), quat))
     camera = types.SimpleNamespace(grab=lambda: {"base_T_cam": np.eye(4), "depth_mm": np.zeros((4, 4))})
-    return bc.run(node, Mock(), fk, camera, True, container=container, **bc.SETTINGS)
+    return bc.run(node, Mock(), fk, camera, True, container=container, view=view, **bc.SETTINGS)
 
 
 def test_the_planner_holds_the_door_for_the_reach_round_only(monkeypatch, tmp_path, door):
@@ -712,3 +712,67 @@ def test_ik_many_solves_each_pose_as_ik_does():
         if q is not None:
             np.testing.assert_allclose(q, alone, atol=1e-9)
     assert bc.ik_many(fk, poses, q0)[-1] is None
+
+
+class _View:
+    """A planning view that records what close_base hands it, in order."""
+
+    def __init__(self, events):
+        self.events = events
+
+    def on_look(self, frame, tag, attempt, det, detector):
+        self.events.append(("look", tuple(np.round(det["handle"], 3)), tuple(np.round(det["hinge"], 3))))
+
+    def leg(self, points, ok):
+        self.events.append(("route", len(points), ok))
+
+
+def _said(monkeypatch, events):
+    from fridge_hook._door import common as dc
+
+    monkeypatch.setattr(dc, "_output", lambda line: events.append(line) if line.startswith("close_base") else None)
+
+
+def test_the_planning_view_sees_the_look_the_route_and_each_step(monkeypatch, tmp_path, door):
+    events = []
+    _said(monkeypatch, events)
+    _run(monkeypatch, tmp_path, door, _Arm(), view=_View(events))
+    z = bc.SETTINGS["push_z_m"]
+    assert events[4].startswith("close_base: plan: Close line ")  # the chosen route: the view turns it blue
+    events[4] = "close_base: plan: ..."
+    assert events == [
+        "close_base: looking at the open door (scene camera)",
+        f"close_base: planning round the door (open {door['open_deg']:.0f} deg)",
+        ("look", tuple(np.round([*door["E"], z], 3)), tuple(np.round([*door["H"], z], 3))),
+        ("route", 5, True),  # the tool, the waypoint, the pre-push, the push line's two ends
+        "close_base: plan: ...",
+        "close_base: reaching round the door",
+        "close_base: pushing the door shut, the wheelchair driving forward",
+        "close_base: moving the arm back home",
+    ]
+
+
+def test_holding_each_turn_of_the_hand_is_an_option_of_the_planning_view(monkeypatch, door):
+    events, report = [], {}
+    _said(monkeypatch, events)
+    pre = np.eye(4)
+    pre[:3, 3] = [0.6, 0.2, 0.6]
+    quat = np.array([0.0, 0.0, 0.0, 1.0])
+    turns = [
+        {"pre": pre, "pre_q": np.zeros(7), "waypoint": pre[:3, 3], "quat": quat, "yaw": y, "push_by": "container"}
+        for y in (0.0, 15.0)
+    ]
+    route = types.SimpleNamespace(q=np.zeros((40, 7)))
+    found = (pre[:3, 3], pre[:3, 3] + [0.3, 0, 0], 0.3, 0.1, 1.0, route, (0.06, 0.3, 0.05), 0.05, 0.04, 0.2)
+    answers = iter([("the chair inside the door's clearance", None), (None, found)])
+    monkeypatch.setattr(bc, "holding_prepushes", lambda *args: iter(turns))
+    monkeypatch.setattr(bc, "_holding_try", lambda *args: next(answers))
+    fk = types.SimpleNamespace(pose=lambda q: (pre[:3, 3].copy(), quat))
+    out = bc._holding_plan(None, fk, door, np.zeros(7), quat, 0.6, 0.3, 0.1, 0.6, Mock(), report, _View(events))
+    assert out[0] is turns[1] and out[-1] is route
+    assert events[:3] == [
+        ("route", 3, False),  # the tool, the waypoint, the pre-push: where the refused turn would have gone
+        "close_base: option 1 declined (the hand turned +0 deg): the chair inside the door's clearance",
+        ("route", 24 + 2, True),  # the planned reach-round's tool points, then the push line
+    ]
+    assert events[3].startswith("close_base holding the container: the hand turned +15 deg")

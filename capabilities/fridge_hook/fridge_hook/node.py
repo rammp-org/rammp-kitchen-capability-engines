@@ -33,6 +33,7 @@ from . import (
     base_drive,
     close_door,
     close_library,
+    close_view,
     constants,
     docking,
     guidance_overlay,
@@ -184,8 +185,9 @@ PARAMS = {
     # a live view of the open's stages for Foxglove (stage_viz.py: /fridge/stage/markers, image, status, numbers), and
     # the planned joint trajectories saved into the run folder (stage_plan.npz). Off: nothing is published or saved
     "stage_viz_enabled": False,
-    # an open from the UI shows its steps on the moving panel, and its looks and the planner's routes on the UI's
-    # camera overlay until the arm starts to move (door_common.ui_view). Off: the panel says only that the arm is moving
+    # an open or close_base from the UI shows its steps on the moving panel, and its looks and the routes it checks on
+    # the UI's camera overlay until the arm starts to move (door_common.ui_view: ui_view.py for the open's wrist camera,
+    # close_view.py for close_base's scene camera). Off: the panel says only that the arm is moving
     "ui_planning_view": False,
     "motion_stop_details": False,
     "motion_camera_timeout_s": 0.0,
@@ -1462,9 +1464,19 @@ class Capability(CapabilityEngine):
         if self._fk is None:
             self._fk = Chain(self.arm.robot_description())
         camera = scene() if scene is not None else self._scene_camera(ctx)  # scene: the UI press's, shared
-        dc.set_output(self.get_logger().info)
+        # ui_planning_view, on a UI press: the routes close_base checks on the live scene camera until the arm moves
+        view = None
+        if self.cfg.get("ui_planning_view") and getattr(self, "_ui", None) is not None:
+            view = close_view.view(self._ui, container, log=self.get_logger().warning)
+            view.begin(self, lambda: camera)
+        dc.set_output(view.tee(self.get_logger().info) if view is not None else self.get_logger().info)
+        failed = True  # a failure keeps the view's last picture up beside the failure notice; a Stop does not
         try:
-            report = base_close.run(self, ctx, self._fk, camera, execute, container=container, **settings)
+            report = base_close.run(self, ctx, self._fk, camera, execute, container=container, view=view, **settings)
+            failed = False
+        except Cancelled:
+            failed = False
+            raise
         except dc.Refused as e:
             raise EngineError("refused", f"{e} -- the arm holds where it is", recoverable=True) from e
         except BaseError as e:
@@ -1476,6 +1488,8 @@ class Capability(CapabilityEngine):
             ) from e
         finally:
             dc.set_output(None)
+            if view is not None:
+                view.end(failed=failed)
         if execute:  # the door's record cleared, as after the arm-only close (UI_DOOR_NEEDS)
             ctx.update_object(self.instance_id, opened=None)
         return {**report, "note": note}
