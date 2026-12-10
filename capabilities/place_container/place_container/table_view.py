@@ -148,6 +148,7 @@ def fuse(
     hi = view.inliers[:, :2].max(axis=0) + pad
     shape = tuple(int(n) for n in np.ceil((hi - lo) / cell).astype(int) + 1)
     seen, blocked = np.zeros(shape, np.int32), np.zeros(shape, np.int32)
+    top = np.zeros(shape)  # the highest obstacle point over the table plane per cell (scene_boxes' heights)
     cloud_p, cloud_c = [], []
     for pts, colour, on_table, taken, rng in frames:
         h = pts[:, 2] - spots.plane_z(plane, pts[:, 0], pts[:, 1])
@@ -160,6 +161,7 @@ def fuse(
             obst &= np.hypot(pts[:, 0] - x, pts[:, 1] - y) > r
         np.add.at(seen, (ij[tbl, 0], ij[tbl, 1]), 1)
         np.add.at(blocked, (ij[obst, 0], ij[obst, 1]), 1)
+        np.maximum.at(top, (ij[obst, 0], ij[obst, 1]), h[obst])
         near = inside & (h > -0.4) & (h < 0.7)
         cloud_p.append(pts[near])
         cloud_c.append(colour[near])
@@ -176,6 +178,7 @@ def fuse(
     r = np.hypot(gx, gy)
     free = on & clear & (r >= reach[0]) & (r <= reach[1])
     view.lo, view.cell, view.free, view.table, view.obstacles = lo, cell, free, table, obstacles
+    view.obstacle_top = np.where(obstacles, top, 0.0)
     view.checked = []
     if feasible is not None and free.any():  # 3b. only where the arm can put the container down
         ii, jj = np.nonzero(free)
@@ -398,3 +401,55 @@ def with_ring(view, x, y, radius, width=3):
             m = (u >= 0) & (u < w) & (v >= 0) & (v < h)
             image[v[m], u[m]] = RING
     return image
+
+
+SCENE_TABLE_THICK_M = 0.04  # the table as a slab this thick under its top (cuRobo pads it)
+SCENE_OBJECT_MIN_CELLS = 2  # an obstacle blob of fewer cells is noise, not a box
+SCENE_OBJECT_MAX_M = 0.6  # an object's box at most this tall over the table (an arm or a person over it is not one)
+SCENE_MAX_BOXES = 24
+
+
+def scene_boxes(view, top_drop=0.005):
+    """The table and what stands on it as cuRobo boxes (set_obstacles' dicts, arm_mount), from a fuse() view: the
+    table's seen cells as one slab its top `top_drop` under the plane (the place's own lowering meets the table, not
+    the planner), each connected blob of obstacle cells a box from the plane up to its highest point. Axis-aligned in
+    arm_mount, so a turned table's slab is a little larger than the table. [] without a table."""
+    if view.plane is None or getattr(view, "table", None) is None or not view.table.any():
+        return []
+    cell, lo = view.cell, np.asarray(view.lo, float)
+
+    def extent(mask):
+        ii, jj = np.nonzero(mask)
+        x0, x1 = lo[0] + ii.min() * cell, lo[0] + (ii.max() + 1) * cell
+        y0, y1 = lo[1] + jj.min() * cell, lo[1] + (jj.max() + 1) * cell
+        return x0, x1, y0, y1
+
+    x0, x1, y0, y1 = extent(view.table)
+    zt = float(spots.plane_z(view.plane, (x0 + x1) / 2, (y0 + y1) / 2)) - top_drop
+    boxes = [
+        dict(
+            name="table",
+            position=[(x0 + x1) / 2, (y0 + y1) / 2, zt - SCENE_TABLE_THICK_M / 2],
+            dims=[x1 - x0, y1 - y0, SCENE_TABLE_THICK_M],
+        )
+    ]
+    labels, n = ndimage.label(view.obstacles, np.ones((3, 3), bool))
+    blobs = []
+    for k in range(1, n + 1):
+        m = labels == k
+        if m.sum() >= SCENE_OBJECT_MIN_CELLS:
+            blobs.append((m.sum(), m))
+    for i, (_, m) in enumerate(sorted(blobs, key=lambda b: -b[0])[: SCENE_MAX_BOXES - 1]):
+        bx0, bx1, by0, by1 = extent(m)
+        height = float(min(np.max(view.obstacle_top[m]), SCENE_OBJECT_MAX_M))
+        if height <= 0:
+            continue
+        zb = float(spots.plane_z(view.plane, (bx0 + bx1) / 2, (by0 + by1) / 2))
+        boxes.append(
+            dict(
+                name=f"on_table_{i}",
+                position=[(bx0 + bx1) / 2, (by0 + by1) / 2, zb + height / 2],
+                dims=[bx1 - bx0, by1 - by0, height],
+            )
+        )
+    return boxes

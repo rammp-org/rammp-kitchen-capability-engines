@@ -31,6 +31,7 @@ from place_container.scene import NoTableMask  # noqa: E402
 METHODS = {
     "_place_here",
     "_place_here_flow",
+    "_mug_curobo",
     "_place_here_run",
     "_pick_spot",
     "_find_spots",
