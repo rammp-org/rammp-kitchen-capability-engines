@@ -7,7 +7,8 @@
 ## What it does
 
 On the touchscreen, with no camera (`microwave_place/drive_in.py`): `get_ready` holds the container out in front of the chair at
-the height of the microwave, the driver drives it in, and `set_down` lowers it until it stands on something and lets go.
+the height of the microwave, the driver drives it in, and `set_down` lowers it until it stands on something, lets go,
+and automatically retracts the empty arm to `home` once `/base/odom` confirms the driver has reversed clear.
 
 `place`, a direct goal:
 
@@ -51,6 +52,7 @@ is preserved. No rim masks or rim query are used.
 | `/wrist_camera/color/image_raw`      | `sensor_msgs/Image`                            | take_out | The frame used for whole-container detection     |
 | `/wrist_camera/depth/image_rect_raw` | `sensor_msgs/Image`                            | take_out | Depth aligned to color                           |
 | `/wrist_camera/color/camera_info`    | `sensor_msgs/CameraInfo`                       | take_out | Intrinsics                                       |
+| `/base/odom`                         | `nav_msgs/Odometry`                            | set_down | Read-only wheelchair odometry for auto-retract   |
 
 It also calls `/perception/sam3/detect` (`rammp_perception_interfaces/srv/Detect`, prompts "inside of
 microwave" and "microwave" on `/scene_camera/color/image_raw`; for take_out, `container_prompt` on
@@ -173,6 +175,7 @@ Served under `/microwave_place/`, types from `rammp_orchestrator_interfaces`:
 | `take_lift`                                                | `0.03`                                        | take_out: straight up this far after the close (m)                                                                                                                                          |
 | `drive_in_joints`                                          | gen_1_5's spot                                | get_ready: the pose the driver drives in from, arm_joint_1..7 (rad). Per robot and microwave                                                                                                |
 | `drive_in_lower_m`, `drive_in_lower_speed`                 | `0.08`, `0.015`                               | set_down: lowered at most this far (m; at most 0.15), at this speed (m/s; over 0.03 is refused)                                                                                             |
+| `drive_in_retract_m`, `drive_in_retract_timeout_s`         | `0.25`, `120.0`                               | set_down: reverse distance (m, on `/base/odom`, 0 disables) before auto-retract to `home`, and wait timeout (s)                                                                             |
 
 The capability engine itself also reads `use_orchestrator` (default `true`; `false` runs standalone: no
 registration, drive it by CLI) and `mock` (default `false`; `true` skips hardware, the mock alternative

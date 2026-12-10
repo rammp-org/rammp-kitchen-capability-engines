@@ -239,6 +239,10 @@ PARAMS = {
     # ... then lowered at most this far (m), at this speed (m/s, steady: the container meets the glass at it)
     "drive_in_lower_m": 0.08,
     "drive_in_lower_speed": 0.015,
+    # ... after letting go: once the driver reverses this far (m, from /base/odom), the arm retracts to "home"
+    # automatically (0 disables auto-retract); waited at most this long (s)
+    "drive_in_retract_m": 0.25,
+    "drive_in_retract_timeout_s": 120.0,
 }
 EXECUTE = {"type": "object", "properties": {"execute": {"type": "boolean", "default": False}}}
 PLACE = EXECUTE
@@ -282,6 +286,10 @@ UI_DONE = {
     ),
     "place_in_microwave": "Tupperware placed in the microwave. Drive straight back, slowly.",
 }
+UI_DONE_RETRACTED = "Tupperware placed in the microwave. The arm is home."
+UI_DONE_RETRACT_FAILED = (
+    "Tupperware placed in the microwave, but the arm couldn't retract home. Move the arm clear manually."
+)
 UI_TEST_DONE = "Touchscreen test passed: request reached microwave_place. No placement was performed."
 UI_RETRY = {"retrieve": "Grab Tupperware", "get_ready_for_microwave": "Get Ready", "place_in_microwave": "Place"}
 # error codes a UI action offers again (when not "STOPPED ..."): checks that refused before the arm started
@@ -436,6 +444,8 @@ def _hand_note(action_id, phase, site="microwave"):
         "approach": "The hand is holding the container, at or in the microwave's opening.",
         "lower": "The hand is holding the container in the microwave.",
         "open": "The container is on the turntable; the gripper may be open, still in the microwave.",
+        "back_out": "The container is in the microwave; the open hand is waiting for you to back out.",
+        "retract": "The container is in the microwave; the empty arm stopped on the way home.",
         "tilt": "The gripper is open in the microwave; the container is on the turntable.",
         "back-out": "The container is in the microwave; the open hand is part way out.",
     }
@@ -457,8 +467,9 @@ def _started(what):
 class _PhaseCtx:
     """The action's ctx, remembering the last progress phase (to say what the hand holds after a stop)."""
 
-    def __init__(self, ctx):
+    def __init__(self, ctx, ui=None):
         self._ctx = ctx
+        self.ui = ui
         self.phase = ""
 
     def progress(self, phase, *args, **kwargs):
@@ -599,7 +610,7 @@ class Capability(CapabilityEngine):
             raise EngineError("fridge_door_unmodeled", message, recoverable=True)
         while True:
             ctx.checkpoint()
-            run_ctx = _PhaseCtx(ctx)
+            run_ctx = _PhaseCtx(ctx, ui=ui)
             try:
                 result = ui.motion(
                     UI_TEST_MOVING
@@ -630,7 +641,14 @@ class Capability(CapabilityEngine):
                 if not (ui.user_stopped or ctx.cancelled()):
                     ui.error(ui_text.unexpected(error, _hand_note(action_id, run_ctx.phase, site)))
                 raise
-            done_message = UI_TEST_DONE if result.get("ui_test_only") else UI_DONE[ui_id]
+            if result.get("ui_test_only"):
+                done_message = UI_TEST_DONE
+            elif ui_id == "place_in_microwave" and result.get("retracted"):
+                done_message = UI_DONE_RETRACTED
+            elif ui_id == "place_in_microwave" and result.get("retract_error"):
+                done_message = UI_DONE_RETRACT_FAILED
+            else:
+                done_message = UI_DONE[ui_id]
             ui.done(done_message, mock=bool(result.get("mock")))
             return result
 
@@ -683,7 +701,15 @@ class Capability(CapabilityEngine):
             if action_id == "get_ready":
                 return {**drive_in.get_ready(self.arm, model, self.cfg, execute, ctx, log), "note": note}
             if action_id == "set_down":
-                return {**drive_in.set_down(self.arm, model, self.cfg, execute, ctx, log), "note": note}
+                retract_m = self.cfg.get("drive_in_retract_m", 0.0)
+                watch = execute and isinstance(retract_m, int | float) and retract_m > 0.0
+                odom = self._odom_watcher() if watch else None
+                ui = getattr(ctx, "ui", None)
+                say = ui.moving if ui is not None else None
+                return {
+                    **drive_in.set_down(self.arm, model, self.cfg, execute, ctx, log, odom=odom, say=say),
+                    "note": note,
+                }
             return {**self._place(model, execute, ctx, log), "note": note}
         except (place_motion.Refused, microwave_detection.NotLocated, rim_detection.NotDetected) as e:
             stopped = str(e).startswith("STOPPED")  # with the arm part way: trying again can't succeed from there
@@ -691,6 +717,27 @@ class Capability(CapabilityEngine):
             raise EngineError(code, _site_words(str(e), site), recoverable=not stopped) from e
         except ArmError as e:  # an e-stop, control taken, the driver gone
             raise EngineError("arm_error", str(e), recoverable=False) from e
+
+    def _odom_watcher(self):
+        """Read-only action subscription on /base/odom (volatile, best-effort).
+        Returns `() -> (x, y, yaw, recv_t) | None`."""
+        from capability_engine.base import ODOM_TOPIC
+        from nav_msgs.msg import Odometry
+        from rclpy.qos import qos_profile_sensor_data
+
+        latest = [None]
+
+        def on_odom(msg):
+            p, o = msg.pose.pose.position, msg.pose.pose.orientation
+            vals = (float(p.x), float(p.y), float(o.x), float(o.y), float(o.z), float(o.w))
+            if not np.isfinite(vals).all():
+                return
+            x, y, ox, oy, oz, ow = vals
+            yaw = float(np.arctan2(2.0 * (ow * oz + ox * oy), 1.0 - 2.0 * (oy * oy + oz * oz)))
+            latest[0] = (x, y, yaw, time.monotonic())
+
+        self.create_action_subscription(Odometry, ODOM_TOPIC, on_odom, qos_profile_sensor_data)
+        return lambda: latest[0]
 
     def _place(self, model, execute, ctx, log):
         c = self.cfg

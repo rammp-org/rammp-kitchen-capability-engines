@@ -27,9 +27,11 @@ No camera, and no model of the microwave:
 1. **Place Tupperware in Microwave** (`set_down`), only from that pose (every joint within 4 deg): straight down at
    `drive_in_lower_speed`, streamed on the driver's `joint_velocity` controller, until the tool's upward force is 3.5 N
    over what it was with the container hanging. Once the arm is still it must still be 2.5 N over, or that was no
-   bottom: it goes on down, three times at most, `drive_in_lower_m` in all. Then the gripper opens to 0.5, and the arm
-   stays there.
-1. The driver backs out.
+   bottom: it goes on down, three times at most, `drive_in_lower_m` in all. Then the gripper opens to 0.5.
+1. The driver pulls the joystick in reverse to back out. Read-only `/base/odom` watches the wheelchair back out along
+   its heading; once it has reversed `drive_in_retract_m` (default 25 cm), the empty arm automatically retracts to
+   `"home"` (`go_to_preset`). If `/base/odom` is unavailable, goes stale, or times out (`drive_in_retract_timeout_s`),
+   the arm stays safely still instead of retracting blind.
 
 With nothing under the container it stops and keeps hold. 12 N of force in any direction, or 3 cm or 4 deg off its way,
 stops it, holding. A Get Ready from there comes straight up to the pose's height first.
@@ -340,6 +342,7 @@ All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 | `take_lift`                                                | 0.03                                        | take_out: straight up this far (m) after the close                                                                                                                                          |
 | `drive_in_joints`                                          | gen_1_5's spot                              | get_ready: the pose the driver drives in from, arm_joint_1..7 (rad). Per robot and microwave                                                                                                |
 | `drive_in_lower_m`, `drive_in_lower_speed`                 | `0.08`, `0.015`                             | set_down: lowered at most this far (m; at most 0.15), at this speed (m/s; over 0.03 is refused)                                                                                             |
+| `drive_in_retract_m`, `drive_in_retract_timeout_s`         | `0.25`, `120.0`                             | set_down: reverse distance (m, on `/base/odom`, 0 disables) before auto-retract to `home`, and wait timeout (s)                                                                             |
 
 ## SAM3 debug view
 

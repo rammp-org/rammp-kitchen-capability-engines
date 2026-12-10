@@ -46,6 +46,8 @@ GLOBALS = {
     "UI_MOVING",
     "UI_TEST_MOVING",
     "UI_DONE",
+    "UI_DONE_RETRACTED",
+    "UI_DONE_RETRACT_FAILED",
     "UI_TEST_DONE",
     "UI_RETRY",
     "UI_RETRYABLE",
@@ -299,6 +301,8 @@ def test_ui_test_mode_does_not_enable_tupperware_retrieval(scope):
         ("place_in_microwave", "approach", "holding the container"),
         ("place_in_microwave", "lower", "holding the container in the microwave"),
         ("place_in_microwave", "open", "gripper may be open"),
+        ("place_in_microwave", "back_out", "waiting for you to back out"),
+        ("place_in_microwave", "retract", "empty arm stopped on the way home"),
         ("get_ready_for_microwave", "ready", "still holding the container"),
     ],
 )
@@ -681,10 +685,26 @@ def test_microwave_take_out_keeps_its_own_settings(take):
 
 def test_phase_ctx_remembers_the_phase_and_passes_everything_on(scope):
     ctx = FakeCtx()
-    run_ctx = scope["_PhaseCtx"](ctx)
+    ui = Mock()
+    run_ctx = scope["_PhaseCtx"](ctx, ui=ui)
     run_ctx.progress("close", 0.0)
     assert run_ctx.phase == "close" and ctx.phases == ["close"]
+    assert run_ctx.ui is ui
     assert run_ctx.cancelled() is False
+
+
+def test_place_in_microwave_done_message_reflects_auto_retract_outcome(scope):
+    ctx = FakeCtx()
+    node = make(scope, ctx)
+    node.execute.return_value = {"executed": True, "retracted": True, "backed_m": 0.26}
+    node._ui_run("place_in_microwave", ctx)
+    assert ctx.sent[-1]["message"] == scope["UI_DONE_RETRACTED"]
+
+    ctx2 = FakeCtx()
+    node2 = make(scope, ctx2)
+    node2.execute.return_value = {"executed": True, "retracted": False, "retract_error": "PLANNING_FAILED"}
+    node2._ui_run("place_in_microwave", ctx2)
+    assert ctx2.sent[-1]["message"] == scope["UI_DONE_RETRACT_FAILED"]
 
 
 @pytest.fixture(autouse=True)
