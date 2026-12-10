@@ -515,7 +515,7 @@ class _Arm:
     """Records what the planner's world held around each planned move."""
 
     def __init__(self, reach_ok=True, back_off_ok=True):
-        self.events, self.reach_ok, self.back_off_ok = [], reach_ok, back_off_ok
+        self.events, self.reach_ok, self.back_off_ok, self.speeds = [], reach_ok, back_off_ok, {}
 
     def joint_states(self):
         return types.SimpleNamespace(position=np.zeros(7))
@@ -526,11 +526,13 @@ class _Arm:
 
     def go_to_ee_poses(self, targets):
         self.events.append("reach")
+        self.speeds["reach"] = [t.speed_scale for t in targets]
         return self.reach_ok
 
     def go_to_ee_pose(self, *args, **kwargs):
         self.events.append("back-off")
         self.back_off_args, self.back_off_kwargs = args, kwargs
+        self.speeds.setdefault("back-off", []).append(kwargs.get("speed_scale"))
         return self.back_off_ok
 
     def execute_joint_trajectory(self, names, points, **kwargs):
@@ -539,6 +541,7 @@ class _Arm:
 
     def go_to_preset(self, *args, **kwargs):
         self.events.append("home")
+        self.speeds["home"] = kwargs.get("speed_scale")
         return True
 
 
@@ -575,6 +578,7 @@ def _run(monkeypatch, tmp_path, door, arm, container=False, backed_off=False):
 
     def holding_plan(*args):
         args[-2].checkpoint()
+        args[0].speeds["reach"] = args[8]  # the speed_scale the level reach-round is planned at
         return held, pre[:3, 3], pre[:3, 3] + [0.3, 0.0, 0.0], 0.3, 0.1, 1.0, route
 
     monkeypatch.setattr(bc, "_holding_plan", holding_plan)
@@ -604,6 +608,13 @@ def test_the_planner_holds_the_door_for_the_reach_round_only(monkeypatch, tmp_pa
     assert arm.events == [door_in, "reach", no_boxes, "push", "back-off", "back-off", shut_in, "home", no_boxes]
 
 
+def test_the_reach_round_is_slower_than_the_back_off_and_home(monkeypatch, tmp_path, door):
+    arm = _Arm()
+    _run(monkeypatch, tmp_path, door, arm)
+    assert arm.speeds == {"reach": [bc.REACH_SPEED] * 2, "back-off": [0.7, 0.7], "home": 0.7}
+    assert bc.REACH_SPEED == 0.6 < bc.SETTINGS["arm_speed"]
+
+
 def test_a_refused_reach_round_takes_the_door_out_of_the_planner(monkeypatch, tmp_path, door):
     from fridge_hook._door import common as dc
 
@@ -631,6 +642,7 @@ def test_holding_the_container_the_reach_round_runs_as_checked_and_the_arm_stays
     assert arm.back_off_kwargs["orientation_hold"] == HOLD_FIXED  # the container stays upright
     assert report["container"] is True and "container is in the hand" in report["home"]
     assert json.loads(json.dumps(report)) == report  # the goal's result payload: plain JSON, or the engine fails it
+    assert arm.speeds["reach"] == bc.REACH_SPEED  # planned no faster than the empty hand's reach-round
 
 
 def test_the_holding_turns_are_about_vertical_smallest_first():

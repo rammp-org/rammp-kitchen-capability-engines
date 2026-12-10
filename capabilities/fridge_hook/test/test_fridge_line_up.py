@@ -153,10 +153,32 @@ def test_the_shown_frame_is_drawn_at_its_own_pose_and_the_words_stay():
     assert drawn.parking is chair.guide.parking  # the words are the loop's, not re-run for the frame
 
 
-def test_with_odom_nothing_is_drawn_before_the_lock():
+def test_with_odom_the_first_look_draws_at_once_and_the_looks_go_on():
     chair = Chair(Pose2D(-0.10, 0.0, 0.0))
+    assert chair.guide.view().parking.state == NO_POSE  # no look yet: nothing
     view = chair.look(1)
-    assert view.parking.state == NO_POSE and view.live_px is None
+    assert view.parking.state != NO_POSE  # placed by the one look (12-10: the screen sat empty ~40 s otherwise)
+    assert chair.guide.tracker.wants_looks  # ... not fixed: the next looks fix it
+
+
+def test_standing_still_between_the_first_looks_keeps_the_first():
+    chair = Chair(Pose2D(-0.10, 0.0, 0.0))
+    _look_at(chair, Pose2D(-0.10, 0.0, 0.0))  # placed, not fixed
+    tracker = chair.guide.tracker
+    P = chair.pose
+    tracker.watch(P, 0.0)
+    tracker.watch(P, L.STILL_S + 1.0)  # still longer than STILL_S before the next look (a look takes ~2.3 s)
+    assert len(tracker.pending) == 1 and tracker.wants_looks  # the first look kept
+    _look_at(chair, Pose2D(-0.10, 0.0, 0.0))  # the second, agreeing: fixed
+    assert not tracker.wants_looks
+
+
+def test_unseen_says_why_nothing_is_shown():
+    chair = Chair(Pose2D(-0.10, 0.0, 0.0))
+    p = chair.guide.view().parking
+    assert L._unseen(p, L.UNSEEN_AFTER - 1, 0) is None  # a miss or two: still looking
+    assert L._unseen(p, L.UNSEEN_AFTER, 0) == (L.UNSEEN, ("unseen",))
+    assert L._unseen(chair.look(1).parking, L.UNSEEN_AFTER + 5, 1) is None  # found it: the guide's own words
 
 
 def test_two_looks_that_agree_fix_the_face():
@@ -168,10 +190,11 @@ def test_two_looks_that_agree_fix_the_face():
 def test_two_looks_that_disagree_wait_for_a_third():
     chair = Chair(Pose2D(-0.10, 0.0, 0.0))
     _look_at(chair, Pose2D(-0.10, 0.0, 0.0))
+    first = chair.guide.tracker.face_W  # placed by the first look, not fixed
     _look_at(chair, Pose2D(-0.10 + 0.05, 0.0, 0.0))  # 5 cm apart: no fix yet
-    assert chair.guide.tracker.face_W is None
+    assert chair.guide.tracker.face_W is first and chair.guide.tracker.wants_looks
     _look_at(chair, Pose2D(-0.10, 0.0, 0.0))  # agrees with the one before it: fixed
-    assert chair.guide.tracker.face_W is not None
+    assert not chair.guide.tracker.wants_looks
 
 
 def test_a_re_fix_within_a_centimetre_moves_nothing():
