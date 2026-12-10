@@ -11,6 +11,11 @@ So the goal is this hand's target, put in odom through the door file and the cha
 the person presses Close the door (or Close anyway), the door file is moved by how far the chair drove since the grasp
 (`after_drive`), and the close plans on that as before.
 
+Odometry can't see small drives: with the chair still it wanders by degrees (`STILL_YAW_DEG`), which moved through the
+door file would put the handle centimetres off. So a drive within that noise leaves the door file as the open wrote it
+(`drove`), and the node shows the box only once the close has found no plan from where the chair stands: each drive
+the box asks for adds odometry's error to the door file.
+
 Nothing here moves the arm or the chair. Needs ramms_ui_tools (floor_box, line_up) only for `tolerance` and `goal`.
 """
 
@@ -26,6 +31,13 @@ CLOSE_PLACEMENT = "close_placement.json"  # the package's config: the close's ta
 POINT_KEYS = ("closed_handle", "closed_grasp_pos", "hinge", "hinge_pivot", "detected_edge", "door_mid")  # door file
 VECTOR_KEYS = ("closed_normal",)
 CHAIR_KEY = "chair_in_odom"  # floor_box.CHAIR_KEY: base_link in odom when the open took the handle
+# odometry's own wander with the chair still (the 12-09 and 12-10 opens' bags: 13 k pairs of samples >= 20 s apart while
+# still): the arm base's heading 1.9 deg median, 4.7 deg in 9 of 10 (in one 4-minute stretch 8.8 deg, the scene camera's
+# image still to a pixel); its position 1.4 / 3.7 cm. Moved through the door file, the handle 3.4 cm median, 7 cm in 1
+# of 10. A drive within both of these is that noise, not the chair (`drove`)
+STILL_YAW_DEG = 5.0
+STILL_MOVE_M = 0.04
+NO_PLAN = "no plan passes every gate"  # close_door's refusal when no push plans from where the chair stands
 
 
 def _T(x=0.0, y=0.0, yaw=0.0) -> np.ndarray:
@@ -137,6 +149,20 @@ def after_drive(door, chair_now, T_base_arm) -> tuple[dict, np.ndarray]:
     T = planar(chair_now)
     out[CHAIR_KEY] = [round(float(T[0, 3]), 5), round(float(T[1, 3]), 5), round(math.atan2(T[1, 0], T[0, 0]), 6)]
     return out, M
+
+
+def drove(M) -> bool:
+    """Whether `drive`'s M is the chair's drive, not odometry's wander: the arm base moved more than STILL_MOVE_M or
+    turned more than STILL_YAW_DEG."""
+    M = np.asarray(M, float)
+    turn = abs(math.degrees(math.atan2(M[1, 0], M[0, 0])))
+    return bool(np.hypot(M[0, 3], M[1, 3]) > STILL_MOVE_M or turn > STILL_YAW_DEG)
+
+
+def plan_refused(message) -> bool:
+    """Whether a close's refusal is that it found no plan from where the chair stands (so the floor box can help; not
+    a door file too small to push on, which no drive changes)."""
+    return NO_PLAN in str(message) and "door too small" not in str(message)
 
 
 def offset_words(door, holding, placement=None) -> str:
