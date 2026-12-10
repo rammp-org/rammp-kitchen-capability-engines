@@ -625,8 +625,14 @@ def run(
     run_dir = dc.RUNS_DIR / f"{datetime.now():%Y%m%d_%H%M%S}_close_base"
     if run_dir.exists():
         run_dir = run_dir.with_name(f"{datetime.now():%Y%m%d_%H%M%S_%f}_close_base")
-    run_dir.mkdir(parents=True)
-    report = {"executed": execute, "backed_m": 0.0, "runs_dir": str(dc.RUNS_DIR), "run_dir": str(run_dir)}
+    if dc.DEBUG_FILES:  # for plan.json and close.csv; a bag makes it itself (motion._start_bag)
+        run_dir.mkdir(parents=True)
+    report = {
+        "executed": execute,
+        "backed_m": 0.0,
+        "runs_dir": str(dc.RUNS_DIR),
+        "run_dir": str(run_dir) if dc.DEBUG_FILES else "",
+    }
     plan = {
         "settings": dict(
             base_speed=base_speed,
@@ -770,11 +776,12 @@ def run(
     finally:
         still.set()
         try:
-            plan.update(report)
-            (run_dir / "plan.json").write_text(json.dumps(plan, indent=2, default=lambda a: a.tolist()) + "\n")
-            with (run_dir / "close.csv").open("w") as trace:
-                trace.write(TRACE_HEADER + "\n")
-                if close is not None:
-                    csv.writer(trace).writerows(close.trace)
+            if dc.DEBUG_FILES:
+                plan.update(report)
+                (run_dir / "plan.json").write_text(json.dumps(plan, indent=2, default=lambda a: a.tolist()) + "\n")
+                with (run_dir / "close.csv").open("w") as trace:
+                    trace.write(TRACE_HEADER + "\n")
+                    if close is not None:
+                        csv.writer(trace).writerows(close.trace)
         finally:
             motion._stop_bag(bag)

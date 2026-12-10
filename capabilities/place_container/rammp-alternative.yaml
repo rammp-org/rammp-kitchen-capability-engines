@@ -38,8 +38,9 @@ params:
   tip_past_tool: 0.05955
   # The hand points this many deg down while placing, so the container touches before the fingers.
   pitch_deg: 5.0
-  # Contact: the hand's z velocity (m/s, + up) back up to this after moving down.
-  vz_stop: -0.01
+  # Contact: the hand's z velocity (m/s, + up) back up to this after moving down. -0.5 x lower_speed
+  # (-0.01 at the 0.02 the contact test was tuned at).
+  vz_stop: -0.0125
   # The hold after contact, this far (m) below the contact point, while the gripper opens.
   hold_press: 0.003
   # Held in impedance at the start this long (s) before going down; must end still. 0 = no pause.
@@ -58,8 +59,9 @@ params:
   impedance_kq: [80.0, 80.0, 80.0, 80.0, 30.0, 30.0, 30.0]
   impedance_zeta: 0.5
   impedance_torque_limit: [39.0, 39.0, 39.0, 39.0, 9.0, 9.0, 9.0]
-  # Speeds. The hand's speed where the table should be (m/s): what the contact test was tuned at.
-  lower_speed: 0.02
+  # Speeds. The hand's speed where the table should be (m/s): 1.25x the 0.02 the contact test was tuned
+  # at, its thresholds scaled with it (vz_stop above; the rest follow lower_speed).
+  lower_speed: 0.025
   # The rest is 2x RAMMP-table's: speed_scale of the carrying moves (go_to_ee_poses; and reset's),
   go_to_speed_scale: 0.6
   # of the squaring turn and of reset's joint moves (move_joints),
@@ -74,6 +76,9 @@ params:
   # The level place's hand directions over the spot, tried in order (deg about vertical: 0 = straight forward,
   # - = toward the arm's right), then straight out from the arm's base; the first whose whole place plans.
   hand_angles_deg: [-30.0, -15.0, -45.0, 0.0, -60.0, -75.0, -90.0, 15.0]
+  # Those hand directions are searched in this many forked processes at once (copies of the model, no ROS
+  # callbacks), cuRobo asked about each in order: the same hand as one at a time. 0 = in the node's process.
+  plan_workers: 2
   back_out_up_m: 0.05
   # reset: curobo = one go_to_joint_configs motion (up, then the start) around the chair's collision
   # volumes, at go_to_speed_scale; legacy = the impedance move_joints moves (no chair check).
@@ -133,7 +138,10 @@ params:
   # speed_scale of that motion's legs by the container; the way up and over goes at go_to_speed_scale.
   return_speed_scale: 0.3
   # A rosbag + run.json for every action run in <state_dir>/runs/ (place_container/bag.py).
-  record_bag: true
+  record_bag: false
+  # Debug files: each place's descent CSV in <state_dir>/descents/. The spot and the start position
+  # are kept either way.
+  debug_files: false
   bag_state_hz: 25.0
   bag_frame_hz: 1.0
   # The scene camera's colour, camera_info and depth in the bag, for context.
@@ -177,6 +185,24 @@ params:
   sam3_score_min: 0.5
   # Wait this long (s) for the scene camera's depth, camera_info and tf.
   scene_wait_s: 3.0
+  # place_here's picker from a preplanned map (place_container/place_map.py): the counter where the place plans from
+  # the grab's end pose, planned offline by tools/preplan.py, bright on the scene camera's live image; nothing is
+  # planned while the user picks. A map directory (map.npz, plans/): a name in <state_dir>/maps/ or a path. The
+  # robot must have it: place_here refuses without it. "" = the picture picker above (picker_view).
+  # "" here (the picture picker): a stack with the map in its state directory (gen_1_5: maps/counter_gen15, made by
+  # tools/preplan.py) sets place_map in its own deployment params; one without would refuse every place_here
+  place_map: ""
+  # At Place here the picked spot's stored plan runs as it is with every joint within place_map_plan_tol_deg (deg)
+  # of the map's start; within place_map_lineup_deg a checked joint move to the map's start goes first; further,
+  # the spot is planned from where the arm is (the map's hand direction first).
+  place_map_plan_tol_deg: 0.1
+  place_map_lineup_deg: 3.0
+  # The map picker's live picture: frames a second.
+  place_map_hz: 3.0
+  # The map picker measures the table from this many frames together when it opens (and again at Place here), and
+  # holds the spots while the user picks; a table seen more tilted than this (deg) can't be picked on.
+  place_map_frames: 5
+  place_map_max_tilt_deg: 5.0
   # The offered spots: this far apart (m); the table must reach this far past the container's footprint (m);
   # nothing on the table closer to the footprint than this (m).
   spot_step: 0.09

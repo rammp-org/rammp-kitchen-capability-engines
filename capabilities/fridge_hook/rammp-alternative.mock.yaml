@@ -13,6 +13,8 @@ container:
 params:
   mock: true
   allow_execute: false
+  record_bag: false
+  debug_files: false
 publishes: [/fridge/status]
 subscribes:
   - /stream_status

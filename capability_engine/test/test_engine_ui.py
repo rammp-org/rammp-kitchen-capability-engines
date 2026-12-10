@@ -97,3 +97,58 @@ def test_a_tap_on_the_image_away_from_every_object_reaches_poll_ui_event(engine)
         "image_size": [640, 360],
     }
     assert engine._ui_poll_event(SimpleNamespace(_run=run)) is None
+
+
+def _refuse_last_update(node):
+    """The bridge refuses the last update: the gap between its goal accept and its execute callback,
+    or a goal that has ended."""
+    future = Mock()
+    future.result.return_value = Mock(accepted=False, message="no active RequestUserInput goal")
+    node._ui_update_client.call_async.return_value.add_done_callback.call_args[0][0](future)
+
+
+@pytest.fixture
+def later(monkeypatch):
+    """The engine's delayed retries, run by hand."""
+    pending = []
+    monkeypatch.setattr("capability_engine.engine._later", lambda delay_s, fn: pending.append(fn))
+    return pending
+
+
+def _open(engine, run):
+    engine._ui_request_client.server_is_ready.return_value = True
+    engine._ui_update_client.service_is_ready.return_value = True
+    _update(engine, run, "first")
+    return _accept(engine, run)  # flushes the merged state as an update
+
+
+def test_a_refused_update_on_a_live_goal_keeps_the_goal_and_resends(engine, later):
+    run = _Run("act", None)
+    goal_handle = _open(engine, run)
+    _refuse_last_update(engine)  # the bridge hadn't registered the goal yet
+    assert run.ui_goal_handle is goal_handle
+    engine._ui_request_client.send_goal_async.assert_called_once()  # no second goal
+    _update(engine, run, "with buttons")
+    later.pop(0)()
+    sent = engine._ui_update_client.call_async.call_args[0][0]
+    assert json.loads(json.loads(sent.request_json)["panel_json"]) == {"message": "with buttons"}
+
+
+def test_a_refused_update_after_the_goal_ended_opens_a_new_goal(engine, later):
+    run = _Run("act", None)
+    _open(engine, run)
+    _refuse_last_update(engine)
+    run.ui_goal_handle = None  # its result arrived: the goal ended (a button press)
+    later.pop(0)()
+    assert engine._ui_request_client.send_goal_async.call_count == 2
+
+
+def test_a_goal_the_bridge_never_takes_updates_for_is_reopened(engine, later):
+    run = _Run("act", None)
+    _open(engine, run)
+    _refuse_last_update(engine)
+    while later:
+        later.pop(0)()
+        _refuse_last_update(engine)
+    assert run.ui_goal_handle is None
+    assert engine._ui_request_client.send_goal_async.call_count == 2

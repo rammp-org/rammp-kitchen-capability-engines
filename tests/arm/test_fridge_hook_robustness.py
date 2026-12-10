@@ -214,6 +214,45 @@ def test_retry_stationary_check_requires_full_world_validation(fridge):
         planner.preflight_start(obstacles, q, q, grasp_retry=True)
 
 
+def test_the_open_start_is_checked_stationary_first(fridge, monkeypatch):
+    """A stationary check (~10 ms) clears the start without the joint plan (~0.25 s); only a
+    refused one asks the joint plan, whose answer names what the start collides with."""
+    from fridge_hook import planning
+
+    arm, planner, world = fridge
+    q = np.asarray(arm.get_state()["position"])
+    asked = []
+
+    def plan_to_joints(*args, **kwargs):
+        asked.append("joints")
+        return SimpleNamespace(
+            success=False,
+            message="START_STATE_WORLD_COLLISION: start collides with door (4.0 mm)]",
+            q=[],
+        )
+
+    def blend(legs, radii, **kwargs):
+        asked.append("stationary")
+        np.testing.assert_allclose(legs[0].q, np.tile(q, (3, 1)))
+        return SimpleNamespace(
+            success=stationary_ok, message="" if stationary_ok else "state 1 in collision"
+        )
+
+    arm.plan_to_joints, arm.blend = plan_to_joints, blend
+    stationary_ok = True
+    assert planner.preflight_start([box("handle", 0.8)], q, q) is None
+    assert asked == ["stationary"]
+    asked.clear()
+    stationary_ok = False
+    refusal = planner.preflight_start([box("handle", 0.8)], q, q)
+    assert asked[:2] == ["stationary", "joints"]
+    assert refusal["blocking_bodies"] == [{"body": "door", "penetration_mm": 4.0}]
+    asked.clear()
+    monkeypatch.setattr(planning, "STATIONARY_START_CHECK", False)
+    planner.preflight_start([box("handle", 0.8)], q, q)
+    assert asked[0] == "joints" and "stationary" not in asked
+
+
 def test_step_through_unconfirmed_grasp_holds_for_operator(fridge):
     arm, planner, _ = fridge
     phases = []

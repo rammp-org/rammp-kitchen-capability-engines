@@ -24,7 +24,7 @@ Action:
                 the transit clear_min from the microwave box, the tilt within tilt_max_deg everywhere, the line
                 in ending on the target, the line down, the release tilt and the back-out planned (none of
                 them collision-checked). The first that passes wins. A dry run stops here and returns the plan
-                (also written to state_dir/plans);
+                (also written to state_dir/plans with debug_files);
              4. with execute (place_motion.run_place): the side shift, cuRobo's transit and the line in as ONE
                 motion (insert_speed peak), the impedance lowering until the glass stops it, the gripper opened
                 to RELEASE_OPEN in place (still in impedance), the hand pitched RELEASE_TILT_DEG nose-down
@@ -38,7 +38,8 @@ Action:
              `grasp_up` from that point (position control, the last `impedance_in` in joint impedance), the gripper
              closed in position control, a `take_lift` raise and the level line back out. cuRobo plans the approach
              against flatbot collision layers; the insertion onward is planned on the arm model
-             first; a dry run stops there and returns the plan (also written to state_dir/plans).
+             first; a dry run stops there and returns the plan (also written to state_dir/plans with
+             debug_files).
 
 SAFETY: the arm moves only if the node runs with `allow_execute:=true` AND the goal sets `execute`.
 Otherwise every goal is a dry run that locates, plans and checks, and returns the plan. Someone stands at
@@ -154,7 +155,8 @@ PARAMS = {
     "cavity_height_offset_m": 0.0,
     # ... the line in along the oven's axis ("oven") or the hand's heading at take_home_joints ("home")
     "cavity_heading": "oven",
-    "record_bag": True,
+    # the per-run bag (runs/); off for demos: no recording on the robot's disk
+    "record_bag": False,
     "bag_frame_hz": 1.0,
     "bag_state_hz": 25.0,
     # a run's bag stops taking camera sets and overlays at this size (MB); state, TF and logs still go in
@@ -178,6 +180,10 @@ PARAMS = {
     "lower_speed": 0.12,
     # the plans (plans/, last_plan.json) and the descent recordings (descents/)
     "state_dir": "/config/microwave_grab",
+    # write the diagnostic files to state_dir: plans/, last_plan.json, descents/, last_microwave_scene.json,
+    # last_dock.json, last_cavity_obstacles.json, last_clearance*.json. Off: only the files an action reads back
+    # (plans/first_insertion_latest.json) and the diagnostic actions' own outputs are written
+    "debug_files": False,
     # locate: the scene camera's depth and intrinsics (the 3D detections are not used)
     "depth_topic": "/scene_camera/depth/image_rect_raw",
     "camera_info_topic": "/scene_camera/color/camera_info",
@@ -384,6 +390,20 @@ def _started(what, inside_dock=False):
         raise place_motion.Refused(f"STOPPED during the {what}: {detail}") from e
 
 
+def _goal_camera(node, key, make):
+    """The camera `make()` builds, built once per UI goal. A UI goal (_ui_goal) retries a refused attempt
+    inside one action, and a camera's subscriptions, TF buffer and SAM3 client live until that action ends:
+    a camera made per attempt left every earlier attempt's still receiving raw images. Under a UI goal each
+    attempt gets the goal's one camera for `key` (its class and arguments); a direct action, with no retries,
+    builds its own as before. A camera that could not be built is not kept."""
+    cameras = getattr(node, "_goal_cameras", None)
+    if cameras is None:
+        return make()
+    if key not in cameras:
+        cameras[key] = make()
+    return cameras[key]
+
+
 class _PhaseCtx:
     """The action's ctx, remembering the last progress phase (to say what the hand holds after a stop)."""
 
@@ -488,7 +508,7 @@ class Capability(CapabilityEngine):
 
     def execute(self, action_id, params, ctx):
         if action_id in UI_ACTIONS:
-            return self._ui_run(action_id, ctx)
+            return self._ui_goal(action_id, ctx)
         if not self.cfg["record_bag"]:
             return self._execute_behavior(action_id, params, ctx)
         # Lazy imports keep the pure planning helpers usable without ROS bag tools.
@@ -535,6 +555,14 @@ class Capability(CapabilityEngine):
         run = getattr(self, "_run", None)
         if run is not None:
             run.save(name, data)
+
+    def _ui_goal(self, ui_id, ctx):
+        """_ui_run with one set of cameras for all its attempts (_goal_camera), dropped as the goal ends."""
+        self._goal_cameras = {}
+        try:
+            return self._ui_run(ui_id, ctx)
+        finally:
+            self._goal_cameras = None
 
     def _ui_run(self, ui_id, ctx):
         """One UI press runs the whole action (UI_ACTIONS) with its fixed params, under capability_ui.RunUI: a progress
@@ -787,7 +815,7 @@ class Capability(CapabilityEngine):
         normal = np.cross(edge, [0, 0, 1])
         saved_yaw = float(np.degrees(np.arctan2(normal[1], normal[0])))
         result["saved_scene_yaw_deg_mod_180"] = saved_yaw % 180
-        self._save("camera_alignment/comparison.json", result)
+        self._save("camera_alignment/comparison.json", result, keep=True)
         return result
 
     def _staged_plan(self):
@@ -865,7 +893,7 @@ class Capability(CapabilityEngine):
             result["curobo_joint_goal"] = dict(success=joint_plan.success, message=joint_plan.message)
             pose_plan = self.arm.plan_to_pose(target, cand["quat"], q)
             result["curobo_free_pose_goal"] = dict(success=pose_plan.success, message=pose_plan.message)
-        self._save("grasp_diagnostics.json", result)
+        self._save("grasp_diagnostics.json", result, keep=True)
         log(f"grasp diagnostics: {json.dumps(result, default=_json_default)}")
         return result
 
@@ -1090,7 +1118,7 @@ class Capability(CapabilityEngine):
                     model, q0, loc, oven, world_info, boxes, cand, plan, res, attempts, c
                 )
                 path = self._save_plan(record, stamp)
-                summary["plan_file"] = str(path)
+                summary["plan_file"] = str(path) if path else ""
                 log(
                     f"plan: side shift {cand['shift_cm']:+.0f} cm, heading {cand['offset_deg']:+.0f} deg, clearance "
                     + ", ".join(f"{k} {v[0]:.1f} cm" for k, v in summary["clearance_cm"].items())
@@ -1112,7 +1140,7 @@ class Capability(CapabilityEngine):
                         {**c, "before_command": self._clear_stopped_grasp},
                         ctx,
                         log,
-                        self.state_dir / "descents",
+                        self.state_dir / "descents" if c["debug_files"] else None,
                         res,
                     )
                 return {**result, "plan": summary}
@@ -1181,15 +1209,20 @@ class Capability(CapabilityEngine):
         if scene:
             c = {**c, "collision_check": scene["check_path"]}
         ctx.progress("detect", 0.0)
-        wrist = rim_detection.WristCamera(
+        wrist = _goal_camera(
             self,
-            rammp_arm.FRAME,
-            c["wrist_topics"],
-            c["container_detector"],
-            c["brim_model_path"],
-            ctx.checkpoint,
-            c["brim_engine_dir"],
+            ("wrist", *c["wrist_topics"], c["container_detector"], c["brim_model_path"], c["brim_engine_dir"]),
+            lambda: rim_detection.WristCamera(
+                self,
+                rammp_arm.FRAME,
+                c["wrist_topics"],
+                c["container_detector"],
+                c["brim_model_path"],
+                ctx.checkpoint,
+                c["brim_engine_dir"],
+            ),
         )
+        wrist._checkpoint = ctx.checkpoint  # (a camera kept from an earlier attempt: this attempt's Stop)
         rim = rim_detection.detect_container(
             wrist,
             c["container_prompt"],
@@ -1259,9 +1292,10 @@ class Capability(CapabilityEngine):
                 # the staged actions (diagnose_grasp, move_to_grasp, finish_grasp) refuse a cavity-model plan
                 cavity_model=cavity_info,
             )
-            self._save(
+            self._save(  # read back by the staged actions (_staged_plan)
                 "plans/first_insertion_latest.json",
                 dict(summary=summary, q0=q0, **{key: value for key, value in legs.items() if key != "insertion_plans"}),
+                keep=True,
             )
             if not execute:
                 return {"executed": False, "plan": summary}
@@ -1690,7 +1724,9 @@ class Capability(CapabilityEngine):
 
         show(dock_guide.LOOKING)
         try:
-            camera = microwave_detection.SceneCamera(self, rammp_arm.FRAME, topics)
+            camera = _goal_camera(
+                self, ("scene", *topics), lambda: microwave_detection.SceneCamera(self, rammp_arm.FRAME, topics)
+            )
         except microwave_detection.NotLocated as error:
             log(f"dock camera unavailable: {error}")
             raise EngineError("refused", dock_guide.FAULT, recoverable=True) from error
@@ -2012,7 +2048,9 @@ class Capability(CapabilityEngine):
         # 2. locate
         ctx.progress("locate", 0.0)
         topics = (c["depth_topic"], c["camera_info_topic"], c["detections_topic"])
-        camera = microwave_detection.SceneCamera(self, rammp_arm.FRAME, topics)
+        camera = _goal_camera(
+            self, ("scene", *topics), lambda: microwave_detection.SceneCamera(self, rammp_arm.FRAME, topics)
+        )
         loc = microwave_detection.locate(
             self,
             rammp_arm.FRAME,
@@ -2048,21 +2086,32 @@ class Capability(CapabilityEngine):
     # -- state files -----------------------------------------------------------------------------
 
     def _save_plan(self, record, stamp):
+        """The plan as plans/plan_<stamp>.json and last_plan.json (debug files); its path, or None when not written."""
         path = self.state_dir / "plans" / f"plan_{stamp}.json"
         self._save(f"plans/plan_{stamp}.json", record)
         self._save("last_plan.json", record)
-        return path
+        return path if self.cfg["debug_files"] else None
 
-    def _save(self, name, record):
-        try:
-            path = self.state_dir / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            text = json.dumps(record, indent=1, default=_json_default)
-            path.write_text(text)
-        except OSError as e:
-            raise place_motion.Refused(f"can't save {name} in {self.state_dir} ({e}) -- set state_dir") from e
-        if getattr(self, "_run", None) is not None:  # recording hook: every save of the run, in order
-            self._run.save_text(name, text)
+    def _save(self, name, record, keep=False):
+        """`record` as state_dir/name. keep: a file an action reads back or exists to produce, always written, and a
+        failed write refuses. Otherwise a diagnostic file: written only with debug_files, and a failed write is
+        logged, never a refusal. Either way it goes into the running action's bag record, if any."""
+        run = getattr(self, "_run", None)
+        write = keep or self.cfg["debug_files"]
+        if not write and run is None:
+            return
+        text = json.dumps(record, indent=1, default=_json_default)
+        if write:
+            try:
+                path = self.state_dir / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+            except OSError as e:
+                if keep:
+                    raise place_motion.Refused(f"can't save {name} in {self.state_dir} ({e}) -- set state_dir") from e
+                self.get_logger().warning(f"debug file {name} not saved in {self.state_dir}: {e}")
+        if run is not None:  # recording hook: every save of the run, in order
+            run.save_text(name, text)
 
 
 def main():

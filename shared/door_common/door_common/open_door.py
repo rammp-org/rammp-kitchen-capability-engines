@@ -383,7 +383,10 @@ FRAME_ARM = None  # KEEP_ARM_IN_FRAMES: the arm, so each saved detection frame a
 def _save_frame(frame, tag, attempt, det):
     """Keep every detection's colour + depth frame (and the result) for looking at misses afterwards: real
     depth (uint16 mm), K and the camera pose (common.save_frame). Until 10-21 the depth was written
-    as a float32 PNG, which saturated to 0/255 -- those older frames have no usable depth."""
+    as a float32 PNG, which saturated to 0/255 -- those older frames have no usable depth. Only with
+    common.DEBUG_FILES on."""
+    if not dc.DEBUG_FILES:
+        return
     try:
         arm_state = None
         if FRAME_ARM is not None:

@@ -2601,3 +2601,26 @@ def test_the_preview_times_a_merged_group_once_and_prints_the_same(tmp_path, mon
     assert profiled == [] and table.splitlines()[1].split()[0] == "a"  # timed with its group, not again on its own
     r.preview([alone])  # a group of one: timed as a group too
     assert profiled == []
+
+
+@pytest.mark.parametrize("scale, kept", [(1.0, 0.5), (0.6, 0.5 / 0.6), (0.5, 1.0), (0.3, 1.0)])
+def test_the_descents_onto_something_fly_no_faster_than_at_slow_modes_speed(monkeypatch, scale, kept):
+    """Owner 2026-12-09: run 20261209-070831 at speed_scale 1.0 stopped its press 56 mm over the lid on the joint
+    springs' pull as the stroke sped down. Whatever the run's speed, the legs that come down onto something and stop
+    where they meet it (runner.CONTACT_LEGS) fly as they did at CONTACT_TIME_SCALE (0.5), and every other leg at
+    the run's speed; a leg run again is not slowed twice; a warped leg keeps its baked timing."""
+    from box_opening.runtime import runner as runner_mod
+
+    monkeypatch.setattr(runner_mod, "CONTACT_TIME_SCALE", 0.5)
+    r = Runner(FakeClient())
+    r.time_scale = scale
+    legs = [leg(n, speed=0.2) for n in ("reach:slide-in", "depth:approach", "depth:press", "grip:down", "place:touch")]
+    warped = leg("depth:touch", speed=1.0)
+    warped.warp = (1.0, 0.1)
+    r._descents_kept_slow(legs + [warped])
+    r._descents_kept_slow(legs + [warped])  # the same legs run again
+    assert legs[0].speed == pytest.approx(0.2)
+    for lg in legs[1:]:
+        assert lg.speed == pytest.approx(0.2 * kept)
+        assert lg.speed * scale <= 0.2 * 0.5 + 1e-12 or scale <= 0.5
+    assert warped.speed == 1.0

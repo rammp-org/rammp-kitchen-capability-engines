@@ -19,6 +19,7 @@ Refusals raise common.Refused: the arm holds where it is.
 """
 
 import time
+from functools import partial
 
 import numpy as np
 import pybullet as p
@@ -27,6 +28,7 @@ from capability_engine import sim
 from capability_engine.cornell_commands import CloseGripperCommand, OpenGripperCommand
 from scipy.spatial.transform import Rotation as R
 
+from fridge_hook import forked
 from fridge_hook._door import timing
 
 from . import common as dc
@@ -61,6 +63,9 @@ EARLY_EMPTY_ATTEMPTS = None  # opt in per capability
 MAX_EMPTY_RETRIES = 8  # per look: retries on an empty read (viewpoint-dependent YOLO misses)
 DETECT_AGREE = 0.03
 HINGE_AGREE = 0.03  # the two agreeing looks' hinges must agree this well too (horizontal)
+# HOTFIX 2026-12-10: the wrist camera's hand/eye error on gen_1_5, added to everything the looks place (m, arm frame):
+# grab_container's grasp_offset_m (the camera reads ~2 cm high and ~1 cm far, engines #84)
+HAND_EYE_OFFSET_M = np.array([-0.008, 0.0, -0.021])
 NORMAL_AGREE_DEG = None  # ... and their door normals this well (deg). None: not compared (a detected hinge says it)
 # where the handle is expected (lo, hi) in the arm's frame: a refusal outside. None: no gate (the planner's reach, IK
 # and collision checks decide). The microwave's bench values; the fridge sets None
@@ -148,6 +153,13 @@ PREFER_NEAR_START = False  # plan_open's pick among plans with the largest swing
 #   guards; True, line-up joints in the nearest NEAR_START_BUCKET_DEG of the start joints first (least for cuRobo to
 #   reconfigure: 11-04's picks moved J1 by up to 112 deg, and the driver rejected them), then most margin
 NEAR_START_BUCKET_DEG = 45.0
+FORK_FIT = False  # each look's handle fit (the detector's detect_instances on SAM 3's instances) in a forked child
+#   (fridge_hook.forked), off the node's interpreter lock; a child that gives no answer in FIT_TIMEOUT_S: the fit runs
+#   here. Offline, on the 7 wrist frames SAM 3 answered on 2026-12-08 (median per look): 0.34 s alone, 0.46 s beside 2
+#   threads doing 1 ms of Python every 5 ms, 15.6 s beside 8; forked 0.37-0.38 s beside any of them, the same handles.
+#   On the robot each look took ~2 s from SAM 3's answer to the accepted handle. More OpenMP threads made it slower
+#   (12: 0.57 s alone): the node keeps OMP_NUM_THREADS=1
+FIT_TIMEOUT_S = 5.0
 CHECKPOINT = None  # () -> None, raising to stop: called between planning steps (the running action's ctx.checkpoint,
 #   so a cancel stops a long plan). None: never
 REQUIRED = ("MAKE_DETECTOR", "FIND_HINGE", "GRIP_EXT", "VERTICAL_CORR", "GRASP_X_ADJUST")
@@ -325,7 +337,9 @@ LOOK_HOOK = None  # (frame, tag, attempt, detection or None, detector) after eve
 def _save_frame(frame, tag, attempt, det):
     """Keep every detection's colour + depth frame (and the result) for looking at misses afterwards: real
     depth (uint16 mm), K and the camera pose (common.save_frame). Until 10-21 the depth was written
-    as a float32 PNG, which saturated to 0/255 -- those older frames have no usable depth."""
+    as a float32 PNG, which saturated to 0/255 -- those older frames have no usable depth. Only with dc.DEBUG_FILES."""
+    if not dc.DEBUG_FILES:
+        return
     try:
         arm_state = None
         if FRAME_ARM is not None:
@@ -392,7 +406,7 @@ def detect_handle():
                 det = None  # boxer has no usable microwave box yet (grab said why): retry, never YOLO instead
             elif instances is not None and hasattr(detector, "detect_instances"):
                 with timing.span("fit"):
-                    det, f["handle_mask"] = detector.detect_instances(instances, f)
+                    det, f["handle_mask"] = _fit(detector, instances, f)
             else:
                 # handle_source "sam3": SAM 3 masks the handle on the wrist image (the door still comes from depth).
                 # A detector with pick_handle_mask chooses among SAM 3's instances (with the frame: its depth); else the
@@ -465,6 +479,11 @@ def detect_handle():
     # either look may have no door face (the fridge's door_square_to_arm fits none when the bar has depth)
     door_z = None if zra is None or zrb is None else np.mean([zra, zrb], axis=0)
     door_mid = None if mida is None or midb is None else np.mean([mida, midb], axis=0)
+    say(f"hand/eye correction {np.round(HAND_EYE_OFFSET_M, 3)} m on the looks (handle seen at {np.round(h, 4)})")
+    h = h + HAND_EYE_OFFSET_M
+    hinge = None if hinge is None else hinge + HAND_EYE_OFFSET_M
+    door_mid = None if door_mid is None else door_mid + HAND_EYE_OFFSET_M
+    door_z = None if door_z is None else door_z + HAND_EYE_OFFSET_M[2]
     if door_z is not None and not (door_z[0] < h[2] < door_z[1] and 0.15 <= door_z[1] - door_z[0] <= 0.60):
         say(f"door z range {np.round(door_z, 3)} doesn't fit a door around the handle -- not saving it")
         door_z = None
@@ -561,6 +580,32 @@ def _height_ok(z):
 def _checkpoint():
     if CHECKPOINT is not None:
         CHECKPOINT()
+
+
+def _fit(detector, instances, frame):
+    """detector.detect_instances(instances, frame): in a forked child with FORK_FIT, its say() lines replayed here and
+    the detector's state (last_miss, last_door_normal, ...: the refusal and LOOK_HOOK read them) brought back."""
+    if FORK_FIT:
+        try:
+            det, mask, lines, state = forked.run(
+                partial(_fit_in_child, detector, instances, frame), _checkpoint, timeout_s=FIT_TIMEOUT_S
+            )
+        except forked.NoAnswer as e:
+            say(f"  handle fit in the node ({e})")
+        else:
+            vars(detector).update(state)
+            for line in lines:
+                say(line)
+            return det, mask
+    return detector.detect_instances(instances, frame)
+
+
+def _fit_in_child(detector, instances, frame):
+    """_fit's work in forked.run's child: (detection, mask, its say() lines, the detector's state)."""
+    lines = []
+    dc.set_output(lines.append)
+    det, mask = detector.detect_instances(instances, frame)
+    return det, mask, lines, dict(vars(detector))
 
 
 def door_model(n, grasp_pos, handle):

@@ -185,3 +185,19 @@ def test_parameter_must_be_seven_positive_numbers():
     for bad in ([16.0] * 6, [16.0] * 6 + [0.0], [16.0] * 6 + [float("nan")], "loose"):
         with pytest.raises(ValueError, match="open_contact_thresholds"):
             contact.parameter("open_contact_thresholds", bad)
+
+
+def test_a_restore_that_fails_after_one_that_came_back_does_not_hide_how_the_task_ended(monkeypatch):
+    """rclpy refuses a second severity from one log line (ValueError "Logger severity cannot be changed between calls"):
+    12-08 close_base, a restore refused under the e-stop after one that came back replaced the push's own error."""
+    from rclpy.logging import get_logger
+
+    client = _Client(_accept)
+    thresholds, node = _thresholds(client, monkeypatch)
+    logger = get_logger("test_contact_restore")  # one instance, as a node's get_logger(): rclpy keys its lines on it
+    node.get_logger = lambda: logger
+    with thresholds.during(DOOR):
+        pass
+    client.answer = lambda request: _accept(request) if request.profile == CUSTOM else _refuse(request)
+    with pytest.raises(KeyError), thresholds.during(DOOR):
+        raise KeyError("the task's own error")

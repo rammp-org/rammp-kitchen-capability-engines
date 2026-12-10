@@ -127,7 +127,7 @@ mw ros2 service call /microwave/control rammp_orchestrator_interfaces/srv/Contro
 docker exec -it $(docker ps -qf ancestor=ghcr.io/rammp-org/rammp-kitchen-capability-engines/microwave:dev) bash
 source /module_ws/install/setup.bash
 
-# watch the planned run: writes <run>/plan.mp4
+# watch the planned run (a dry run with debug_files: true): writes <run>/plan.mp4
 python3 -m microwave.render_plan /microwave_data/runs/<time>_open
 
 # let go of the handle and back off (ARM MOVES)
