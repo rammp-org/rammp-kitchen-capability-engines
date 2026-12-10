@@ -82,12 +82,13 @@ params:
   grasp_max_reach_m: 0.915
   # The open's plan search runs in this many forked processes (1: in the node's own). The plan is the same.
   plan_workers: 8
-  # PoC: an open from the UI first waits at the view pose while the person lines the chair up with the microwave,
-  # guided on the UI by the wrist camera (style: ghost_top, ghost, top, gauges or arrow), until they press Open the door.
+  # PoC: an open from the UI first has the person line the chair up with the microwave, until they press Open the door.
+  # ui_line_up_mode: floor_box_scene (a box on the floor in the scene camera, placed once from odom3d's microwave,
+  # before the arm moves), floor_box_wrist (the same box, placed once from the wrist camera at the view pose) or
+  # wrist_guide (the wrist camera's ghost; ui_line_up_style: ghost_top, ghost, top, gauges or arrow)
   ui_line_up: false
+  ui_line_up_mode: floor_box_wrist
   ui_line_up_style: ghost_top
-  # with ui_line_up: first the scene camera with a box on the floor to drive into (odom3d), then the wrist guide
-  ui_line_up_floor_box: false
   # Every run's rosbag (in its run folder): both cameras' colour, depth and intrinsics bag_frame_hz times a
   # second, the detections and TF (~75 MB a minute at 0.5); no more frames past bag_max_mb.
   record_bag: true

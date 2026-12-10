@@ -736,6 +736,23 @@ def _door_box(door, score):
     }
 
 
+def chair_moved(M):
+    """The chair drove (the line-up, at the view pose) after the scene camera saw the door, and the arm blocks that
+    camera from here: carry the door seen then -- the box the wrist detection crops to, and SCENE_DOOR -- to where it
+    is now. `M` (4x4) takes arm-base points from before the drive to after it."""
+    global SCENE_DOOR
+    R, t = M[:3, :3], M[:3, 3]
+
+    def moved(box):
+        return None if box is None else dict(box, center=R @ box["center"] + t, R=R @ box["R"])
+
+    cam = dc.camera()
+    cam.fixed_box = moved(cam.fixed_box)
+    if SCENE_DOOR is not None:
+        door = SCENE_DOOR
+        SCENE_DOOR = dict(door, face=R @ door["face"] + t, n=R @ door["n"], box=moved(door["box"]))
+
+
 def _detected_face():
     """Without boxer: the scene camera's view of the door places the view pose -- the scene segmenter's microwave box
     (RF-DETR), the door plane in it (no handle: it is too small from there), the face's centre (the middle of

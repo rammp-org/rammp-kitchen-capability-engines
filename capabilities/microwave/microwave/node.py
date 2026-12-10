@@ -19,6 +19,7 @@ result says so. Someone stands at the e-stop whenever allow_execute is on.
 import math
 import threading
 
+import numpy as np
 import rammp_arm
 import yaml
 from capability_engine import Action, Cancelled, CapabilityEngine, EngineError, run
@@ -124,9 +125,11 @@ PARAMS = {
     # they press Open the door (or Open anyway). Needs ramms_ui_tools in the image
     "ui_line_up": False,
     "ui_line_up_style": "ghost_top",  # line_up.STYLES: ghost_top (both), ghost, top, gauges, arrow
-    # PoC (12-09): with ui_line_up, first, before the arm moves, the scene camera with a box on the floor to drive into
-    # (floor_box.py, from odom3d's microwave box); near it the arm takes the view pose and the wrist guide finishes
-    "ui_line_up_floor_box": False,
+    # how (12-10, try both floor boxes): floor_box_scene -- before the arm moves, the scene camera with a box on the
+    # floor to drive into, placed once from odom3d's microwave box (floor_box.py); floor_box_wrist -- the same box,
+    # placed once from the wrist camera's looks at the view pose; wrist_guide -- the wrist camera's ghost (line_up.py).
+    # The floor boxes move with the chair's odometry alone
+    "ui_line_up_mode": "floor_box_wrist",
     # lined up: the chair within these of the placement the open was tuned at (config/start_placement.json).
     # Provisional, from 12-09's chair runs: opens worked from 2.5 and 3.2 cm further out and 8 cm further right of it;
     # one 3.5 cm closer was refused (hinge fit 23 cm). The envelope itself is not measured
@@ -407,11 +410,12 @@ class Capability(CapabilityEngine):
             self._said = []  # this run's logged lines (execute's say output): what a "stopped short" panel names
             arm_error_before = getattr(getattr(self, "arm", None), "last_error", "")
             line_up = action_id == "open" and self.cfg.get("ui_line_up") and not self.mock
-            if line_up:
-                open_door.LINE_UP = lambda: self._line_up(ctx, ui, label)
+            mode = self.cfg["ui_line_up_mode"]
+            if line_up and mode != "floor_box_scene":
+                open_door.LINE_UP = lambda mode=mode: self._line_up(ctx, ui, label, mode)
             try:
                 try:
-                    if line_up and self.cfg.get("ui_line_up_floor_box"):
+                    if line_up and mode == "floor_box_scene":
                         self._floor_box(ctx, ui)
                     result = ui.motion(
                         f"{label}: the arm is moving.",
@@ -464,8 +468,8 @@ class Capability(CapabilityEngine):
         self.get_logger().info(text)
 
     def _floor_box(self, ctx, ui):
-        """Before the arm moves (floor_box.run): the chair driven near the microwave on the scene camera. Nothing moves;
-        a timeout is a refusal the UI offers again, Stop a cancel with its notice."""
+        """Before the arm moves (floor_box_scene): the chair driven to the microwave on the scene camera, the box placed
+        from odom3d's. Nothing moves; a timeout is a refusal the UI offers again, Stop a cancel with its notice."""
         from . import floor_box, line_up  # here: ramms_ui_tools is only needed with ui_line_up on
 
         cfg = self.cfg
@@ -490,30 +494,54 @@ class Capability(CapabilityEngine):
         finally:
             ui.hide_overlay()
 
-    def _line_up(self, ctx, ui, label):
-        """At the view pose, before the open's looks (open_door.LINE_UP): the line-up guide on the UI (line_up.run)
-        until Open is pressed. Then the open goes on as it would have."""
-        from . import line_up  # here: ramms_ui_tools is only needed with ui_line_up on
+    def _line_up(self, ctx, ui, label, mode):
+        """At the view pose, before the open's looks (open_door.LINE_UP): until Open is pressed, the floor box placed
+        from the wrist camera's looks (floor_box_wrist) or the wrist guide (wrist_guide, line_up.run). The chair drove
+        meanwhile, so the door the scene camera saw before the arm came here (it blocks that camera now) is carried by
+        the chair's odometry; then the open goes on as it would have."""
+        from . import floor_box, line_up  # here: ramms_ui_tools is only needed with ui_line_up on
 
-        cfg = self.cfg
+        cfg, log = self.cfg, self.get_logger().info
         tolerance = line_up.Tolerance(cfg["line_up_along_m"], cfg["line_up_across_m"], cfg["line_up_yaw_deg"])
+        cam = dc.camera()
+        tf, odom = line_up.tf_fns(cam.tf_buffer)
+        before = tf("odom", cam.base_frame)
         try:
-            line_up.run(
-                self,
-                ctx,
-                ui,
-                dc.camera(),
-                shared_open.MAKE_DETECTOR(),
-                line_up.start_front(),
-                cfg["ui_line_up_style"],
-                tolerance,
-                cfg["line_up_timeout_s"],
-                self.get_logger().info,
-            )
+            if mode == "wrist_guide":
+                line_up.run(
+                    self,
+                    ctx,
+                    ui,
+                    cam,
+                    shared_open.MAKE_DETECTOR(),
+                    line_up.start_front(),
+                    cfg["ui_line_up_style"],
+                    tolerance,
+                    cfg["line_up_timeout_s"],
+                    log,
+                )
+            else:
+                T_base_arm = tf("base_link", cam.base_frame)
+                if T_base_arm is None:
+                    T_base_arm = line_up._T(*line_up.T_BASE_ARM_GEN15)
+                width = line_up.start_front().door_span()[1]
+                face = floor_box.wrist_face(cam, shared_open.MAKE_DETECTOR(), odom, T_base_arm, width, log)
+                if face is None:
+                    raise dc.Refused("floor box: the wrist camera found no handle from the view pose")
+                target = floor_box.wrist_target(face, T_base_arm, width, tolerance)
+                floor_box.run(self, ctx, ui, cam.tf_buffer, cfg, tolerance, cfg["line_up_timeout_s"], log, target)
         except TimeoutError as error:
             raise dc.Refused(f"{error} -- nothing moved since the view pose.") from None
         finally:
             ui.hide_overlay()
+        after = tf("odom", cam.base_frame)
+        if before is None or after is None:
+            log("line-up: no odom TF: the scene camera's door is NOT moved with the chair")
+        else:
+            M = np.linalg.inv(after) @ before
+            drove = np.linalg.norm(M[:2, 3]) * 100
+            log(f"line-up: the chair drove {drove:.1f} cm: the scene camera's door is moved with it")
+            open_door.chair_moved(M)
         ui.moving(f"{label}: the arm is moving.")
 
     def _mock_outcome(self, action_id):

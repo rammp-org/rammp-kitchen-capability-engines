@@ -1,5 +1,6 @@
-"""The floor box (floor_box.py) off the robot: the target from start_placement.json, the handle on odom3d's box, the
-words and the frame. Skipped without ramms_ui_tools (the image has it)."""
+"""The floor box (floor_box.py) off the robot: the target from start_placement.json (from odom3d's box or the wrist's
+face), fixed once and then moved by odometry alone, the words and the frame. Skipped without ramms_ui_tools (the image
+has it)."""
 
 import math
 import pickle
@@ -8,10 +9,11 @@ import numpy as np
 import pytest
 
 try:
+    from ramms_ui_tools.lineup import floorbox_overlay
+    from ramms_ui_tools.parking import FAR, NO_POSE, PARKED, SETTLING, Face, Pose2D, Tolerance
+
     from microwave import floor_box as F
     from microwave import line_up as L
-    from ramms_ui_tools.lineup import floorbox_overlay, hand_off_now
-    from ramms_ui_tools.parking import FAR, NO_POSE, PARKED, SETTLING, Face, Pose2D, Tolerance
 except ImportError:  # no ramms_ui_tools
     F = None
 
@@ -50,43 +52,55 @@ def test_the_handle_sits_on_the_box_by_the_calibration():
     assert math.degrees(door.yaw) == pytest.approx(F.DOOR_YAW_ON_BOX_DEG)
 
 
-def _target(t):
-    target = F.Target(T_BASE_ARM, TOL, clock=lambda: t[0])
-    for _ in range(5):
-        target.add(_box_face_for(_start_door()))
-    return target
+def _scene(t):
+    return F.scene_target([_box_face_for(_start_door())] * F.BOX_MEDIAN_N, T_BASE_ARM, TOL)
 
 
-def test_far_back_it_says_drive_and_doesnt_hand_off():
-    t = [0.0]
-    p = _target(t).update(Pose2D(-1.0, 0.0, 0.0))
-    assert p.state == FAR and not hand_off_now(p)
+def _wrist(chair=None):
+    """The wrist's face as start_placement's look saw it, the chair at `chair` (odom; None: the origin) when it
+    looked."""
+    chair = chair or Pose2D(0.0, 0.0, 0.0)
+    width = L.start_front().door_span()[1]
+    face = L.start_front().face(T_BASE_ARM, width).moved(chair)
+    return F.wrist_target(face, T_BASE_ARM, width, TOL)
+
+
+def test_the_wrist_goal_is_where_the_start_placement_stood():
+    g = _wrist(Pose2D(1.0, 2.0, 0.5)).goal  # looked from there: the goal is there
+    assert (g.x, g.y, g.yaw) == pytest.approx((1.0, 2.0, 0.5), abs=1e-6)
+
+
+@pytest.mark.parametrize("make", ["scene", "wrist"])
+def test_far_back_it_says_drive(make):
+    p = (_scene([0.0]) if make == "scene" else _wrist()).update(Pose2D(-1.0, 0.0, 0.0))
+    assert p.state == FAR
     assert p.box is not None  # the map draws the box
 
 
-def test_at_the_target_it_hands_off():
+@pytest.mark.parametrize("make", ["scene", "wrist"])
+def test_at_the_target_it_parks(make):
     t = [0.0]
-    target = _target(t)
+    target = _scene(t) if make == "scene" else _wrist()
+    target.clock = lambda: t[0]
     for _ in range(20):
         t[0] += 0.1
-        target.add(_box_face_for(_start_door()))
         p = target.update(Pose2D(0.0, 0.0, 0.0))
     assert p.state in (SETTLING, PARKED)
     assert p.distance == pytest.approx(0.0, abs=0.01)
-    assert F.shown(p, True).state != PARKED  # never "press Open the door" on the scene camera
 
 
-def test_no_box_for_a_while_is_looking():
-    t = [0.0]
-    target = _target(t)
-    t[0] += F.LOST_S + 0.1
-    assert target.update(Pose2D(0.0, 0.0, 0.0)).state == NO_POSE
+def test_odometry_alone_moves_the_box():
+    target = _wrist()
+    goal = target.goal
+    target.update(Pose2D(-0.5, 0.1, 0.2))
+    assert target.goal == goal  # nothing re-measured: the target stays put in odom
+
+
+def test_no_odometry_is_no_pose():
+    assert _wrist().update(None).state == NO_POSE
 
 
 @pytest.mark.parametrize("pose", [(-1.0, 0.3, 0.4), (-0.2, 0.0, 0.0), (0.0, 0.0, 0.0)])
-@pytest.mark.parametrize("stop", [False, True])
-def test_every_state_draws(pose, stop):
-    t = [0.0]
-    p = _target(t).update(Pose2D(*pose))
-    ov = floorbox_overlay(F.shown(p, stop), None, appliance="microwave", button=F.LOOK["label"], stop="Stop here" if stop else "")
-    pickle.dumps(ov)  # drawn in the feed's worker process
+def test_every_state_draws(pose):
+    p = _wrist().update(Pose2D(*pose))
+    pickle.dumps(floorbox_overlay(p, None, appliance="microwave", button=L.BUTTON_OPEN))  # the feed's worker process

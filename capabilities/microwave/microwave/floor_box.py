@@ -1,16 +1,18 @@
-"""Before the arm moves: the chair driven close to the microwave on the scene camera (node param
-`ui_line_up_floor_box`, a PoC after ramms_ui_tools' example 13, "the floor box").
+"""The chair driven to the microwave on the scene camera (node param `ui_line_up_mode` floor_box_scene or
+floor_box_wrist, a PoC after ramms_ui_tools' example 13, "the floor box").
 
-The UI's camera overlay shows the scene camera with a yellow box on the floor where the chair should park for the open
-(the target: config/start_placement.json, the box grown by the line-up's tolerance), a map of the same box in a corner,
-and the next moves in words. The microwave comes from odom3d's tracked 3D box (/perception/object_detections), which
-can't see the handle: the handle is placed on the box's front by a calibration (HANDLE_ON_BOX).
+The microwave is measured once, and that gives where the chair should stand (config/start_placement.json), fixed in
+odom. The UI's camera overlay shows the scene camera with a yellow box on the floor there (the chair's footprint grown
+by the line-up's tolerance), a map of the same box in a corner, and the next moves in words. While the person drives,
+only the chair's wheel odometry moves the box on screen: nothing is measured again, so nothing jumps. The person
+presses Open the door (or Open anyway) when parked.
 
-The 12-09 calibration (~/atdev/align-guide-2026-12-09/odom3d-box-calibration, 4 opens) puts the handle within ~8 cm
-from the box, but the door's heading 8-12 deg off: at the target's 0.69 m out that is ~12 cm sideways. So the box only
-brings the chair close: within HANDOFF_M of the target the words say "Stop here", and once the chair is still (or the
-person presses Look from the arm) this returns and the open goes on to its view pose, where the wrist camera's ghost
-(line_up.py) finishes the last centimetres. Nothing here moves the arm or the chair."""
+Where the measurement comes from (try both):
+- scene (`scene_target`), before the arm moves: odom3d's tracked 3D box (/perception/object_detections), which can't
+  see the handle: the handle is placed on the box's front by a calibration (HANDLE_ON_BOX; 12-09, 4 opens: ~8 cm,
+  8.5 deg).
+- wrist (`wrist_target`), at the view pose: the open's own handle detector on the wrist camera, LOCK_N looks.
+Nothing here moves the arm or the chair."""
 
 from __future__ import annotations
 
@@ -20,11 +22,23 @@ import time
 from dataclasses import replace
 
 import numpy as np
-from ramms_ui_tools.lineup import HANDOFF_M, box_sentence, box_zone, floorbox_overlay, hand_off_now
-from ramms_ui_tools.parking import NO_POSE, PARKED, SETTLING, Face, ParkBox, Parking, ParkModel, Pose2D, face_from_box
+from ramms_ui_tools.lineup import box_sentence, box_zone, floorbox_overlay
+from ramms_ui_tools.parking import NO_POSE, PARKED, Face, ParkBox, Parking, ParkModel, Pose2D, face_from_box
 from ramms_ui_tools.placement import Slack, grown_box
 
-from .line_up import FOOTPRINT, _median_face, _T, spot_for, start_placement, tf_fns
+from .line_up import (
+    _T,
+    BUTTON_ANYWAY,
+    BUTTON_OPEN,
+    FOOTPRINT,
+    LOCK_N,
+    Front,
+    _median_face,
+    spot_for,
+    start_front,
+    start_placement,
+    tf_fns,
+)
 
 # The handle on odom3d's microwave box (12-09, 4 opens: sd 3.8 / 5.8 cm, 7.7 deg): this far along the box's face toward
 # the chair (+: right of someone facing the microwave) and out of it (-: behind it), and the door's outward normal
@@ -32,16 +46,12 @@ from .line_up import FOOTPRINT, _median_face, _T, spot_for, start_placement, tf_
 HANDLE_ON_BOX = (0.101, -0.066)
 DOOR_YAW_ON_BOX_DEG = -11.4
 DOOR_WIDTH_M, DOOR_DEPTH_M = 0.303, 0.30
-BOX_MEDIAN_N = 15  # the microwave's face in odom: the median of this many last boxes
-REMODEL_M, REMODEL_DEG = 0.03, 3.0  # a new target when that median moves this far
-LOST_S = 3.0  # no microwave box this long: "Looking for the microwave"
-HANDOFF_HYST_M = 0.10  # "Stop here" holds until the chair is this much further than HANDOFF_M again
+BOX_MEDIAN_N = 15  # the microwave's face in odom: the median of this many boxes, taken once
+WRIST_TRIES = 12  # frames for the wrist's LOCK_N looks
 FEED_HZ = 10.0
 LOOP_S = 0.05
 PANEL_MIN_S = 1.5
 BEAT_S = 20.0  # ctx.progress while the person drives: the orchestrator cancels a run silent for 120 s
-LOOK = {"button_id": "look", "label": "Look from the arm"}
-STOP_HERE = "Stop here. The arm will look at the microwave to line up the last few centimetres."
 
 
 def _pose(T) -> Pose2D:
@@ -54,14 +64,15 @@ def door_from_box(face: Face) -> Face:
     out = np.array([math.cos(face.yaw), math.sin(face.yaw)])
     right = np.array([-out[1], out[0]])  # z x out: right of someone facing the microwave
     h = np.array([face.x, face.y]) + HANDLE_ON_BOX[0] * right + HANDLE_ON_BOX[1] * out
-    return Face(float(h[0]), float(h[1]), face.yaw + math.radians(DOOR_YAW_ON_BOX_DEG), DOOR_WIDTH_M, DOOR_DEPTH_M,
-                "microwave")
+    return Face(
+        float(h[0]), float(h[1]), face.yaw + math.radians(DOOR_YAW_ON_BOX_DEG), DOOR_WIDTH_M, DOOR_DEPTH_M, "microwave"
+    )
 
 
 def goal_for(door: Face, T_base_arm, chair=None) -> Pose2D:
-    """base_link's pose (door's frame) where the arm base stands as in start_placement.json: `out_m` out from the door at
-    the handle, `right_m` to its right (seen facing the microwave), turned `yaw_deg` (+: to that right) from facing it.
-    The microwave's frame (placement.py): x the door's outward normal, y = z x x."""
+    """base_link's pose (door's frame) where the arm base stands as in start_placement.json: `out_m` out from the door
+    at the handle, `right_m` to its right (seen facing the microwave), turned `yaw_deg` (+: to that right) from facing
+    it. The microwave's frame (placement.py): x the door's outward normal, y = z x x."""
     c = chair or start_placement()["chair_in_microwave"]
     M = _T(door.x, door.y, 0.0, door.yaw)
     arm_in_M = _T(c["out_m"], c["right_m"], 0.0, math.pi - math.radians(c["yaw_deg"]))
@@ -78,52 +89,68 @@ def floor_box(goal: Pose2D, tolerance) -> ParkBox:
 
 
 class Target:
-    """odom3d's microwave boxes -> the door in odom (a median), the goal, the box, and a ParkModel; rebuilt only when
-    the median moves past REMODEL_*."""
+    """The door and the chair's goal in odom, fixed once; then the words for the chair from its odometry alone."""
 
-    def __init__(self, T_base_arm, tolerance, clock=time.monotonic):
-        self.T_base_arm, self.tolerance, self.clock = T_base_arm, tolerance, clock
-        self.faces = []  # (box face in odom, monotonic time)
-        self.door = self.goal = self.box = self.model = None
-
-    def add(self, face: Face) -> None:
-        self.faces = (self.faces + [(face, self.clock())])[-BOX_MEDIAN_N:]
-
-    def fresh(self) -> bool:
-        return bool(self.faces) and self.clock() - self.faces[-1][1] <= LOST_S
+    def __init__(self, door: Face, goal: Pose2D, tolerance, clock=time.monotonic):
+        self.door, self.goal, self.clock = door, goal, clock
+        self.box = floor_box(goal, tolerance)
+        self.model = ParkModel(spot_for(door, goal, tolerance), door, FOOTPRINT, task="open the door", settle_s=0.6)
 
     def update(self, pose: Pose2D | None) -> Parking:
         """The words for the chair at `pose` (odom) now."""
-        if not self.fresh() or pose is None:
+        if pose is None:
             return Parking(NO_POSE, footprint=FOOTPRINT, label="microwave")
-        door = door_from_box(_median_face([f for f, _ in self.faces]))
-        if self.door is None or (
-            math.hypot(door.x - self.door.x, door.y - self.door.y) > REMODEL_M
-            or abs(math.degrees(math.atan2(math.sin(door.yaw - self.door.yaw), math.cos(door.yaw - self.door.yaw))))
-            > REMODEL_DEG
-        ):
-            self.door = door
-            self.goal = goal_for(door, self.T_base_arm)
-            self.box = floor_box(self.goal, self.tolerance)
-            self.model = ParkModel(
-                spot_for(door, self.goal, self.tolerance), door, FOOTPRINT, task="open the door", settle_s=0.6
-            )
         p = self.model.update(pose, self.clock())
         return replace(p, box=self.box.moved(pose.inverse()))  # the map draws the box, not the chair-sized goal
 
 
-def shown(parking: Parking | None, stop_here: bool) -> Parking | None:
-    """The Parking the frame draws: never "Parked, press Open the door" -- here a parked chair hands off to the arm."""
-    if parking is not None and stop_here and parking.state == PARKED:
-        return replace(parking, state=SETTLING)
-    return parking
+def scene_target(box_faces, T_base_arm, tolerance) -> Target:
+    """From odom3d's box faces (odom): their median, the handle on it by the calibration, the goal by goal_for."""
+    door = door_from_box(_median_face(box_faces))
+    return Target(door, goal_for(door, T_base_arm), tolerance)
 
 
-def run(engine, ctx, ui, tf_buffer, cfg, tolerance, timeout_s: float, log) -> str:
-    """The floor box on the UI until the chair stands still within HANDOFF_M of the target ("near") or the person
-    presses Look from the arm ("look"). Raises Cancelled on Stop (ui), TimeoutError past `timeout_s`."""
-    from ramms_ui_tools import ros as uiros
+def wrist_target(face_W: Face, T_base_arm, width, tolerance) -> Target:
+    """From the wrist camera's door face in odom (Front.face, `width` wide): the goal is base_link where
+    start_placement.json's own look saw that face, i.e. that chair moved onto this face (line_up's goal)."""
+    ref = start_front().face(T_base_arm, width)
+    return Target(face_W, face_W.frame * ref.frame.inverse(), tolerance)
+
+
+def wrist_face(cam, detector, odom, T_base_arm, width, log) -> Face | None:
+    """The door's face in odom from LOCK_N wrist-camera looks (their median), the arm at the view pose and the chair
+    still; None when fewer than LOCK_N of WRIST_TRIES frames find the handle."""
+    from door_common import common as dc
+
+    faces = []
+    for _ in range(WRIST_TRIES):
+        f = cam.grab()
+        P = odom(f.get("stamp"))
+        det = None
+        if f["base_T_cam"] is not None and P is not None:
+            try:
+                with dc.quiet():
+                    mask = detector.model_handle_mask(f)
+                    if mask is not None:
+                        det = detector.detect(
+                            f["rgb"], f["K"], f["depth_mm"], f["base_T_cam"], box=None, handle_mask=mask
+                        )
+            except Exception as error:  # noqa: BLE001 -- one bad frame is a look that found nothing
+                log(f"floor box: wrist look failed on a frame: {error!r}")
+        front = Front.from_det(det)
+        if front is not None:
+            faces.append(front.face(T_base_arm, width).moved(P))
+            if len(faces) >= LOCK_N:
+                return _median_face(faces)
+    return None
+
+
+def run(engine, ctx, ui, tf_buffer, cfg, tolerance, timeout_s: float, log, target: Target | None = None) -> bool:
+    """The floor box on the UI until the person presses Open the door (or Open anyway); returns whether the chair was
+    parked then. `target`: fixed already (the wrist's); None: from odom3d's boxes, once BOX_MEDIAN_N have come.
+    Raises Cancelled on Stop (ui), TimeoutError past `timeout_s`."""
     from rammp_perception_interfaces.msg import ObjectDetections
+    from ramms_ui_tools import ros as uiros
     from rclpy.qos import qos_profile_sensor_data
     from scipy.spatial.transform import Rotation
     from sensor_msgs.msg import CameraInfo
@@ -134,11 +161,12 @@ def run(engine, ctx, ui, tf_buffer, cfg, tolerance, timeout_s: float, log) -> st
         from .line_up import T_BASE_ARM_GEN15
 
         T_base_arm = _T(*T_BASE_ARM_GEN15)
-    target = Target(T_base_arm, tolerance)
     lock = threading.Lock()
-    state = {"parking": None, "stop": False, "K": None}
+    state = {"parking": None, "K": None, "target": target, "faces": []}
 
     def on_boxes(msg):
+        if state["target"] is not None:
+            return  # measured once: odometry alone from here
         objs = [o for o in msg.objects if o.perception_class == "microwave" and o.has_pose]
         if not objs:
             return
@@ -156,12 +184,15 @@ def run(engine, ctx, ui, tf_buffer, cfg, tolerance, timeout_s: float, log) -> st
         except ValueError:  # no vertical side
             return
         with lock:
-            target.add(face)
+            state["faces"].append(face)
+            if len(state["faces"]) >= BOX_MEDIAN_N:
+                state["target"] = scene_target(state["faces"], T_base_arm, tolerance)
 
     def on_info(msg):
         state["K"] = np.asarray(msg.k, float).reshape(3, 3)
 
-    engine.create_action_subscription(ObjectDetections, cfg["scene_detections_topic"], on_boxes, 10)
+    if target is None:
+        engine.create_action_subscription(ObjectDetections, cfg["scene_detections_topic"], on_boxes, 10)
     engine.create_action_subscription(CameraInfo, cfg["scene_camera_info_topic"], on_info, qos_profile_sensor_data)
     feed = uiros.overlay_feed(ctx, hz=FEED_HZ, logger=engine.get_logger())
     uiros.subscribe_camera(engine, feed, cfg["scene_color_topic"])
@@ -169,50 +200,65 @@ def run(engine, ctx, ui, tf_buffer, cfg, tolerance, timeout_s: float, log) -> st
     def frame(_now):
         src = feed.source  # the scene image on screen: the box projected with the camera where it was then
         with lock:
-            p, stop, box = state["parking"], state["stop"], target.box
+            p, t = state["parking"], state["target"]
         zone = None
-        if src is not None and box is not None and state["K"] is not None:
+        if src is not None and t is not None and state["K"] is not None:
             T_W_cam = tf("odom", src.header.frame_id, src.header.stamp)
             if T_W_cam is not None:
-                zone = box_zone(box, np.linalg.inv(T_W_cam), state["K"])
-        return floorbox_overlay(
-            shown(p, stop), zone, appliance="microwave", button=LOOK["label"], stop="Stop here" if stop else ""
-        )
+                zone = box_zone(t.box, np.linalg.inv(T_W_cam), state["K"])
+        return floorbox_overlay(p, zone, appliance="microwave", button=BUTTON_OPEN)
 
     feed.set_overlay(frame)
     feed.start()
     ui.show_overlay()
     t0 = beat = time.monotonic()
-    said, said_at, stop_here = None, 0.0, False
+    said, said_at, fixed = None, 0.0, False
     try:
         while True:
             now = time.monotonic()
             if now - t0 > timeout_s:
-                raise TimeoutError(f"floor box: not near the microwave in {timeout_s:.0f} s")
+                raise TimeoutError(f"floor box: not parked in {timeout_s:.0f} s")
             if now - beat >= BEAT_S:
                 ctx.progress("open", 0.0, "driving to the microwave")
                 beat = now
             with lock:
-                p = target.update(odom())
-            near = p.state in (SETTLING, PARKED) or hand_off_now(p)
-            stop_here = near or (stop_here and p.state != NO_POSE and p.distance <= HANDOFF_M + HANDOFF_HYST_M)
+                t = state["target"]
+            if t is not None and not fixed:
+                fixed = True
+                log(
+                    f"floor box: target fixed in odom: chair at ({t.goal.x:.3f}, {t.goal.y:.3f}, "
+                    f"{math.degrees(t.goal.yaw):.1f} deg), door at ({t.door.x:.3f}, {t.door.y:.3f})"
+                )
+            p = t.update(odom()) if t is not None else Parking(NO_POSE, footprint=FOOTPRINT, label="microwave")
             with lock:
-                state["parking"], state["stop"] = p, stop_here
-            if stop_here and p.stopped:
-                log(f"floor box: still {p.distance * 100:.0f} cm from the target: on to the arm's look")
-                return "near"
-            text, key = (STOP_HERE, ("stop",)) if stop_here else box_sentence(p, "microwave", LOOK["label"], LOOK["label"])
+                state["parking"] = p
+            text, key = box_sentence(p, "microwave", BUTTON_OPEN, BUTTON_ANYWAY)
             if key != said and now - said_at >= PANEL_MIN_S:
-                ui.send(text, [LOOK, {"button_id": "stop", "label": "Stop"}])
+                button = BUTTON_OPEN if p.state == PARKED else BUTTON_ANYWAY
+                ui.send(text, [{"button_id": "open", "label": button}, {"button_id": "stop", "label": "Stop"}])
                 said, said_at = key, now
                 off = p.offset
                 log(
                     f"floor box: {p.state}"
-                    + ("" if off is None else f", {p.distance * 100:.0f} cm to go ({off.ahead * 100:+.0f} cm ahead, "
-                       f"{off.left * 100:+.0f} cm left, {math.degrees(off.yaw):+.0f} deg)")
+                    + (
+                        ""
+                        if off is None
+                        else f", {p.distance * 100:.0f} cm to go ({off.ahead * 100:+.0f} cm ahead, "
+                        f"{off.left * 100:+.0f} cm left, {math.degrees(off.yaw):+.0f} deg)"
+                    )
                 )
-            if ui._wait({"look"}, LOOP_S) == "look":  # Stop raises (ui's own cancel)
-                log("floor box: Look from the arm pressed")
-                return "look"
+            if ui._wait({"open"}, LOOP_S) == "open":  # Stop raises (ui's own cancel)
+                parked = p.state == PARKED
+                off = p.offset
+                log(
+                    f"floor box: Open pressed, {'parked' if parked else 'NOT parked (open anyway)'}"
+                    + (
+                        ""
+                        if off is None
+                        else f", {off.ahead * 100:+.1f} cm ahead, {off.left * 100:+.1f} cm left, "
+                        f"{math.degrees(off.yaw):+.1f} deg"
+                    )
+                )
+                return parked
     finally:
         feed.stop()
