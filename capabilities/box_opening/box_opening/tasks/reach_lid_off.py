@@ -433,7 +433,9 @@ REGRIP_AIM_HITS = 3
 # mm straight up over boxes 0.60-0.78 m out (150 mm only at 0.58 m), so the
 # rest of the way out is up and back toward the arm (reach_press
 # .clear_targets), as the way home's clear goes.
-LIFT_OFF_CLEAR_M = 0.015
+# The owner, 12-10: the lid only lifted off the box, about 2 cm, and no clear after it: the carry starts from the
+# lift's top (plan_lift).
+LIFT_OFF_CLEAR_M = 0.020
 # ... and where that lift, or every clear from its top, does not fly, this
 # much past it (plan_lift): 35 mm for the pink canister's 25 mm cap. On the
 # chair study's 0.86 / 0.91 m side counters (study/fixes/highcounter, 11-06)
@@ -3341,7 +3343,6 @@ def plan_lift(ctx, cfg, q_grip, quat):
     world = _full_world(ctx)
     q_grip = [float(v) for v in q_grip]
     _R, t = chain.fk(q_grip)
-    top_z = _gripped_lid_top(chain, q_grip)  # the clear's floor never under the lid's top as gripped
     first = None
     for lean in (0.0, *LIFT_LEAN_DEG):
         tried = None
@@ -3356,10 +3357,7 @@ def plan_lift(ctx, cfg, q_grip, quat):
             if lift is None:
                 first = first or (up, "the lift off the canister is not a straight line the arm can fly (%s)" % why)
                 continue
-            clear, back, why = _clear_after_lift(ctx, chain, lift[-1], top_quat, top_z)
-            if clear is None:
-                first = first or (up, why)
-                continue
+            # (no clear after the lift, the owner's 12-10: the carry plans from the lift's top)
             if first is not None:
                 log.info(
                     "[press_demo] %.0f mm up: %s — the lift %.0f mm%s instead"
@@ -3371,11 +3369,8 @@ def plan_lift(ctx, cfg, q_grip, quat):
                     )
                 )
             return LiftOff(
-                [
-                    dp.compliant_line(ctx, "lid:lift", lift, top_quat, cfg.lift_speed, world),
-                    dp.compliant_line(ctx, "lid:clear", clear, top_quat, rp.free_line_speed(ctx), world),
-                ],
-                back,
+                [dp.compliant_line(ctx, "lid:lift", lift, top_quat, cfg.lift_speed, world)],
+                0.0,
                 q_grip=q_grip,
                 q_top=lift[-1],
                 quat=top_quat,
