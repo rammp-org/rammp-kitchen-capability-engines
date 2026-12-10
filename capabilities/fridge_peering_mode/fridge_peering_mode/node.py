@@ -585,6 +585,7 @@ PARAMS = {
     "grab_container_brim_offset_m": [0.053, 0.0, 0.012],
     "grab_container_look_back_m": 0.35,
     "grab_container_look_up_m": 0.10,
+    "grab_container_direct_stream": True,
 }
 
 

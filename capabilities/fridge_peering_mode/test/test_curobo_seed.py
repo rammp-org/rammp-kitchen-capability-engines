@@ -266,3 +266,111 @@ def test_move_guard_does_not_fast_accept_relaxed_sphere_forearm():
         assert not got.ok
     finally:
         body_layers.check_path = orig
+
+
+def test_container_direct_stream_drops_to_brim_level_then_streams_straight_in():
+    from scipy.spatial.transform import Rotation
+
+    from fridge_peering_mode.strategies import container as ct
+
+    events = []
+    p_cur = [np.array([0.78, -0.22, 0.42])]  # photo pose: 10 cm above brim, ~24 cm back
+    R_grasp = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    p_grasp = np.array([1.02, -0.23, 0.32])
+
+    class _FakeArm:
+        def raw_joints(self):
+            return np.zeros(7)
+
+        def get_state(self):
+            return {"ee_pos": p_cur[0].tolist()}
+
+        def gripper(self, pos, **_k):
+            events.append(("gripper", pos))
+
+        def gripper_state(self):
+            return types.SimpleNamespace(position=0.60)
+
+        def check_path(self, q, label, kind):
+            events.append(("check_path", label, kind, len(q)))
+
+    class _FakeFillet:
+        def __init__(self, p0, corner, p1):
+            self.p0, self.corner, self.p1 = np.asarray(p0, float), corner, np.asarray(p1, float)
+            self.length = float(np.linalg.norm(self.p1 - self.p0))
+
+    def _fake_stream_move(arm, path, quat, speed, label, log, rot_speed=0.15):
+        events.append(("stream", label, path.p0.copy(), path.p1.copy(), speed))
+        p_cur[0] = path.p1.copy()
+        return {"length_m": path.length}
+
+    fake_grasp = types.SimpleNamespace(
+        Abort=RuntimeError,
+        GRIP_OPEN=0.35,
+        GRIP_CLOSE=1.0,
+        GRIP_SETTLE_S=2.0,
+        GRIP_FORCE=0.5,
+        GRIP_SPEED=1.0,
+        HYBRID_RAISE_STOP_FORCE_N=20.0,
+        grasp_targets=lambda pt, yaw: (p_grasp - [0.08, 0, 0], p_grasp, p_grasp + [0, 0, 0.02], R_grasp),
+    )
+    fake_stream = types.SimpleNamespace(
+        Abort=RuntimeError,
+        MAX_PATH_M=0.35,
+        STOP_FORCE_N=12.0,
+        FilletPath=_FakeFillet,
+        tool_state=lambda arm: (p_cur[0].copy(), Rotation.from_matrix(R_grasp), np.zeros(3)),
+        stream_move=_fake_stream_move,
+    )
+
+    strat = ct.ContainerStrategy(
+        detector=types.SimpleNamespace(),
+        execute=True,
+        libs=lambda: (fake_grasp, None, fake_stream),
+        robot_description=lambda: "",
+    )
+    strat._predict_stream_segment = lambda *_a, **_k: np.zeros((5, 7))
+    ctx = types.SimpleNamespace(
+        checkpoint=lambda: None,
+        progress=lambda *_a, **_k: None,
+    )
+    arm = _FakeArm()
+    item = types.SimpleNamespace(item_id="food_container_1", cls="food container")
+    front = {
+        "origin": np.array([0.85, 0.0, 0.30]),
+        "normal": np.array([1.0, 0.0, 0.0]),
+        "R": np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]]),
+    }
+    held_called = []
+    out = strat._direct_stream(
+        fake_grasp,
+        fake_stream,
+        item,
+        front,
+        ct.PARAMS,
+        arm,
+        ctx,
+        lambda _s: None,
+        True,
+        p_grasp,
+        0.0,
+        0.02,
+        lambda: held_called.append(True),
+    )
+    assert out["route"] == "direct_stream"
+    assert held_called == [True]
+    # 3 MoveGuard stream permits before any motion
+    checks = [e for e in events if e[0] == "check_path"]
+    assert len(checks) == 3 and all(e[2] == "stream" for e in checks)
+    # Exact motion sequence: open -> level -> push in -> close -> raise
+    streams = [e for e in events if e[0] == "stream"]
+    assert [s[1] for s in streams] == ["brim: level", "brim: push in", "brim: raise"]
+    # Step 1 ends at exact brim height (z == p_grasp[2]), laterally aligned (y == p_grasp[1])
+    p_level = streams[0][3]
+    assert np.isclose(p_level[2], p_grasp[2])
+    assert np.isclose(p_level[1], p_grasp[1])
+    # Step 2 streams straight horizontally into p_grasp
+    assert np.allclose(streams[1][2], p_level)
+    assert np.allclose(streams[1][3], p_grasp)
+    # Step 3 lifts straight up 2 cm
+    assert np.allclose(streams[2][3], p_grasp + np.array([0.0, 0.0, 0.02]))

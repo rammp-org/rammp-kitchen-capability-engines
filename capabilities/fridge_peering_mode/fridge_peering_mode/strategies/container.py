@@ -94,6 +94,7 @@ PARAMS = {
     "grab_container_brim_offset_m": [0.053, 0.0, 0.012],
     "grab_container_look_back_m": 0.35,
     "grab_container_look_up_m": 0.10,
+    "grab_container_direct_stream": True,
 }
 
 
@@ -1125,19 +1126,34 @@ class ContainerStrategy:
             if on_closed is not None:
                 on_closed()
 
-        from ..obstacles import curobo_guard_boxes
-
-        if self.world is not None and not self.world.push(
-            sg.curobo_boxes(item, front, cfg, above) + curobo_guard_boxes(front, cfg), "grab"
-        ):
-            raise sg.GrabRefused("cuRobo did not take the fridge's and the shelves' boxes")
         self.base_ok()
         ctx.checkpoint()
+        use_direct = (
+            bool(cfg.get("grab_container_direct_stream", True))
+            and hasattr(stream, "stream_move")
+            and hasattr(stream, "tool_state")
+            and hasattr(stream, "FilletPath")
+        )
+        if not use_direct:
+            from ..obstacles import curobo_guard_boxes
+
+            if self.world is not None and not self.world.push(
+                sg.curobo_boxes(item, front, cfg, above) + curobo_guard_boxes(front, cfg), "grab"
+            ):
+                raise sg.GrabRefused("cuRobo did not take the fridge's and the shelves' boxes")
         q_start = np.asarray(arm.raw_joints(), dtype=float)
+        stream_abort = getattr(stream, "Abort", grasp.Abort)
         try:
-            out = self._hybrid(grasp, stream, item, front, cfg, arm, ctx, log, execute, above,
-                               point, yaw, centre, lift, located, held)  # fmt: skip
-        except grasp.Abort as e:
+            if use_direct:
+                out = self._direct_stream(
+                    grasp, stream, item, front, cfg, arm, ctx, log, execute, point, yaw, lift, held
+                )
+            else:
+                out = self._hybrid(
+                    grasp, stream, item, front, cfg, arm, ctx, log, execute, above,
+                    point, yaw, centre, lift, located, held,
+                )  # fmt: skip
+        except (grasp.Abort, stream_abort) as e:
             if sg._moved(arm, q_start):
                 raise sg.GrabFailed(str(e)) from e
             raise sg.GrabRefused(str(e)) from e
@@ -1180,6 +1196,187 @@ class ContainerStrategy:
             if planned is not None:  # refused before the take-out took it: its checker closed
                 planned.close()
         return {**out, "container_path": "take_out", "container_fallback": why}
+
+    def _predict_stream_segment(self, urdf_xml, q_start, p0, R0, p1, R1, n_steps: int = 12):
+        """Predict joint path along linear tool motion (p0, R0) -> (p1, R1) in arm_mount via
+        local damped-least-squares IK so MoveGuard checks body/forearm clearance before streaming."""
+        from scipy.spatial.transform import Rotation
+
+        from .. import pre_grasp as pg
+        from ._backoff import _wrapped
+
+        chain, T_tip = pg._cached_tool_chain(urdf_xml)
+        rot_vec = (Rotation.from_matrix(R1) * Rotation.from_matrix(R0).inv()).as_rotvec()
+        q = np.asarray(q_start, dtype=float).copy()
+        qs = [q.copy()]
+        for i in range(1, n_steps + 1):
+            u = i / float(n_steps)
+            T_k = np.eye(4)
+            T_k[:3, :3] = (Rotation.from_rotvec(u * rot_vec) * Rotation.from_matrix(R0)).as_matrix()
+            T_k[:3, 3] = (1.0 - u) * p0 + u * p1
+            got, why = chain.ik(T_k, q, T_tip, q_rest=q_start, rest_gain=0.05)
+            if got is None:
+                raise sg.GrabRefused(f"brim stream IK failed at {u:.0%}: {why}")
+            got = q + _wrapped(np.asarray(got, dtype=float) - q)
+            if math.degrees(float(np.max(np.abs(got - q)))) > 25.0:
+                raise sg.GrabRefused("brim stream IK jumped >25 deg in one step")
+            qs.append(got)
+            q = got
+        return np.asarray(qs, dtype=float)
+
+    def _direct_stream(
+        self, grasp, stream, item, front, cfg, arm, ctx, log, execute, point, yaw, lift, held
+    ) -> dict:
+        """Simple, flip-free brim grasp from the pre-look photo pose (Alex 12-10):
+          1. Open gripper to GRIP_OPEN (0.35).
+          2. Stream straight down/laterally from the photo pose to p_level (exact brim height,
+             aligned in front of the brim, pitching smoothly to R_grasp — no cuRobo flip).
+          3. Stream a straight horizontal line velocity IN to p_grasp.
+          4. Close gripper, verify hold (held()), lift straight up `lift` m, then resume normal
+             retreat + carry home."""
+        from scipy.spatial.transform import Rotation
+
+        from ..move_guard import MoveRefused
+
+        _, p_grasp, _, R_grasp = grasp.grasp_targets(point, yaw)
+        p_grasp = np.asarray(p_grasp, dtype=float)
+        R_grasp = np.asarray(R_grasp, dtype=float)
+        quat_grasp = Rotation.from_matrix(R_grasp).as_quat()
+
+        p_now, R_now_rot, _ = stream.tool_state(arm)
+        p_now = np.asarray(p_now, dtype=float)
+        R_now = R_now_rot.as_matrix()
+
+        # Horizontal approach unit vector into the brim along yaw
+        u_in = np.array([R_grasp[0, 2], R_grasp[1, 2], 0.0], dtype=float)
+        u_in /= max(float(np.linalg.norm(u_in)), 1e-6)
+        d_in = float((p_grasp - p_now) @ u_in)
+        standoff = max(0.06, min(d_in, 0.28))
+        p_level = p_grasp - standoff * u_in
+        p_raise = p_grasp + np.array([0.0, 0.0, float(lift)], dtype=float)
+
+        len_level = float(np.linalg.norm(p_level - p_now))
+        len_push = float(np.linalg.norm(p_grasp - p_level))
+        max_seg = float(getattr(stream, "MAX_PATH_M", 0.35)) - 0.01
+        if len_level > max_seg:
+            raise sg.GrabRefused(
+                f"brim level step {len_level * 100:.0f} cm > {max_seg * 100:.0f} cm: Adjust closer"
+            )
+        if len_push > max_seg:
+            raise sg.GrabRefused(
+                f"brim push {len_push * 100:.0f} cm > {max_seg * 100:.0f} cm: Adjust closer"
+            )
+
+        log(
+            f"grab: {item.item_id} direct brim stream: down {len_level * 100:.1f} cm to brim level "
+            f"{np.round(p_level, 3).tolist()}, straight in {len_push * 100:.1f} cm to "
+            f"{np.round(p_grasp, 3).tolist()}, raise {lift * 100:.1f} cm"
+            + ("" if execute else " -- planned only")
+        )
+        out = {
+            "executed": bool(execute),
+            "route": "direct_stream",
+            "grasp_point": p_grasp.tolist(),
+            "level_point": p_level.tolist(),
+            "approach": R_grasp[:, 2].tolist(),
+            "grasp_source": (
+                "local_brim_yolo" if isinstance(self.detector, LocalBrim) else "grab_container_node"
+            ),
+        }
+        if not execute:
+            return out
+
+        # Body-check every streamed segment via MoveGuard before moving (grants 1 permit/stream)
+        body = getattr(arm, "check_path", None)
+        do_level = len_level >= 0.005
+        if body is not None:
+            urdf_xml = (
+                self.robot_description()
+                if self.robot_description is not None
+                else arm.robot_description()
+            )
+            q_cur = np.asarray(arm.raw_joints(), dtype=float)
+            try:
+                if do_level:
+                    q_lvl = self._predict_stream_segment(
+                        urdf_xml, q_cur, p_now, R_now, p_level, R_grasp
+                    )
+                    body(q_lvl, "grab: brim level (predicted joints)", "stream")
+                    q_cur = q_lvl[-1]
+                q_push = self._predict_stream_segment(
+                    urdf_xml,
+                    q_cur,
+                    p_level if do_level else p_now,
+                    R_grasp if do_level else R_now,
+                    p_grasp,
+                    R_grasp,
+                )
+                body(q_push, "grab: brim push in (predicted joints)", "stream")
+                q_lift = self._predict_stream_segment(
+                    urdf_xml, q_push[-1], p_grasp, R_grasp, p_raise, R_grasp, n_steps=6
+                )
+                body(q_lift, "grab: brim raise (predicted joints)", "stream")
+            except MoveRefused as e:
+                raise sg.GrabRefused(str(e)) from e
+
+        cls = str(item.cls).capitalize()
+        ctx.checkpoint()
+        arm.gripper(
+            grasp.GRIP_OPEN,
+            timeout_s=grasp.GRIP_SETTLE_S,
+            force=grasp.GRIP_FORCE,
+            speed=grasp.GRIP_SPEED,
+        )
+        if do_level:
+            ctx.checkpoint()
+            ctx.progress("approach", 30.0, f"{cls}: moving down to brim level")
+            out["level"] = stream.stream_move(
+                arm,
+                stream.FilletPath(p_now, None, p_level),
+                quat_grasp,
+                0.05,
+                "brim: level",
+                log,
+                rot_speed=0.25,
+            )
+        ctx.checkpoint()
+        p_cur, _, _ = stream.tool_state(arm)
+        p_cur = np.asarray(p_cur, dtype=float)
+        ctx.progress("approach", 55.0, f"{cls}: streaming straight onto brim")
+        out["push"] = stream.stream_move(
+            arm,
+            stream.FilletPath(p_cur, None, p_grasp),
+            quat_grasp,
+            0.045,
+            "brim: push in",
+            log,
+            rot_speed=0.25,
+        )
+        ctx.checkpoint()
+        ctx.progress("grasp", 75.0, f"{cls}: closing on brim")
+        arm.gripper(
+            grasp.GRIP_CLOSE,
+            timeout_s=grasp.GRIP_SETTLE_S,
+            force=grasp.GRIP_FORCE,
+            speed=grasp.GRIP_SPEED,
+        )
+        held()
+        ctx.checkpoint()
+        p_cur, _, _ = stream.tool_state(arm)
+        p_cur = np.asarray(p_cur, dtype=float)
+        ctx.progress("raise", 90.0, f"{cls}: lifting")
+        raise_force = float(getattr(grasp, "HYBRID_RAISE_STOP_FORCE_N", 20.0))
+        with sg.constants(stream, STOP_FORCE_N=raise_force):
+            out["raise"] = stream.stream_move(
+                arm,
+                stream.FilletPath(p_cur, None, p_cur + np.array([0.0, 0.0, float(lift)])),
+                quat_grasp,
+                0.045,
+                "brim: raise",
+                log,
+                rot_speed=0.25,
+            )
+        return out
 
     def _hybrid(self, grasp, stream, item, front, cfg, arm, ctx, log, execute, above, point, yaw,
                 centre, lift, located, held) -> dict:  # fmt: skip
