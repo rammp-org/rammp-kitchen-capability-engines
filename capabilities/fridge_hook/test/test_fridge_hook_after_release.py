@@ -19,7 +19,9 @@ def _after_release():
     tree = ast.parse(PUSH_OPEN.read_text())
     body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "after_release"]
     pl = types.SimpleNamespace(START_TOL_DEG=1.0, _short_delta=lambda a, b: np.asarray(b) - np.asarray(a))
-    scope = dict(np=np, pl=pl, Refused=Refused, wait_settled=lambda ai: ai.get_state())  # one read: the arm still
+    scope = dict(
+        np=np, pl=pl, Refused=Refused, wait_settled=lambda ai, checkpoint=None: ai.get_state()
+    )  # one read: the arm still
     exec(compile(ast.Module(body=body, type_ignores=[]), str(PUSH_OPEN), "exec"), scope)
     return scope["after_release"]
 
@@ -39,7 +41,7 @@ class Arm:
         return {"position": np.zeros(7), "ee_pos": np.zeros(7)}
 
 
-PLANNER = types.SimpleNamespace(search=lambda: None)
+PLANNER = types.SimpleNamespace(search=lambda: None, checkpoint=lambda: None)
 
 
 def test_the_arm_at_the_checked_plans_start_runs_it():
@@ -123,3 +125,20 @@ def test_an_arm_still_moving_is_read_after_the_longest_wait():
     assert scope["SETTLE_MAX_S"] <= arm.t < scope["SETTLE_MAX_S"] + 0.05
     assert np.degrees(st["position"][4]) == pytest.approx(2.0 * arm.t)
     assert said and "still moving" in said[0]
+
+
+def test_a_cancel_during_the_wait_stops_it():
+    # the action's cancel or pause (the planner's checkpoint) is checked on every read, not only after the wait
+    scope, said = _wait_settled()
+    arm = SettlingArm(4.0, 99.0)
+
+    class Cancelled(Exception):
+        pass
+
+    def checkpoint():
+        if arm.t >= 0.3:
+            raise Cancelled
+
+    with pytest.raises(Cancelled):
+        scope["wait_settled"](arm, checkpoint, clock=lambda: arm.t, sleep=arm.sleep)
+    assert arm.t < 0.3 + 2 * scope["SETTLE_POLL_S"]

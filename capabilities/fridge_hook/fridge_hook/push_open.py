@@ -930,13 +930,16 @@ def _release(ai, *, early=False, hold=False):
         raise Refused("the gripper did not open -- the hand is still on the handle.")
 
 
-def wait_settled(ai, clock=time.monotonic, sleep=time.sleep):
+def wait_settled(ai, checkpoint=None, clock=time.monotonic, sleep=time.sleep):
     """The arm's state once it is still after the jaws opened (SETTLE_DEG over SETTLE_WINDOW_S), or after SETTLE_MAX_S
-    if it is not. Reads only: it commands nothing, the arm holds where it is."""
+    if it is not. Reads only: it commands nothing, the arm holds where it is. `checkpoint` (the planner's: the action's
+    cancel and pause) is called on every read, so a cancel during the wait stops it."""
     t0 = clock()
     st = ai.get_state()
     ref, t_ref = np.asarray(st["position"], float), t0
     while True:
+        if checkpoint is not None:
+            checkpoint()
         sleep(SETTLE_POLL_S)
         st, now = ai.get_state(), clock()
         q = np.asarray(st["position"], float)
@@ -954,7 +957,7 @@ def wait_settled(ai, clock=time.monotonic, sleep=time.sleep):
 def after_release(after, planner, ai, door, *, reuse=True):
     """Reuse the checked plan if allowed and the arm is at its start. Otherwise replan after release.
     Returns what it did in words or raises Refused with the gripper open and the arm holding."""
-    st = wait_settled(ai)
+    st = wait_settled(ai, planner.checkpoint)
     checked = dict(after.__dict__)
     first = checked.get("motion")
     # the plan checked before the swing, if the arm is where it starts (as close as any planned motion must be): no new

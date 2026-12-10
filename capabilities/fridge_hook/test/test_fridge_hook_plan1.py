@@ -40,7 +40,8 @@ def load(**extra):
     scope = dict(
         np=np, pl=pl, F=F, Refused=Refused, copy=copy, threading=threading, copy_context=copy_context,
         say=lambda text: None, finish_pose=lambda door, out: ("finish", out),
-        FridgeModel=lambda door: types.SimpleNamespace(cabinet=lambda: []), wait_settled=lambda ai: ai.get_state(),
+        FridgeModel=lambda door: types.SimpleNamespace(cabinet=lambda: []),
+        wait_settled=lambda ai, checkpoint=None: ai.get_state(),
         **extra,
     )  # fmt: skip
     exec(compile(ast.Module(body=body, type_ignores=[]), str(PUSH_OPEN), "exec"), scope)
@@ -145,7 +146,7 @@ class After:
         return True, "push-open OK"
 
 
-PLANNER = types.SimpleNamespace(search=lambda: None, join=lambda motion, world: motion)
+PLANNER = types.SimpleNamespace(search=lambda: None, join=lambda motion, world: motion, checkpoint=lambda: None)
 
 
 def test_a_push_planned_during_the_pull_replaces_the_exit_only_after_the_release():

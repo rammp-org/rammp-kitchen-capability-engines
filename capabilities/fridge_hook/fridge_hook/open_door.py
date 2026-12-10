@@ -2306,7 +2306,7 @@ class HookBackOff(_AfterPull):
     def execute(self, ai, planner, drive_chair=None):
         say(f"\n===== {self.title} =====")
         door = load_door()
-        st = P.wait_settled(ai)  # the jaws have just let the bar go: the wrist unloads
+        st = P.wait_settled(ai, planner.checkpoint)  # the jaws have just let the bar go: the wrist unloads
         off = np.inf
         if self.motion is not None:
             off = float(np.degrees(np.max(np.abs(pl._short_delta(self.motion.q0, st["position"])))))
@@ -2674,7 +2674,7 @@ def release_back_off(ai, planner, execute):
     P._release(ai, hold=bool(door.get("hook")))
     # The arm settles when the jaws let a loaded door go (WS11-HOOK2, 1.2 N m of hinge friction: 1.1 deg, and the
     # back-off planned before the release was refused with the jaws open): plan it again from where the arm is now.
-    now = P.wait_settled(ai)
+    now = P.wait_settled(ai, planner.checkpoint)
     moved = float(np.degrees(np.max(np.abs(pl._short_delta(st["position"], now["position"])))))
     if moved > pl.START_TOL_DEG / 2:
         say(f"  the arm settled {moved:.1f} deg when the jaws opened -- planning the back-off again from there")
