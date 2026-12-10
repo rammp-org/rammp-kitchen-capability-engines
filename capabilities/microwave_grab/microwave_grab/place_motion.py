@@ -474,7 +474,7 @@ class Recorder:
         return ee, False
 
     def write(self, directory):
-        if not self.rows:
+        if not self.rows or directory is None:  # None: debug_files off, nothing written
             return None
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / time.strftime("descent_%Y%m%d_%H%M%S.csv")
@@ -1376,7 +1376,10 @@ def run_place(arm, model, q0, oven, cand, plan, cfg, ctx, log, descents_dir, res
         ctx.progress("lower", 0.0)
         lower(arm, model, descent, cfg, rec, log)
     finally:
-        path = rec.write(descents_dir)
+        try:
+            path = rec.write(descents_dir)
+        except OSError as e:  # a debug file: never fails the place
+            log(f"descent recording not saved: {e}")
         if path is not None:
             log(f"recorded {len(rec.rows)} /ee_state messages -> {path} (plot: plot_descent.py)")
     # still in impedance at the hold: open in place, tilt, then position control and the back-out

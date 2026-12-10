@@ -121,7 +121,7 @@ Set `dock_line_up_s` to zero for a recoverable one-shot refusal. A time limit
 also returns a recoverable refusal with the last guidance. Inside the zone,
 a planner refusal includes the planning cause and gives no chair instruction.
 
-The three bounds come from the deployment fragment. The node logs and saves
+The three bounds come from the deployment fragment. The node logs (and with `debug_files` saves)
 `last_dock.json` with the pose, signed margins and instruction even with the
 check disabled. A verified saved scene uses its saved geometry and the
 one-shot check. Use a fresh fit after moving the chair. A legacy
@@ -160,6 +160,7 @@ Served under `/microwave_grab/`, types from `rammp_orchestrator_interfaces`:
 | `dock_lateral_m`                                           | deployment fragment                           | Inclusive \[min, max\] for opening centre y in arm_mount (m), positive to the left.                                                                                                |
 | `dock_yaw_deg`                                             | deployment fragment                           | Inclusive \[min, max\] for the inward axis heading in arm_mount (deg), positive toward +y.                                                                                         |
 | `state_dir`                                                | `/config/microwave_grab`                      | Plans and the descent recordings                                                                                                                                                   |
+| `debug_files`                                              | `false`                                       | With true, the diagnostic files: `plans/`, `last_plan.json`, `descents/`, `last_*.json`. Off: only `plans/first_insertion_latest.json` and the diagnostic actions' files           |
 | `frames`                                                   | `3`                                           | Locate: most of this many consecutive detected frames must agree                                                                                                                   |
 | `agree_m`, `agree_deg`                                     | `0.01`, `2.0`                                 | ... within this of their median                                                                                                                                                    |
 | `timeout_s`                                                | `20.0`                                        | Locate (with the "microwave" frame): give up after this (s)                                                                                                                        |
@@ -321,7 +322,7 @@ measured on each run. No claim of demo-ready status follows from these tests.
 
 ## Per-run recording
 
-`record_bag` defaults to `true` for place, take-out, dry runs and mock runs. Each
+`record_bag` defaults to `false`. With `true`, for place, take-out, dry runs and mock runs, each
 accepted action creates `state_dir/runs/<action>_<UTC timestamp>_<unique id>/bag`
 (sqlite3 ROS 2 bag) and a sibling `run.json`. The existing `state_dir` volume keeps
 these across container restarts. A successful result includes `bag_path` and
@@ -329,7 +330,7 @@ these across container restarts. A successful result includes `bag_path` and
 
 | Parameter      | Default | Meaning                                                       |
 | -------------- | ------- | ------------------------------------------------------------- |
-| `record_bag`   | `true`  | Record each action; startup failure refuses before motion     |
+| `record_bag`   | `false` | Record each action; startup failure refuses before motion     |
 | `bag_frame_hz` | `1.0`   | Maximum synchronized camera sets per second                   |
 | `bag_state_hz` | `25.0`  | Maximum joint, tool and gripper messages per second per topic |
 
@@ -403,7 +404,7 @@ host `/tmp/microwave_data` there. The grab real fragment mounts that same direct
 read-only. Override these mappings together if the deployment uses another path.
 Native launch also accepts `door_geometry_file:=...`.
 
-The node saves the geometry locally in `state_dir/last_microwave_scene.json` and sends
+With `debug_files` the node saves the geometry in `state_dir/last_microwave_scene.json`. It sends
 the shell and door boxes to cuRobo before HOME. The planner retains the robot
 collision scene. The boxes stay in place for the take-out, with bounded cleanup
 on success, failure or cancellation. The orchestrator also resets cuRobo on exit.
@@ -505,7 +506,7 @@ placement change, not a reduction in collision checking.
 
 Each path check records millimetre clearance to three decimal places, the sampled
 joints, gripper extreme, link/obstacle pair and the closest surface points in
-`arm_mount`. `state_dir/last_clearance.json` stores the most recent checked path
+`arm_mount`. With `debug_files`, `state_dir/last_clearance.json` stores the most recent checked path
 minimum (or the first threshold violation); `last_clearance_refusal.json` retains
 the most recent clearance refusal. The surface
 points can be projected onto the camera image or inspected as a 3D segment. They
