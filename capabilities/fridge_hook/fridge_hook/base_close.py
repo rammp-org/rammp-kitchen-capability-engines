@@ -100,7 +100,7 @@ M_IN_BASE = np.array([0.6017, 0.2817, 0.502])  # base_link -> arm_mount (static,
 # goal settings (the action's schema) -> default
 SETTINGS = {
     "base_speed": 0.10,  # m/s cruise (12-03: at 4 cm/s it crept 1 cm in 2.5 s; at 6 it reached ~4 cm/s)
-    "base_max_m": 0.40,  # the base never drives further than this in the push
+    "base_max_m": 0.30,  # the base never drives further than this in the push (12-10: 0.40 drove 41.5 cm, too far)
     "force_stop_n": 12.0,
     "hold_force_n": 8.0,  # contact: from here the hand holds its room position (12-02: the free swing took <= 7 N)
     "arm_speed": 0.7,  # speed_scale of the reach-round, the back-off and home
