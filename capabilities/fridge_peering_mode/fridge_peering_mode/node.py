@@ -255,10 +255,9 @@ PARAMS = {
     # same candidate and lookat_cache_tol_deg (deg) off the target, every fridge box within
     # lookat_cache_tol_m, the tool clear of them and the move guard passes its path; else planned
     "lookat_cache": True,
-    # lookat_early.py (Alex 12-09): the kept look-at sent once the front's frames are captured,
-    # while its SAM 3 works; the measured front checks it (lookat_cache's checks) before the scan
-    # uses it, a disagreement holds it (then back to its start and the full look-at)
-    "lookat_early": True,
+    # lookat_early.py: disabled by default so the arm makes one smooth move after front_measure
+    # instead of jerking on a failed front or sweeping back-and-forth home <-> fridge on >1 cm shift.
+    "lookat_early": False,
     "lookat_cache_tol_m": 0.01,
     "lookat_cache_tol_deg": 2.0,
     "grab_execute": True,
@@ -505,7 +504,7 @@ PARAMS = {
     # ... applied to the scene instead (the can and the fridge's model together): in, left, up
     "grab_can_scene_offset_m": [0.0, -0.023, -0.021],
     "grab_min_raise_m": 0.01,
-    "grab_raise_m": 0.015,
+    "grab_raise_m": 0.010,
     "grab_palm_contact_n": 5.0,
     "grab_headroom_margin_m": 0.01,
     "grab_shelf_thickness_m": 0.02,

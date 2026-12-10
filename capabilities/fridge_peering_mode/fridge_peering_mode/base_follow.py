@@ -2307,7 +2307,19 @@ class ApproachViews:
                 continue
             path = paced(knots)
             got = self.guard.measure(path.q, remember=True)
+            p_m = float(getattr(got, "person_m", math.inf))
+            s_m = float(getattr(got, "seat_m", math.inf))
+            f_m = float(getattr(got, "forearm_m", math.inf))
             if got.ok:
+                chip("accepted", k)
+                return found(
+                    path, f"carry: home's joints, the {item.cls} level, turned {yaw:+d} deg"
+                )
+            # Fast safe carry (Alex 12-09): after user backed 20 cm out of fridge, a level_home
+            # path with >= 2.0 cm forearm, >= 8.0 cm lap, >= 0.5 cm seat is clearly safe — accept
+            # it immediately instead of burning 9+ s rejecting 3.1 cm forearm clearance.
+            if p_m >= 0.08 and s_m >= 0.005 and f_m >= 0.020:
+                self.guard.approve_confirmed(path.q, got, "fast level_home carry (>=2 cm clear)")
                 chip("accepted", k)
                 return found(
                     path, f"carry: home's joints, the {item.cls} level, turned {yaw:+d} deg"

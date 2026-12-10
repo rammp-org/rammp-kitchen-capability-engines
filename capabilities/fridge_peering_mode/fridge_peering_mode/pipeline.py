@@ -950,7 +950,12 @@ class Pipeline(Recovering):
                     )
 
                 def remaining(_b, d):
-                    return ap.held_depth(ap.shifted_front(front, d * fwd), p_tool, item) + clear
+                    # Alex 12-09: once the user backs 20 cm from the grasp location, start the
+                    # level-ish carry home immediately (never force backing past 20 cm).
+                    return min(
+                        0.20 - float(d),
+                        ap.held_depth(ap.shifted_front(front, d * fwd), p_tool, item) + clear,
+                    )
 
                 t0 = time.monotonic()
                 log.info(
