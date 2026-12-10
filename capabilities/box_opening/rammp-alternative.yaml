@@ -158,8 +158,13 @@ params:
   ui_line_up_s: 300.0
   # The shared table line-up guide on the UI first (box_opening.table_guide): the person drives until the container
   # sits at line_up_sweet_xy, then presses Open (offered only once lined up). Needs odom3d running.
-  # ui_line_up_table: false
-  # line_up_sweet_xy: [0.65, 0.0]
+  ui_line_up_table: false
+  line_up_sweet_xy: [0.65, 0.0]  # provisional: set from the first good open
+  line_up_tolerance: [0.06, 0.08, 8.0]  # along m, across m, yaw deg
+  line_up_table_s: 300.0
+  scene_color_topic: /scene_camera/color/image_raw
+  scene_depth_topic: /scene_camera/depth/image_rect_raw
+  scene_camera_info_topic: /scene_camera/color/camera_info
   # the mock only (mock: true): every failure box_opening can really report, cycled through once each (in
   # the order the real run would meet them), this many attempts apiece, before the mock always succeeds --
   # so the UI's every wait/fail/retry state can be rehearsed with no arm, no params to set. 1 (the default).
