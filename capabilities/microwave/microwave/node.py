@@ -136,9 +136,11 @@ PARAMS = {
     # placed once from the wrist camera's looks at the view pose; wrist_guide -- the wrist camera's ghost (line_up.py).
     # The floor boxes move with the chair's odometry alone
     "ui_line_up_mode": "floor_box_wrist",
-    # the close's floor box (floor_box.close_target), before the arm moves: the chair driven back to where it stood
-    # when the open took the handle (the close plans from that open's door file, in arm_mount), on the scene camera.
-    # Without that pose in the door file (an older open, no odom) the close runs as without it
+    # the close's floor box (floor_box.close_target), before the arm moves: the chair driven to where the close plans
+    # with this hand, empty or holding the container (config/close_placement.json, close_line_up.py), placed from the
+    # open's door file and the chair's pose when the open took the handle, on the scene camera; then the door file
+    # moved by the chair's drive since. Without that pose in the door file (an older open, no odom) the close runs as
+    # without it
     "ui_close_line_up": False,
     # lined up: the chair within these of the placement the open was tuned at (config/start_placement.json).
     # Provisional, from 12-09's chair runs: opens worked from 2.5 and 3.2 cm further out and 8 cm further right of it;
@@ -439,7 +441,7 @@ class Capability(CapabilityEngine):
                     if line_up and mode == "floor_box_scene":
                         self._floor_box(ctx, ui)
                     elif close_box:
-                        self._floor_box(ctx, ui, close=True)
+                        self._floor_box(ctx, ui, close=True, params=params)
                     result = ui.motion(
                         f"{label}: the arm is moving.",
                         lambda: self.execute(action_id, dict(params), _PanelCtx(ctx, ui, label, self.get_logger())),
@@ -518,12 +520,13 @@ class Capability(CapabilityEngine):
         view.begin(self, dc.camera)
         return view
 
-    def _floor_box(self, ctx, ui, close=False):
+    def _floor_box(self, ctx, ui, close=False, params=None):
         """Before the arm moves: the chair driven to the microwave on the scene camera, the box placed from odom3d's
-        (the open's floor_box_scene) or, `close`, where the chair stood when the open took the handle (the door file's;
-        without it the close goes on as it would have). Nothing moves; a timeout is a refusal the UI offers again,
-        Stop a cancel with its notice."""
-        from . import floor_box, line_up  # here: ramms_ui_tools is only needed with ui_line_up on
+        (the open's floor_box_scene) or, `close`, where this hand's close plans (close_line_up.goal: empty, or holding
+        the container), placed from the door file and the chair's pose when the open took the handle (without that
+        pose the close goes on as it would have); once Close is pressed, the door file moved by the chair's drive since
+        the grasp. Nothing moves; a timeout is a refusal the UI offers again, Stop a cancel with its notice."""
+        from . import close_line_up, floor_box, line_up  # here: ramms_ui_tools is only needed with ui_line_up on
 
         cfg, log = self.cfg, self.get_logger().info
         tolerance = line_up.Tolerance(cfg["line_up_along_m"], cfg["line_up_across_m"], cfg["line_up_yaw_deg"])
@@ -537,7 +540,19 @@ class Capability(CapabilityEngine):
                 if T_base_arm is None:
                     T_base_arm = line_up._T(*line_up.T_BASE_ARM_GEN15)
                 width = line_up.start_front().door_span()[1]
-                target = floor_box.close_target(door, T_base_arm, width, tolerance)
+                target = None
+                if door.get(floor_box.CHAIR_KEY) is not None and door.get("closed_handle") is not None:
+                    holding, why = close_door.holding_now(
+                        (params or {}).get("holding"), self.world_state_snapshot, self.arm.get_state()
+                    )
+                    placement = close_line_up.close_placement()
+                    tolerance = close_line_up.tolerance(placement, holding)
+                    goal = close_line_up.goal(door, holding, T_base_arm, placement)
+                    log(
+                        f"close floor box: {close_line_up.mode(holding)} ({why});"
+                        f" {close_line_up.offset_words(door, holding)}"
+                    )
+                    target = floor_box.close_target(door, T_base_arm, width, tolerance, goal)
                 if target is None:
                     log(
                         f"close floor box: no chair pose in {dc.DOOR_FILE} (the open's) -- the close goes on without it"
@@ -547,6 +562,8 @@ class Capability(CapabilityEngine):
             floor_box.run(
                 self, ctx, ui, tf_buffer, cfg, tolerance, cfg["line_up_timeout_s"], log, target, scope=scope, **words
             )
+            if close:  # before the scope's TF closes
+                self._move_door_file(door, line_up.tf_fns(tf_buffer)[0], T_base_arm)
         except TimeoutError as error:
             raise EngineError("floor_box_timeout", f"{error} -- nothing moved.", recoverable=True) from None
         except Cancelled:
@@ -556,6 +573,26 @@ class Capability(CapabilityEngine):
         finally:
             ui.hide_overlay()
             scope.close()  # the scene camera and TF off before the open or close plans
+
+    def _move_door_file(self, door, tf, T_base_arm):
+        """After the close's floor box: the door file moved by how far the chair drove since the open took the handle
+        (close_line_up.after_drive), so the close plans on the door where it is now. No odometry: refused, nothing
+        moved (the file would no longer match the chair)."""
+        from . import close_line_up
+
+        now = tf("odom", "base_link")
+        if now is None:
+            raise EngineError(
+                "close_line_up_no_odom",
+                "close floor box: no odometry to move the door file -- nothing moved.",
+                recoverable=True,
+            )
+        moved, M = close_line_up.after_drive(door, now, T_base_arm)
+        dc.DOOR_FILE.write_text(json.dumps(moved, indent=1))
+        self.get_logger().info(
+            f"close floor box: the chair drove {np.linalg.norm(M[:2, 3]) * 100:.1f} cm and turned"
+            f" {math.degrees(math.atan2(M[1, 0], M[0, 0])):+.1f} deg since the grasp: the door file moved with it"
+        )
 
     def _floor_box_scope(self):
         """An ActionScope of the floor box's own: the engine's class and callback group, so its subscriptions are

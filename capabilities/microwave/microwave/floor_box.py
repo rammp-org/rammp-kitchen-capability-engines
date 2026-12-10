@@ -185,10 +185,10 @@ def wrist_target(face_W: Face, T_base_arm, width, tolerance) -> Target:
     return Target(face_W, face_W.frame * ref.frame.inverse(), tolerance)
 
 
-def close_target(door: dict, T_base_arm, width, tolerance) -> Target | None:
+def close_target(door: dict, T_base_arm, width, tolerance, goal: Pose2D | None = None) -> Target | None:
     """For the close, from the door file (`door`): the goal is the chair's pose in odom when the open took the handle
-    (CHAIR_KEY), the door's closed front (arm_mount) moved there for the map. None without that pose or that front
-    (an open from before CHAIR_KEY, or one with no odom)."""
+    (CHAIR_KEY), or `goal` (odom; close_line_up.goal, this hand's), the door's closed front (arm_mount) moved there for
+    the map. None without that pose or that front (an open from before CHAIR_KEY, or one with no odom)."""
     chair = door.get(CHAIR_KEY)
     front = Front.from_det(
         dict(
@@ -200,8 +200,8 @@ def close_target(door: dict, T_base_arm, width, tolerance) -> Target | None:
     )
     if chair is None or front is None:
         return None
-    goal = Pose2D(*map(float, chair))
-    return Target(front.face(T_base_arm, width).moved(goal), goal, tolerance, task="close the door")
+    grasp = Pose2D(*map(float, chair))
+    return Target(front.face(T_base_arm, width).moved(grasp), goal or grasp, tolerance, task="close the door")
 
 
 def wrist_face(cam, detector, odom, T_base_arm, width, log) -> Face | None:
