@@ -109,6 +109,11 @@ PARAMS = {
     # id that is in none of the scene camera's frames the wrist turns too (since 2026-11-19), only to tell
     # whether anything that could be the container stands in front of the arm, and takes nothing
     "wrist_first": False,
+    # once the lid is lifted and held, the user carries it with the chair's joystick (the base in SHARED: the
+    # chair stands still) and presses Place here; the lid is set down there, the hand comes back up and back
+    # the way the joystick took it, and home (tasks/hand_carry). Off: the planned carry to the spot chosen
+    # before the press, as before
+    "hand_carry": False,
     # with wrist_first, for a selection that is NO detection of the scene camera's (the selected id in none of
     # its frames: the UI's object list typed by hand): the wrist looks from its own views, tied to nothing, and
     # what it finds is taken only where it is the ONE container it sees; two or more, NO BOX. Off (the default):
@@ -825,6 +830,7 @@ class Run:
         # (messages()), and it is answered on its stdin (send())
         self._got, self._lock = [], threading.Lock()
         self._guide = None  # its request to be guided ({"guide": {...}}), until it is taken (take_guide)
+        self._carry = None  # its request for the joystick's carry ({"carry": {...}}, --hand-carry): take_carry
         # its own session: a Ctrl+C at this node's terminal reaches it once, from here. Its
         # lines are decoded whatever they hold: a reader that died would leave the run
         # blocked on a full pipe, mid-motion.
@@ -851,7 +857,9 @@ class Run:
                 except ValueError:
                     continue
                 with self._lock:
-                    if isinstance(msg, dict) and "guide" in msg:
+                    if isinstance(msg, dict) and "carry" in msg:
+                        self._carry = msg["carry"] if isinstance(msg["carry"], dict) else {}
+                    elif isinstance(msg, dict) and "guide" in msg:
                         # no press plans from where the chair stands (press_demo.guide_chair): a new line-up
                         # begins with this line, and what it said of an earlier one (the fixes of the frames
                         # between that one's yes and its go) is no word on where the box is now
@@ -881,6 +889,12 @@ class Run:
         there}; None where it has made none since the last one taken."""
         with self._lock:
             asked, self._guide = self._guide, None
+        return asked
+
+    def take_carry(self):
+        """Its request for the joystick's carry (tasks/hand_carry), the once; None where it made none."""
+        with self._lock:
+            asked, self._carry = self._carry, None
         return asked
 
     def send(self, msg):
@@ -1111,6 +1125,8 @@ PANEL_CANCEL = "cancel"  # the Stop button's id (its label is Stop, as on every 
 # with its style, as the orchestrator's own progress panel sends its Cancel (engine_node._progress_panel:
 # "warning") and the bridge's schema asks of every button (rammp-UI-bridge docs/USER_INPUT_JSON_SCHEMA.md 6.3)
 PANEL_CANCEL_BUTTON = {"button_id": PANEL_CANCEL, "label": "Stop", "style": "warning"}
+PANEL_PLACE = "place_here"  # the joystick carry's Place here (--hand-carry)
+PANEL_PLACE_BUTTON = {"button_id": PANEL_PLACE, "label": ui_text.PLACE_HERE, "style": "primary"}
 PANEL_PCT = 100.0
 # an unchanged panel is sent again this often: a goal the bridge ended on its own (its abort, a refusal) is opened
 # again by the next send, and Stop is back on the screen (the microwave engine's period)
@@ -1147,6 +1163,12 @@ class Panel:
         self._tried_at = None  # when a send was last tried
         self.pressed = False  # Stop was pressed on it (it stays said)
         self.stopping = ""  # the run is being stopped, in the user's words: no button is offered
+        self.placing = False  # the joystick's carry: Place here is offered (offer_place)
+        self.placed = False  # ... and was pressed (it stays said until offered again)
+
+    def offer_place(self, on):
+        """Place here on the panel (the joystick's carry, --hand-carry) from now (`on`) or no more."""
+        self.placing, self.placed = bool(on), False if on else self.placed
 
     def say(self, phase, pct, message=""):
         """What the run does now: the progress it just reported."""
@@ -1159,12 +1181,15 @@ class Panel:
 
     def panel(self):
         phase, pct, message = self._said
-        text = self.stopping or (message[:1].upper() + message[1:])
+        text = self.stopping or (ui_text.HAND_CARRY if self.placing else (message[:1].upper() + message[1:]))
+        buttons = [] if self.stopping else [dict(PANEL_CANCEL_BUTTON)]
+        if self.placing and not self.stopping:
+            buttons.insert(0, dict(PANEL_PLACE_BUTTON))
         return {
             "title": PANEL_TITLE,
             "message": wrap(text),  # the UI does not wrap: a long line runs off its screen (capability_ui.wrap)
             "progress": {"phase": phase, "pct": round(PANEL_PCT * pct, 1), "message": text, "pausable": False},
-            "buttons": [] if self.stopping else [dict(PANEL_CANCEL_BUTTON)],
+            "buttons": buttons,
         }
 
     def tick(self):
@@ -1177,6 +1202,8 @@ class Panel:
             # any press ends the bridge's goal, and its panel with it: the next send opens it again
             self._sent = self._tried_at = None
             pressed = event.get("button_id") == PANEL_CANCEL and not self.pressed and not self.stopping
+            if event.get("button_id") == PANEL_PLACE and self.placing and not self.stopping:
+                self.placing, self.placed = False, True
             if pressed:
                 self.pressed, self.stopping = True, PANEL_CANCELLED
         panel, now = self.panel(), self._clock()
@@ -2606,6 +2633,7 @@ class Capability(CapabilityEngine):
         time a person takes to move a chair is none of the run's, and no budget may cut a motion short."""
         sent = escalated = None
         since = run_.started if since is None else since
+        carrying = None  # when the joystick's carry was handed over (--hand-carry), until Place here
         while run_.proc.poll() is None:
             self._progress(log, track, ctx, panel)
             if panel.tick():
@@ -2614,6 +2642,16 @@ class Capability(CapabilityEngine):
             cancelled = ctx.cancelled() or panel.pressed  # the press itself, whatever the base class made of it
             if not cancelled:
                 self._sync_world(track, ctx, world)
+            take_carry = getattr(run_, "take_carry", None)
+            carry = take_carry() if take_carry is not None else None
+            if carry is not None and sent is None and not cancelled:
+                carrying = self._hand_over(run_, panel)
+            if carrying is not None and panel.placed:
+                # the user's time with the joystick is none of the run's own: its budget moves on by as much
+                self.get_logger().info("Place here: the lid is set down where the hand stands")
+                run_.send({"place": True})
+                since += time.monotonic() - carrying
+                carrying = None
             asked = run_.take_guide() if guide is not None else None
             if asked is not None and sent is None and not cancelled:
                 ask, env, action_id = guide
@@ -2656,7 +2694,7 @@ class Capability(CapabilityEngine):
                 panel.stopping = PANEL_CANCELLED
                 run_.interrupt()
                 sent = now
-            elif sent is None and now - since > budget_s:
+            elif sent is None and carrying is None and now - since > budget_s:
                 self.get_logger().error(
                     f"the run is still going after {budget_s:.0f} s: its own stop (Ctrl+C), before the "
                     "orchestrator's 120 s cancel"
@@ -2674,6 +2712,24 @@ class Capability(CapabilityEngine):
                 run_.proc.kill()
             time.sleep(POLL_S)
         return run_.finish()
+
+    def _hand_over(self, run_, panel):
+        """The run asked for the joystick's carry (--hand-carry, tasks/hand_carry): the base to SHARED (the
+        joystick's twists come to the computer and the chair stands still; the action's end takes it back to
+        IDLE, base.end_action), then the run's go and Place here on the panel. When was it handed over, or None:
+        the base would not go to SHARED, and the run is told to stop the carry (the lid back on the box)."""
+        try:
+            self.base.request_mode("shared")
+        except Cancelled:
+            raise
+        except Exception as e:  # noqa: BLE001 -- BaseError and the MIB's states: no carry, said
+            self.get_logger().warning(f"joystick carry: the base would not go to SHARED ({e}): the lid goes back")
+            run_.send({"stop": True})
+            return None
+        self.get_logger().info("joystick carry: the base is in SHARED; Place here is offered")
+        run_.send({"carry": "go"})
+        panel.offer_place(True)
+        return time.monotonic()
 
     @staticmethod
     def _sync_held(track, ctx, world):
@@ -2748,6 +2804,8 @@ class Capability(CapabilityEngine):
             argv += ["--wrist-alone"]
         if self._param("check_open"):  # the look after the press (tasks/reach_lid_off.run_full)
             argv += ["--check-open"]
+        if self._param("hand_carry"):  # the joystick's carry after the lift (tasks/hand_carry; with --guide)
+            argv += ["--hand-carry"]
         return argv + ["--execute"]  # only ever run where allow_execute is on (execute())
 
     def _rest_param(self):

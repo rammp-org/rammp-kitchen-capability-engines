@@ -5982,6 +5982,10 @@ def _close_and_carry(ctx, cfg, runner, eyes, ahead, quat, attempt, room, back_ou
         runner.note("reach_grip_result", ok=True, detail=said, attempt=attempt)
         log.info("[press_demo] LID GRIPPED — %s" % said)
         ctx.lid_lifted = lift  # the lid's way back onto the box, for a STOP before the carry (put_lid_back)
+        if getattr(ctx, "hand_carry", False):
+            # the user carries the lid with the joystick and says where it goes (tasks/hand_carry): none of the
+            # planned carry flies
+            return hand_carry_and_place(ctx, cfg, runner)
         if one:
             watch_setdown(ctx, from_top, carry)  # where the lid meets the table, watched
         # while the clear flies, the carry to the scene camera's best spot from where it ends (carry_ahead):
@@ -6026,6 +6030,90 @@ def _close_and_carry(ctx, cfg, runner, eyes, ahead, quat, attempt, room, back_ou
     if last.flown_traj is not None:
         rp._note_flight(runner, "reach_carry_flight", [lg.name for lg in merge_groups(flying)[-1]], last)
     return _release_and_home(ctx, cfg, runner, carry, drop, placed.tier, placed.home, None, search=search)
+
+
+def hand_carry_and_place(ctx, cfg, runner):
+    """--hand-carry, from the lift's top, the lid held (tasks/hand_carry's docstring): the joystick's carry; on
+    Place here the set-down straight down from where the hand stands, watched as every set-down is
+    (watch_setdown), and _release_and_home with the retreat back up to there, the joystick's path reversed and
+    home planned from its end. No Place here (the hand-over refused, its time, the stream refused): the lid goes
+    back on the box (put_lid_back). Returns the exit code."""
+    from types import SimpleNamespace
+
+    from scipy.spatial.transform import Rotation
+
+    from box_opening.runtime import approach
+    from box_opening.tasks import hand_carry as hc
+
+    world = _full_world(ctx)
+    spot = getattr(ctx, "lid_spot", None)
+    table_z = None if spot is None else getattr(spot, "table_z", None)
+    if table_z is None:
+        return put_lid_back(ctx, cfg, runner, "the joystick's carry has no table height (no spot before the press)")
+    runner.note("hand_carry", stage="asked")
+    placed, path, why = hc.carry_by_hand(ctx, ctx.ear)
+    runner.note("hand_carry", stage="placed" if placed else "ended", why=why, path_points=len(path))
+    if not placed:
+        return put_lid_back(ctx, cfg, runner, "the joystick's carry ended without Place here (%s)" % why)
+    chain = approach._chain()
+    q = ctx.client.joints()
+    R, p = chain.fk(q)
+    quat = [float(v) for v in Rotation.from_matrix(np.asarray(R, float)).as_quat()]
+    hover = [float(v) for v in p]
+    contact_z = tcp_z(float(table_z) + float(ctx.model.lid_dims[2]) - GRIP_BELOW_LID_M)
+    if hover[2] <= contact_z:
+        return put_lid_back(ctx, cfg, runner, "the hand stands below where the lid would meet the table")
+    lines, at = [], q
+    for name, z in (
+        ("place:down", min(contact_z + SETDOWN_SLOW_M, hover[2] - 0.005)),
+        ("place:touch", contact_z - SETDOWN_PAST_M),
+        ("place:retreat", hover[2]),
+    ):
+        pts, bad = chain.straight_line(at, [hover[0], hover[1], z], quat)
+        if pts is not None:
+            bad = dp.line_refusal(chain, pts)
+        if pts is None or bad is not None:
+            return put_lid_back(
+                ctx, cfg, runner, "no straight set-down from where Place here was pressed (%s: %s)" % (name, bad)
+            )
+        lines.append([[float(v) for v in pt] for pt in pts])
+        at = lines[-1][-1]
+    k_z = float(dp.fingertip_stiffness_z(chain, lines[0][-1]))
+    down_speed = max(float(cfg.setdown_speed), rp.free_line_speed(ctx))
+    legs = [
+        dp.compliant_line(ctx, "place:down", lines[0], quat, down_speed, world),
+        dp.compliant_line(ctx, "place:touch", lines[1], quat, PLACE_TOUCH_SPEED, world),
+    ]
+    drop = SimpleNamespace(xyz=[hover[0], hover[1], float(table_z)], lean_deg=0.0)
+    carry = Carry(legs, lines[2], quat, drop, over_m=SETDOWN_PAST_M, k_z=k_z)
+    watch_setdown(ctx, legs, carry)
+    res = runner.run(legs, execute=True)
+    last = res[-1] if res else None
+    if not res or not all(r.ok for r in res):
+        log.info(
+            "[press_demo] STOP: the set-down from where Place here was pressed %s (%s) — the arm holds the lid"
+            % ("stopped" if last is not None and _started(last) else "did not start", last.detail if last else "")
+        )
+        if last is not None and _started(last):
+            rp.let_go(ctx)
+        return 1
+    # after the release, the retreat to where Place here was pressed, the joystick's path back and home from its
+    # end (planned now: the release's lookahead plans only from where the retreat ends)
+    home = None
+    # the path at the carry's height (not the rise off the box): the way back ends over where the carry began
+    carry_z = float(path[0][2]) + hc.HAND_RAISE_M - 0.01
+    kept = [pt for pt in path[1:] if float(pt[2]) >= carry_z][:: hc.WAY_BACK_EVERY]
+    back = hc.way_back(ctx, [*kept, hover], quat, world, lines[2][-1]) if kept else None
+    if back is not None:
+        try:
+            homeward = rp._home_legs(ctx, cfg, start=back.goal_joints)
+        except Exception as e:  # noqa: BLE001 -- the planner's refusal: home from the retreat's end instead
+            log.info("[press_demo] no home from the joystick path's start (%s): home from the lid instead" % e)
+            homeward = None
+        if homeward:
+            retreat = dp.compliant_line(ctx, "place:retreat", lines[2], quat, rp.free_line_speed(ctx), world)
+            home = [retreat, back, *homeward]
+    return _release_and_home(ctx, cfg, runner, carry, drop, "joystick", home, None)
 
 
 # ---- the lid's spot, before the press --------------------------------------

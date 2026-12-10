@@ -83,6 +83,10 @@ class Ctx:
     # the lift that took the lid off the box (reach_lid_off.LiftOff), while the lid is in the
     # fingers: where it goes back to on a STOP before the carry (reach_lid_off.put_lid_back)
     lid_lifted: object = None
+    # --hand-carry: the user carries the lifted lid with the joystick and says where it goes (tasks/hand_carry),
+    # asked of the engine on `ear` (press_demo.LineUpEar)
+    hand_carry: bool = False
+    ear: object = None
     # the scene camera's SceneLocator (its grabber streams the whole run) and
     # the lid-off's video of both cameras (perception/camera_video), --execute
     # full runs (reach_press._reach_press)

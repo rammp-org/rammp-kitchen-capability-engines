@@ -1,0 +1,278 @@
+"""The lid carried by the user's joystick (--hand-carry; 2026-12-10, the owner: "as soon as we detect and grab the
+lid up, the user should be able to move the joystick to make the lid go back, and the UI should have a button
+that says Place here; once we hit that the arm should extend down and put it, and extend back up as much as we
+did, then follow the reverse motion back home").
+
+From the lift's top (the lid in the fingers, read so by _lift_top), instead of the planned carry to the spot chosen
+before the press:
+
+1. HAND OVER. The run asks the engine for the carry (LINE_UP_MARK {"carry": {...}}): the engine puts the wheelchair
+   base in SHARED (the joystick's twists come to the computer and the chair stands still) and shows Place here
+   and Stop; it answers {"carry": "go"} (or {"stop": true}: the lid goes back on the box, put_lid_back).
+2. THE CARRY. A streamed servo on the driver's `ee_twist` controller (/open_stream, /setpoint/twist,
+   /close_stream: one process alone commands the arm, the run's): the joystick (rammp_peripheral_interfaces
+   XYTwist on /rammp/joystick/xy_twist, x + right, y + forward) slides a target for the tool over the table, the
+   hand held at the lift top's attitude and HAND_RAISE_M over the lift's top (the lid clear of the box's rim);
+   the servo tracks it (KP, capped MAX_LIN / MAX_ANG). The target stays inside HAND_BOX_M of the lift's top and
+   at least HAND_MIN_REACH_M from the arm's axis; a stick older than JOY_TIMEOUT_S, or never seen at neutral
+   since the carry began, moves nothing. The tool's path is kept every PATH_STEP_M.
+3. PLACE HERE. The engine's {"place": true}: the stream closes on its hold, and the set-down is
+   reach_lid_off's own from where the hand stands: 'place:down' to SETDOWN_SLOW_M over where the lid meets the
+   table the box stands on, 'place:touch' slowly SETDOWN_PAST_M past it, watched by the SetdownContact
+   (watch_setdown); the release, and the retreat straight back up to where Place here was pressed
+   (_release_and_home with home = the way back below).
+4. THE WAY BACK. The kept path reversed, a compliant line through it, to the carry's start, and down to the lift's
+   top; home from there as every run's home flies (core's planned home, after the release's retreat).
+
+A cancel (the panel's Stop, the orchestrator's) is the run's Ctrl+C: the stream closes on its hold (zero twist)
+and the lid stays in the fingers, the arm holding where it stands, as for any stop of a carry.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import sys
+import time
+
+import numpy as np
+
+from box_opening import LOGGER as log
+
+# the carry's servo
+RATE_HZ = 50.0
+SPIN_MAX = 20  # callbacks taken per tick, at most
+STREAM_TIMEOUT_S = 0.2  # the driver closes the stream when setpoints stop for this long (> 1 / RATE_HZ)
+CONTROLLER = "ee_twist"
+MAX_SPEED = 0.06  # m/s: how fast the stick slides the target, full deflection
+EXPO = 2.0  # the stick's magnitude shaped (1 = linear): fine moves near neutral
+DEADZONE = 0.08
+KP, KP_ANG = 2.0, 2.0  # 1/s
+MAX_LIN, MAX_ANG = 0.10, 0.4  # m/s, rad/s
+MAX_LEAD_M = 0.04  # the target never leads the tool by more than this
+JOY_TIMEOUT_S = 0.25
+JOY_TOPIC = "/rammp/joystick/xy_twist"
+# where the lid may go
+HAND_RAISE_M = 0.06  # the hand over the lift's top while carried
+HAND_BOX_M = 0.35  # the target within this of the lift's top, in x and y
+HAND_MIN_REACH_M = 0.30  # ... and at least this far from the arm's base axis
+HAND_CARRY_MAX_S = 300.0  # no Place here within this: the lid goes back on the box
+PATH_STEP_M = 0.01
+GO_WAIT_S = 15.0  # the engine's go (the chair in SHARED) within this, or no carry
+WAY_BACK_SPEED = 0.06  # m/s along the kept path
+WAY_BACK_EVERY = 3  # every this many kept points (PATH_STEP_M apart) on the way back
+
+
+class _Joy:
+    """The newest XYTwist and when it came."""
+
+    def __init__(self):
+        self.x = self.y = 0.0
+        self.at = None
+
+    def __call__(self, msg):
+        x, y = float(msg.x), float(msg.y)
+        if math.isfinite(x) and math.isfinite(y):
+            self.x, self.y, self.at = x, y, time.monotonic()
+
+    def stick(self):
+        """(right, forward) in [-1, 1] after the deadzone and the expo, or None when it is stale."""
+        if self.at is None or time.monotonic() - self.at > JOY_TIMEOUT_S:
+            return None
+        v = np.array([self.x, self.y], float)
+        r = float(np.linalg.norm(v))
+        if r <= DEADZONE:
+            return np.zeros(2)
+        r1 = min(1.0, (r - DEADZONE) / (1.0 - DEADZONE))
+        return v / r * r1**EXPO
+
+
+def _rot_err(R_goal, R):
+    """The rotation vector taking R to R_goal, in the base's axes."""
+    from scipy.spatial.transform import Rotation
+
+    return Rotation.from_matrix(R_goal @ R.T).as_rotvec()
+
+
+def clamp_target(target, start_xy):
+    """The target's x, y kept inside HAND_BOX_M of `start_xy` and HAND_MIN_REACH_M from the arm's axis."""
+    t = np.asarray(target, float).copy()
+    t[0] = min(max(t[0], start_xy[0] - HAND_BOX_M), start_xy[0] + HAND_BOX_M)
+    t[1] = min(max(t[1], start_xy[1] - HAND_BOX_M), start_xy[1] + HAND_BOX_M)
+    r = math.hypot(t[0], t[1])
+    if r < HAND_MIN_REACH_M:
+        k = HAND_MIN_REACH_M / max(r, 1e-6)
+        t[0], t[1] = t[0] * k, t[1] * k
+    return t
+
+
+def servo_twist(target, p, R_goal, R):
+    """The twist (6, arm_mount axes) that moves the tool at `p` (attitude R) toward `target` (attitude R_goal)."""
+
+    def cap(v, m):
+        n = float(np.linalg.norm(v))
+        return v if n <= m else v * (m / n)
+
+    lin = cap(KP * (np.asarray(target, float) - np.asarray(p, float)), MAX_LIN)
+    ang = cap(KP_ANG * _rot_err(R_goal, R), MAX_ANG)
+    return np.r_[lin, ang]
+
+
+def ask_engine(ear, out, n=1):
+    """The carry asked of the engine and its answer: True on its go (the chair in SHARED), False on a stop, the
+    pipe's end or GO_WAIT_S without one."""
+    ear.again()
+    out.write("@@ " + json.dumps({"carry": {"n": n}}) + "\n")
+    out.flush()
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < GO_WAIT_S:
+        if ear.stop:
+            return False
+        if ear.carry_go:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+class _Stream:
+    """The driver's streaming session on CONTROLLER from the run's own node (capability_engine's Stream, as the
+    run has no self.arm): open, send twists, close on the hold (zeros)."""
+
+    def __init__(self, node):
+        from rammp_arm_interfaces.msg import TwistSetpoint
+        from rammp_arm_interfaces.srv import CloseStream, OpenStream
+        from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+
+        self._node, self._msg = node, TwistSetpoint
+        self._open = node.create_client(OpenStream, "/open_stream")
+        self._close = node.create_client(CloseStream, "/close_stream")
+        qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=1)
+        self._pub = node.create_publisher(TwistSetpoint, "/setpoint/twist", qos)
+        self._OpenReq, self._CloseReq = OpenStream.Request, CloseStream.Request
+        self.opened = False
+
+    def _call(self, client, req, timeout_s=3.0):
+        import rclpy
+
+        if not client.wait_for_service(timeout_sec=timeout_s):
+            return None
+        fut = client.call_async(req)
+        t0 = time.monotonic()
+        while not fut.done() and time.monotonic() - t0 < timeout_s:
+            rclpy.spin_once(self._node, timeout_sec=0.02)
+        return fut.result() if fut.done() else None
+
+    def open(self):
+        """None, or why the driver would not open it."""
+        t0 = time.monotonic()
+        while self._pub.get_subscription_count() == 0 and time.monotonic() - t0 < 2.0:
+            time.sleep(0.02)  # the driver's subscriber matched first, or the first setpoints go nowhere
+        res = self._call(self._open, self._OpenReq(controller=CONTROLLER, timeout_s=STREAM_TIMEOUT_S))
+        if res is None:
+            return "/open_stream did not answer"
+        if not res.accepted:
+            return "/open_stream refused (%s) %s" % (res.error_code, res.message)
+        self.opened = True
+        return None
+
+    def send(self, twist):
+        m = self._msg()
+        lin, ang = m.twist.linear, m.twist.angular
+        lin.x, lin.y, lin.z, ang.x, ang.y, ang.z = (float(v) for v in twist)
+        self._pub.publish(m)
+
+    def close(self):
+        if not self.opened:
+            return
+        self.opened = False
+        self.send(np.zeros(6))
+        res = self._call(self._close, self._CloseReq(), timeout_s=1.0)
+        if res is None:
+            log.warning("[hand_carry] /close_stream did not answer")
+
+
+def carry_by_hand(ctx, ear, out=None):
+    """Steps 1-2: the engine's go, then the joystick's carry until Place here. Returns (placed, path, why):
+    `placed` True with the hand where Place here was pressed, `path` the tool positions kept from the carry's
+    start (the lift's top) to there; False with why (no go, a stop, the time, the stream refused) and the hand
+    where the stream left it (still at the lift's top when it never opened)."""
+    import rclpy
+    from rclpy.qos import qos_profile_sensor_data
+
+    from box_opening.runtime import approach
+
+    out = sys.stdout if out is None else out
+    try:
+        from rammp_peripheral_interfaces.msg import XYTwist
+    except ImportError:
+        return False, [], "rammp_peripheral_interfaces is not in this image: no joystick"
+    if not ask_engine(ear, out):
+        return False, [], "the engine did not hand the joystick over (the chair not in SHARED, or Stop)"
+    node, chain = ctx.client.node, approach._chain()
+    joy = _Joy()
+    sub = node.create_subscription(XYTwist, JOY_TOPIC, joy, qos_profile_sensor_data)
+    stream = _Stream(node)
+    R0, p0 = chain.fk(ctx.client.joints())
+    R0, p0 = np.asarray(R0, float), np.asarray(p0, float)
+    target = p0 + [0.0, 0.0, HAND_RAISE_M]
+    path = [p0.copy()]
+    neutral = False  # the stick seen at neutral since the carry began: nothing moves before
+    try:
+        why = stream.open()
+        if why is not None:
+            return False, [], why
+        log.info("[hand_carry] CARRY: the joystick moves the lid; Place here sets it down")
+        t0 = last = time.monotonic()
+        period = 1.0 / RATE_HZ
+        while True:
+            for _ in range(SPIN_MAX):  # every message waiting (joint states, the stick): one callback a spin
+                rclpy.spin_once(node, timeout_sec=0.0)
+            if ear.stop:
+                return False, path, "stopped"
+            if ear.place:
+                stream.close()
+                return True, path, None
+            now = time.monotonic()
+            if now - t0 > HAND_CARRY_MAX_S:
+                return False, path, "no Place here within %.0f s" % HAND_CARRY_MAX_S
+            R, p = chain.fk(ctx.client.joints())
+            R, p = np.asarray(R, float), np.asarray(p, float)
+            s = joy.stick()
+            if s is not None and not neutral and float(np.linalg.norm(s)) == 0.0:
+                neutral = True
+            if s is not None and neutral:
+                dt = now - last
+                # stick right is the user's right: -y in the arm's frame (x ahead, y left); forward is +x
+                step = MAX_SPEED * dt * np.array([s[1], -s[0], 0.0])
+                nxt = clamp_target(target + step, p0[:2])
+                if float(np.linalg.norm(nxt[:2] - p[:2])) <= MAX_LEAD_M:
+                    target = nxt
+            last = now
+            stream.send(servo_twist(target, p, R0, R))
+            if float(np.linalg.norm(p - path[-1])) >= PATH_STEP_M:
+                path.append(p.copy())
+            time.sleep(max(0.0, period - (time.monotonic() - now)))
+    finally:
+        stream.close()
+        node.destroy_subscription(sub)
+
+
+def way_back(ctx, path, quat, world, start_joints):
+    """Step 4's leg: the kept path reversed, from where the release's retreat ends (the hand where Place here was
+    pressed) to the lift's top, a compliant line through each point at the lift top's attitude `quat`. None when
+    no line solves (the planned home from where the retreat ends instead)."""
+    from box_opening.runtime import approach
+    from box_opening.tasks import depth_press as dp
+
+    chain = approach._chain()
+    pts, q = [], [float(v) for v in start_joints]
+    for xyz in reversed(path[:-1]):
+        seg, why = chain.straight_line(q, [float(v) for v in xyz], quat)
+        if seg is None:
+            log.info("[hand_carry] the way back does not solve (%s): home is planned instead" % why)
+            return None
+        pts.extend([[float(v) for v in p] for p in (seg[1:] if pts else seg)])
+        q = pts[-1]
+    if len(pts) < 2:
+        return None
+    return dp.compliant_line(ctx, "lid:way_back", pts, quat, WAY_BACK_SPEED, world)
