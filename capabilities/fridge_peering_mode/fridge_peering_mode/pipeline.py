@@ -672,15 +672,16 @@ class Pipeline(Recovering):
                 stop_early_drive(halt_base=True)
                 if isinstance(exc, (ControlTaken, EStopped)):
                     raise
+                is_held = self._holding(exc, closed=closed, item=it)
                 if isinstance(exc, EngineError) and getattr(exc, "error_code", "") != "grab_failed":
-                    if not self._holding(exc):
+                    if not is_held:
                         raise
-                if isinstance(exc, ArmError) and not self._holding(exc):
+                if isinstance(exc, ArmError) and not is_held:
                     raise
-                if not a.moved(grec) and not self._holding(exc):
+                if not a.moved(grec) and not is_held:
                     raise
                 failed, err = True, exc
-                if not self._holding(exc):
+                if not is_held:
                     a._grab_stopped(it, grec, exc)  # its own path reversed: back at the pre-look
                 else:
                     log.warning(
@@ -697,7 +698,7 @@ class Pipeline(Recovering):
             reason = self._refuse(it, str(err), f"3 grasp (try {tries})", route=route, grec=grec,
                                   strat=strat, env=env, front=front, held=True, moved=failed,
                                   lines=lines)  # fmt: skip
-            if failed and self._holding(err):  # an item in the fingers: ask if safe to carry home
+            if failed and self._holding(err, closed=closed, item=it):  # item in fingers: ask carry
                 ask_reason = replace(
                     reason,
                     line=f"holding {item.cls} ({reason.line}) — safe to continue and carry home?",
@@ -959,9 +960,19 @@ class Pipeline(Recovering):
 
         return write
 
-    def _holding(self, exc) -> bool:
+    def _holding(self, exc, closed=None, item=None) -> bool:
         from .base_follow import GRIP_HOLDING
 
+        # Can & food container strategies signal `closed` via ctx.gripper_closed() only after
+        # actually closing on the item (a food container pre-opens to GRIP_OPEN=0.35 > GRIP_HOLDING
+        # before view->pre-grasp, so position alone false-positives before any grasp happened).
+        if (
+            closed is not None
+            and not closed
+            and item is not None
+            and sg.route_of(item) != sg.CUP
+        ):
+            return False
         try:
             pos = float(self.a._v._arm.gripper_state().position)
         except Exception:  # noqa: BLE001 -- unknown: as open (_grab_stopped's)

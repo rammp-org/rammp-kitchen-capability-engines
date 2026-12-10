@@ -150,14 +150,15 @@ def curobo_guard_boxes(front, cfg) -> list:
                         ],
                     }
                 )
-        # Keep cuRobo's wrist off the user's lap (MoveGuard requires 10 cm from unpadded lap;
-        # +5 cm here + 2 cm world_padding + 0.5 cm sphere buffer = 7.5 cm, leaving 3+ cm at home).
+        # Keep cuRobo's wrist off the user's lap without blocking elbow-out demo goals (MoveGuard
+        # checks 10 cm from unpadded lap; +2 cm here + 2 cm world_padding + 0.5 cm sphere buffer
+        # = 4.5 cm so mid-shelf demo goals never trip 12 mm lap_guard collisions).
         out.append(
             {
                 "name": PREFIX + "lap_guard",
                 "position": [0.0127, -0.35075, 0.2774],
                 "rpy_deg": [0.0, 0.0, 0.0],
-                "dims": [0.4320 + 0.10, 0.3557 + 0.10, 0.0804 + 0.10],
+                "dims": [0.4320 + 0.04, 0.3557 + 0.04, 0.0804 + 0.04],
             }
         )
     return out
