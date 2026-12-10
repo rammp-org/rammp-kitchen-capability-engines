@@ -83,6 +83,11 @@ LEAD_M = 0.014
 SEAT_M, V_SEAT, V_CAP = 0.05, 0.02, 0.15  # the last SEAT_M before the seat at V_SEAT; the hand never over V_CAP
 EXT_M = 0.12  # the line goes on past the fridge front: it ends on the force stop
 BACK_OFF_M = 0.06  # on contact (or the line's end) the hand backs this far off the door, in the push's stream
+# Before the joint move home (planned without the door or its handle), the hand backs straight off the door until it is
+# this far off it: past the handle's depth (HANDLE_PROTRUSION_M, 8.9 cm) with 4 cm to spare. The twin's park 039 (12-10:
+# the base stopped early on the chair clearance, the hand by the handle) went home through the handle 24 mm deep, in
+# one run of three pulling the shut door back open to 5.7 deg.
+HOME_CLEAR_M = 3.5 * 0.0254 + 0.04  # world.HANDLE_PROTRUSION_M + 4 cm (this module imports none of the package's)
 V_BACK = 0.08  # m/s, that back-off
 # Holding the container, contact (hold_force_n) counts only within this of the seat: the container's first touch on the
 # door rings over hold_force_n for 2-3 ticks in the twin (21-57 N at 0.07 m/s, 12-08), where the empty hand's read 8 N
@@ -1335,7 +1340,14 @@ def run(
             report["home"] = "not taken: the container is in the hand (a joint move would tip it); the arm stays"
         elif go_home:
             ctx.checkpoint()
-            if not arm.go_to_preset("home", speed_scale=arm_speed):
+            # off the handle first: from BACK_OFF_M off the door on out to HOME_CLEAR_M, straight back along the line
+            pos, quat = fk.pose(np.asarray(arm.joint_states().position, float))
+            mount_rot, _ = close.mount_pose()
+            clear = pos - (HOME_CLEAR_M - BACK_OFF_M) * (mount_rot.T @ close.u_o)
+            if not arm.go_to_ee_pose(clear, quat, speed_scale=arm_speed):
+                # not swung home from beside the handle: the door is shut, the arm stays where it is
+                report["home"] = "not taken: the hand couldn't back clear of the handle; the arm stays"
+            elif not arm.go_to_preset("home", speed_scale=arm_speed):
                 raise dc.Refused("the arm stopped on the way home")
         ctx.progress("close_base", 100.0, why)
         return report
