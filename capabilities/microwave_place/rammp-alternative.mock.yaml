@@ -41,6 +41,8 @@ subscribes:
   - /tf_static
   - /scene_camera/depth/image_rect_raw
   - /scene_camera/color/camera_info
+  # the line-up guide's feed (ui_line_up)
+  - /scene_camera/color/image_raw
   - /perception/object_detections_3d
   - /base/odom
   - /wrist_camera/color/image_raw
