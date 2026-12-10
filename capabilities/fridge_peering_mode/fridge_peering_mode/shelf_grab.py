@@ -1659,6 +1659,11 @@ def pick_pre(arm, found, targets, q_now, log) -> list:
                     break
                 tried += 1
                 plan = plan_to(q, q_now)
+                busy_waits = 0
+                while not plan.success and "busy" in str(plan.message).lower() and busy_waits < 6:
+                    busy_waits += 1
+                    time.sleep(0.35)
+                    plan = plan_to(q, q_now)
                 if not plan.success:
                     passed.append(f"cuRobo: {plan.message}")
                     continue

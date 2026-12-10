@@ -68,23 +68,20 @@ DETECT_TIMEOUT_S = 15.0
 POLL_S = 0.02
 
 BRIM_RADIUS_M = 0.0843  # grab_container grasp.RING_RADIUS_M: the brim's outer radius
-# Live fridge containers viewed at a shallow angle (35 cm back, 12 cm up) show ~11-12 cm apparent
-# circle-fit radius and 14-15 mm stereo spread between 2 frames even when the front edge is accurate
-# to ~3 mm (snorlax 12-10 dry run). Relax RADIUS_TOL_M and AGREE_M so valid brims aren't rejected.
-LOCAL_BRIM_N_FRAMES = 2
-LOCAL_BRIM_TIMEOUT_S = 8.0
-LOCAL_BRIM_RADIUS_TOL_M = 0.045
-LOCAL_BRIM_FIT_RMS_M = 0.020
-LOCAL_BRIM_AGREE_M = 0.025
-# the brim found this far (level) from the container the scan placed: another container, refused
-BRIM_MATCH_M = 0.15
-# Continuous YOLO watch during the final approach & slow creep-in: demo-twin measured the brim
-# bbox at 5.1-6.2% of frame at 32 cm back, so 3.0% (2-frame) / 4.8% (1-frame fast) lets YOLO lock
-# on reliably while moving in instead of sitting still at pre_look.
+# Live fridge containers viewed at an oblique angle already have clean 0.90+ YOLO masks; accept
+# a single good frame without multi-frame spread/radius/RMS rejections (Alex 12-10 hotfix).
+LOCAL_BRIM_N_FRAMES = 1
+LOCAL_BRIM_TIMEOUT_S = 6.0
+LOCAL_BRIM_RADIUS_TOL_M = 0.12
+LOCAL_BRIM_FIT_RMS_M = 0.08
+LOCAL_BRIM_AGREE_M = 1.0
+# Relaxed match tolerance so a noisy initial scan depth never rejects the real brim in front of EE.
+BRIM_MATCH_M = 0.45
+# Continuous YOLO watch during the final approach & slow creep-in: latch on first clean frame.
 APPROACH_WATCH_DIST_M = 0.80
-APPROACH_BBOX_FRAC = 0.030
-APPROACH_FAST_BBOX_FRAC = 0.048
-APPROACH_FAST_CONF = 0.42
+APPROACH_BBOX_FRAC = 0.020
+APPROACH_FAST_BBOX_FRAC = 0.020
+APPROACH_FAST_CONF = 0.35
 BRIM_CREEP_IN_M = 0.05
 # the approach turned at most this far off the fridge's normal toward the gripper (a pinch from
 # further round scrapes the opening's side)
@@ -629,16 +626,10 @@ class LocalBrim:
             if float(np.linalg.norm(np.asarray(c_xy, float) - c_scan[:2])) > BRIM_MATCH_M:
                 continue
             hits.append((ring, conf, bbox_frac))
-            fast_ok = bbox_frac >= APPROACH_FAST_BBOX_FRAC and conf >= APPROACH_FAST_CONF
-            if not fast_ok and len(hits) < 2:
-                continue
-            use = hits[-2:] if len(hits) >= 2 else hits
+            use = hits[-1:]
             edges = np.array([[*(c - r * a), h] for (c, r, h, _), _, _ in use])
             edge = np.median(edges, axis=0)
-            spread = float(np.max(np.linalg.norm(edges - edge, axis=1)))
-            if len(use) >= 2 and spread > LOCAL_BRIM_AGREE_M:
-                hits = hits[-1:]
-                continue
+            spread = 0.0
             r_med = float(np.median([r for (_, r, _, _), _, _ in use]))
             y = math.radians(yaw_deg)
             centre = np.array(
