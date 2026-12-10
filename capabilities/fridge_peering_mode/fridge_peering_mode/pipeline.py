@@ -408,13 +408,21 @@ class Pipeline(Recovering):
         try:
             out = a._run_in(route.path, it, "grab: the move out", "line", gripper=move_grip)
         except EngineError:
+            if hasattr(strat, "stop_watch"):
+                strat.stop_watch()
             if not a.guard.last_refused:
                 raise
             log.warning(f"pipeline: refused, nothing moved: {a.guard.last_refused}")
             self._refuse(item, a.guard.last_refused, "1 out: the body check", route=route)
             self._chair_back(f2, item)
             return None
+        except BaseException:
+            if hasattr(strat, "stop_watch"):
+                strat.stop_watch()
+            raise
         if out == "exit":
+            if hasattr(strat, "stop_watch"):
+                strat.stop_watch()
             self._back(route.path, "grab: back along the move out (Exit)")
             self._chair_back(f2, item)
             return {"ended": "exit", "why": "approach_exit"}

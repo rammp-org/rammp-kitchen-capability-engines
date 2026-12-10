@@ -18,10 +18,12 @@ Pure but for its imports of grab_container (PR #142): main() is the child's entr
 from __future__ import annotations
 
 import xml.etree.ElementTree as ET
+from functools import lru_cache
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from . import kin
 from .gripper_hulls import HULLS
 
 # cuRobo's collision spheres (link frame x, y, z, radius; m) for gen3 + Robotiq 2F-85, the gripper
@@ -406,6 +408,139 @@ def solve(urdf, targets, q_now, consts, p_grasp, raise_m, min_elbow, scene=None)
                 break
         out.append(kept or f"no pre-grasp of {len(near)} clear: the nearest's {worst}")
     return out
+
+
+@lru_cache(maxsize=2)
+def _cached_spheres(urdf: str, true_size: bool = False) -> Spheres:
+    return Spheres(urdf, TRUE_SIZE, buffer=0.0) if true_size else Spheres(urdf)
+
+
+@lru_cache(maxsize=2)
+def _cached_tool_chain(urdf: str):
+    """(kin.Chain, T_tip_tool): Chain to arm_tool_frame when present in URDF, else to
+    arm_end_effector_link with the standard 0.12 m tool_z offset."""
+    try:
+        return kin.Chain(urdf, tip="arm_tool_frame"), np.eye(4)
+    except ValueError:
+        T = np.eye(4)
+        T[2, 3] = 0.12
+        return kin.Chain(urdf), T
+
+
+def solve_fast_local(
+    urdf, targets, q_now, consts, p_grasp, raise_m, min_elbow, scene=None, libs=None
+):
+    """Fast (~20-150 ms) in-process local-IK pre-grasp solver seeded directly from the arm's
+    current joints (`q_now`, e.g. the close-up picture pose), avoiding the 9 s cold subprocess
+    spawn when the continuous local branch already clears all walls and wrist checks.
+
+    Returns the exact same list structure as `solve()` when at least one valid candidate is found
+    on a stand-off, else `None` so `presolve_pres` falls back transparently to the full subprocess.
+    """
+    if libs is None:
+        from grab_container import grasp, route_check, stream
+    else:
+        grasp, route_check, stream = libs
+
+    for k, v in consts.items():
+        setattr(grasp, k, np.asarray(v, dtype=float) if isinstance(v, list) else v)
+
+    from . import shelf_grab as sg
+
+    model = sg.tool_model(urdf) if libs is None else route_check.ToolModel(urdf)
+    chain, T_tip_tool = _cached_tool_chain(urdf)
+    q_now = np.asarray(q_now, dtype=float)
+    p_grasp = np.asarray(p_grasp, dtype=float)
+
+    hi = np.radians(np.asarray(grasp.PRE_LIMIT_DEG, float))
+    lo = -hi
+    hi = hi.copy()
+    hi[1] = min(hi[1], np.radians(float(grasp.PRE_J2_MAX_DEG)))
+    limit = np.radians(float(grasp.PRE_MAX_CHANGE_DEG))
+
+    if scene is not None:
+        spheres = _cached_spheres(urdf, False)
+        clear = float(scene["clear_m"])
+        path_clear = scene.get("path_clear_m")
+        true_size = spheres if path_clear is None else _cached_spheres(urdf, True)
+        path_clear_m = 0.0 if path_clear is None else float(path_clear)
+
+        def path_ok(qs):
+            d = min((clearance(true_size, x, scene["path_boxes"]) for x in qs), key=lambda c: c[0])
+            if d[0] >= path_clear_m:
+                return ""
+            return f"{d[1]} {d[0] * 1000:.0f} mm (needs {path_clear_m * 1000:.0f})"
+    else:
+        spheres = None
+        clear = 0.0
+
+        def path_ok(_qs):
+            return ""
+
+    # Two local seeds: (1) straight from q_now, (2) elbow-out J1 > 0 bias matching Alex's demos
+    q_bias = q_now.copy()
+    q_bias[0] = max(float(q_now[0]), 0.20)
+    seed_specs = ((q_now, 0.05), (q_bias, 0.18))
+
+    out = []
+    found_any = False
+    for pre, quat in targets:
+        if found_any:
+            out.append("not needed")
+            continue
+        T_goal = np.eye(4)
+        T_goal[:3, :3] = Rotation.from_quat(quat).as_matrix()
+        T_goal[:3, 3] = np.asarray(pre, dtype=float)
+
+        cands = []
+        for q_rest, gain in seed_specs:
+            got_q, _why = chain.ik(
+                T_goal, q_now, T_tip_tool, q_rest=q_rest, rest_gain=gain
+            )
+            if got_q is None:
+                continue
+            q = q_now + grasp._wrap(np.asarray(got_q, dtype=float) - q_now)
+            if np.any(q < lo) or np.any(q > hi):
+                continue
+            dq = np.abs(q - q_now)
+            change = float(np.max(dq[:6]))
+            if change > limit:
+                continue
+            if all(np.max(np.abs(grasp._wrap(q - c[0]))) > DEDUP_RAD for c in cands):
+                cands.append((q, change))
+        cands.sort(key=lambda c: c[1])
+
+        if scene is None:
+            if not cands:
+                out.append("fast local IK: no candidate")
+                continue
+            q, change = cands[0]
+            w = wrist(grasp, route_check, stream, model, q, pre, quat, p_grasp, raise_m,
+                      min_elbow, path_ok)  # fmt: skip
+            if "error" in w:
+                out.append(w["error"])
+                continue
+            out.append(([float(v) for v in q], float(change), w))
+            found_any = True
+            continue
+
+        kept = []
+        for q, change in cands:
+            c = clearance(spheres, q, scene["goal_boxes"])
+            if c[0] < clear:
+                continue
+            w = wrist(grasp, route_check, stream, model, q, pre, quat, p_grasp, raise_m,
+                      min_elbow, path_ok)  # fmt: skip
+            if "error" in w:
+                continue
+            kept.append(([float(v) for v in q], float(change), w, c))
+        if kept:
+            out.append(kept)
+            found_any = True
+        else:
+            out.append("fast local IK: no clear candidate")
+
+    return out if found_any else None
 
 
 def main():

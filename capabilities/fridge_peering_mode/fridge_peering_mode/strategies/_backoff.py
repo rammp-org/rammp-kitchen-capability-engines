@@ -78,7 +78,9 @@ def _local_backoff_knots(urdf: str, q0: np.ndarray, shift: np.ndarray) -> np.nda
     from .. import kin
 
     chain = kin.Chain(urdf)
-    T0 = chain.fk(q0)
+    T0 = np.asarray(chain.fk(q0), dtype=float)
+    if T0.ndim == 3:
+        T0 = T0[0]
     n_steps = 10
     q = q0.copy()
     qs = [q.copy()]

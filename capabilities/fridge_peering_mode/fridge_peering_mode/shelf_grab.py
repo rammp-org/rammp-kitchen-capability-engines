@@ -103,7 +103,7 @@ PRE_CLEAR_M = 0.03
 # PRE_KEEP: enough candidates that the body check (pick_pre) has a choice of elbow: twin run 27
 # (229d2a3), the nearest three of 65 % all leaned half_arm_1 within 9.7-9.9 cm of the lap, the
 # 4th-10th (J1 near the aim's) 11 cm off it; 10 found in 2.4 s offline, 3 in 0.9 s
-PRE_KEEP = 10
+PRE_KEEP = 4
 PRE_PLANS = 3
 # the open gripper's cuRobo spheres reach this far along the jaw axis from the tool axis
 # (pre_grasp.SPHERES on gen_1_5: the finger links, 0.052 + 0.035); the fingers open across the
@@ -1273,6 +1273,18 @@ def presolve_pres(
     import subprocess
     import sys
     import time
+
+    from . import pre_grasp as _pg
+
+    t0 = time.monotonic()
+    try:
+        fast = _pg.solve_fast_local(
+            urdf, targets, q_now, consts, p_grasp, raise_m, min_elbow, scene=scene
+        )
+    except Exception:  # noqa: BLE001 -- any local error falls back cleanly to the child process
+        fast = None
+    if fast is not None:
+        return fast, time.monotonic() - t0
 
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
     data = pickle.dumps(

@@ -70,6 +70,13 @@ POLL_S = 0.02
 BRIM_RADIUS_M = 0.0843  # grab_container grasp.RING_RADIUS_M: the brim's outer radius
 # the brim found this far (level) from the container the scan placed: another container, refused
 BRIM_MATCH_M = 0.10
+# Continuous YOLO watch during the final approach: start predicting once the wrist camera is
+# within APPROACH_WATCH_DIST_M of the scan brim; latch as soon as an unclipped brim fills at least
+# APPROACH_BBOX_FRAC of the frame (2 agreeing frames, or 1 crisp frame >= APPROACH_FAST_BBOX_FRAC).
+APPROACH_WATCH_DIST_M = 0.65
+APPROACH_BBOX_FRAC = 0.18
+APPROACH_FAST_BBOX_FRAC = 0.25
+APPROACH_FAST_CONF = 0.60
 # the approach turned at most this far off the fridge's normal toward the gripper (a pinch from
 # further round scrapes the opening's side)
 SKEW_MAX_DEG = 20.0
@@ -456,9 +463,163 @@ class LocalBrim:
         self._detect_fn = detect_fn
         self._wrist = None
         self.down = ""
+        self._watch_lock = threading.Lock()
+        self._watch_stop: threading.Event | None = None
+        self._watch_thread: threading.Thread | None = None
+        self._approach_brim: Brim | None = None
 
     def set_wrist(self, wrist) -> None:
         self._wrist = wrist
+
+    def has_approach_brim(self) -> bool:
+        with self._watch_lock:
+            return self._approach_brim is not None
+
+    def stop_approach_watch(self) -> None:
+        with self._watch_lock:
+            ev, th = self._watch_stop, self._watch_thread
+            self._watch_stop, self._watch_thread = None, None
+        if ev is not None:
+            ev.set()
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(0.5)
+
+    def take_approach_brim(self) -> Brim | None:
+        """Stop the continuous approach watcher and return its latched Brim (or None)."""
+        self.stop_approach_watch()
+        with self._watch_lock:
+            got, self._approach_brim = self._approach_brim, None
+        return got
+
+    def start_approach_watch(self, c_scan, yaw_deg: float, log=lambda s: None) -> None:
+        """Continuously run local YOLO on incoming wrist frames during the final approach and
+        latch the first unclipped brim taking >= APPROACH_BBOX_FRAC of the frame."""
+        self.stop_approach_watch()
+        with self._watch_lock:
+            self._approach_brim = None
+        if self.down or self._detect_fn is not None:
+            return
+        if self._wrist is None or isinstance(self._wrist, NoWrist):
+            return
+        stop_ev = threading.Event()
+        c_scan_arr = np.asarray(c_scan, dtype=float)
+        th = threading.Thread(
+            target=self._watch_loop,
+            args=(c_scan_arr, float(yaw_deg), stop_ev, log),
+            name="brim_approach_watch",
+            daemon=True,
+        )
+        with self._watch_lock:
+            self._watch_stop = stop_ev
+            self._watch_thread = th
+        th.start()
+
+    def _watch_loop(self, c_scan: np.ndarray, yaw_deg: float, stop_ev: threading.Event, log) -> None:
+        try:
+            model = self._loader.get(checkpoint=lambda: None, timeout_s=2.0)
+            from grab_container import grasp
+        except Exception:  # noqa: BLE001 -- stationary detect handles errors cleanly
+            return
+        try:
+            from microwave_grab import brim_engine
+
+            lock = brim_engine.LOCK
+        except ImportError:
+            lock = None
+
+        a = grasp.grasp_orientation(yaw_deg)[:2, 2]
+        a = a / max(float(np.linalg.norm(a)), 1e-6)
+        cam = WristCameraAdapter(self._wrist)
+        last_stamp = None
+        hits: list[tuple] = []  # (ring, conf, bbox_frac)
+        t0 = time.monotonic()
+
+        while not stop_ev.is_set():
+            got = cam.frame(timeout=0.06, after=last_stamp)
+            if got is None:
+                continue
+            bgr, dm = got
+            last_stamp = cam.stamp
+            try:
+                R_cam, t_cam = cam.pose_in_base(last_stamp)
+                intr = cam.intrinsics()
+            except Exception:  # noqa: BLE001
+                continue
+            # Only predict during the final approach (within APPROACH_WATCH_DIST_M of scan brim)
+            if float(np.linalg.norm(t_cam - c_scan)) > APPROACH_WATCH_DIST_M:
+                continue
+            try:
+                if lock is not None:
+                    with lock:
+                        res = model.predict(
+                            bgr, conf=grasp.CONF, retina_masks=True, verbose=False
+                        )[0]
+                else:
+                    res = model.predict(
+                        bgr, conf=grasp.CONF, retina_masks=True, verbose=False
+                    )[0]
+            except Exception:  # noqa: BLE001
+                continue
+            if res.masks is None or res.boxes is None or len(res.boxes) == 0:
+                continue
+            classes = res.boxes.cls.tolist()
+            idx = [i for i, c in enumerate(classes) if res.names[int(c)] == grasp.GRAB_CLASS]
+            if not idx:
+                continue
+            best = max(idx, key=lambda i: float(res.boxes.conf[i]))
+            conf = float(res.boxes.conf[best])
+            m = res.masks.data[best].cpu().numpy() > 0.5
+            if mask_clipped(m):
+                continue
+            h_img, w_img = m.shape[:2]
+            xyxy = res.boxes.xyxy[best].cpu().numpy()
+            bbox_frac = float(
+                max(0.0, xyxy[2] - xyxy[0]) * max(0.0, xyxy[3] - xyxy[1])
+            ) / max(float(h_img * w_img), 1.0)
+            if bbox_frac < APPROACH_BBOX_FRAC:
+                continue
+            ring = grasp.ring_in_frame(m, dm, intr, R_cam, t_cam)
+            if isinstance(ring, str):
+                continue
+            c_xy, r_fit, h_fit, rms = ring
+            if float(np.linalg.norm(np.asarray(c_xy, float) - c_scan[:2])) > BRIM_MATCH_M:
+                continue
+            hits.append((ring, conf, bbox_frac))
+            fast_ok = bbox_frac >= APPROACH_FAST_BBOX_FRAC and conf >= APPROACH_FAST_CONF
+            if not fast_ok and len(hits) < 2:
+                continue
+            use = hits[-2:] if len(hits) >= 2 else hits
+            edges = np.array([[*(c - r * a), h] for (c, r, h, _), _, _ in use])
+            edge = np.median(edges, axis=0)
+            spread = float(np.max(np.linalg.norm(edges - edge, axis=1)))
+            if len(use) >= 2 and spread > float(getattr(grasp, "AGREE_M", 0.025)):
+                hits = hits[-1:]
+                continue
+            r_med = float(np.median([r for (_, r, _, _), _, _ in use]))
+            y = math.radians(yaw_deg)
+            centre = np.array([edge[0] + r_med * math.cos(y), edge[1] + r_med * math.sin(y), edge[2]])
+            brim = Brim(
+                edge=edge,
+                radius=r_med,
+                centre=centre,
+                evidence={
+                    "radius": r_med,
+                    "spread_m": spread,
+                    "fit_rms_m": max(rms for (*_, rms), _, _ in use),
+                    "conf": min(c for _, c, _ in use),
+                    "bbox_frac": round(max(bf for _, _, bf in use), 3),
+                    "frames": len(use),
+                    "source": "approach_watch",
+                },
+            )
+            with self._watch_lock:
+                self._approach_brim = brim
+            log(
+                f"grab: brim YOLO latched on approach in {time.monotonic() - t0:.2f} s "
+                f"(bbox {brim.evidence['bbox_frac'] * 100:.0f}%, conf {brim.evidence['conf']:.2f}, "
+                f"frames {len(use)})"
+            )
+            return
 
     def warm(self) -> None:
         try:
@@ -647,11 +808,23 @@ class ContainerStrategy:
             self._libs_in = (grasp, scene, stream)
         return self._libs_in
 
+    @property
+    def settle(self) -> bool:
+        """Skip stationary settle when continuous approach YOLO already latched an unclipped brim."""
+        return not (
+            isinstance(self.detector, LocalBrim) and self.detector.has_approach_brim()
+        )
+
+    def stop_watch(self) -> None:
+        if isinstance(self.detector, LocalBrim):
+            self.detector.stop_approach_watch()
+
     def warm(self, item, front, cfg, env=None) -> None:
         """Import grab_container's modules (their first import takes seconds) and ask the detector
-        to warm; once per item. With no detect_brim (the take-out, the module's Fallback) and the
-        move out ending on the pre-look (env.q_pre): the take-out planned from there while the arm
-        moves (shelf_grab.take_out_ahead; reviewer-9: 5 s after the move out, the warm idle)."""
+        to warm; once per item. With LocalBrim, also starts continuous YOLO watching during the
+        final approach so an unclipped brim >= 18-25% frame area is latched with 0 s wait. With no
+        detect_brim (the take-out, the module's Fallback) and the move out ending on the pre-look
+        (env.q_pre): the take-out planned from there while the arm moves."""
         if item.item_id not in self._warmed:
             self.libs()
             self.detector.warm()
@@ -659,6 +832,17 @@ class ContainerStrategy:
             if down and not self.no_detector:  # the take-out from the grasp's start, no wait there
                 self.no_detector = down
             self._warmed.add(item.item_id)
+        if (
+            not self.no_detector
+            and isinstance(self.detector, LocalBrim)
+            and env is not None
+            and not isinstance(env.wrist, NoWrist)
+        ):
+            self.detector.set_wrist(env.wrist)
+            n = front_axes(front)[0]
+            yaw = math.degrees(math.atan2(float(n[1]), float(n[0])))
+            c_scan = brim_centre_scan(item, front, {**PARAMS, **cfg})
+            self.detector.start_approach_watch(c_scan, yaw)
         self._plan_ahead(item, front, cfg, env)
 
     def _plan_ahead(self, item, front, cfg, env) -> None:
@@ -734,9 +918,15 @@ class ContainerStrategy:
         if hasattr(self.detector, "set_wrist") and env is not None:
             self.detector.set_wrist(env.wrist)
         urdf = self.robot_description() if self.robot_description is not None else None
-        brim = None
+        brim = (
+            self.detector.take_approach_brim()
+            if isinstance(self.detector, LocalBrim)
+            else None
+        )
+        if brim is not None:
+            log(f"grab: using brim latched on approach (0.0 s wait): {brim.evidence}")
         backed = 0
-        while True:
+        while brim is None:
             if execute and isinstance(self.detector, LocalBrim) and backed < BACKOFF_MAX_STEPS:
                 clipped, edges = self.detector.check_clipped(ctx.checkpoint, log)
                 if clipped:
