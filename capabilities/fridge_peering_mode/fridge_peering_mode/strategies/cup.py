@@ -194,11 +194,13 @@ class CupStrategy:
         else:
             place_motion, collision_world = self.libs.pm, self.libs.cw
         look = look if look is not None else look_from(self.wrist)
+        urdf = self.robot_description() if self.robot_description is not None else None
         q_start = np.asarray(arm.raw_joints(), dtype=float)
         try:
             out = cup_grab.grab_cup(
                 item, front, cfg, arm, ctx, log, self.execute, above, look,
                 world=self.world, libs=self.libs, prep=lambda: self._prepared(item, ctx, log),
+                urdf=urdf,
             )  # fmt: skip
         except (place_motion.Refused, collision_world.InvalidGeometry) as e:
             from ..shelf_grab import _moved

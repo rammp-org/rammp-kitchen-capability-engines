@@ -561,7 +561,7 @@ def shapes(cands, judge, roomy_deg, floor_deg, why):
 
 
 def grab_cup(item, front, cfg, arm, ctx, log, execute, above, look, world=None, libs=None,
-             prep=None) -> dict:  # fmt: skip
+             prep=None, urdf=None) -> dict:  # fmt: skip
     """The cup grabbed by its handle (module doc). `look(prompts, threshold) -> (WristLook, '') or
     (None, why)`: one segmentation of the wrist camera where the arm is now. `libs`: a namespace
     of handle, checks, actions, config, D (drinking()'s) and pm, cw, take_out (microwave_grab's
@@ -575,20 +575,63 @@ def grab_cup(item, front, cfg, arm, ctx, log, execute, above, look, world=None, 
         lib, place_motion, collision_world, take_out = libs, libs.pm, libs.cw, libs.take_out
     with drinking_log(log):
         return _grab_cup(item, front, cfg, arm, ctx, log, execute, above, look, world, lib,
-                         place_motion, collision_world, take_out, prep)  # fmt: skip
+                         place_motion, collision_world, take_out, prep, urdf=urdf)  # fmt: skip
+
+
+def _handle_mask_clipped(item, front, seg, thr: float) -> list[str]:
+    """Check if the cup's handle mask is missing or touches the image border."""
+    from .strategies._backoff import mask_clipped
+
+    labels = np.asarray(seg.labels)
+    keep = on_ring(item, front, seg, lambda _s: None)
+    best_mask, best_score = None, -1.0
+    fallback_mask, fallback_score = None, -1.0
+    for mid, label, score, _box in seg.dets or ():
+        sc = float(score)
+        if sc < thr:
+            continue
+        m = labels == int(mid)
+        if sc > fallback_score:
+            fallback_mask, fallback_score = m, sc
+        if keep(m, label, sc) and sc > best_score:
+            best_mask, best_score = m, sc
+    chosen = best_mask if best_mask is not None else fallback_mask
+    if chosen is None:
+        return ["not_seen"]
+    return mask_clipped(chosen)
 
 
 def _grab_cup(item, front, cfg, arm, ctx, log, execute, above, look, world, lib, place_motion,
-              collision_world, take_out, prep=None) -> dict:  # fmt: skip
+              collision_world, take_out, prep=None, urdf=None) -> dict:  # fmt: skip
     from .shelf_grab import GrabRefused
+    from .strategies._backoff import BACKOFF_MAX_STEPS, BACKOFF_STEP_M, step_back_ee
 
     D = lib.D()
     G = D.grasp
     if look is None:
         raise GrabRefused("no wrist camera look for the cup's handle")
-    seg, why = look([str(p) for p in D.handle.prompts], float(D.handle.score_threshold))
+    prompts = [str(p) for p in D.handle.prompts]
+    thr = float(D.handle.score_threshold)
+    seg, why = look(prompts, thr)
     if seg is None:
         raise GrabRefused(f"the last look for the cup's handle: {why}")
+    # If the handle mask is cut off at the image border (or not seen yet), back EE 8 cm straight
+    # out of the fridge and re-segment until the full handle is cleanly inside the frame.
+    if execute:
+        for step in range(BACKOFF_MAX_STEPS):
+            ctx.checkpoint()
+            edges = _handle_mask_clipped(item, front, seg, thr)
+            if not edges:
+                break
+            log(
+                f"grab: cup handle mask clipped ({', '.join(edges)}) -- backing EE "
+                f"{BACKOFF_STEP_M * 100:.0f} cm ({step + 1}/{BACKOFF_MAX_STEPS})"
+            )
+            if not step_back_ee(arm, front, BACKOFF_STEP_M, ctx=ctx, log=log, urdf=urdf):
+                break
+            seg2, why2 = look(prompts, thr)
+            if seg2 is not None:
+                seg = seg2
     ctx.checkpoint()
     # drinking's first pick step from here, the finder, the arm shape and its plan meanwhile; a
     # refusal (nothing moved) opens them again to where they were

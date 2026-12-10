@@ -56,6 +56,7 @@ from .. import shelf_grab as sg
 from ..items import from_front
 from ..obstacles import front_axes
 from . import NoWrist
+from ._backoff import BACKOFF_MAX_STEPS, BACKOFF_STEP_M, mask_clipped, step_back_ee
 
 # grab_container's node and the action this strategy needs on it (not there yet: proposed to its
 # owner, docs/grab-pipeline-spec.md "D: container")
@@ -213,6 +214,37 @@ class GrabContainerBrim:
                 self._type, self._server
             )
         return self._type, self._client
+
+    def check_clipped(self, checkpoint, log) -> tuple[bool, list[str]]:
+        """Quick 1-frame YOLO check on the latest upright wrist frame: returns (clipped, edges)
+        where clipped is True if the best brim mask touches the image border (or no brim seen)."""
+        if self.down or self._detect_fn is not None:
+            return False, []
+        if self._wrist is None or isinstance(self._wrist, NoWrist):
+            return False, []
+        try:
+            model = self._loader.get(checkpoint=checkpoint)
+        except NoDetector:
+            return False, []
+        cam = WristCameraAdapter(self._wrist)
+        got = cam.frame(timeout=1.5)
+        if got is None:
+            return False, []
+        bgr, _dm = got
+        try:
+            from microwave_grab import brim_engine
+
+            with brim_engine.LOCK:
+                res = model.predict(bgr, conf=0.35, retina_masks=True, verbose=False)
+        except ImportError:
+            res = model.predict(bgr, conf=0.35, retina_masks=True, verbose=False)
+        if not res or res[0].masks is None or len(res[0].masks.data) == 0:
+            return True, ["not_seen"]
+        boxes = res[0].boxes
+        best_i = int(boxes.conf.argmax().item()) if boxes is not None and len(boxes) else 0
+        mask = res[0].masks.data[best_i].cpu().numpy() > 0.5
+        edges = mask_clipped(mask)
+        return bool(edges), edges
 
     def detect(self, yaw_deg: float, checkpoint, log) -> Brim:
         if self.down:
@@ -434,6 +466,37 @@ class LocalBrim:
         except NoDetector as e:
             self.down = str(e)
 
+    def check_clipped(self, checkpoint, log) -> tuple[bool, list[str]]:
+        """Quick 1-frame YOLO check on the latest upright wrist frame: returns (clipped, edges)
+        where clipped is True if the best brim mask touches the image border (or no brim seen)."""
+        if self.down or self._detect_fn is not None:
+            return False, []
+        if self._wrist is None or isinstance(self._wrist, NoWrist):
+            return False, []
+        try:
+            model = self._loader.get(checkpoint=checkpoint)
+        except NoDetector:
+            return False, []
+        cam = WristCameraAdapter(self._wrist)
+        got = cam.frame(timeout=1.5)
+        if got is None:
+            return False, []
+        bgr, _dm = got
+        try:
+            from microwave_grab import brim_engine
+
+            with brim_engine.LOCK:
+                res = model.predict(bgr, conf=0.35, retina_masks=True, verbose=False)
+        except ImportError:
+            res = model.predict(bgr, conf=0.35, retina_masks=True, verbose=False)
+        if not res or res[0].masks is None or len(res[0].masks.data) == 0:
+            return True, ["not_seen"]
+        boxes = res[0].boxes
+        best_i = int(boxes.conf.argmax().item()) if boxes is not None and len(boxes) else 0
+        mask = res[0].masks.data[best_i].cpu().numpy() > 0.5
+        edges = mask_clipped(mask)
+        return bool(edges), edges
+
     def detect(self, yaw_deg: float, checkpoint, log) -> Brim:
         if self.down:
             raise NoDetector(self.down)
@@ -562,10 +625,11 @@ class ContainerStrategy:
     move_out_gripper = 0.35
 
     def __init__(self, detector, libs=None, presolve="default", execute=True, world=None,
-                 base_ok=None, take_out=None, **_):  # fmt: skip
+                 base_ok=None, take_out=None, robot_description=None, **_):  # fmt: skip
         self.detector, self._libs_in = detector, libs
         self.execute = bool(execute)
         self.world, self.base_ok = world, base_ok or (lambda: None)
+        self.robot_description = robot_description
         # shelf_grab.grab_selected's stand-in (tests); the take-out when there is no detect_brim
         self._take_out = take_out or sg.grab_selected
         self.no_detector = ""  # why the brim detector can't be asked: the take-out from then on
@@ -669,15 +733,42 @@ class ContainerStrategy:
         ctx.progress("detect", 0.0, f"{cls.capitalize()}: finding its brim")
         if hasattr(self.detector, "set_wrist") and env is not None:
             self.detector.set_wrist(env.wrist)
-        try:
-            brim = self.detector.detect(yaw0, ctx.checkpoint, log)
-        except NoDetector as e:
-            self.no_detector = str(e)
-            return self._fallback(item, front, cfg, arm, ctx, log, above, self.no_detector)
-        except BrimNotFound as e:
-            raise sg.GrabRefused(
-                f"the {cls}'s brim isn't seen from here ({e}): check it is in view, then Grab again"
-            ) from e
+        urdf = self.robot_description() if self.robot_description is not None else None
+        brim = None
+        backed = 0
+        while True:
+            if execute and isinstance(self.detector, LocalBrim) and backed < BACKOFF_MAX_STEPS:
+                clipped, edges = self.detector.check_clipped(ctx.checkpoint, log)
+                if clipped:
+                    log(
+                        f"grab: {cls} brim mask clipped ({', '.join(edges)}) -- backing EE "
+                        f"{BACKOFF_STEP_M * 100:.0f} cm ({backed + 1}/{BACKOFF_MAX_STEPS})"
+                    )
+                    if step_back_ee(arm, front, BACKOFF_STEP_M, ctx=ctx, log=log, urdf=urdf):
+                        backed += 1
+                        tool = np.asarray(arm.get_state()["ee_pos"][:3], dtype=float)
+                        yaw0, _ = approach_yaw(c_scan, tool, front)
+                        continue
+            try:
+                brim = self.detector.detect(yaw0, ctx.checkpoint, log)
+                break
+            except NoDetector as e:
+                self.no_detector = str(e)
+                return self._fallback(item, front, cfg, arm, ctx, log, above, self.no_detector)
+            except BrimNotFound as e:
+                if execute and isinstance(self.detector, LocalBrim) and backed < BACKOFF_MAX_STEPS:
+                    log(
+                        f"grab: {cls} brim not fitted ({e}) -- backing EE "
+                        f"{BACKOFF_STEP_M * 100:.0f} cm ({backed + 1}/{BACKOFF_MAX_STEPS})"
+                    )
+                    if step_back_ee(arm, front, BACKOFF_STEP_M, ctx=ctx, log=log, urdf=urdf):
+                        backed += 1
+                        tool = np.asarray(arm.get_state()["ee_pos"][:3], dtype=float)
+                        yaw0, _ = approach_yaw(c_scan, tool, front)
+                        continue
+                raise sg.GrabRefused(
+                    f"the {cls}'s brim isn't seen from here ({e}): check it is in view, then Grab again"
+                ) from e
         centre = brim.centre if brim.centre is not None else c_scan
         off_scan = scan_miss(brim, c_scan, yaw0)
         self.last.update(

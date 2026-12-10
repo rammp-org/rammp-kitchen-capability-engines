@@ -84,7 +84,7 @@ CAN_RAISE_FLOOR_M = 0.005  # the can's raise at least this, however little room 
 CAN_RAISE_MAX_M = 0.02  # grab_raise_m's cap (Alex 12-08: "a cm or so to leave the fridge")
 # the can's push is guarded (grab_stream): over grab_palm_contact_n within GUARD_LAST_M of its end
 # is the palm on the can, arrived (stop, close); #142's 12 N stop is a failure only before that
-GUARD_LAST_M = 0.03
+GUARD_LAST_M = 0.05
 # the streamed push and raise checked against the gripper's true size (pre_grasp.TRUE_SIZE: its
 # meshes' hulls) with this margin; PRE_CLEAR_M is for the cuRobo-planned move only
 PATH_CLEAR_M = 0.01
@@ -119,7 +119,7 @@ PARAMS = {
     "grab_mode": "grasp",
     "grab_reach_min_m": 0.70,
     "grab_reach_max_m": 1.15,
-    "grab_can_depth_m": 0.015,
+    "grab_can_depth_m": 0.045,
     "grab_can_lateral_m": 0.0,
     "grab_min_raise_m": 0.01,
     "grab_raise_m": 0.015,
