@@ -68,7 +68,7 @@ import json
 import threading
 import time
 from contextlib import contextmanager
-from math import hypot
+from math import atan2
 from pathlib import Path
 
 import numpy as np
@@ -552,6 +552,7 @@ class Capability(CapabilityEngine):
         }
         self.state_dir = Path(self.cfg["state_dir"])
         self._stopped_grasp = None
+        self._take_reach = None  # the cavity stand-off of the last take-out planned: tried first the next time
         self.get_logger().info(
             f"allow_execute={self.cfg['allow_execute']}: "
             + ("the arm WILL move on execute goals" if self.cfg["allow_execute"] else "every goal is a dry run")
@@ -1438,6 +1439,8 @@ class Capability(CapabilityEngine):
             **c,
             "straight_insertion": bool(motion_params.get("straight_insertion", bool(cavity))),
             "before_command": self._clear_stopped_grasp,
+            # the take-out ends with a carry home (_return_home): a route must end where that can start
+            "carry_home": scene is not None and c.get("take_return_joints") is not None,
         }
         if "motion_speed_scale" in motion_params:
             scale = float(motion_params["motion_speed_scale"])
@@ -1518,11 +1521,21 @@ class Capability(CapabilityEngine):
                 minimum = collision_world.minimum_withdrawal(
                     cavity["oven"], np.asarray(rim["point"]), cand["heading"], place_motion.END_TOL + 0.005
                 )
-                cand, legs = take_out.plan_cavity_take_out(self.arm, model, q0, cand, c, minimum, ctx.checkpoint, log)
+                # the deep pre-grasp: MOUTH_STAND_OFF_M in front of the front face (RECESS in front of the frame plane)
+                mouth = collision_world.stand_off_outside(
+                    cavity["oven"],
+                    cand["target"],
+                    cand["heading"],
+                    microwave_detection.RECESS + take_out.MOUTH_STAND_OFF_M,
+                )
+                cand, legs = take_out.plan_cavity_take_out(
+                    self.arm, model, q0, cand, c, minimum, ctx.checkpoint, log, self._take_reach, mouth
+                )
+                self._take_reach = cand["reach_m"]
             else:
                 legs = take_out.plan_take_out(self.arm, model, q0, cand, c)
         except place_motion.Refused as error:
-            if inside_dock:
+            if inside_dock and not str(error).startswith("Move the chair "):
                 raise place_motion.Refused(f"The chair is in the zone; the planner refused: {error}") from error
             raise
         if cavity and execute:
@@ -1620,22 +1633,40 @@ class Capability(CapabilityEngine):
         if not execute:
             log("DRY RUN -- planned, nothing commanded")
             return {"executed": False, "plan": summary}
+        ahead = {}
+        if c["carry_home"]:
+
+            def carry_goal():  # while the approach runs: the carry's goal for the hand's tilt at the planned end
+                try:
+                    ahead.update(end=legs["out"][-1], goal=take_out.near_home(model, legs["out"][-1], home_shape))
+                except Exception as error:  # noqa: BLE001 -- _return_home solves it from the measured joints
+                    log(f"carry goal not solved ahead ({type(error).__name__}: {error})")
+
+            home_shape = c["take_return_joints"]
+            c["during_approach"] = carry_goal
         with _started("take-out", inside_dock):
             result = take_out.run_take_out(self.arm, model, q0, cand, legs, c, ctx, log)
         # the oven and its open door are still in the planner's world
-        if scene is not None and c.get("take_return_joints") is not None:
-            result["returned"] = self._return_home(model, c["take_return_joints"], c["take_exit_speed_scale"], ctx, log)
+        if c["carry_home"]:
+            result["returned"] = self._return_home(
+                model, c["take_return_joints"], c["take_exit_speed_scale"], ctx, log, ahead
+            )
         ctx.progress("done", 1.0)
         return {**result, "plan": summary}
 
-    def _return_home(self, model, shape, speed_scale, ctx, log):
+    def _return_home(self, model, shape, speed_scale, ctx, log, ahead=None):
         """After the withdrawal, with the container: a level carry planned by cuRobo (HOLD_LEVEL: the hand
         keeps the tilt it left the oven with) to near `shape` (take_return_joints: the home preset's joints), see
         take_out.near_home. The preset itself is refused from here: the hand's tilt at it is not this one. True if
         the arm got there. No such pose, or the planner refuses: the arm holds the container where the withdrawal
-        left it and the take-out still stands."""
+        left it and the take-out still stands. `ahead`: {end, goal} solved during the approach for the planned
+        withdrawal's end joints, used when the hand's tilt now is that one's (else solved again, ~2.5 s on the Orin)."""
         ctx.checkpoint()
-        goal = take_out.near_home(model, self.arm.raw_joints(), shape)
+        q = self.arm.raw_joints()
+        if ahead and "goal" in ahead and model.fk(q)[2, :3] @ model.fk(ahead["end"])[2, :3] > np.cos(np.radians(1)):
+            goal = ahead["goal"]
+        else:
+            goal = take_out.near_home(model, q, shape)
         if goal is None:
             log("return skipped (no wrist turn at take_return_joints gives the hand's tilt) -- holding in place")
             return False
@@ -1921,8 +1952,10 @@ class Capability(CapabilityEngine):
         shown = None
 
         def observe_odometry(msg):
-            twist = msg.twist.twist
-            stillness.observe(time.monotonic(), hypot(twist.linear.x, twist.linear.y), twist.angular.z)
+            pose = msg.pose.pose
+            q = pose.orientation
+            yaw = atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+            stillness.observe(time.monotonic(), pose.position.x, pose.position.y, yaw)
 
         self.create_action_subscription(Odometry, ODOM_TOPIC, observe_odometry, qos_profile_sensor_data)
 
@@ -2028,6 +2061,8 @@ class Capability(CapabilityEngine):
             ready = guide.accepts(press, now) if press is not None else False
             no_odometry = fit_only(now)
             message = guide.update(now, pose, still=still or no_odometry, fit_only=no_odometry, stamp=stamp)
+            if message != shown:
+                log(f"dock fit: {np.round(pose, 3).tolist()}, inside {record['inside']}, chair still {still}")
             show(message)
             if message != dock_guide.READY or (ui is not None and not ready):
                 continue
@@ -2040,6 +2075,7 @@ class Capability(CapabilityEngine):
             final, fault, waiting = locate(camera, final_frames, cfg["timeout_s"], final_span)
             now = time.monotonic()
             stationary = stillness.still_since(now, final_started) or (no_odometry and fit_only(now))
+            final_pose = None
             if final is not None and now < guide.deadline and stationary:
                 final_record = self._check_dock(final["fit"], log, refuse=False, persist=False)
                 final_pose = tuple(final_record["pose"].values())
@@ -2051,6 +2087,11 @@ class Capability(CapabilityEngine):
                 ):
                     self._save("last_dock.json", final_record)
                     return final, final_record
+            log(
+                f"dock fit: the check after Take out did not pass (fit {final is not None}, chair still {stationary}, "
+                f"before {np.round(pose, 3).tolist()}, now "
+                f"{None if final_pose is None else np.round(final_pose, 3).tolist()}): back to lining up"
+            )
             # Confirmation never carries over to a different or lost dock.
             guide.update(time.monotonic(), fault=fault, locating=waiting)
 
