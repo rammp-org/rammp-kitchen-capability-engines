@@ -235,3 +235,23 @@ def test_a_stop_during_a_look_goes_through_and_a_bad_frame_is_a_look_that_found_
     assert logged == []  # a Stop isn't a failed look
     assert C.grab_and_look(Cam(RuntimeError("no RGB-D frames")), logged.append) == (None, None)
     assert len(logged) == 1 and "look failed" in logged[0]
+
+
+def test_one_look_never_places_the_box_two_that_agree_do():
+    """A fix only (two looks that agree), not the open's first-look placement (#220): one scene look can take the
+    fridge's inside wall for the door, and the box would jump when the fix came."""
+    from fridge_hook.line_up import Tracker
+
+    chair = Chair(Pose2D(0.0, 0.0, 0.0))
+    wrong = door_seen(Pose2D(0.05, 0.0, math.radians(7.0)))  # a look 7 deg and 5 cm off
+    chair.guide.measured(wrong, chair.pose)
+    assert chair.guide.update(chair.pose).state == NO_POSE and chair.guide.target is None
+    for _ in range(2):
+        chair.guide.measured(door_seen(chair.pose), chair.pose)
+    assert chair.guide.update(chair.pose).state != NO_POSE
+    right = Chair(Pose2D(0.0, 0.0, 0.0))
+    for _ in range(2):
+        right.guide.measured(door_seen(right.pose), right.pose)
+    got, want = chair.guide.tracker.face_W, right.guide.tracker.face_W
+    assert (got.x, got.y, got.yaw) == pytest.approx((want.x, want.y, want.yaw), abs=1e-9)  # the wrong look left out
+    assert Tracker(lambda: None).first_look_places  # the open's guide still places at its first look

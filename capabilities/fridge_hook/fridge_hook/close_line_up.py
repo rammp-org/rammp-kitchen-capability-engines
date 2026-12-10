@@ -170,7 +170,10 @@ class Guide:
 
     def __init__(self, target: FridgeAt, T_base_arm, tolerance: Tolerance, odom, clock=time.monotonic):
         self.fridge, self.T_base_arm, self.tolerance, self.clock = target, T_base_arm, tolerance, clock
-        self.tracker = Tracker(odom, clock)
+        # placed by a fix only (two looks that agree), not the first look as the open's guide (#220): one scene look
+        # can take the fridge's inside wall for the door (12-10 twin: 15 deg where two agreeing looks gave 8), and
+        # the box then jumped 13 cm when the fix came
+        self.tracker = Tracker(odom, clock, first_look_places=False)
         self.target = None  # Target, once the tracker has fixed the face in odom
 
     def measured(self, door, P: Pose2D | None) -> None:
