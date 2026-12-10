@@ -120,6 +120,25 @@ def arm_poses(n=12):
     return [list(np.asarray(HOME) + rng.uniform(-1.0, 1.0, 7)) for _ in range(n)]
 
 
+@pytest.fixture(autouse=True)
+def no_lid_net(monkeypatch):
+    """No node here serves the look's lid net (perception/lid_net), whatever GPU and model the machine has: a
+    node built in a test loads none, and the look finds none, as without a GPU. A test of the net sets its own."""
+    from box_opening.perception import lid_net
+
+    monkeypatch.setattr(lid_net, "serve", lambda *a, **kw: None)
+    monkeypatch.setattr(lid_net, "ready", lambda *a, **kw: (None, "no lid net in the tests"))
+
+
+@pytest.fixture(autouse=True)
+def descents_at_the_runs_speed(monkeypatch):
+    """The runner's descents onto something (runner.CONTACT_LEGS) fly at the run's speed, as before they were held
+    at slow mode's: every timing these tests check stays the one they were written for. Its own test sets it."""
+    from box_opening.runtime import runner
+
+    monkeypatch.setattr(runner, "CONTACT_TIME_SCALE", 1.0)
+
+
 @pytest.fixture
 def approach_state():
     """runtime/approach's chain, root and body model put back after a test that sets them."""
