@@ -147,8 +147,8 @@ params:
   ui_line_up_style: ghost_top
   # ... lined up within these of where the 2026-12-09 20:08 open stood (line_up.REF); provisional
   line_up_along_m: 0.05
-  line_up_across_m: 0.04
-  line_up_yaw_deg: 3.0
+  line_up_across_m: 0.08
+  line_up_yaw_deg: 6.0
   line_up_timeout_s: 300.0
   open_step_through: false
   data_dir: /fridge_data

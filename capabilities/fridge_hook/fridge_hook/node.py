@@ -188,11 +188,13 @@ PARAMS = {
     # Open the door (or Open anyway). Off by default; needs ramms_ui_tools in the image
     "ui_line_up": False,
     "ui_line_up_style": "ghost_top",  # line_up.STYLES: ghost_top (both), ghost, top, gauges, arrow
-    # lined up: the chair within these of where the 2026-12-09 20:08 open stood (line_up.REF). Provisional: the 12-08
-    # 19:49 open opened the door 6.4 cm further out; ones 12 cm further left or turned 5.5 deg failed
+    # lined up: the chair within these of where the 2026-12-09 20:08 open stood (line_up.REF). Provisional and loose:
+    # the 12-08 19:49 open opened the door 6.4 cm further out; one 12 cm further left failed (the hook pull didn't
+    # plan). Loose as the microwave's guide found on the chair (12-09: 3-4 cm / 4 deg made the chair hard to line up,
+    # its opens worked 8 cm to the side): a tight box costs more than the open's own checks refusing a bad parking
     "line_up_along_m": 0.05,
-    "line_up_across_m": 0.04,
-    "line_up_yaw_deg": 3.0,
+    "line_up_across_m": 0.08,
+    "line_up_yaw_deg": 6.0,
     "line_up_timeout_s": 300.0,
     "open_early_empty_view_switch": False,
     # the side grasp's planning budget before any motion (s): 8 s on the desktop planner leaves ~1 s to spare on a
