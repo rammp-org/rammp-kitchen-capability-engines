@@ -143,7 +143,9 @@ params:
   # true only for attended runs, someone on the e-stop.
   allow_execute: false
   # An open from the UI first waits at the start pose while the person lines the chair up with the fridge, guided on
-  # the UI by the wrist camera (style: ghost_top, ghost, top, gauges or arrow), until they press Open the door.
+  # the UI by the wrist camera's handle looks (style: ghost_top, ghost, top, gauges or arrow on the wrist camera;
+  # floor_box: the scene camera with a box on the floor where the chair has to be and a map), until they press Open
+  # the door.
   ui_line_up: false
   ui_line_up_style: ghost_top
   # ... lined up within these of where the 2026-12-09 20:08 open stood (line_up.REF); provisional
