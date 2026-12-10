@@ -8,6 +8,7 @@ container:
   # :dev is mutable and overwritten on every merge to dev. A demo profile needs a release tag or
   # digest; `tier: demo-ready` is rejected without one.
   image: ghcr.io/rammp-org/rammp-kitchen-capability-engines/fridge_peering_mode:dev
+  runtime: nvidia
   network_mode: host
   ipc: host
   # The node's installed executable, never `ros2 launch` (sheppy appends --ros-args --params-file,
@@ -136,7 +137,7 @@ params:
   item_can_min_height_m: 0.115
   row_gap_m: 0.08
   scan_mode: "lookat"
-  lookat_target: "ahead"
+  lookat_target: "front"
   lookat_ahead_offset_m: 0.0
   lookat_max_shift_m: 0.1
   lookat_speed: 0.5
@@ -170,7 +171,7 @@ params:
   pan_twitch_speed: 15.0
   view_standoffs_m: [0.2, 0.45]
   view_margin_m: 0.03
-  grab_standoff_m: 0.3
+  grab_standoff_m: 0.36
   home_preset: "home"
   home_joints_rad: [0.4711, -2.0048, 3.1208, -2.1846, 0.0614, -1.1793, 1.2785]
   home_tol_deg: 2.0
@@ -246,12 +247,12 @@ params:
   grab_mode: grasp
   grab_reach_min_m: 0.7
   grab_reach_max_m: 1.15
-  grab_can_depth_m: 0.015
+  grab_can_depth_m: 0.055
   grab_can_lateral_m: 0.0
   grab_can_scene_offset_m: [0.0, -0.023, -0.021]
   grab_min_raise_m: 0.01
-  grab_raise_m: 0.015
-  grab_palm_contact_n: 5.0
+  grab_raise_m: 0.01
+  grab_palm_contact_n: 7.5
   grab_headroom_margin_m: 0.01
   grab_shelf_thickness_m: 0.02
   grab_curobo_shelf_clear_m: 0.02
@@ -280,11 +281,11 @@ params:
   grab_cup_handle_above_bottom_m: 0.058
   grab_cup_height_m: 0.17
   grab_cup_scene_offset_m: [0.008, -0.011, -0.005]
-  grab_cup_look_back_m: 0.05
+  grab_cup_look_back_m: 0.1
   grab_cup_as_can_extra_m: 0.01
   grab_container_brim_offset_m: [0.0, 0.0, 0.0]
-  grab_container_look_back_m: 0.3
-  grab_container_look_up_m: 0.15
+  grab_container_look_back_m: 0.35
+  grab_container_look_up_m: 0.12
 publishes:
   - /base/setpoint/twist
   - /fridge_peering_mode/status

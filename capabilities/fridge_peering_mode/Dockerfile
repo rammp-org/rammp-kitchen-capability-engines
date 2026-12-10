@@ -66,6 +66,11 @@ RUN mkdir -p src/rammp_drinking src/rammp_feeding \
     && rm /tmp/drinking.tar.gz /tmp/feeding.tar.gz
 COPY capabilities/fridge_peering_mode/ src/fridge_peering_mode/
 
+# Pre-bundle YOLOE-26m-seg weights + precomputed text embeddings so close-up can refinement works
+# offline with zero CLIP/MobileCLIP download on the robot.
+ADD https://github.com/ultralytics/assets/releases/download/v8.4.0/yoloe-26m-seg.pt /module_ws/share/fridge_peering_mode/models/yoloe-26m-seg.pt
+COPY capabilities/fridge_peering_mode/models/yoloe_can_pe.pt /module_ws/share/fridge_peering_mode/models/yoloe_can_pe.pt
+
 # /module_ws is an overlay on the base's /ros2_ws (the RAMMP interfaces); the
 # base's entrypoint sources its install/ automatically. The nightly base ships
 # rosdep's sources but no cache, so rosdep update first.
