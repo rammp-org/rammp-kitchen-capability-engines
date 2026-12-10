@@ -877,6 +877,17 @@ class Capability(UiGoalRetry, CapabilityEngine):
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
         )
         self.fpm_selected_pub = self.create_publisher(ObjectDetections, "~/selected_item", latched)
+        # Permanent latched subscription to /arm/robot_description so mid-action URDF lookups
+        # never create+destroy a transient subscription while MultiThreadedExecutor spins.
+        self._fpm_urdf = None
+        if not self.mock:
+            from std_msgs.msg import String
+
+            def _on_urdf(msg):
+                if getattr(msg, "data", ""):
+                    self._fpm_urdf = msg.data
+
+            self.create_subscription(String, "/arm/robot_description", _on_urdf, latched)
         moves = self.fpm_cfg["allow_execute"]
         self.get_logger().info(
             f"allow_execute={moves}: "
@@ -928,6 +939,15 @@ class Capability(UiGoalRetry, CapabilityEngine):
         except Exception:  # noqa: BLE001 -- never block super().stop()
             pass
         return super().stop()
+
+    def fpm_robot_description(self) -> str:
+        """Cached URDF from the permanent /arm/robot_description subscription, avoiding
+        RammpArm.robot_description()'s one-shot destroy_subscription() race with the executor."""
+        if self._fpm_urdf is not None:
+            return self._fpm_urdf
+        urdf = self.arm.robot_description()
+        self._fpm_urdf = urdf
+        return urdf
 
     def availability(self, instance_id, world_state):
         """Look Inside Fridge on a fridge; with arm motion off (not mock) offered unavailable, with
@@ -1226,7 +1246,12 @@ class Capability(UiGoalRetry, CapabilityEngine):
             return None
         self._fpm_base_ok()
         guard = session_guard(cfg, log)
-        arm = GuardedArm(self.arm, guard, speed_scale=float(cfg["curobo_speed_scale"]))
+        arm = GuardedArm(
+            self.arm,
+            guard,
+            speed_scale=float(cfg["curobo_speed_scale"]),
+            urdf_fn=self.fpm_robot_description,
+        )
 
         def p0():
             deadline = time.monotonic() + lookat_early.TF_WAIT_S

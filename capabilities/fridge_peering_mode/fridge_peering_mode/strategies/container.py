@@ -1137,8 +1137,13 @@ class ContainerStrategy:
                 _, p_grasp, _, R = grasp.grasp_targets(point, yaw)
                 q_now = np.asarray(arm.raw_joints(), dtype=float)
                 targets = sg.pre_targets(grasp, p_grasp, R)
+                urdf_xml = (
+                    self.robot_description()
+                    if self.robot_description is not None
+                    else arm.robot_description()
+                )
                 found, dt = self.presolve(
-                    arm.robot_description(),
+                    urdf_xml,
                     targets,
                     q_now,
                     {k: getattr(grasp, k) for k in sg.PRE_CONSTANTS},

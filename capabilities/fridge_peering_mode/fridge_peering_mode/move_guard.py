@@ -258,14 +258,29 @@ class GuardedArm:
     _REFUSED = ("go_to_ee_pose", "go_to_ee_poses", "go_to_joint_configs", "go_to_preset",
                 "move_joints", "move_cartesian")  # fmt: skip
 
-    def __init__(self, arm, guard: MoveGuard, joints=None, speed_scale=None):
+    def __init__(self, arm, guard: MoveGuard, joints=None, speed_scale=None, urdf_fn=None):
         self._arm, self.guard = arm, guard
         self._joints = joints
         self._speed = speed_scale
+        self._urdf_fn = urdf_fn
+        self._urdf = None
+        self._urdf_lock = threading.Lock()
         self._plans = {}  # goal key -> (start, plan): plan_to_joints' plans, for go_to_joint_config
         self._label = ("trajectory", "")
         self._error = ""
         self._free_ik = []  # plan_to_pose's plans' end joints: labelled when sent
+
+    def robot_description(self) -> str:
+        """Cached URDF string: avoids RammpArm.robot_description()'s one-shot
+        destroy_subscription() racing MultiThreadedExecutor.spin_once() mid-action."""
+        if self._urdf is not None:
+            return self._urdf
+        with self._urdf_lock:
+            if self._urdf is None:
+                self._urdf = (
+                    self._urdf_fn() if self._urdf_fn is not None else self._arm.robot_description()
+                )
+            return self._urdf
 
     def __getattr__(self, name):
         if name in GuardedArm._REFUSED:

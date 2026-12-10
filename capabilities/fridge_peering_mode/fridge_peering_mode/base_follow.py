@@ -1103,7 +1103,8 @@ class ApproachViews:
         self.guard = session_guard(cfg, log)
         if not isinstance(views._arm, GuardedArm):
             speed = float(cfg.get("curobo_speed_scale", rammp_arm.GO_TO_SPEED_SCALE))
-            views._arm = GuardedArm(views._arm, self.guard, speed_scale=speed)
+            urdf_fn = getattr(getattr(views, "_engine", None), "fpm_robot_description", None)
+            views._arm = GuardedArm(views._arm, self.guard, speed_scale=speed, urdf_fn=urdf_fn)
         # every trajectory's seconds as it is sent: the feed's grab ETA (grab_progress.py)
         self.guard.on_move = lambda s, label, kind: self._ui("grab_move", s, label)
 
