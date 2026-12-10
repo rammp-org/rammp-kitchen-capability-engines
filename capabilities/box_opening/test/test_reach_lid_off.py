@@ -10172,7 +10172,7 @@ def test_2026_11_30s_lid_is_carried_over_the_box_where_the_fingers_held_it_and_t
     # where the clear ends, and the carry starts: the lid's lowest point well over the canister on the map
     q = [float(v) for v in lift.legs[-1].traj.points[-1].positions]
     _xy, low = rlo._lid_along(ctx, [q], q)
-    assert 1000 * (low[0] - spot_z) == pytest.approx(120, abs=2) and low[0] - spot_z > canister + clear_table.UP_SLACK_M
+    assert 1000 * (low[0] - spot_z) == pytest.approx(130, abs=2) and low[0] - spot_z > canister + clear_table.UP_SLACK_M
     search = rlo.SpotSearch(ctx, cfg, None, None, tmap, table, spot_z, held=q)
     way = search.way(q)
     assert way.table_z == pytest.approx(spot_z)
@@ -10206,18 +10206,16 @@ def test_2026_11_30s_refusals_still_stand_where_the_lid_really_is_that_low_over_
     spot_z, _moved = rlo.setdown_table_z(ctx, flown.RUN1130_TABLE_Z, fix)
     q = [float(v) for v in lift.q_top]
     _xy, low = rlo._lid_along(ctx, [q], q)
-    assert 1000 * (low[0] - spot_z) == pytest.approx(120, abs=1.5)
+    assert 1000 * (low[0] - spot_z) == pytest.approx(130, abs=1.5)
     way = rlo.SpotSearch(ctx, cfg, None, None, tmap, flown.RUN1130_TABLE_Z, spot_z, held=q).way(q)
     d = ContainerPose(xyz=(0.65, -0.01, spot_z), yaw=0.0)
     carry, why = rlo.plan_carry(ctx, cfg, q, d, way=way, first=True)
-    assert carry is None and why.startswith("the carry (")
-    planned, walked = why.split("; walked: ")
-    assert "inside what it must keep from what stands near" in walked
-    assert "under the top it came off, over the open canister" in planned  # the planner's joint line: the canister
-    # over the canister, 20 mm under the lift's top: the lid's lowest point 18 mm under the top it came off
+    # at the 4 cm lift (the owner's 12-10, no clear after it) the carry from the lift's top plans
+    assert carry is not None and why is None
+    # over the canister, 45 mm under the 4 cm lift's top: the lid's lowest point 18 mm under the top it came off
     R, t = chain.fk(lift.q_top)
     quat = [float(v) for v in mat_to_quat_xyzw(np.asarray(R, float))]
-    down, _why = chain.straight_line(lift.q_top, [float(t[0]), float(t[1]), float(t[2]) - 0.020], quat)
+    down, _why = chain.straight_line(lift.q_top, [float(t[0]), float(t[1]), float(t[2]) - 0.045], quat)
     assert down is not None
     why = rlo.lid_low_over_box(ctx, down, lift.q_top)
     assert why == "the lid's lowest point would pass 18 mm under the top it came off, over the open canister"
