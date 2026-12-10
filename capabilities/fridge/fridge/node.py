@@ -81,6 +81,10 @@ def _schema(default):
 PARAMS = {
     "allow_execute": False,
     "data_dir": "/fridge_data",
+    # each run's debug files in data_dir: the run log (runs/<time>_<what>/: run.json, arm.npz, camera frames,
+    # console.log; close_base's plan.json and close.csv) and every detection frame (detections/). Off by default: the
+    # demo writes only the door files the next action reads back
+    "debug_files": False,
     # the arm's forward lean in its mount (deg): 0 (dojo) or 30 (flatbot, gen_1_5). Picks constants.MOUNTS
     "mount_tilt_deg": 0,
     # the open's grasp (constants.GRASPS): "side" (side_grasp.py: in along the door from the hinge side, one finger
@@ -110,9 +114,9 @@ PARAMS = {
     "chair_back_dir": list(constants.CHAIR_BACK_DIR),
     # go_to_start's pose: the arm's joints J1..J7 (deg)
     "start_joints_deg": list(constants.START_JOINTS_DEG),
-    # every run also records a rosbag into its run folder (bag.RunBag): the wrist camera this many times a second
-    # (~75 MB a minute at 1) and TF
-    "record_bag": True,
+    # record_bag: each run records a rosbag into its run folder (bag.RunBag): the wrist camera this many times a
+    # second (~75 MB a minute at 1) and TF. Off by default: the demo writes no recordings
+    "record_bag": False,
     "bag_frame_hz": 1.0,
     # ... and the scene camera's frames too (any of its topics "": not recorded), and boxer's 3D boxes ("": not)
     "scene_color_topic": "/scene_camera/color/image_raw",
@@ -346,6 +350,7 @@ class Capability(CapabilityEngine):
             self.cfg["grasp"],
             **{k: self.cfg[k] for k in constants.MEASURED},
         )
+        dc.set_debug_files(self.cfg["debug_files"])
         if self.cfg["handle_source"] not in ("depth", "sam3"):
             raise ValueError(f"handle_source must be 'depth' or 'sam3', not {self.cfg['handle_source']!r}")
         if self.cfg["door_normal"] in ("handle_model", "handle") and self.cfg["handle_source"] != "sam3":

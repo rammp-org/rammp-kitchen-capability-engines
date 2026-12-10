@@ -118,7 +118,7 @@ tilt it has at the start until the release.
    x, y at that height, the hand's orientation kept (only that it stays on its line is checked); none
    of it is collision-checked. A **dry run** stops here and returns the plan (target, pre-insert, side
    shift, heading, the transit's clearance, tilt, joint changes and travel, the approach's duration,
-   the line down, attempts); it is written to `state_dir/plans/` and `state_dir/last_plan.json`.
+   the line down, attempts); with `debug_files` on it is written to `state_dir/plans/` and `state_dir/last_plan.json`.
 1. **Execute** (only with `execute`): the arm must be ready to command (`not_ready()`) and within 1 deg
    of the plan's start. The side shift, cuRobo's transit and the line in run as planned and checked in
    **one** position-control motion (`approach_knots`), with no stop or check between them. It is timed
@@ -131,7 +131,7 @@ tilt it has at the start until the release.
    touches about 1.3 cm before the box does), hold `hold_press` below the contact. The descent passes
    where the glass should be at about `lower_speed`, and contact counts only while the commanded speed
    is at least 0.75 x the smaller of `lower_speed` and the descent's own peak speed; the descent is
-   recorded to `state_dir/descents/`. Then the release: the gripper opened to `RELEASE_OPEN` (0.5) in
+   recorded to `state_dir/descents/` (with `debug_files` on). Then the release: the gripper opened to `RELEASE_OPEN` (0.5) in
    place, still in impedance; the hand pitched `RELEASE_TILT_DEG` nose-down about the tool frame in
    impedance (planned from the measured joints, at `TILT_SPEED_SCALE` of the arm's joint speed) so the
    container slides off the fingers; a stop; out of impedance; and, in position control, the level line
@@ -173,7 +173,7 @@ from the hand's own heading.
    From its endpoint, local IK plans the straight insertion and lift. cuRobo then preplans
    the exit from that nominal lifted configuration before any motion is allowed.
    A **dry run** stops here and saves the cuRobo samples, timing and velocities alongside those
-   Cartesian paths in `state_dir/plans/take_out_*.json`. A planner failure refuses without a local
+   Cartesian paths in `state_dir/plans/take_out_*.json` (with `debug_files` on). A planner failure refuses without a local
    IK fallback.
 1. **Execute**. Set the gripper to `grip_open`, execute the exact cuRobo trajectory through the
    driver's `execute_joint_trajectory` in position control, at `take_approach_speed_scale` (default
@@ -345,17 +345,18 @@ The explicit `allow_execute` and goal `execute` gates apply to this move too.
 
 ## Per-run recording
 
-`record_bag` defaults to `true` for place, take-out, dry runs and mock runs. Each
+`record_bag` defaults to `false`. When on, it records place, take-out, dry runs and mock runs. Each
 accepted action creates `state_dir/runs/<action>_<UTC timestamp>_<unique id>/bag`
 (sqlite3 ROS 2 bag) and a sibling `run.json`. The existing `state_dir` volume keeps
 these across container restarts. A successful result includes `bag_path` and
 `recording_errors`; failed runs log their bag path before behavior begins.
 
-| Parameter      | Default | Meaning                                                       |
-| -------------- | ------- | ------------------------------------------------------------- |
-| `record_bag`   | `true`  | Record each action; startup failure refuses before motion     |
-| `bag_frame_hz` | `1.0`   | Maximum synchronized camera sets per second                   |
-| `bag_state_hz` | `25.0`  | Maximum joint, tool and gripper messages per second per topic |
+| Parameter      | Default | Meaning                                                                                                                             |
+| -------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `record_bag`   | `false` | Record each action; startup failure refuses before motion                                                                           |
+| `debug_files`  | `false` | Write the plans (`plans/`, `last_plan.json`) and descent CSVs (`descents/`) to `state_dir`; a failed write is logged, never refuses |
+| `bag_frame_hz` | `1.0`   | Maximum synchronized camera sets per second                                                                                         |
+| `bag_state_hz` | `25.0`  | Maximum joint, tool and gripper messages per second per topic                                                                       |
 
 Take-out records its configured wrist color image, color calibration and aligned
 depth together (timestamps within 50 ms), plus the SAM3 overlay at `bag_frame_hz`.

@@ -47,3 +47,10 @@ subscribes:
   # line-up waiting for the person ends when the screen no longer shows its question. The node's own
   # subscription, held only while an action runs
   - /ui_bridge_node/ue_connection
+  # hand_carry (the joystick's carry of the lid, tasks/hand_carry), only while it runs: the chair's joystick, the arm
+  # driver's stream status, and the MIB's state (self.base, the base in SHARED). Its stream's /setpoint/twist and
+  # self.base's /rammp/drive_command and /base/setpoint/twist are opened only during the carry, so not declared (as
+  # grab_container's self.arm streams)
+  - /rammp/joystick/xy_twist
+  - /stream_status
+  - /rammp/mib/status

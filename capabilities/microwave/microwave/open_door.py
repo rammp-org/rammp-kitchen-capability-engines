@@ -1556,7 +1556,7 @@ def run(
             if ok and execute:
                 return_home(ai)
         log.event("open", ok=ok, returned_home=RETURNED_HOME)
-        if ok and not execute and not view_only:
+        if ok and not execute and not view_only and dc.DEBUG_FILES:  # the run dir exists only with debug files on
             _save_plan(ai, log.dir, push)
         say(f"\nOPEN {'OK' if ok else 'STOPPED'}{'' if execute else ' (dry run)'}")
         return ok

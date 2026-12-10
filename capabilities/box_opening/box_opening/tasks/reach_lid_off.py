@@ -272,6 +272,11 @@ GRIP_BELOW_LID_M = 0.002
 # side. The open pads stand ~10 mm over the shut ones then (13.5 fully open):
 # they still come down above the lid.
 GRIP_SIDE_CLEAR_M = 0.010
+# ... and that width narrowed to this share of it (owner 2026-12-10: "sometimes if it is too big, we just tilt the
+# lid": the pads opened wide come down on the lid's rim and tip it; "maybe 80% of what it was"). The pink box's
+# 74.5 mm becomes 59.6, 7.8 mm off the 44 mm knob each side (GRIP_SIDE_CLEAR_M's 10 no longer holds): tonight's
+# grips were aimed within 1 mm of the knob
+GRIP_OPEN_SCALE = 0.8
 # ... and wider than that where the lid leaves room: the pads midway between the knob's edge and the
 # lid's (grip_open_cmd), 74.5 mm for the pink canister's 44 mm knob on its 105 mm lid — 15 mm clear
 # of the knob either side and 15 mm inside the lid's edge. Flatbot 2026-11-12 19:12:49: the press
@@ -823,10 +828,11 @@ def grip_open_cmd(model):
     between the knob's edge (model.button_diameter_m) and the lid's
     (model.lid_dims), never nearer the knob than GRIP_SIDE_CLEAR_M either
     side, on the 2F-85's about-linear aperture (_width_cmd); never wider
-    than fully open."""
+    than fully open. Narrowed to GRIP_OPEN_SCALE of that, never to less than the knob."""
     knob = float(model.button_diameter_m)
     lid = float(min(model.lid_dims[0], model.lid_dims[1]))
-    return _width_cmd(max(knob + 2.0 * GRIP_SIDE_CLEAR_M, 0.5 * (knob + lid)))
+    width = GRIP_OPEN_SCALE * max(knob + 2.0 * GRIP_SIDE_CLEAR_M, 0.5 * (knob + lid))
+    return _width_cmd(max(width, knob + 0.004))
 
 
 def _width_cmd(width):
@@ -1658,8 +1664,11 @@ def no_land_note(ctx, drop):
 # from the 0.6 m cabinet beside the box — with the camera 0.25 m over the box's rim. Not flown.
 # The grip's turn, as a share of the whole: the first of these the arm turns the hand by over the knob (the turn
 # in free air at the rise's top, the way down after it), the hand and the wrist kept out of what the scene camera
-# saw standing round the box (_grip_turn_check). 0: the press's own attitude, as before
-GRIP_TURN_TRIES = (1.0, 0.5, 0.0)
+# saw standing round the box (_grip_turn_check). 0: the press's own attitude, as before. Only 0 since 2026-12-09
+# (owner): the grip near the box keeps the press's attitude and the carry, planned by cuRobo to the set-down's
+# attitude (setdown_poses: the spot's yaw, toward_bowl), turns the hand on its way there. A grip turn the arm
+# refused had held the pads on the pressed button 5.5-7 s while the turns were tried
+GRIP_TURN_TRIES = (0.0,)
 
 
 def camera_heading(quat):
@@ -3075,7 +3084,7 @@ def solve_grip_way(ctx, cfg, button, tilt, q_from, lid_z, shifted=False):
         q_down = down.pts[-1] if down.pts else plan.slide_pts[-1]
         grip, why = grip_descent(chain, cfg, q_down, down.quat, lid_z, turn=f * asked, check=check if f else None)
         if grip is not None:
-            if f < 1.0 and abs(asked) > 1e-3:
+            if f < max(GRIP_TURN_TRIES) and abs(asked) > 1e-3:
                 log.info(
                     "[press_demo] the grip turns the hand %+.0f deg about the knob, not the %+.0f that heads the "
                     "wrist camera toward the box from the lid's spot (%s)"
@@ -3404,6 +3413,12 @@ class Carry:
 # fingers, the spring pressing on).
 SETDOWN_WATCH_M = SETDOWN_SLOW_M
 SETDOWN_FROM_CONTACT = True
+# The joystick's set-down (hand_carry_and_place): the user chose the spot and watches it, so whatever the lid meets
+# on the watched slow stretch is where it is let go, not only within SETDOWN_CREDIBLE_M of the plan. 2026-12-10
+# 11:56: the knob gripped at the press's touch, 39 mm over the cameras' lid top; the lid met the table 39 mm over
+# the plan, was read "not the table" and went back on the box. The settle (the arm catching up) still holds, and
+# nothing met by the touch's end still lets nothing go.
+HAND_SETDOWN_CREDIBLE_M = SETDOWN_WATCH_M
 # A watch that failed before it had the sent trajectory's heights finds where the slow stretch
 # begins by the joints the way down ends at (SetdownContact._descent_from): the sent point nearest
 # them, no further off than this on any joint (the set-down's lines are sent 2 mm a point, a few
@@ -3740,14 +3755,15 @@ class SetdownContact(PressContact):
         return out
 
 
-def watch_setdown(ctx, legs, carry):
+def watch_setdown(ctx, legs, carry, credible_m=None):
     """The set-down of `carry` (plan_carry's) watched as it flies in the
     execution `legs` begins (the first motion leg's stop_when): a
     SetdownContact on where the lid meets the table — SETDOWN_WATCH_M above
     where the plan puts that on, the execution's last stretch below there —
     cut where it meets with SETDOWN_FROM_CONTACT. Kept on the carry
     (carry.contact): the release asks it whether the lid met the table
-    (credible), and the reach_setdown row keeps its record. It is told the
+    (credible, within `credible_m` of the plan: SETDOWN_CREDIBLE_M by default), and the
+    reach_setdown row keeps its record. It is told the
     joints the slow stretch begins at (the way down's end): a watch that
     fails stops the descent from there, never the lift or the carry
     (SetdownContact.__call__). Returns it, or None: nothing to watch."""
@@ -3771,6 +3787,7 @@ def watch_setdown(ctx, legs, carry):
         expect + SETDOWN_WATCH_M,
         end,
         cut=SETDOWN_FROM_CONTACT,
+        credible_m=credible_m,
         slow_q=getattr(down, "goal_joints", None),
     )
     lead.stop_when = carry.contact
@@ -4375,7 +4392,7 @@ def grip_from_hold_turned(ctx, way, q_held, turn, check=None):
         if rise is None:
             whole = whole or why
             continue
-        if f < 1.0 and abs(turn) > 1e-3:
+        if f < max(GRIP_TURN_TRIES) and abs(turn) > 1e-3:
             log.info(
                 "[press_demo] the grip turns the hand %+.0f deg about the knob, not the %+.0f that heads the wrist "
                 "camera toward the box from the lid's spot (%s)"
@@ -5979,6 +5996,10 @@ def _close_and_carry(ctx, cfg, runner, eyes, ahead, quat, attempt, room, back_ou
         runner.note("reach_grip_result", ok=True, detail=said, attempt=attempt)
         log.info("[press_demo] LID GRIPPED — %s" % said)
         ctx.lid_lifted = lift  # the lid's way back onto the box, for a STOP before the carry (put_lid_back)
+        if getattr(ctx, "hand_carry", False):
+            # the user carries the lid with the joystick and says where it goes (tasks/hand_carry): none of the
+            # planned carry flies
+            return hand_carry_and_place(ctx, cfg, runner)
         if one:
             watch_setdown(ctx, from_top, carry)  # where the lid meets the table, watched
         # while the clear flies, the carry to the scene camera's best spot from where it ends (carry_ahead):
@@ -6023,6 +6044,138 @@ def _close_and_carry(ctx, cfg, runner, eyes, ahead, quat, attempt, room, back_ou
     if last.flown_traj is not None:
         rp._note_flight(runner, "reach_carry_flight", [lg.name for lg in merge_groups(flying)[-1]], last)
     return _release_and_home(ctx, cfg, runner, carry, drop, placed.tier, placed.home, None, search=search)
+
+
+def hand_carry_and_place(ctx, cfg, runner):
+    """--hand-carry, from the lift's top, the lid held (tasks/hand_carry's docstring): the joystick's carry; on
+    Place here the set-down straight down from where the hand stands, watched as every set-down is
+    (watch_setdown), and _release_and_home with the retreat back up to there, the joystick's path reversed and
+    home planned from its end. No Place here (the hand-over refused, its time, the stream refused): the lid goes
+    back on the box (put_lid_back). Returns the exit code."""
+    from box_opening.runtime import approach
+    from box_opening.tasks import hand_carry as hc
+
+    table_z = getattr(ctx, "hand_table_z", None)  # the scene camera's table the box stands on (reach_press)
+    if table_z is None:
+        return put_lid_back(ctx, cfg, runner, "the joystick's carry has no table height from the scene camera")
+    runner.note("hand_carry", stage="asked")
+    placed, path, why = hc.carry_by_hand(ctx, ctx.ear)
+    hc.fresh_joints(ctx.client)  # however it ended: the run's node heard no joint state while it streamed
+    runner.note("hand_carry", stage="placed" if placed else "ended", why=why, path_points=len(path))
+    if not placed:
+        return put_lid_back(ctx, cfg, runner, "the joystick's carry ended without Place here (%s)" % why)
+    # The counter's edges as keep-out boxes (press_demo.keep_out_counter) are not held against the set-down at the
+    # user's spot, its retreat and the way back: on a table with things on it the edge finder reads their sides as
+    # counter edges (snorlax 12-10 08:59: 8 "edges", one 74 mm deep, and the touch refused 1 mm into one's 25 mm
+    # padding). The hand goes no lower than SETDOWN_PAST_M under the table there, and lets go only where it felt
+    # the table (no let-go at the touch's end with nothing felt: _release_and_home, ctx.hand_carry). The chair and
+    # its user stay kept out. Put back as the run ends, for nothing after it
+    every = [b for bs in (getattr(ctx, "counter_boxes", None) or {}).values() for b in bs]
+    if every:
+        log.info("[press_demo] the joystick's set-down: the %d counter-edge keep-out boxes are not held" % len(every))
+    approach.set_obstacles([])
+    try:
+        return _hand_set_down(ctx, cfg, runner, path, table_z)
+    finally:
+        approach.set_obstacles(every)
+
+
+def _hand_set_down(ctx, cfg, runner, path, table_z):
+    """hand_carry_and_place's set-down, release, way back and home, from where Place here was pressed."""
+    from types import SimpleNamespace
+
+    from scipy.spatial.transform import Rotation
+
+    from box_opening.runtime import approach
+    from box_opening.tasks import hand_carry as hc
+
+    world = _full_world(ctx)
+    chain = approach._chain()
+    q = hc.fresh_joints(ctx.client)  # the carry streamed from its own process: the run's node heard nothing of it
+    R, p = chain.fk(q)
+    quat = [float(v) for v in Rotation.from_matrix(np.asarray(R, float)).as_quat()]
+    hover = [float(v) for v in p]
+    contact_z = tcp_z(float(table_z) + float(ctx.model.lid_dims[2]) - GRIP_BELOW_LID_M)
+    if hover[2] <= contact_z:
+        return put_lid_back(ctx, cfg, runner, "the hand stands below where the lid would meet the table")
+
+    def set_down_lines(at, over):
+        """The straight lines down from joints `at` over `over` (the hand there), to the touch past the table and
+        back up: (lines, None), or (None, why)."""
+        lines = []
+        for name, z in (
+            ("place:down", min(contact_z + SETDOWN_SLOW_M, over[2] - 0.005)),
+            ("place:touch", contact_z - hc.SETDOWN_PAST_M),
+            ("place:retreat", over[2]),
+        ):
+            pts, bad = chain.straight_line(at, [over[0], over[1], z], quat)
+            if pts is not None:
+                bad = dp.line_refusal(chain, pts)
+            if pts is None or bad is not None:
+                return None, "%s: %s" % (name, bad)
+            lines.append([[float(v) for v in pt] for pt in pts])
+            at = lines[-1][-1]
+        return lines, None
+
+    back = None  # the way back along the joystick's path to where a set-down does leave from
+    lines, why = set_down_lines(q, hover)
+    if lines is None:
+        # no straight line down from here (snorlax 12-10 11:04: arm_joint_6 on its limit): back along the user's own
+        # path, at the carry's height, to the nearest point a set-down leaves from, and down there
+        tried = 0
+        for xyz in reversed(path[:-1][:: hc.WAY_BACK_EVERY]):
+            over = [float(v) for v in xyz]
+            if over[2] <= contact_z:
+                continue
+            tried += 1
+            pts, bad = chain.straight_line(q, over, quat)
+            if pts is not None:
+                bad = dp.line_refusal(chain, pts)
+            if pts is None or bad is not None:
+                continue
+            got, _ = set_down_lines(pts[-1], over)
+            if got is not None:
+                back, lines = [[float(v) for v in pt] for pt in pts], got
+                log.info(
+                    "[press_demo] no straight set-down from where Place here was pressed (%s): the lid goes back "
+                    "%.0f mm along the way it came and down there"
+                    % (why, 1000 * float(np.linalg.norm(np.subtract(over, hover))))
+                )
+                hover = over
+                break
+        if lines is None:
+            return put_lid_back(
+                ctx,
+                cfg,
+                runner,
+                "no straight set-down from where Place here was pressed (%s), nor from %d points back along the way "
+                "it came" % (why, tried),
+            )
+    k_z = float(dp.fingertip_stiffness_z(chain, lines[0][-1]))
+    down_speed = max(float(cfg.setdown_speed), rp.free_line_speed(ctx))
+    legs = [
+        dp.compliant_line(ctx, "place:down", lines[0], quat, down_speed, world),
+        dp.compliant_line(ctx, "place:touch", lines[1], quat, PLACE_TOUCH_SPEED * hc.TOUCH_SPEED_SCALE, world),
+    ]
+    if back is not None:  # (in the same execution: the set-down's watch rides its last stretch, final)
+        legs.insert(0, dp.compliant_line(ctx, "lid:back-to-spot", back, quat, hc.WAY_BACK_SPEED, world))
+    drop = SimpleNamespace(xyz=[hover[0], hover[1], float(table_z)], lean_deg=0.0)
+    carry = Carry(legs, lines[2], quat, drop, over_m=hc.SETDOWN_PAST_M, k_z=k_z)
+    watch_setdown(ctx, legs, carry, credible_m=HAND_SETDOWN_CREDIBLE_M)
+    res = runner.run(legs, execute=True)
+    last = res[-1] if res else None
+    if not res or not all(r.ok for r in res):
+        log.info(
+            "[press_demo] STOP: the set-down from where Place here was pressed %s (%s) — the arm holds the lid"
+            % ("stopped" if last is not None and _started(last) else "did not start", last.detail if last else "")
+        )
+        if last is not None and _started(last):
+            rp.let_go(ctx)
+        return 1
+    # after the release, the retreat straight back up to where Place here was pressed and home planned from there
+    # while it flies (_release_and_home, nothing planned ahead). Owner 2026-12-10: not back along the joystick's
+    # path to where the lid was picked up first
+    return _release_and_home(ctx, cfg, runner, carry, drop, "joystick", None, None)
 
 
 # ---- the lid's spot, before the press --------------------------------------
@@ -6566,6 +6719,8 @@ def grip_ahead_rise(ctx, cfg, eyes, q_grip, quat, room=None):
     if lift is None:
         return None, why, None
     _abort_check(ctx)
+    if getattr(ctx, "hand_carry", False):
+        return lift, None, None  # the joystick carries the lid (tasks/hand_carry): no spot, no carry planned ahead
     return (
         lift,
         None,
@@ -7921,6 +8076,7 @@ def _release_and_home(ctx, cfg, runner, carry, drop, tier, home, why, search=Non
     # there, a spot the cameras measured, off the box: let go (LET_GO_AT_TOUCH_END)
     let_go_at_end = (
         LET_GO_AT_TOUCH_END
+        and not getattr(ctx, "hand_carry", False)  # the user's spot: nothing says the table is under it
         and not met
         and kept
         and refused is not None

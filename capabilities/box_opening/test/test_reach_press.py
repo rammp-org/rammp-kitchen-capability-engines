@@ -1577,7 +1577,7 @@ def test_a_box_no_look_plans_for_is_noted_in_the_record(ctx, monkeypatch, tmp_pa
     assert code == 1 and rec.events == [] and ctx.client.executed == []
     (note,) = _refusals(tmp_path)
     assert note["why"].startswith(
-        "no reach-out press plans for the scene camera's box (30 deg: the slide in (IK did " "not converge)"
+        "no reach-out press plans for the scene camera's box (30 deg: the slide in (IK did not converge)"
     )
     assert "[press_demo] STOP: %s; nothing moved" % note["why"] in capsys.readouterr().out
 
@@ -3542,6 +3542,80 @@ def test_without_one_lid_under_the_look_in_its_own_frame_there_are_no_heights_by
     out = capsys.readouterr().out
     assert "LOOK: no lid by the look pose's own frame (%s" % why in out
     assert "the aim goes by the find's top at 0.400 over the table at 0.279" in out
+
+
+@pytest.mark.parametrize(
+    "lids, top, why",
+    [
+        # 2026-12-08 21:43: the scene camera 84 mm off; the one lid in the frame is the lid, however far from the aim
+        ([(0.95, 0.279, (0.084, 0.0))], 0.279, None),
+        ([], None, "no lid in the look pose's frame (lid net)"),
+        ([(0.95, 0.279, (0.0, 0.0)), (0.6, 0.281, (0.2, 0.0))], None, "2 lids in the look pose's frame (lid net)"),
+    ],
+)
+def test_with_the_lid_net_ready_the_one_lid_in_the_frame_is_the_lid_under_the_look(
+    ctx, monkeypatch, tmp_path, capsys, lids, top, why
+):
+    from box_opening.perception import lid_net
+    from box_opening.perception import wrist_finder as wf
+
+    aimed = (0.66, -0.57, 0.40)
+    net = object()
+    monkeypatch.setattr(lid_net, "ready", lambda: (net, None))
+    monkeypatch.setattr(
+        lid_net, "lid_tops", lambda model, frame: [(c, z, (aimed[0] + x, aimed[1] + y)) for c, z, (x, y) in lids]
+    )
+    monkeypatch.setattr(wf, "find_container", lambda *a, **k: pytest.fail("the geometry finder ran"))
+    kept, _waits = _look_frame(monkeypatch)
+    got, row = _lid_under_look(ctx, tmp_path, aimed, 0.279)
+    assert got == top and row["why"] == why and row["by"] == "net" and row["table_z"] is None
+    assert kept == ["lid net: %d lids" % len(lids)]
+    if top is not None:
+        assert row["from_aimed_mm"] == pytest.approx(84.0)
+        assert "LOOK: the lid net has the lid 84 mm" in capsys.readouterr().out
+
+
+def test_without_the_lid_net_the_geometry_finder_finds_the_lid_and_says_why(ctx, monkeypatch, tmp_path, capsys):
+    from box_opening.perception import lid_net
+
+    monkeypatch.setattr(lid_net, "ready", lambda: (None, "no GPU in this container (the node needs runtime: nvidia)"))
+    aimed = (0.66, -0.57, 0.40)
+    _look_frame(monkeypatch, tops=[(aimed[0] + 0.063, aimed[1], 0.392, 0.300)])
+    got, row = _lid_under_look(ctx, tmp_path, aimed, 0.279)
+    assert got is None and row["by"] == "geometry" and row["net_why"].startswith("no GPU")
+    assert "the geometry finder (lid net: no GPU in this container" in capsys.readouterr().out
+
+
+def test_the_lid_nets_top_is_the_masks_top_face_in_the_base_frame():
+    """lid_net.lid_tops on a frame looking straight down from 0.40 m at a 52.5 mm lid whose top stands at z 0.10
+    with a 25 mm side band in its mask below it: its top z and centre, in the base frame."""
+    from types import SimpleNamespace as NS
+
+    import numpy as np
+
+    from box_opening.perception import lid_net
+
+    h, w, f = 400, 640, 400.0
+    v, u = np.mgrid[0:h, 0:w]
+    k = np.array([[f, 0, w / 2], [0, f, h / 2], [0, 0, 1.0]])
+    rot = np.diag([1.0, -1.0, -1.0])  # optical z straight down the base's -z
+    cam = np.array([0.6, -0.2, 0.40])
+    x, y = (u - w / 2) / f * 0.30, -(v - h / 2) / f * 0.30  # base offsets of each pixel on the lid plane
+    top = np.hypot(x, y) < 0.0525
+    side = (np.hypot(x, y) >= 0.0525) & (np.hypot(x, y) < 0.060)
+    depth = np.where(top, 0.30, np.where(side, 0.315, 0.40)).astype(np.float32)
+    mask = (top | side).astype(np.float32)
+    res = NS(  # as ultralytics returns it, its tensors' .cpu().numpy() in numpy
+        names={0: "grabber", 1: "lid"},
+        boxes=NS(cls=np.array([1.0]), conf=np.array([0.93])),
+        masks=NS(data=[NS(cpu=lambda: NS(numpy=lambda: mask))]),
+    )
+    model = NS(predict=lambda *a, **kw: [res])
+    net = NS(masks=lambda color: lid_net.lid_masks(model, color))  # the node's net, served (lid_net.serve)
+    frame = NS(color=np.zeros((h, w, 3), np.uint8), depth=depth, k=k, rot_cam=rot, trans_cam=cam)
+    ((conf, z, xy),) = lid_net.lid_tops(net, frame)
+    assert conf == pytest.approx(0.93) and z == pytest.approx(0.10, abs=1e-6)
+    assert xy == pytest.approx((0.6, -0.2), abs=0.002)
 
 
 @pytest.mark.parametrize("off, found", [(0.0520, True), (0.0530, False)])  # half the pink lid: 52.5 mm
