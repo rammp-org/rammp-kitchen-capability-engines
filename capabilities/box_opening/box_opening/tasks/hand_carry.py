@@ -10,7 +10,9 @@ before the press:
    base in SHARED (the joystick's twists come to the computer and the chair stands still) and shows Place here
    and Stop; it answers {"carry": "go"} (or {"stop": true}: the lid goes back on the box, put_lid_back).
 2. THE CARRY. A streamed servo on the driver's `ee_twist` controller (/open_stream, /setpoint/twist,
-   /close_stream: one process alone commands the arm, the run's): the joystick (rammp_peripheral_interfaces
+   /close_stream) on /ee_state, at RATE_HZ, from a process of its own the run starts and waits on (_carry_child:
+   nothing else then commands the arm; the run's other threads cannot hold it up), kept off the joint limits
+   (LimitGuard): the joystick (rammp_peripheral_interfaces
    XYTwist on /rammp/joystick/xy_twist, x + right, y + forward) slides a target for the tool over the table, the
    hand held at the lift top's attitude and HAND_RAISE_M over the lift's top (the lid clear of the box's rim);
    the servo tracks it (KP, capped MAX_LIN / MAX_ANG). The target stays inside HAND_BOX_M of the lift's top and
@@ -20,7 +22,8 @@ before the press:
    reach_lid_off's own from where the hand stands: 'place:down' to SETDOWN_SLOW_M over where the lid meets the
    table the box stands on, 'place:touch' slowly SETDOWN_PAST_M past it, watched by the SetdownContact
    (watch_setdown); the release, and the retreat straight back up to where Place here was pressed
-   (_release_and_home with home = the way back below).
+   (_release_and_home with home = the way back below). The run's joints are read fresh first (fresh_joints); where
+   no straight line leaves from there, the lid goes back along the user's path to the nearest point one does.
 4. THE WAY BACK. The kept path reversed, a compliant line through it, to the carry's start, and down to the lift's
    top; home from there as every run's home flies (core's planned home, after the release's retreat).
 
