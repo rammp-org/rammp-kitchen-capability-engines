@@ -489,7 +489,10 @@ class Pipeline(Recovering):
         def on_closed(confirmed: bool = True):
             if "t" not in closed:
                 closed["t"] = time.monotonic()
-                self._search_carry(it)  # reviewer 12-09: from the close, not after the raise
+                # Do NOT launch _search_carry here: PyBullet/NumPy in a Python thread starves the
+                # GIL past the 100 ms stream timeout on the raise stream right after close
+                # (snorlax 12-09: 2/2 runs hit StreamClosed during raise). _back_off starts it
+                # immediately once raise returns, still hidden behind the user's chair back-out.
                 a._ui("show_backoff", max(0.0, ap.held_depth(front, p_tool0, it) + clear),
                       a._front_m(front), panel=False)  # fmt: skip
             if confirmed and not closed.get("confirmed"):
@@ -507,6 +510,13 @@ class Pipeline(Recovering):
         tally = self.tally()  # recovery.py: each automatic recovery at most once in this grab
         self._scan_front, self._viewed = held_front, None
         auto = bool(cfg.get("grab_recover_auto", True))
+        try:
+            from capability_engine.driver_state import ArmError, ControlTaken, EStopped
+        except Exception:  # noqa: BLE001 -- unit tests stub capability_engine
+            ArmError = type("_NoArmError", (Exception,), {})
+            ControlTaken = EStopped = ()
+
+        confirm_ceiling = False
         while True:
             tries += 1
             stop_early_drive(halt_base=True)
@@ -514,6 +524,7 @@ class Pipeline(Recovering):
             closed.clear()  # a miss's close showed the back-off guide: the next close shows it
             grec = a.recorder()
             lines = []
+            cfg_try = {**cfg, "_confirm_ceiling": True} if confirm_ceiling else cfg
 
             def tee(msg, lines=lines):
                 lines.append(msg)
@@ -521,7 +532,7 @@ class Pipeline(Recovering):
 
             try:
                 with grec:
-                    got = strat.grasp(it, front, cfg, v._arm, gctx, tee, env)
+                    got = strat.grasp(it, front, cfg_try, v._arm, gctx, tee, env)
                 stop_early_drive(halt_base=False)  # hand seamlessly into _back_off with no brake
                 break
             except st.GrabRefused as exc:
@@ -529,14 +540,25 @@ class Pipeline(Recovering):
                 failed, err = False, exc
                 log.warning(f"pipeline: the grab of {item.item_id} was refused: {exc}: the arm "
                             "holds at the pre-look")  # fmt: skip
-            except (st.GrabFailed, EngineError) as exc:
+            except (st.GrabFailed, EngineError, ArmError) as exc:
                 stop_early_drive(halt_base=True)
-                if isinstance(exc, EngineError) and getattr(exc, "error_code", "") != "grab_failed":
+                if isinstance(exc, (ControlTaken, EStopped)):
                     raise
-                if not a.moved(grec):
+                if isinstance(exc, EngineError) and getattr(exc, "error_code", "") != "grab_failed":
+                    if not self._holding(exc):
+                        raise
+                if isinstance(exc, ArmError) and not self._holding(exc):
+                    raise
+                if not a.moved(grec) and not self._holding(exc):
                     raise
                 failed, err = True, exc
-                a._grab_stopped(it, grec, exc)  # its own path reversed: back at the pre-look
+                if not self._holding(exc):
+                    a._grab_stopped(it, grec, exc)  # its own path reversed: back at the pre-look
+                else:
+                    log.warning(
+                        f"pipeline: {item.item_id} already held when grasp stopped ({exc}): "
+                        "holding safely to ask user before carrying home"
+                    )
             except BaseException:
                 stop_early_drive(halt_base=True)
                 raise
@@ -544,9 +566,13 @@ class Pipeline(Recovering):
             reason = self._refuse(it, str(err), f"3 grasp (try {tries})", route=route, grec=grec,
                                   strat=strat, env=env, front=front, held=True, moved=failed,
                                   lines=lines)  # fmt: skip
-            if failed and self._holding(err):  # an item in the fingers: no Retry
-                if self._hold(it, front, reason, False, carry=True) == CARRY:  # reviewer 12-09
-                    log.info(f"pipeline: {item.item_id}: Carry home with it after: {reason.line}")
+            if failed and self._holding(err):  # an item in the fingers: ask if safe to carry home
+                ask_reason = replace(
+                    reason,
+                    line=f"holding {item.cls} ({reason.line}) — safe to continue and carry home?",
+                )
+                if self._hold(it, front, ask_reason, False, carry=True) == CARRY:
+                    log.info(f"pipeline: {item.item_id}: user confirmed Carry home after: {reason.line}")
                     got = {"executed": True, "carry_after_failure": str(err)}
                     break
                 self._unview()
@@ -555,8 +581,21 @@ class Pipeline(Recovering):
                 self._chair_back(anchor, item)
                 io.warn(f"pipeline: the grab of {item.item_id} stopped: backed out to the look")
                 return {"ended": "exit", "why": "grab_failed"}
+            low_err = str(err).lower()
+            ceiling_uncertain = any(
+                k in low_err for k in ("ceiling", "room over", "headroom", "fridge_peering_top", "shelf_above")
+            )
+            if ceiling_uncertain and not confirm_ceiling:
+                reason = replace(
+                    reason,
+                    line=f"fridge ceiling clearance uncertain ({reason.line}) — press Retry if safe to continue with low lift",
+                )
             cands = ()
-            step = self._recover(tally, it, front, b, reason, failed, strat, fwd) if auto else None
+            step = (
+                self._recover(tally, it, front, b, reason, failed, strat, fwd)
+                if (auto and not ceiling_uncertain)
+                else None
+            )
             self.last["recovery"] = tally.to_dict()
             if step is not None:
                 found_from = it
@@ -574,6 +613,10 @@ class Pipeline(Recovering):
                 choice = self._hold(it, front, reason, anchor is not None or self._can_drive(),
                                     pick=bool(cands))  # fmt: skip
                 log.info(f"pipeline: {item.item_id}: {choice} (the grab held: {reason.line})")
+                if choice == RETRY and ceiling_uncertain:
+                    confirm_ceiling = True
+                    log.info(f"pipeline: {item.item_id}: user confirmed safe to continue past ceiling check")
+                    break
                 if choice == PICK:
                     got_it = self._pick(it, front, cands, reason.line)
                     if got_it is None:

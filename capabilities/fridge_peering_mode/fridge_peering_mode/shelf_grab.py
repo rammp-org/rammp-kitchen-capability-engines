@@ -596,6 +596,8 @@ def can_raise(item, front, cfg, above=None) -> float:
     # snorlax 12-09 run 2: -0.6 cm measured over a can with room over it (the row above's bottom
     # and the shelf's thickness are guesses): never refused, at least CAN_RAISE_FLOOR_M (a can
     # slides out nearly flat)
+    if cfg.get("_confirm_ceiling"):
+        return min(float(cfg["grab_raise_m"]), CAN_RAISE_FLOOR_M)
     return max(
         CAN_RAISE_FLOOR_M,
         min(
@@ -1321,9 +1323,15 @@ def pre_scene(item, front, cfg, above) -> dict:
     moved grab_curobo_shelf_clear_m), the true-size ones for the streamed push and raise."""
     from .obstacles import fridge_boxes
 
+    goal_boxes = curobo_boxes(item, front, cfg, above)
+    path_boxes = fridge_boxes(front, cfg) + shelf_boxes(item, front, cfg, above, 0.0)
+    if cfg.get("_confirm_ceiling"):
+        skip = ("fridge_peering_top", "fridge_peering_cabinet_top", "fridge_peering_shelf_above")
+        goal_boxes = [b for b in goal_boxes if b.get("name") not in skip]
+        path_boxes = [b for b in path_boxes if b.get("name") not in skip]
     return {
-        "goal_boxes": curobo_boxes(item, front, cfg, above),
-        "path_boxes": fridge_boxes(front, cfg) + shelf_boxes(item, front, cfg, above, 0.0),
+        "goal_boxes": goal_boxes,
+        "path_boxes": path_boxes,
         "path_clear_m": PATH_CLEAR_M,
         "clear_m": PRE_CLEAR_M,
         "keep": PRE_KEEP,

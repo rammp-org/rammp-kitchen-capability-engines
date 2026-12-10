@@ -135,6 +135,25 @@ class MoveGuard:
                     self._known_q.pop(next(iter(self._known_q)))
         return got
 
+    def approve_confirmed(self, q_path, got, note: str = "user confirmed") -> None:
+        """Remember `q_path` as approved after the user explicitly confirmed an uncertain clearance
+        margin on screen. Only relaxes the soft body-check gate for this exact path; never bypasses
+        e-stop, control ownership, or physical driver limits."""
+        q = np.atleast_2d(np.asarray(q_path, dtype=float))
+        approved = got._replace(ok=True, why="") if hasattr(got, "_replace") else got
+        with self._lock:
+            key = self._path_key(q)
+            self._known[key] = approved
+            self._known_q[key] = q.copy()
+            while len(self._known_q) > KNOWN_PATHS_KEEP:
+                self._known_q.pop(next(iter(self._known_q)))
+        self._log.warning(
+            f"move guard: path approved ({note}): {len(q)} points, "
+            f"person {getattr(got, 'person_m', math.inf) * 100:.1f} cm, "
+            f"forearm {getattr(got, 'forearm_m', math.inf) * 100:.1f} cm, "
+            f"seat {getattr(got, 'seat_m', math.inf) * 100:.1f} cm"
+        )
+
     def _tail_known(self, q):
         """(PathCheck of q, the first index of its remembered tail) when q is a remembered path
         with only its first points changed (routes.blended: the route sent from where the arm

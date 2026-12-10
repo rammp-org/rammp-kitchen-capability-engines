@@ -63,7 +63,16 @@ from .fridge_front import FRONT_NORMALS, FrontTracker
 from .front_measure import FrontMeasure, MeasureError, robot_axes
 from .gestures import GestureParams
 from .safe_cb import install_thread_excepthook, safe_callback
-from .shelf_io import HOMING, MEASURING, FeedRenderer, Heartbeat, RosIo, ShelfFeed
+from .shelf_io import (
+    FRIDGE_MODEL,
+    HOMING,
+    MEASURING,
+    MODEL_TITLE,
+    FeedRenderer,
+    Heartbeat,
+    RosIo,
+    ShelfFeed,
+)
 from .shelf_view import SessionError, Settings, ShelfView
 from .strategies import container as container_strategy
 
@@ -1027,6 +1036,10 @@ class Capability(UiGoalRetry, CapabilityEngine):
                 f"{front['height']:.2f} m, normal ({n[0]:+.2f}, {n[1]:+.2f}, {n[2]:+.2f}); {report}"
             )
             self.fpm_front.hold_for_run(front)
+            if feed is not None:
+                feed.set_front(front)
+                feed.say(FRIDGE_MODEL, title=MODEL_TITLE)
+            ctx.progress(LOOK, 15.0, "fridge model built")
             out = self._fpm_session(ctx, ui, front, iid, feed, tf)
             out["front"]["source"] = cfg["front_source"]
             out["front"]["measured"] = report

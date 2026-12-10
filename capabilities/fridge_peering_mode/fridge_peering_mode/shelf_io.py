@@ -101,6 +101,8 @@ POLL_S = 0.05  # the UI's events read this often (poll_ui_event keeps only the l
 READY_TITLE = "Getting ready"  # the feed's title before the session (ShelfFeed.say)
 HOMING = "Homing arm…"
 MEASURING = "Measuring fridge…"
+FRIDGE_MODEL = "Fridge model built"
+MODEL_TITLE = "Fridge model"
 TAP_RADIUS_PX = 32.0  # a tap this close to a box (px of the 720 px frame) still picks it
 RIPPLE_S = 0.5  # a tap's ripple on the feed (ramms_ui_tools.taps.RIPPLE_S)
 WORKER_WAIT_S = 5.0  # the feed's first frames wait this long for the render worker to be up
@@ -482,6 +484,7 @@ class ShelfFeed:
 
     def __init__(self, engine, ctx, cfg, tf, front):
         self._engine, self._ctx, self._tf, self._front = engine, ctx, tf, front
+        self._cfg = cfg
         self._log = engine.get_logger()
         self._hz = float(cfg["ui_overlay_hz"])
         self._live = bool(cfg["pan_live"])
@@ -859,6 +862,19 @@ class ShelfFeed:
         r = self._ripple
         return r is not None and time.monotonic() - r[2] < RIPPLE_S
 
+    def model_layer(self, image, info, screen=None, T=None, K=None):
+        """3D fridge carcass & ceiling wireframe projected onto this frame, when front is held."""
+        if self._front is None or image is None:
+            return None
+        if T is None and info is not None:
+            T, K = self._T_at(image), _K(image, info)
+            if T is None:
+                T = self._T_cam_S(image)
+        if T is None or K is None:
+            return None
+        prominent = screen is not None and getattr(screen, "title", "") == MODEL_TITLE
+        return gp.fridge_model_layer(self._front, self._cfg, T, K, prominent=prominent)
+
     def frame(self, image, info, screen, times=None):
         """The Screen drawn on `image` (or on its still, see source()), as a new Image (the source's
         header); the source itself when it can't be drawn on. `times`: a dict to put each stage's
@@ -872,6 +888,9 @@ class ShelfFeed:
         times["source"], t = _lap(t)
         boxes = self.boxes(image, info, screen, T, K, None if view is None else view.boxes)
         ov = self.overlay(image, info, screen, boxes=boxes)
+        ml = self.model_layer(image, info, screen, T, K)
+        if ml is not None:
+            ov = replace(ov, layers=(ml,) + ov.layers)
         self._sweep = False
         grab = self.grab_layers(image, info, T, K, self._guide)
         if grab:

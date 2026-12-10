@@ -1756,6 +1756,20 @@ class ApproachViews:
                 log.info(f"approach: no aim: no local IK goal ({why}); the last look from here")
                 return None
             goals = [("the local IK", np.asarray(q_goal, dtype=float))]
+        self._uncertain_carry = None
+        best_uncertain = None  # (clearance_score, path, label, tilt, got)
+
+        def note_uncertain(path, label, got):
+            nonlocal best_uncertain
+            p_m = float(getattr(got, "person_m", math.inf))
+            s_m = float(getattr(got, "seat_m", math.inf))
+            f_m = float(getattr(got, "forearm_m", math.inf))
+            if p_m <= 0.0 or s_m <= 0.0 or f_m <= 0.0:
+                return  # never propose an actual collision (dist <= 0)
+            score = min(f_m, p_m - 0.05, s_m)
+            if best_uncertain is None or score > best_uncertain[0]:
+                best_uncertain = (score, path, label, tilt_deg(path.q), got)
+
         whys = []
         for name, q_goal in goals:  # J1 held first: the arm's branch (level.Level.goals)
             change = float(np.degrees(np.max(np.abs(np.asarray(q_goal) - q_now))))
@@ -2117,7 +2131,76 @@ class ApproachViews:
             log.info(f"carry: the arm holds the {item.cls} at home's tool point, level")
         else:
             log.warning(f"carry: the arm did not reach its carry pose: {result.get('why', '')}")
+            proposed = getattr(self, "_uncertain_carry", None)
+            self._uncertain_carry = None
+            if proposed is not None and self._confirm_carry(item, proposed):
+                path_p, label_p, tilt_p, got_p = proposed
+                self.guard.approve_confirmed(path_p.q, got_p, "carry confirmed by user")
+                ok, why_c = self._carry_run(item, (path_p, label_p, tilt_p, ""))
+                result["ok"], result["why"] = ok, why_c
+                if ok:
+                    log.info(f"carry: user-confirmed carry finished for {item.cls}")
+                else:
+                    log.warning(f"carry: user-confirmed carry did not finish: {why_c}")
         return bool(result.get("ok"))
+
+    def _confirm_carry(self, item, proposed) -> bool:
+        """Propose an uncertain-clearance carry plan on the UI and ask the user if it is safe to
+        continue. Returns True if the user presses Carry home / Retry / Grab, False on Back out /
+        Exit / side-hold."""
+        from .shelf_view import BACK_OUT, CARRY, EXIT, GRAB, RETRY, Screen
+
+        path, label, _tilt, got = proposed
+        v, io, log = self._v, self._io, self._log
+        name = item.cls.capitalize()
+        # Project proposed carry tool points onto the live wrist feed when arm chain is available
+        lv = getattr(v, "_level", None)
+        if lv is not None and getattr(v, "_T_cam_G", None) is not None:
+            try:
+                pts = (lv.cameras(np.asarray(path.q, dtype=float)) @ np.asarray(v._T_cam_G, dtype=float))[:, :3, 3]
+                self._ui("grab_preview", pts, "trying", "carry", 0, 1, got.why)
+            except Exception:  # noqa: BLE001 -- preview is best-effort
+                pass
+        why_short = got.why or "tight clearance"
+        log.warning(
+            f"carry: proposing uncertain plan for user confirmation: {label} ({why_short})"
+        )
+        hold = ap.SideHold(self.p)
+        k = 0
+        while True:
+            v._ctx.checkpoint()
+            lost = self._lost()
+            if lost:
+                raise stopped(lost)
+            now = io.now()
+            if k % 10 == 0:
+                io.show(
+                    Screen(
+                        "held",
+                        title=f"{name}: confirm carry",
+                        hints=("press Carry home if safe", "hold < or > to cancel"),
+                        message=f"Uncertain clearance ({why_short}). Safe to continue?",
+                        countdown=hold.countdown(now),
+                        buttons=(CARRY, BACK_OUT),
+                        panel=(
+                            f"Carry plan uncertain: {why_short}. "
+                            f"Check clearance and press Carry home if safe to continue, or Back out."
+                        ),
+                    )
+                )
+            b = io.button()
+            if b in (CARRY, RETRY, GRAB):
+                log.info(f"carry: user confirmed safe to continue ({label})")
+                return True
+            if b in (BACK_OUT, EXIT):
+                log.info("carry: user cancelled uncertain carry; arm holds")
+                return False
+            sample = io.stick()
+            if hold.update(sample, now):
+                log.info("carry: user held stick sideways to cancel uncertain carry; arm holds")
+                return False
+            k += 1
+            io.sleep(0.05)
 
     def _carry_move(self, item) -> tuple[bool, str]:
         """The carry's arm move (in _carry's thread): _carry_plan, then the path it found, through
@@ -2178,6 +2261,20 @@ class ApproachViews:
             log.info(f"{label}: found in {time.monotonic() - t0:.1f} s; carry: {how}")
             return path, label, tilt_deg(path.q), ""
 
+        self._uncertain_carry = None
+        best_uncertain = None  # (clearance_score, path, label, tilt, got)
+
+        def note_uncertain(path, label, got):
+            nonlocal best_uncertain
+            p_m = float(getattr(got, "person_m", math.inf))
+            s_m = float(getattr(got, "seat_m", math.inf))
+            f_m = float(getattr(got, "forearm_m", math.inf))
+            if p_m <= 0.0 or s_m <= 0.0 or f_m <= 0.0:
+                return  # never propose an actual collision (dist <= 0)
+            score = min(f_m, p_m - 0.05, s_m)
+            if best_uncertain is None or score > best_uncertain[0]:
+                best_uncertain = (score, path, label, tilt_deg(path.q), got)
+
         whys = []
         closed = "cup" not in str(item.cls)  # a cup may hold a drink: its pace as before
         joint_speed = CARRY_JOINT_SPEED_CLOSED_RAD_S if closed else CARRY_JOINT_SPEED_RAD_S
@@ -2215,6 +2312,9 @@ class ApproachViews:
                 return found(
                     path, f"carry: home's joints, the {item.cls} level, turned {yaw:+d} deg"
                 )
+            note_uncertain(
+                path, f"carry: home's joints, the {item.cls} level, turned {yaw:+d} deg", got
+            )
             whys.append(f"home's joints, {yaw:+d} deg: {got.why}")
             chip("rejected", k, got.why)
         goals = []
@@ -2235,6 +2335,9 @@ class ApproachViews:
             if got.ok:
                 chip("accepted", k)
                 return found(path, f"carry: to home's tool point, level, turned {yaw:+d} deg")
+            note_uncertain(
+                path, f"carry: to home's tool point, level, turned {yaw:+d} deg", got
+            )
             whys.append(f"{yaw:+d} deg: {got.why}")
             chip("rejected", k, got.why)
         log.info(
@@ -2246,9 +2349,21 @@ class ApproachViews:
             change = float(np.max(np.abs(q_goal - q_now)))
             pts = tw.min_jerk(q_now, q_goal, max(1.0, change / CARRY_JOINT_SPEED_RAD_S))
             line = JointPath(True, "", *(np.array([pt[k] for pt in pts]) for k in range(3)))
-            if tilt_deg(line.q) > CARRY_TILT_DEG or not self.guard.measure(line.q, True).ok:
+            if tilt_deg(line.q) > CARRY_TILT_DEG:
+                continue
+            got = self.guard.measure(line.q, True)
+            if not got.ok:
+                note_uncertain(
+                    line, f"carry: to home's tool point (joint line), turned {yaw:+d} deg", got
+                )
                 continue
             return found(line, f"carry: to home's tool point (joint line), turned {yaw:+d} deg")
+        if best_uncertain is not None:
+            self._uncertain_carry = best_uncertain[1:]
+            log.info(
+                f"carry: keeping best collision-free candidate for user confirmation: "
+                f"{best_uncertain[2]} ({best_uncertain[4].why})"
+            )
         return (
             None,
             "",

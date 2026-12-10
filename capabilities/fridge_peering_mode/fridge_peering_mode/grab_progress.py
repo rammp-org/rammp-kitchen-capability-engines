@@ -88,6 +88,7 @@ BANNER_S = 4.0  # "Resuming…" stays at most this long when no step follows
 RESUMING = "Resuming…"
 Z_RETICLE = Z_BOXES + 1  # over the boxes, under the bands and the pills
 Z_PATH = Z_BOXES + 0.5  # a path preview: over the boxes, under the reticle
+Z_MODEL = Z_BOXES - 0.5  # 3D fridge model wireframe: under item boxes and reticle
 
 # ---- perceived speed (reviewer-10): what the robot is doing while the arm is still
 PLOTTING = "Plotting path…"  # the press's route compute (not cached yet)
@@ -218,6 +219,122 @@ def _resample(pts: np.ndarray, step: float) -> tuple:
     n = max(2, int(np.ceil(s[-1] / step)) + 1)
     t = np.linspace(0.0, s[-1], n)
     return np.stack([np.interp(t, s, pts[:, 0]), np.interp(t, s, pts[:, 1])], axis=1), t
+
+
+@dataclass(frozen=True)
+class FridgeModelLayer:
+    """3D fridge carcass & ceiling wireframe projected onto the wrist feed (picklable for the
+    off-process render worker). `wall_runs` are ((u, v), ...) source-px polylines for the walls/
+    floor/back; `ceiling_runs` highlight the modelled fridge ceiling plane (`top` inner face) so the
+    user can verify its alignment by eye."""
+
+    wall_runs: tuple
+    ceiling_runs: tuple
+    ceiling_tag: tuple | None = None  # (u, v) source px for "FRIDGE CEILING" label
+    prominent: bool = False
+    z: float = Z_MODEL
+
+    def draw(self, canvas, layout) -> None:
+        if not self.wall_runs and not self.ceiling_runs:
+            return
+        w_alpha = 0.65 if self.prominent else 0.38
+        c_alpha = 0.90 if self.prominent else 0.68
+        shift = 4
+        k = float(1 << shift)
+
+        def draw_runs(runs, color_rgb, width_px, alpha):
+            segs = []
+            for r in runs:
+                P = np.array([layout.to_frame(p) for p in r], dtype=float)
+                if len(P) > 1:
+                    segs.append(np.round(P * k).astype(np.int32))
+            if not segs:
+                return
+            overlay = canvas.img.copy()
+            cv2.polylines(
+                overlay, segs, False, canvas.c(color_rgb), max(1, canvas.px(width_px)), cv2.LINE_AA, shift
+            )
+            cv2.addWeighted(overlay, float(alpha), canvas.img, 1.0 - float(alpha), 0.0, dst=canvas.img)
+
+        if self.wall_runs:
+            draw_runs(self.wall_runs, style.ROLE_PROGRESS, 2 if self.prominent else 1.5, w_alpha)
+        if self.ceiling_runs:
+            draw_runs(self.ceiling_runs, style.ROLE_SELECTED, 3 if self.prominent else 2, c_alpha)
+        if self.ceiling_tag is not None:
+            px, py = layout.to_frame(self.ceiling_tag)
+            x, y = int(round(px)), int(round(py))
+            ax0, ay0, ax1, ay1 = layout.area
+            if ax0 + 10 < x < ax1 - 10 and ay0 + 10 < y < ay1 - 10:
+                label = "FRIDGE CEILING"
+                fs = canvas.px(13)
+                tw, th = canvas.text_size(label, fs)
+                pad_x, pad_y = canvas.px(6), canvas.px(3)
+                rx0 = max(ax0 + 4, min(ax1 - tw - 2 * pad_x - 4, x - tw // 2 - pad_x))
+                ry0 = max(ay0 + 4, min(ay1 - th - 2 * pad_y - 4, y - th - 2 * pad_y - canvas.px(4)))
+                canvas.round_rect(
+                    rx0, ry0, rx0 + tw + 2 * pad_x, ry0 + th + 2 * pad_y, canvas.px(4), style.ROLE_SURFACE
+                )
+                canvas.text(label, rx0 + pad_x, ry0 + pad_y, fs, style.ROLE_SELECTED)
+
+
+def fridge_model_layer(front, cfg, T_cam_S, K, prominent: bool = False) -> FridgeModelLayer | None:
+    """Project the fridge's modelled opening, walls, back, and inner ceiling plane onto the image."""
+    if front is None or T_cam_S is None or K is None:
+        return None
+    from .obstacles import front_axes
+
+    try:
+        n, a, up = front_axes(front)
+        o = np.asarray(front["origin"], dtype=float)
+        hw = float(front["width"]) / 2.0
+        hh = float(front["height"]) / 2.0
+        wall = float((cfg or {}).get("obstacle_wall_m", 0.04))
+        depth = float((cfg or {}).get("obstacle_body_depth_m", 0.45))
+    except Exception:  # noqa: BLE001 -- picture only
+        return None
+
+    iw, ih = max(0.05, hw - wall), max(0.05, hh - wall)
+    d_in = max(0.10, depth - wall)
+
+    def pt(dn, da, dz):
+        return o + n * dn + a * da + up * dz
+
+    # Inner cavity corners: front (dn=0) and back (dn=d_in)
+    f_bl, f_br = pt(0.0, iw, -ih), pt(0.0, -iw, -ih)
+    f_tl, f_tr = pt(0.0, iw, ih), pt(0.0, -iw, ih)
+    b_bl, b_br = pt(d_in, iw, -ih), pt(d_in, -iw, -ih)
+    b_tl, b_tr = pt(d_in, iw, ih), pt(d_in, -iw, ih)
+
+    wall_segs = [
+        [f_bl, f_br],
+        [f_bl, f_tl],
+        [f_br, f_tr],
+        [b_bl, b_br],
+        [b_bl, b_tl],
+        [b_br, b_tr],
+        [f_bl, b_bl],
+        [f_br, b_br],
+    ]
+    ceil_segs = [
+        [f_tl, f_tr],
+        [b_tl, b_tr],
+        [f_tl, b_tl],
+        [f_tr, b_tr],
+    ]
+    wall_runs = []
+    for seg in wall_segs:
+        wall_runs.extend(project_path(np.asarray(seg), T_cam_S, K))
+    ceil_runs = []
+    for seg in ceil_segs:
+        ceil_runs.extend(project_path(np.asarray(seg), T_cam_S, K))
+    if not wall_runs and not ceil_runs:
+        return None
+    # Label at front-center of the modelled ceiling plane
+    tag_pt = None
+    tag_runs = project_path(np.asarray([pt(0.0, 0.0, ih), pt(0.02, 0.0, ih)]), T_cam_S, K)
+    if tag_runs and tag_runs[0]:
+        tag_pt = tag_runs[0][0]
+    return FridgeModelLayer(tuple(wall_runs), tuple(ceil_runs), tag_pt, prominent=prominent)
 
 
 @dataclass(frozen=True)

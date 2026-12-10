@@ -528,3 +528,93 @@ def test_early_backup_forwards_reverse_stick_immediately_on_gripper_closed(monke
     got = r.a.grab(CAN)
     assert got["home_after"] and got["carried"]
     assert len(backed_during_lift) >= 2, "reverse joystick was not forwarded right after close"
+
+
+def test_search_carry_waits_until_after_raise_stream(monkeypatch):
+    """_search_carry must NOT start inside on_closed while the 100 Hz raise stream is running
+    (snorlax 12-09: PyBullet GIL contention starved the 100 ms stream timeout on 2/2 runs)."""
+    carry_started_during_grasp = []
+
+    def grasp_with_raise(arm, ctx):
+        ctx.gripper_closed()
+        time.sleep(0.05)
+        carry_started_during_grasp.append(getattr(r.a.pipeline, "_carry_search", None) is not None)
+        arm.grip = 0.5
+        return {"executed": True}
+
+    io = FakeIo(stick=lambda _t: (0.0, 0.0), limit=30.0)
+    r = rig(monkeypatch, strategy=Strategy(grasp=grasp_with_raise), io=io, base=True)
+    r.a._wheels_back = lambda f, item, done, home=False, front=None, remaining=None: 0.0
+    r.a._carry = lambda item, planned=None: True
+    prepared(r)
+    got = r.a.grab(CAN)
+    assert got["carried"]
+    assert carry_started_during_grasp == [False]
+
+
+def test_uncertain_carry_proposes_plan_and_runs_after_user_confirms(monkeypatch):
+    """When no carry path passes strict auto margins (e.g. 3.1 cm forearm vs 4.5 cm auto limit),
+    _carry_plan retains the clearest collision-free path, proposes it on screen, and executes it
+    once the user confirms Carry home."""
+    from fridge_peering_mode import body_layers as bl
+    from fridge_peering_mode.shelf_view import CARRY
+
+    tight = bl.PathCheck(
+        ok=False,
+        person_m=0.105,
+        person_at="arm_half_arm_1_link vs person/lap",
+        seat_m=0.029,
+        seat_at="arm_half_arm_2_link vs seat/armrest",
+        points=10,
+        why="arm_half_arm_2_link 3.1 cm from the user's forearm (needs 4.5 cm)",
+        forearm_m=0.031,
+        forearm_at="arm_half_arm_2_link vs forearm/0",
+        forearm_need=0.045,
+        forearm_end_m=0.071,
+    )
+    io = FakeIo(buttons=[CARRY], limit=30.0)
+    r = rig(monkeypatch, io=io, base=True)
+    r.a.guard._measure = lambda q: tight
+    r.v._execute = lambda path, label, speed_scale=1.0: r.a.guard.check(
+        path.q, label, "line", float(path.t[-1])
+    )
+    r.a._carry_plan(CAN)
+    assert r.a._uncertain_carry is not None
+    ok = r.a._carry(CAN, planned=lambda: (None, "", 0.0, tight.why))
+    assert ok is True
+    assert any("confirm carry" in s.title.lower() for s in io.screens)
+
+
+def test_fridge_model_layer_projects_and_pickles():
+    """FridgeModelLayer projects the 3D carcass + ceiling plane onto the wrist feed and pickles
+    cleanly for the off-process FeedRenderer worker."""
+    import pickle
+
+    from fridge_peering_mode import annotate as an
+    from fridge_peering_mode import grab_progress as gp
+    from fridge_peering_mode import obstacles as obs
+
+    front = {
+        "origin": [0.90, 0.02, 0.28],
+        "normal": [1.0, 0.0, 0.0],
+        "R": np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]]),
+        "width": 0.45,
+        "height": 0.83,
+    }
+    # Camera at origin looking straight along +x (optical z = +x, optical x = -y, optical y = -z)
+    T_cam_S = np.array(
+        [
+            [0.0, -1.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.30],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+    )
+    K = np.array([[600.0, 0.0, 320.0], [0.0, 600.0, 240.0], [0.0, 0.0, 1.0]])
+    cfg = {"obstacle_wall_m": 0.04, "obstacle_body_depth_m": 0.45}
+    layer = gp.fridge_model_layer(front, cfg, T_cam_S, K, prominent=True)
+    assert layer is not None and len(layer.wall_runs) > 0 and len(layer.ceiling_runs) > 0
+    assert pickle.loads(pickle.dumps(layer)) == layer
+    img = np.full((480, 640, 3), 80, np.uint8)
+    out = an.render(img, an.Overlay(layers=(layer,)), bgr=False, aspect=1.0, height=720)
+    assert out.shape[0] == 720 and obs.front_axes(front)[0][0] > 0.99
