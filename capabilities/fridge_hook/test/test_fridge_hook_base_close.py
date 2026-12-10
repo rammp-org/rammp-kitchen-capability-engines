@@ -1,6 +1,7 @@
 """CPU tests for the plane geometry and coordinated close controller."""
 
 import contextlib
+import json
 import math
 import types
 from pathlib import Path
@@ -280,6 +281,7 @@ def test_a_push_that_backed_off_itself_backs_clear_of_the_handle_then_goes_home(
     shut_in = ("world", ["fridge_hook_door_shut"])
     assert arm.events == [door_in, "reach", no_boxes, "push", "back-off", shut_in, "home", no_boxes]
     assert report["backed_off"] and "home" not in report
+    assert json.loads(json.dumps(report)) == report  # the goal's result payload: plain JSON, or the engine fails it
     # from BACK_OFF_M off the door on out to HOME_CLEAR_M, straight back along the (level) line, the hand's turn kept
     moved = np.asarray(arm.back_off_args[0]) - [0.6, 0.2, 0.6]
     assert np.linalg.norm(moved) == pytest.approx(bc.HOME_CLEAR_M - bc.BACK_OFF_M, abs=1e-9)
@@ -628,6 +630,7 @@ def test_holding_the_container_the_reach_round_runs_as_checked_and_the_arm_stays
     assert arm.events == [door_in, "reach (as planned)", no_boxes, "push", "back-off", no_boxes]
     assert arm.back_off_kwargs["orientation_hold"] == HOLD_FIXED  # the container stays upright
     assert report["container"] is True and "container is in the hand" in report["home"]
+    assert json.loads(json.dumps(report)) == report  # the goal's result payload: plain JSON, or the engine fails it
 
 
 def test_the_holding_turns_are_about_vertical_smallest_first():

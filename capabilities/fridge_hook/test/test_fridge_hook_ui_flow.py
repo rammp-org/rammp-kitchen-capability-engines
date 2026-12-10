@@ -8,6 +8,7 @@ direct action) is scripted. The waits run on a fake clock (the node's `time`). N
 import ast
 import contextlib
 import importlib.util
+import json
 import sys
 import threading
 import time
@@ -1032,6 +1033,24 @@ def test_the_close_line_up_runs_before_close_base_with_the_hands_target(session,
     )
     f.press("close_door")
     assert order == [*(("line_up", h) for h in parks), ("close_base",)]
+
+
+@pytest.mark.parametrize("gripper, moving", [(EMPTY, "Closing the fridge door."), (HOLDING, HOLDING_MOVING)])
+def test_a_lined_up_close_that_seats_the_door_ends_the_press_done(gripper, moving):
+    """The whole press with the line-up on: the floor box, close_base seating the door, then "Fridge door closed."
+    with Done, and the press returns close_base's result (the goal succeeds with it as its JSON payload)."""
+    f = Flow()
+    f.gripper = gripper
+    f.node.cfg["ui_close_line_up"] = True
+    f.node._close_line_up = Mock()
+    result = {"executed": True, "why": "contact 31.0 N", "base_travel_m": 0.26, "note": ""}
+    f.node._close_base = Mock(return_value=result)
+    assert f.press("close_door") == result
+    assert json.loads(json.dumps(result)) == result
+    f.node._close_line_up.assert_called_once()
+    messages = f.ctx.messages()
+    assert messages[0].startswith(moving) and messages[-1] == "Fridge door closed."
+    assert f.ctx.sent[-1]["buttons"] == [DONE]
 
 
 def test_a_refused_close_line_up_offers_the_close_again_and_parks_again():
