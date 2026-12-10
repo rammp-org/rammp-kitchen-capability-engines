@@ -405,7 +405,14 @@ class Pipeline(Recovering):
             T_B_S, fwd_c = self._frames
             T_pre_c = strat.pre_look(item, v._front, cfg, self.env(item, v._front, 0.0))
             cu_route = self._plan_curobo_route(
-                item, q_now, T_B_S, T_pre_c, fwd_c, v._ctx.checkpoint, front=v._front
+                item,
+                q_now,
+                T_B_S,
+                T_pre_c,
+                fwd_c,
+                routes.Pace.of(cfg, a.guard),
+                v._ctx.checkpoint,
+                front=v._front,
             )
             if cu_route is not None and cu_route.path is not None:
                 route, how = cu_route, "cuRobo at the press"
