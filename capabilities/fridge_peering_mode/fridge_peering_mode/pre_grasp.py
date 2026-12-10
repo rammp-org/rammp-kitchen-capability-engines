@@ -477,10 +477,15 @@ def solve_fast_local(
         def path_ok(_qs):
             return ""
 
-    # Two local seeds: (1) straight from q_now, (2) elbow-out J1 > 0 bias matching Alex's demos
+    # Fast local seeds: straight from q_now, stronger pull to q_now, and J1 > 0 bias (Alex's demos)
     q_bias = q_now.copy()
     q_bias[0] = max(float(q_now[0]), 0.20)
-    seed_specs = ((q_now, 0.05), (q_bias, 0.18))
+    seed_specs = (
+        (q_now, q_now, 0.05),
+        (q_now, q_now, 0.25),
+        (q_now, q_bias, 0.20),
+        (q_bias, q_bias, 0.15),
+    )
 
     out = []
     found_any = False
@@ -493,9 +498,9 @@ def solve_fast_local(
         T_goal[:3, 3] = np.asarray(pre, dtype=float)
 
         cands = []
-        for q_rest, gain in seed_specs:
+        for q_init, q_rest, gain in seed_specs:
             got_q, _why = chain.ik(
-                T_goal, q_now, T_tip_tool, q_rest=q_rest, rest_gain=gain
+                T_goal, q_init, T_tip_tool, q_rest=q_rest, rest_gain=gain
             )
             if got_q is None:
                 continue
@@ -555,3 +560,47 @@ def main():
     args = pickle.load(sys.stdin.buffer)
     pickle.dump(solve(*args), answer)
     answer.close()
+
+
+def _read_exact(stream, n: int) -> bytes | None:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = stream.read(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def worker_main():
+    """Persistent child process for solve_fast_local(): keeps its own Python GIL (avoiding the
+    36 s ROS executor GIL stall) and pre-imports grab_container once at node startup so every
+    pre-grasp IK solve runs in ~0.2-0.4 s."""
+    import os
+    import pickle
+    import struct
+    import sys
+
+    out = os.fdopen(os.dup(1), "wb", buffering=0)
+    os.dup2(2, 1)
+    # Pre-import once at worker startup so the first grab has zero import stall.
+    from grab_container import grasp, route_check, stream  # noqa: F401
+
+    out.write(struct.pack(">I", 0))  # ready sentinel
+    inp = sys.stdin.buffer
+    while True:
+        hdr = _read_exact(inp, 4)
+        if hdr is None:
+            break
+        (size,) = struct.unpack(">I", hdr)
+        raw = _read_exact(inp, size)
+        if raw is None:
+            break
+        try:
+            args = pickle.loads(raw)
+            res = solve_fast_local(*args)
+            reply = pickle.dumps(("ok", res))
+        except Exception as exc:  # noqa: BLE001
+            reply = pickle.dumps(("err", repr(exc)))
+        out.write(struct.pack(">I", len(reply)) + reply)
+    out.close()

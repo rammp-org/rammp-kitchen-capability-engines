@@ -104,8 +104,16 @@ class ScannerWrist:
     """strategies.Wrist on arm_views.Scanner: its newest colour and depth frames and the camera's
     pose at the colour frame's stamp; its SAM 3 segment."""
 
-    def __init__(self, scanner, on_look=None):
-        self._s, self._on_look = scanner, on_look
+    def __init__(self, scanner, on_look=None, on_mask=None, log=None):
+        self._s, self._on_look, self._on_mask, self._log = scanner, on_look, on_mask, log
+        self._err_logged = False
+
+    def show_mask(self, mask_bool, label: str = "", clipped: bool = False, hold_s: float = 6.0) -> None:
+        if self._on_mask is not None:
+            try:
+                self._on_mask(mask_bool, label, clipped, hold_s)
+            except Exception:  # noqa: BLE001 -- UI mask must never stop a grab
+                pass
 
     def segment(self, prompts, threshold):
         if self._on_look is not None:
@@ -130,7 +138,10 @@ class ScannerWrist:
             if color is None or info is None:
                 return None
             K = np.asarray(info.k, dtype=float).reshape(3, 3)
-            rgb = image_array(color)
+            arr, is_bgr = image_array(color)
+            if arr is None:
+                return None
+            rgb = np.ascontiguousarray(arr[:, :, ::-1]) if is_bgr else arr
             K_c = K.copy()
             K_c[0, :] *= rgb.shape[1] / float(info.width)
             K_c[1, :] *= rgb.shape[0] / float(info.height)
@@ -142,7 +153,10 @@ class ScannerWrist:
                 K_d[1, :] *= d.shape[0] / float(info.height)
             T = s._pose_at(color.header.frame_id, color.header.stamp)
             return st.WristFrame(rgb, d, K_c, K_d, T, itm_stamp_ns(color.header.stamp))
-        except Exception:  # noqa: BLE001 -- no frame is an answer (the strategy waits or says so)
+        except Exception as exc:  # noqa: BLE001 -- no frame is an answer (the strategy waits or says so)
+            if not self._err_logged and self._log is not None:
+                self._err_logged = True
+                self._log(f"wrist.latest() error: {exc!r}")
             return None
 
 
@@ -180,7 +194,12 @@ class Pipeline(Recovering):
 
     def wrist(self):
         scanner = getattr(self.a._v, "_scanner", None)
-        return st.NoWrist() if scanner is None else ScannerWrist(scanner, self._looking)
+        if scanner is None:
+            return st.NoWrist()
+        on_mask = lambda mask, label="", clipped=False, hold_s=6.0: self.a._ui(
+            "grab_mask", mask, label, clipped, hold_s
+        )
+        return ScannerWrist(scanner, self._looking, on_mask=on_mask, log=self.a._log.warning)
 
     def env(self, item, front, chair_b=0.0) -> st.GrabEnv:
         a, v = self.a, self.a._v

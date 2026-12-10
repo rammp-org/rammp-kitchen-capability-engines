@@ -84,7 +84,7 @@ CAN_RAISE_FLOOR_M = 0.005  # the can's raise at least this, however little room 
 CAN_RAISE_MAX_M = 0.02  # grab_raise_m's cap (Alex 12-08: "a cm or so to leave the fridge")
 # the can's push is guarded (grab_stream): over grab_palm_contact_n within GUARD_LAST_M of its end
 # is the palm on the can, arrived (stop, close); #142's 12 N stop is a failure only before that
-GUARD_LAST_M = 0.05
+GUARD_LAST_M = 0.025
 # the streamed push and raise checked against the gripper's true size (pre_grasp.TRUE_SIZE: its
 # meshes' hulls) with this margin; PRE_CLEAR_M is for the cuRobo-planned move only
 PATH_CLEAR_M = 0.01
@@ -119,11 +119,11 @@ PARAMS = {
     "grab_mode": "grasp",
     "grab_reach_min_m": 0.70,
     "grab_reach_max_m": 1.15,
-    "grab_can_depth_m": 0.045,
+    "grab_can_depth_m": 0.055,
     "grab_can_lateral_m": 0.0,
     "grab_min_raise_m": 0.01,
     "grab_raise_m": 0.015,
-    "grab_palm_contact_n": 5.0,
+    "grab_palm_contact_n": 7.5,
     "grab_headroom_margin_m": 0.01,
     "grab_shelf_thickness_m": 0.02,
     "grab_curobo_shelf_clear_m": 0.02,
@@ -1094,6 +1094,143 @@ def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve=N
 PRE_CONSTANTS = ("PRE_SEEDS", "PRE_MAX_CHANGE_DEG", "PRE_LIMIT_DEG", "PRE_J2_MAX_DEG")
 # the child: pre_grasp.solve on the pickled arguments (pre_grasp.main)
 _CHILD = "from fridge_peering_mode.pre_grasp import main; main()"
+_FAST_WORKER_CMD = "from fridge_peering_mode.pre_grasp import worker_main; worker_main()"
+_FAST_WORKER_LOCK = threading.Lock()
+_FAST_WORKER = None
+
+
+class _FastIKWorker:
+    """Persistent warm child process running pre_grasp.solve_fast_local in its own GIL (~0.3 s
+    instead of 36 s under ROS executor GIL contention or 9 s cold subprocess spawn)."""
+
+    def __init__(self, log=lambda s: None):
+        self._log = log
+        self._lock = threading.Lock()
+        self._proc = None
+        self._ready = False
+
+    def start(self) -> None:
+        with self._lock:
+            self._ensure_locked()
+
+    def _ensure_locked(self) -> bool:
+        import os
+        import select
+        import struct
+        import subprocess
+        import sys
+
+        if self._proc is not None and self._proc.poll() is None and self._ready:
+            return True
+        self._kill_locked()
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
+        t0 = time.monotonic()
+        self._proc = subprocess.Popen(
+            [sys.executable, "-c", _FAST_WORKER_CMD],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        )
+        fd = self._proc.stdout.fileno()
+        deadline = time.monotonic() + 20.0
+        buf = bytearray()
+        while len(buf) < 4:
+            rem = deadline - time.monotonic()
+            if rem <= 0 or self._proc.poll() is not None:
+                self._kill_locked()
+                return False
+            r, _, _ = select.select([fd], [], [], min(0.1, rem))
+            if r:
+                chunk = os.read(fd, 4 - len(buf))
+                if not chunk:
+                    self._kill_locked()
+                    return False
+                buf.extend(chunk)
+        if struct.unpack(">I", bytes(buf))[0] != 0:
+            self._kill_locked()
+            return False
+        self._ready = True
+        self._log(f"fast IK worker: warm in {time.monotonic() - t0:.2f} s")
+        return True
+
+    def _kill_locked(self) -> None:
+        self._ready = False
+        p, self._proc = self._proc, None
+        if p is not None:
+            try:
+                p.kill()
+                p.wait(timeout=1.0)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def call(self, payload: bytes, checkpoint, timeout_s: float):
+        import os
+        import pickle
+        import select
+        import struct
+
+        with self._lock:
+            if not self._ensure_locked():
+                return None
+            p = self._proc
+            try:
+                p.stdin.write(struct.pack(">I", len(payload)) + payload)
+                p.stdin.flush()
+            except Exception:  # noqa: BLE001
+                self._kill_locked()
+                return None
+            fd = p.stdout.fileno()
+            deadline = time.monotonic() + float(timeout_s)
+
+            def read_n(n: int) -> bytes | None:
+                buf = bytearray()
+                while len(buf) < n:
+                    checkpoint()
+                    rem = deadline - time.monotonic()
+                    if rem <= 0 or p.poll() is not None:
+                        return None
+                    r, _, _ = select.select([fd], [], [], min(0.05, rem))
+                    if r:
+                        chunk = os.read(fd, n - len(buf))
+                        if not chunk:
+                            return None
+                        buf.extend(chunk)
+                return bytes(buf)
+
+            try:
+                hdr = read_n(4)
+                if hdr is None:
+                    self._kill_locked()
+                    return None
+                (size,) = struct.unpack(">I", hdr)
+                raw = read_n(size)
+                if raw is None:
+                    self._kill_locked()
+                    return None
+                status, val = pickle.loads(raw)
+                return val if status == "ok" else None
+            except BaseException:
+                self._kill_locked()
+                raise
+
+
+def start_fast_ik_worker(log=lambda s: None) -> None:
+    """Spawn and warm the persistent fast IK worker in a background daemon thread at startup."""
+    global _FAST_WORKER
+    with _FAST_WORKER_LOCK:
+        if _FAST_WORKER is None:
+            _FAST_WORKER = _FastIKWorker(log=log)
+        worker = _FAST_WORKER
+    threading.Thread(target=worker.start, name="fast_ik_warm", daemon=True).start()
+
+
+def _fast_ik_worker():
+    global _FAST_WORKER
+    with _FAST_WORKER_LOCK:
+        if _FAST_WORKER is None:
+            _FAST_WORKER = _FastIKWorker()
+        return _FAST_WORKER
 
 
 def pre_targets(grasp, p_grasp, R) -> list:
@@ -1274,18 +1411,6 @@ def presolve_pres(
     import sys
     import time
 
-    from . import pre_grasp as _pg
-
-    t0 = time.monotonic()
-    try:
-        fast = _pg.solve_fast_local(
-            urdf, targets, q_now, consts, p_grasp, raise_m, min_elbow, scene=scene
-        )
-    except Exception:  # noqa: BLE001 -- any local error falls back cleanly to the child process
-        fast = None
-    if fast is not None:
-        return fast, time.monotonic() - t0
-
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
     data = pickle.dumps(
         (
@@ -1299,6 +1424,11 @@ def presolve_pres(
             scene,
         )
     )
+    t0 = time.monotonic()
+    fast = _fast_ik_worker().call(data, checkpoint, timeout_s=min(float(timeout_s), 6.0))
+    if fast is not None:
+        return fast, time.monotonic() - t0
+
     t0 = time.monotonic()
     proc = subprocess.Popen(
         [sys.executable, "-c", _CHILD],

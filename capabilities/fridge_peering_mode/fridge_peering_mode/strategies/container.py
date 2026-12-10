@@ -249,8 +249,16 @@ class GrabContainerBrim:
             return True, ["not_seen"]
         boxes = res[0].boxes
         best_i = int(boxes.conf.argmax().item()) if boxes is not None and len(boxes) else 0
+        conf = float(boxes.conf[best_i].item()) if boxes is not None and len(boxes) else 0.0
         mask = res[0].masks.data[best_i].cpu().numpy() > 0.5
         edges = mask_clipped(mask)
+        if hasattr(self._wrist, "show_mask"):
+            self._wrist.show_mask(
+                cam.unrotate_mask(mask),
+                label=f"YOLO brim {conf:.2f}",
+                clipped=bool(edges),
+                hold_s=6.0,
+            )
         return bool(edges), edges
 
     def detect(self, yaw_deg: float, checkpoint, log) -> Brim:
@@ -436,6 +444,17 @@ class WristCameraAdapter:
             np.ascontiguousarray(np.rot90(dm, k)),
         )
 
+    @property
+    def turns(self) -> int:
+        return int(self._turns or 0)
+
+    def unrotate_mask(self, mask_bool):
+        """Rotate a mask from the upright detector image back to the raw wrist camera frame."""
+        if mask_bool is None:
+            return None
+        k = self.turns
+        return np.rot90(np.asarray(mask_bool), -k) if k else np.asarray(mask_bool)
+
     def intrinsics(self):
         if self._frame is None:
             raise BrimNotFound("no wrist camera frame")
@@ -569,7 +588,15 @@ class LocalBrim:
             best = max(idx, key=lambda i: float(res.boxes.conf[i]))
             conf = float(res.boxes.conf[best])
             m = res.masks.data[best].cpu().numpy() > 0.5
-            if mask_clipped(m):
+            edges_m = mask_clipped(m)
+            if hasattr(self._wrist, "show_mask"):
+                self._wrist.show_mask(
+                    cam.unrotate_mask(m),
+                    label=f"YOLO brim {conf:.2f}",
+                    clipped=bool(edges_m),
+                    hold_s=4.0,
+                )
+            if edges_m:
                 continue
             h_img, w_img = m.shape[:2]
             xyxy = res.boxes.xyxy[best].cpu().numpy()
@@ -654,8 +681,16 @@ class LocalBrim:
             return True, ["not_seen"]
         boxes = res[0].boxes
         best_i = int(boxes.conf.argmax().item()) if boxes is not None and len(boxes) else 0
+        conf = float(boxes.conf[best_i].item()) if boxes is not None and len(boxes) else 0.0
         mask = res[0].masks.data[best_i].cpu().numpy() > 0.5
         edges = mask_clipped(mask)
+        if hasattr(self._wrist, "show_mask"):
+            self._wrist.show_mask(
+                cam.unrotate_mask(mask),
+                label=f"YOLO brim {conf:.2f}",
+                clipped=bool(edges),
+                hold_s=6.0,
+            )
         return bool(edges), edges
 
     def detect(self, yaw_deg: float, checkpoint, log) -> Brim:

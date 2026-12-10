@@ -503,7 +503,7 @@ PARAMS = {
     "grab_mode": "grasp",
     "grab_reach_min_m": 0.70,
     "grab_reach_max_m": 1.15,
-    "grab_can_depth_m": 0.045,
+    "grab_can_depth_m": 0.055,
     # snorlax 12-09 run 16 (Alex floated the gripper to the right grasp): 2.3 cm right of and
     # 2.1 cm under #142's push end, the depth right (+0.1 cm), the approach within 0.4 deg
     "grab_can_lateral_m": 0.0,
@@ -511,7 +511,7 @@ PARAMS = {
     "grab_can_scene_offset_m": [0.0, -0.023, -0.021],
     "grab_min_raise_m": 0.01,
     "grab_raise_m": 0.010,
-    "grab_palm_contact_n": 5.0,
+    "grab_palm_contact_n": 7.5,
     "grab_headroom_margin_m": 0.01,
     "grab_shelf_thickness_m": 0.02,
     "grab_curobo_shelf_clear_m": 0.02,
@@ -851,6 +851,8 @@ class Capability(UiGoalRetry, CapabilityEngine):
         self.fpm_can_loader = (
             None if self.mock else can_strategy.start_can_yoloe_preload(self.get_logger().info)
         )
+        if not self.mock:
+            shelf_grab.start_fast_ik_worker(self.get_logger().info)
         from rammp_perception_interfaces.msg import ObjectDetections
         from rammp_perception_interfaces.srv import Detect
         from rclpy.callback_groups import ReentrantCallbackGroup

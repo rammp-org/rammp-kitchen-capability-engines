@@ -331,6 +331,10 @@ class RosIo:
         """A candidate the grab is trying, on the feed (GrabTracker.preview): read-only."""
         self.grab.preview(pts_S, state, what, k, n, reason, item_id)
 
+    def grab_mask(self, mask_bool, label: str = "", clipped: bool = False, hold_s: float = 6.0) -> None:
+        """Show the generated segmentation mask on the user's live feed (GrabTracker.mask)."""
+        self.grab.mask(mask_bool, label=label, clipped=clipped, hold_s=hold_s)
+
     def route_badge(self, item_id=None, text: str = "") -> None:
         """A badge on an item's label before Grab ("drive +12 cm"); item_id None: none left."""
         if self._feed is not None:

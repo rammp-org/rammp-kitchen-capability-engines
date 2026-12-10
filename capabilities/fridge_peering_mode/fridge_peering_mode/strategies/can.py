@@ -168,11 +168,11 @@ def _save_can_closeup(wrist, seg, front, item, matched, log, step: int) -> None:
 
 def _yoloe_find_can(model, bgr, dm, intr, R_cam, t_cam, front, item, cfg, conf_min: float):
     """Run one YOLOE-26m-seg frame and lift the best matching can mask to 3D.
-    Returns (matched_item_or_None, clipped_edges, conf, mask_frac, overlays)."""
+    Returns (matched_item_or_None, clipped_edges, conf, mask_frac, overlays, best_mask_or_None)."""
     H, W = bgr.shape[:2]
     res = model.predict(bgr, conf=conf_min, retina_masks=True, verbose=False)[0]
     if res.masks is None or res.boxes is None or len(res.boxes) == 0:
-        return None, ["not_seen"], 0.0, 0.0, []
+        return None, ["not_seen"], 0.0, 0.0, [], None
 
     want = CAN_YOLOE_CLASSES if str(item.cls).lower() == "can" else (str(item.cls).lower(), *CAN_YOLOE_CLASSES)
     labels_img = np.zeros((H, W), dtype=np.int32)
@@ -196,7 +196,7 @@ def _yoloe_find_can(model, bgr, dm, intr, R_cam, t_cam, front, item, cfg, conf_m
         overlays.append((box, f"yoloe:{cname} {conf:.2f} ({pct:.1f}%)", (0, 230, 255)))
 
     if not dets:
-        return None, ["not_seen"], 0.0, 0.0, overlays
+        return None, ["not_seen"], 0.0, 0.0, overlays, None
 
     fx, fy, cx, cy = intr
     K = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=float)
@@ -232,7 +232,7 @@ def _yoloe_find_can(model, bgr, dm, intr, R_cam, t_cam, front, item, cfg, conf_m
     m_best = masks_by_mid[best_mid]
     edges = mask_clipped(m_best)
     frac = float(m_best.sum()) / max(float(H * W), 1.0)
-    return best_it, edges, confs_by_mid[best_mid], frac, overlays
+    return best_it, edges, confs_by_mid[best_mid], frac, overlays, m_best
 
 
 class CanStrategy:
@@ -343,11 +343,18 @@ class CanStrategy:
             if float(np.linalg.norm(t_cam - c_est)) > CAN_WATCH_DIST_M:
                 continue
             try:
-                cand, edges, conf, frac, overlays = _yoloe_find_can(
+                cand, edges, conf, frac, overlays, m_best = _yoloe_find_can(
                     model, bgr, dm, intr, R_cam, t_cam, front, item, cfg, CAN_WATCH_CONF
                 )
             except Exception:  # noqa: BLE001
                 continue
+            if m_best is not None and hasattr(wrist, "show_mask"):
+                wrist.show_mask(
+                    cam.unrotate_mask(m_best),
+                    label=f"YOLOE {item.cls} {conf:.2f} ({frac * 100:.1f}%)",
+                    clipped=bool(edges),
+                    hold_s=4.0,
+                )
             if cand is None or edges or frac < CAN_MIN_MASK_FRAC:
                 continue
             refined = replace(cand, item_id=item.item_id, cls=item.cls)
@@ -384,10 +391,17 @@ class CanStrategy:
             except Exception:  # noqa: BLE001
                 return None
             t0 = time.monotonic()
-            cand, edges, conf, frac, overlays = _yoloe_find_can(
+            cand, edges, conf, frac, overlays, m_best = _yoloe_find_can(
                 model, bgr, dm, intr, R_cam, t_cam, front, item, cfg, CAN_STATIONARY_CONF
             )
             ms = (time.monotonic() - t0) * 1000.0
+            if m_best is not None and hasattr(wrist, "show_mask"):
+                wrist.show_mask(
+                    cam.unrotate_mask(m_best),
+                    label=f"YOLOE {item.cls} {conf:.2f} ({frac * 100:.1f}%)",
+                    clipped=bool(edges),
+                    hold_s=6.0,
+                )
             _save_bgr_overlay(bgr, overlays, item, log, f"yoloe_step{step}")
             if edges and self.execute and step < BACKOFF_MAX_STEPS:
                 log(
@@ -423,18 +437,18 @@ class CanStrategy:
                 f"{np.round(refined.center, 3).tolist()} "
                 f"(shift [{shift[0] * 100:+.1f}, {shift[1] * 100:+.1f}, {shift[2] * 100:+.1f}] cm)"
             )
-            return refined
+            return refined, True
 
         wrist = None if env is None else getattr(env, "wrist", None)
         if wrist is None or isinstance(wrist, NoWrist):
-            return item
+            return item, False
         urdf = self.robot_description() if self.robot_description is not None else None
         got_y = self._refine_with_yoloe(item, front, cfg, arm, ctx, log, wrist, urdf)
         if got_y is not None:
-            return got_y
+            return got_y, True
 
         if not hasattr(wrist, "segment"):
-            return item
+            return item, False
         prompts = [str(item.cls)]
         if str(item.cls).lower() != "can":
             prompts.append("can")
@@ -481,11 +495,15 @@ class CanStrategy:
 
             _save_can_closeup(wrist, seg, front, item, matched_it, log, step)
 
-            clipped = (
-                mask_clipped(labels == int(matched_det[0]))
-                if matched_det is not None
-                else ["not_seen"]
-            )
+            sam_mask = labels == int(matched_det[0]) if matched_det is not None else None
+            clipped = mask_clipped(sam_mask) if sam_mask is not None else ["not_seen"]
+            if sam_mask is not None and hasattr(wrist, "show_mask"):
+                wrist.show_mask(
+                    sam_mask,
+                    label=f"SAM3 {item.cls}",
+                    clipped=bool(clipped),
+                    hold_s=6.0,
+                )
             if clipped and self.execute and step < BACKOFF_MAX_STEPS:
                 log(
                     f"grab: can mask clipped ({', '.join(clipped)}) -- backing EE "
@@ -499,7 +517,7 @@ class CanStrategy:
 
         if best_item is None:
             log("grab: close-up can look did not match a refined can; keeping scan estimate")
-            return item
+            return item, False
         shift = np.asarray(best_item.center, dtype=float) - c_est
         refined = replace(best_item, item_id=item.item_id, cls=item.cls)
         log(
@@ -507,10 +525,13 @@ class CanStrategy:
             f"(shift [{shift[0] * 100:+.1f}, {shift[1] * 100:+.1f}, {shift[2] * 100:+.1f}] cm "
             f"from scan, h={refined.size[2] * 100:.1f} cm)"
         )
-        return refined
+        return refined, True
 
     def grasp(self, item, front, cfg, arm, ctx, log, env=None) -> dict:
-        item = self._refine_closeup(item, front, cfg, arm, ctx, log, env)
+        item, was_refined = self._refine_closeup(item, front, cfg, arm, ctx, log, env)
+        if was_refined and any(float(v) for v in cfg.get("grab_can_scene_offset_m", ()) or ()):
+            cfg = {**cfg, "grab_can_scene_offset_m": [0.0, 0.0, 0.0]}
+            log("grab: close-up refined -- skipping far-scan grab_can_scene_offset_m")
         T_pre = pose(*sg.can_pre_pose(item, front, cfg))
         T_now = routes.tool_pose(arm)
         there, mm, deg = routes.at_pose(T_now, T_pre)
