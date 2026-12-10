@@ -111,6 +111,38 @@ def fridge_boxes(front, cfg) -> list:
                 "dims": [round(x1 - x0, 5), thick, round(z1 - z0, 5)],
             }
         )
+    forearm_flat = cfg.get("approach_forearm_box_m")
+    if forearm_flat and cfg.get("curobo_forearm_obstacle", True):
+        # Mirror MoveGuard's forearm keep-out into cuRobo (cuRobo's built-in person layer has no
+        # arms). Keep extra_pad small (0.01 m -> 3.0 cm with cuRobo's 2 cm world_padding + 0.5 cm
+        # sphere buffer) so home/look-at (~4.1 cm from forearm) never triggers START_IN_COLLISION.
+        extra_pad = 0.01
+        vals = [float(x) for x in forearm_flat]
+        for k in range(0, len(vals) - (len(vals) % 6), 6):
+            cx, cy, cz, dx, dy, dz = vals[k : k + 6]
+            if min(dx, dy, dz) > 0.0:
+                out.append(
+                    {
+                        "name": f"{PREFIX}forearm_{k // 6}",
+                        "position": [round(cx, 5), round(cy, 5), round(cz, 5)],
+                        "rpy_deg": [0.0, 0.0, 0.0],
+                        "dims": [
+                            round(dx + 2.0 * extra_pad, 5),
+                            round(dy + 2.0 * extra_pad, 5),
+                            round(dz + 2.0 * extra_pad, 5),
+                        ],
+                    }
+                )
+        # Keep cuRobo's wrist off the user's lap (MoveGuard requires 10 cm from unpadded lap;
+        # +5 cm here + 2 cm world_padding + 0.5 cm sphere buffer = 7.5 cm, leaving 3+ cm at home).
+        out.append(
+            {
+                "name": PREFIX + "lap_guard",
+                "position": [0.0127, -0.35075, 0.2774],
+                "rpy_deg": [0.0, 0.0, 0.0],
+                "dims": [0.4320 + 0.10, 0.3557 + 0.10, 0.0804 + 0.10],
+            }
+        )
     return out
 
 
