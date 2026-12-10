@@ -58,8 +58,8 @@ microwave; from the line in on nothing is collision-checked. Any check that fail
 
 UI actions (one press each, fixed settings, panels with Stop on the UI bridge: capability_ui.RunUI):
   retrieve              (tupperware tap: food_container) take_out, executing (take_home_joints' view)
-  get_ready_for_microwave  (microwave tap)               get_ready, executing
-  place_in_microwave    (microwave tap)                  set_down, executing
+  manual_place_in_microwave  (microwave tap)  "Path is clear?", get_ready, the user drives the container in and taps
+                                              Place, set_down; each executing
 A recoverable refusal before the arm started (no "STOPPED" in front of it) offers the same action again; anything
 after the arm started is shown with Done only. Stop cancels the run (the motion in flight stops) and says what the
 hand was left holding.
@@ -75,10 +75,10 @@ from pathlib import Path
 
 import numpy as np
 import rammp_arm
-from capability_engine import Action, CapabilityEngine, EngineError, run
+from capability_engine import Action, Cancelled, CapabilityEngine, EngineError, run
 from capability_engine.driver_state import ArmError
 from capability_engine.driver_state import Refused as ArmRefused
-from capability_ui import RunUI, cancel_own_run
+from capability_ui import PROMPT_TIMEOUT_S, STOP, STOPPED_MESSAGE, RunUI, cancel_own_run
 from door_common import common as door_common
 from microwave import constants as microwave_constants
 
@@ -264,34 +264,38 @@ CONTAINER_CLASSES = ["food_container", "food container"]
 # that viewing pose looks); the fridge site stays a direct take_out goal, not a button.
 UI_ACTIONS = {
     "retrieve": ("take_out", "Grab Tupperware", {"execute": True}, CONTAINER_CLASSES),
-    "get_ready_for_microwave": ("get_ready", "Get Ready for Microwave", {"execute": True}, ["microwave"]),
-    "place_in_microwave": ("set_down", "Place Tupperware in Microwave", {"execute": True}, ["microwave"]),
+    # get_ready first, then this (_ui_run)
+    "manual_place_in_microwave": ("set_down", "Manual Place in Microwave", {"execute": True}, ["microwave"]),
 }
 UI_TITLE = {
     "retrieve": "Grab tupperware",
-    "get_ready_for_microwave": "Get ready for microwave",
-    "place_in_microwave": "Place in microwave",
+    "manual_place_in_microwave": "Place in microwave",
 }
 UI_MOVING = {
     "retrieve": "Grabbing the tupperware: the arm is moving.",
-    "get_ready_for_microwave": "The arm is reaching out in front with the tupperware. Keep clear, and don't drive.",
-    "place_in_microwave": "Lowering the tupperware until it touches, then letting go. Don't drive.",
+    "get_ready": "The arm is reaching out in front with the tupperware. Keep clear, and don't drive.",
+    "manual_place_in_microwave": "Lowering the tupperware until it touches, then letting go. Don't drive.",
 }
 UI_TEST_MOVING = "Touchscreen route test running. No robot motion will be commanded."
 UI_DONE = {
     "retrieve": "Holding the tupperware.",
-    "get_ready_for_microwave": (
-        "Ready. Drive the tupperware into the microwave and stop, then tap the microwave and press Place Tupperware in "
-        "Microwave."
-    ),
-    "place_in_microwave": "Tupperware placed in the microwave. Drive straight back, slowly.",
+    "manual_place_in_microwave": "Tupperware placed in the microwave. Drive straight back, slowly.",
 }
 UI_DONE_RETRACTED = "Tupperware placed in the microwave. The arm is home."
 UI_DONE_RETRACT_FAILED = (
     "Tupperware placed in the microwave, but the arm couldn't retract home. Move the arm clear manually."
 )
 UI_TEST_DONE = "Touchscreen test passed: request reached microwave_place. No placement was performed."
-UI_RETRY = {"retrieve": "Grab Tupperware", "get_ready_for_microwave": "Get Ready", "place_in_microwave": "Place"}
+UI_RETRY = {"retrieve": "Grab Tupperware", "manual_place_in_microwave": "Try Again"}
+# the manual place's two questions: the path out in front, then the drive in
+CLEAR = {"button_id": "clear", "label": "Path is clear"}
+UI_ASK_CLEAR = "The arm will reach out in front of the chair with the tupperware. Is the path clear?"
+PLACE_NOW = {"button_id": "place", "label": "Place"}
+UI_ASK_DRIVE_IN = (
+    "Drive the tupperware into the microwave and stop. Then tap Place: the arm lowers it until it touches, and lets go."
+)
+UI_OUT_FRONT = "The arm is out in front of the chair, holding the tupperware."
+BEAT_S = 20.0  # ctx.progress while waiting on the user: the orchestrator cancels a run silent for 120 s
 # error codes a UI action offers again (when not "STOPPED ..."): checks that refused before the arm started
 UI_RETRYABLE = ("refused", "home_failed", "recording")
 RETRY_WAIT_S = 90.0  # ... for at most this long: the orchestrator cancels an action silent for 120 s
@@ -320,8 +324,7 @@ MOCK_FAILURE_CYCLE = {
     "set_down": (
         (
             "refused",
-            "the arm is 32 deg from the microwave ready pose: press Get Ready for Microwave, drive the container into "
-            "the microwave, then place -- nothing moved",
+            "the arm is 32 deg from the microwave ready pose: run Manual Place in Microwave again -- nothing moved",
         ),
         (
             "stopped",
@@ -490,8 +493,8 @@ def _json_default(o):
 
 class Capability(CapabilityEngine):
     display_name = "Place in microwave"
-    # a microwave tap offers get_ready_for_microwave and place_in_microwave, a tupperware tap retrieve (each UI action's
-    # own perception_classes)
+    # a microwave tap offers manual_place_in_microwave, a tupperware tap retrieve (each UI action's own
+    # perception_classes)
     perception_classes = ["microwave", *CONTAINER_CLASSES]
     required_resources = ["arm", "gripper"]
     actions = [
@@ -540,7 +543,7 @@ class Capability(CapabilityEngine):
         if self.cfg.get("ui_test_mode", False):
             if action_id in UI_ACTIONS:
                 return self._ui_run(action_id, ctx)
-            if action_id not in ("place", "set_down"):
+            if action_id not in ("place", "get_ready", "set_down"):
                 raise EngineError(
                     "ui_test_only",
                     f"{action_id} is disabled in ui_test_mode; only the no-motion place UI test is available.",
@@ -589,15 +592,18 @@ class Capability(CapabilityEngine):
         Stopped (saying what the hand holds). A recoverable refusal before the arm started (UI_RETRYABLE, not
         "STOPPED ...") shows its reason and offers the action again, waiting for an explicit tap; anything after the
         arm started is shown with Done only, never retried. Every final notice is shown and waited on (bounded) before
-        this returns or raises."""
+        this returns or raises.
+
+        The manual place asks "Path is clear?" first, runs get_ready, waits for the user to drive the container in and
+        tap Place, then runs set_down."""
         action_id, _, params, _ = UI_ACTIONS[ui_id]
         # the UI's grab is one action wherever the tupperware is: its notes name no place ("any"); place names the oven
         site = params.get("site", "any" if action_id == "take_out" else "microwave")
         title = UI_TITLE[ui_id]
         ui = RunUI(ctx, title, cancel=lambda: cancel_own_run(self), logger=self.get_logger())
-        test_place_route = self.cfg.get("ui_test_mode", False) and ui_id == "place_in_microwave"
+        test_place_route = self.cfg.get("ui_test_mode", False) and ui_id == "manual_place_in_microwave"
         if self.cfg.get("ui_test_mode", False) and not test_place_route:
-            message = "UI test mode only supports the Place Tupperware in Microwave no-motion test."
+            message = "UI test mode only supports the Manual Place in Microwave no-motion test."
             ui.refuse(message)
             raise EngineError("ui_test_only", message, recoverable=True)
         if not self.mock and not self.cfg["allow_execute"] and not test_place_route:
@@ -608,15 +614,44 @@ class Capability(CapabilityEngine):
             message = f"{title} is disabled: {FRIDGE_DOOR_GAP}."
             ui.refuse(ui_text.fridge_unmodeled(title))
             raise EngineError("fridge_door_unmodeled", message, recoverable=True)
+        if ui_id == "manual_place_in_microwave":
+            self._ask(ui, ctx, UI_ASK_CLEAR, CLEAR, "Nothing moved.")
+            self._ui_step(ui, ctx, ui_id, "get_ready", params, site, UI_MOVING["get_ready"])
+            try:
+                self._ask(ui, ctx, UI_ASK_DRIVE_IN, PLACE_NOW, UI_OUT_FRONT)
+            except Cancelled:
+                if ui.user_stopped:  # RunUI.ask's Stop shows nothing: say where the arm is
+                    ui.notice(f"{STOPPED_MESSAGE} {UI_OUT_FRONT}", title=f"{title}: stopped", style="warning")
+                raise
+        result = self._ui_step(ui, ctx, ui_id, action_id, params, site, UI_MOVING[ui_id])
+        if result.get("ui_test_only"):
+            done_message = UI_TEST_DONE
+        elif action_id == "set_down" and result.get("retracted"):
+            done_message = UI_DONE_RETRACTED
+        elif action_id == "set_down" and result.get("retract_error"):
+            done_message = UI_DONE_RETRACT_FAILED
+        else:
+            done_message = UI_DONE[ui_id]
+        ui.done(done_message, mock=bool(result.get("mock")))
+        return result
+
+    def _ui_step(self, ui, ctx, ui_id, action_id, params, site, moving):
+        """`action_id` under ui's Stop panel, offering it again after a recoverable refusal before the arm started (not
+        set_down: off the ready pose, its settings or no line down, it would refuse the same again)."""
+        title = UI_TITLE[ui_id]
+
+        def run(run_ctx):
+            result = self.execute(action_id, dict(params), run_ctx)
+            run_ctx.checkpoint()  # a Stop as the step ended (self.arm checks only until then) is a cancel, not success
+            return result
+
         while True:
             ctx.checkpoint()
             run_ctx = _PhaseCtx(ctx, ui=ui)
             try:
-                result = ui.motion(
-                    UI_TEST_MOVING
-                    if self.cfg.get("ui_test_mode", False) and ui_id == "place_in_microwave"
-                    else UI_MOVING[ui_id],
-                    lambda run_ctx=run_ctx: self.execute(action_id, dict(params), run_ctx),
+                return ui.motion(
+                    UI_TEST_MOVING if self.cfg.get("ui_test_mode", False) else moving,
+                    lambda run_ctx=run_ctx: run(run_ctx),
                     stopped_note=lambda run_ctx=run_ctx: _hand_note(action_id, run_ctx.phase, site),
                 )
             except EngineError as error:
@@ -628,7 +663,8 @@ class Capability(CapabilityEngine):
                 if error.error_code == "arm_error":
                     ui.error(ui_text.unexpected(error.__cause__, hand))
                     raise
-                if error.recoverable and error.error_code in UI_RETRYABLE and not message.startswith("STOPPED"):
+                retryable = error.recoverable and error.error_code in UI_RETRYABLE and action_id != "set_down"
+                if retryable and not message.startswith("STOPPED"):
                     ctx.progress("waiting", 0.0, "Waiting for your answer", pausable=False)
                     ask, label = ui_text.retry(str(error), site), UI_RETRY[ui_id]
                     if ui.retry(ask, label, title=f"{title}: not done", timeout_s=RETRY_WAIT_S):
@@ -641,27 +677,32 @@ class Capability(CapabilityEngine):
                 if not (ui.user_stopped or ctx.cancelled()):
                     ui.error(ui_text.unexpected(error, _hand_note(action_id, run_ctx.phase, site)))
                 raise
-            if result.get("ui_test_only"):
-                done_message = UI_TEST_DONE
-            elif ui_id == "place_in_microwave" and result.get("retracted"):
-                done_message = UI_DONE_RETRACTED
-            elif ui_id == "place_in_microwave" and result.get("retract_error"):
-                done_message = UI_DONE_RETRACT_FAILED
-            else:
-                done_message = UI_DONE[ui_id]
-            ui.done(done_message, mock=bool(result.get("mock")))
-            return result
+
+    def _ask(self, ui, ctx, message, button, left):
+        """`message` with `button` and Stop, until `button` is tapped (manual_close's). Stop cancels the action (RunUI
+        raises); no UI, or no tap in PROMPT_TIMEOUT_S, fails it, saying what the arm was `left` like."""
+        if not ui.send(message, [button, STOP]):
+            raise EngineError("no_ui", f"the manual place needs the touchscreen. {left}", recoverable=True)
+        start = time.monotonic()
+        while time.monotonic() - start < PROMPT_TIMEOUT_S:
+            ctx.progress("wait", 0.0, f"waiting for {button['label']} on the UI", pausable=False)
+            if ui._wait({button["button_id"]}, BEAT_S) == button["button_id"]:
+                return
+        ui.error(f"No {button['label']} tap in {PROMPT_TIMEOUT_S / 60:.0f} minutes. {left}")
+        raise EngineError(
+            "no_answer", f"no {button['label']} within {PROMPT_TIMEOUT_S:.0f} s. {left}", recoverable=True
+        )
 
     def availability(self, instance_id, world_state):
         """The UI is offered only the one-press actions (UI_ACTIONS), each on its own tapped class (a microwave:
-        get_ready_for_microwave and place_in_microwave; the tupperware, food_container: retrieve). The others stay
+        manual_place_in_microwave; the tupperware, food_container: retrieve). The others stay
         callable directly (their params need setting: from the UI they would only dry-run). One that would only refuse
         (_ui_run: motion off, or the touchscreen test) is there, not available."""
         offered = [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
         for a in offered:
             if self.cfg.get("ui_test_mode", False):
-                if a.action_id != "place_in_microwave":
-                    a.available, a.reason = False, "Touchscreen test: only Place Tupperware in Microwave runs."
+                if a.action_id != "manual_place_in_microwave":
+                    a.available, a.reason = False, "Touchscreen test: only Manual Place in Microwave runs."
             elif not self.mock and not self.cfg["allow_execute"]:
                 a.available, a.reason = False, "Arm motion is off."
         return offered

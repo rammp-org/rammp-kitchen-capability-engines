@@ -18,13 +18,14 @@ Put the tupperware the gripper is already holding (after `grab_container`) into 
 
 ## The driver drives it in: `drive_in.py`
 
-No camera, and no model of the microwave:
+No camera, and no model of the microwave. One button on a microwave tap, **Manual Place in Microwave**:
 
-1. **Get Ready for Microwave** (`get_ready`): cuRobo takes the arm to `drive_in_joints`, the held container out in front
-   of the chair at the height it goes into the microwave at. It knows the chair and its user, **not the microwave, its
-   door or the counter**: press it with the chair backed away.
-1. The driver drives the container into the microwave and stops.
-1. **Place Tupperware in Microwave** (`set_down`), only from that pose (every joint within 4 deg): straight down at
+1. **Path is clear?** The user taps Path is clear (or Stop: nothing moves).
+1. `get_ready`: cuRobo takes the arm to `drive_in_joints`, the held container out in front of the chair at the height it
+   goes into the microwave at. It knows the chair and its user, **not the microwave, its door or the counter**: start it
+   with the chair backed away.
+1. The driver drives the container into the microwave, stops, and taps **Place**.
+1. `set_down`, only from that pose (every joint within 4 deg): straight down at
    `drive_in_lower_speed`, streamed on the driver's `joint_velocity` controller, until the tool's upward force is 3.5 N
    over what it was with the container hanging. Once the arm is still it must still be 2.5 N over, or that was no
    bottom: it goes on down, three times at most, `drive_in_lower_m` in all. Then the gripper opens to 0.5.
@@ -34,7 +35,7 @@ No camera, and no model of the microwave:
    the arm stays safely still instead of retracting blind.
 
 With nothing under the container it stops and keeps hold. 12 N of force in any direction, or 3 cm or 4 deg off its way,
-stops it, holding. A Get Ready from there comes straight up to the pose's height first.
+stops it, holding. A `get_ready` from there comes straight up to the pose's height first.
 
 `drive_in_joints` is gen_1_5's for one microwave on one counter: found by jogging the arm. In it the hand is level, so a
 container grabbed with the hand 10 deg nose-down (`grab_container`'s) tips about 12 deg.
@@ -230,8 +231,8 @@ The UI is offered two one-press actions, each running a whole action with fixed 
 
 - `retrieve`, **Grab Tupperware** (on a tap of the tupperware, class `food_container` or `food container`):
   `take_out` from `take_home_joints`, executing;
-- `get_ready_for_microwave`, **Get Ready for Microwave** (on a microwave tap): `get_ready`, executing.
-- `place_in_microwave`, **Place Tupperware in Microwave** (on a microwave tap): `set_down`, executing.
+- `manual_place_in_microwave`, **Manual Place in Microwave** (on a microwave tap): asks Path is clear, `get_ready`,
+  waits for the user to drive in and tap Place, then `set_down`; each executing.
 
 A fridge tap offers nothing from this capability. `take_out` with `"site": "fridge"` (the fridge's viewing pose,
 grasp height and line-in length) remains a direct goal, refused when executing unless
@@ -308,7 +309,7 @@ All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 | Parameter                                                  | Default                                     | Meaning                                                                                                                                                                                     |
 | ---------------------------------------------------------- | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `allow_execute`                                            | false                                       | true lets `execute` goals move the arm (attended runs only)                                                                                                                                 |
-| `ui_test_mode`                                             | false                                       | only the `place_in_microwave` UI route; reports a test-only result without planning or commanding hardware                                                                                  |
+| `ui_test_mode`                                             | false                                       | only the `manual_place_in_microwave` UI route; reports a test-only result without planning or commanding hardware                                                                           |
 | `frames`                                                   | 3                                           | locate: this many consecutive detected frames must agree                                                                                                                                    |
 | `agree_m`, `agree_deg`                                     | 0.01, 2.0                                   | ... within this of their median                                                                                                                                                             |
 | `timeout_s`                                                | 20.0                                        | locate (with the "microwave" frame): give up after this                                                                                                                                     |

@@ -40,8 +40,9 @@ UI_TEST_MODE=true ALLOW_EXECUTE=false MOCK=false KUI_TAG="$TAG" KUI_CAPS=microwa
 ```
 
 Sheppy should already be running with the December demo robot services; `up.sh` brings up the touchscreen, bridge,
-orchestrator and interactive perception. On the touchscreen, tap `microwave_1`, then **Place Tupperware in
-Microwave**. Expect a test-only progress panel followed by “Touchscreen test passed: request reached microwave_place.
+orchestrator and interactive perception. On the touchscreen, tap `microwave_1`, then **Manual Place in
+Microwave**. Tap **Path is clear**, then **Place** (no need to drive: nothing moves). Expect a test-only progress panel
+after each, then “Touchscreen test passed: request reached microwave_place.
 No placement was performed.” The capability returns `executed: false`, `placed: false`, and `ui_test_only: true`;
 this confirms routing only and does not claim successful placement. Stop the stack with:
 
@@ -73,7 +74,7 @@ KUI_CAPS="fridge microwave" /home/snorlax/rammp-wt/kce-ui-check/scripts/kitchen-
 | `fridge`          | `fridge_1`     | Go to Fridge, Open Fridge Door, Close Fridge Door (+ "wheelchair drives")  |
 | `microwave`       | `microwave_1`  | Open Microwave Door, Close Microwave Door                                  |
 | `microwave_place` | `tupperware_1` | Grab Tupperware                                                            |
-|                   | `microwave_1`  | Place Tupperware in Microwave                                              |
+|                   | `microwave_1`  | Manual Place in Microwave                                                  |
 | `place_container` | `table_1`      | Place Tupperware on Table                                                  |
 | `box_opening`     | `tupperware_1` | Open Container                                                             |
 | `button_press`    | `microwave_1`  | Press Start, Press Power, Press Timer/Clock, Press Defrost, Press Stop/Eco |
@@ -542,7 +543,7 @@ Tap an object, then one of its buttons. The buttons show each action's label (ra
 | `tupperware` | Grab Tupperware                                                                                     | `microwave_place` | 2, 7      |
 | `tupperware` | Open Container                                                                                      | `box_opening`     | 5         |
 | `table`      | Place Tupperware on Table (tap a spot, then Place here; or Use marked spot)                         | `place_container` | 4         |
-| `microwave`  | Place Tupperware in Microwave                                                                       | `microwave_place` | 8         |
+| `microwave`  | Manual Place in Microwave                                                                           | `microwave_place` | 8         |
 | `microwave`  | Open Microwave Door, Close Microwave Door                                                           | `microwave`       | 6, 9      |
 | `microwave`  | Press Start, Press Power, Press Timer/Clock, Press Defrost, Press Stop/Eco (then: how many presses) | `button_press`    | 10        |
 

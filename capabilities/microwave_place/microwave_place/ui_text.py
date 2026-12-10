@@ -57,10 +57,10 @@ def reason(raw, where="microwave"):
     rules = (
         # the place the driver drives in
         (
-            r"from the microwave ready pose: press",
+            r"from the microwave ready pose: run",
             lambda m: (
                 "The arm isn't reaching out for the microwave.",
-                "Press Get Ready for Microwave, drive the container in, then place it.",
+                "Run Manual Place in Microwave again.",
             ),
         ),
         (
@@ -72,7 +72,10 @@ def reason(raw, where="microwave"):
         ),
         (
             r"microwave ready pose",
-            lambda m: ("The arm didn't get to where the microwave is reached from.", "Press Get Ready for Microwave."),
+            lambda m: (
+                "The arm didn't get to where the microwave is reached from.",
+                "Try Manual Place in Microwave again.",
+            ),
         ),
         # before anything moved: setup, perception, planning
         (
