@@ -2494,7 +2494,7 @@ class Capability(CapabilityEngine):
         if zone is None:
             self.get_logger().warning("line-up: no arm URDF at %s: lined up within the tolerance" % urdf)
         try:
-            table_guide.line_up(
+            lined, _spot = table_guide.line_up(
                 self,
                 ctx,
                 ui,
@@ -2507,8 +2507,12 @@ class Capability(CapabilityEngine):
             )
         except TimeoutError as e:
             raise EngineError("refused", f"{e} -- nothing pressed", recoverable=True) from None
+        except RuntimeError as e:  # no TF to the camera, or no odom: the guide cannot follow the chair
+            raise EngineError("line_up_unavailable", f"{e} -- nothing moved", recoverable=True) from None
         finally:
             ui.hide_overlay()
+        if not lined:  # (the guide offers Open only once lined up and goes on past a stale press: never, said)
+            raise EngineError("not_lined_up", "Open came while the box was outside the arm's reach", recoverable=True)
 
     def _execute(self, action_id, params, ctx):
         # (a CANCEL that came before this goal is the base class's: such a goal never gets here, CANCEL_AHEAD_S)

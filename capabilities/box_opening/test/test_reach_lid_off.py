@@ -3228,6 +3228,32 @@ def test_the_set_down_is_cut_where_the_lid_meets_the_table(ctx, monkeypatch, tmp
     assert out.rstrip().endswith("the lid is back on the box, and the arm is home")
 
 
+def test_a_joystick_set_down_that_felt_no_table_backs_up_before_the_joystick_is_given_back(ctx, monkeypatch, tmp_path):
+    """PR #223 review: the set-down from where Place here was pressed feels no table: the lid goes back up, the
+    fingers shut ('lid:back-up', as every set-down that felt no table), before the joystick is given back
+    (SetDownAgain). Left at the touch's end the hand would stand under where the lid meets the table, where no
+    Place here sets down from and the joystick, which never rises, would keep it. (A planned set-down stands in
+    for the joystick's here: the release is the same, ctx.hand_carry set for it.)"""
+    real, said = rlo._release_and_home, []
+
+    def as_the_joysticks(ctx_, *a, **k):
+        ctx_.hand_carry = True
+        try:
+            said.append(real(ctx_, *a, **k))
+        finally:
+            ctx_.hand_carry = False
+        return 1  # (the joystick again is hand_carry_and_place's loop, not this flow's: the run ends here)
+
+    monkeypatch.setattr(rlo, "_release_and_home", as_the_joysticks)
+    _code, rec, _chain, _rows = _full_flow(
+        ctx, monkeypatch, tmp_path, [(BUTTON, 0.4), (UP, 9.0)], extent=ROOMY, scene=_table(), setdown=["never"]
+    )
+    (got,) = said
+    assert isinstance(got, rlo.SetDownAgain) and got.why.startswith("no table felt under the lid")
+    assert rec.events[rec.events.index("place:touch") + 1 :] == ["lid:back-up"]  # not let go, not carried on
+    assert rec.legs["lid:back-up"].start_hold_s == 0.0 and ctx.client.lets_go == []
+
+
 @pytest.mark.parametrize("felt", ["never", "held"])
 def test_a_set_down_that_felt_no_table_keeps_the_lid_and_takes_it_on_to_another_spot(
     ctx, monkeypatch, tmp_path, capsys, felt

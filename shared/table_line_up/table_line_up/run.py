@@ -154,7 +154,7 @@ def run(
                 with lock:
                     g.T_base_cam = T_cam
             if now - beat >= BEAT_S:
-                ctx.progress("line_up", 0.0, "lining up the chair")
+                ctx.progress("line_up", 0.0, "lining up the chair", pausable=False)  # (nothing here polls a pause)
                 beat = now
             g.watch(odom(), time.monotonic())  # still long enough: look again (odometry drifts over a drive)
             m = latest.get("obj")
@@ -226,6 +226,11 @@ def run(
                 log(f"line-up ({task.name}): {view.parking.state} {where}({found}/{looks} looks found the table)")
             if ui._wait({"go"}, LOOP_S) == "go":  # Stop raises (the UI's own cancel)
                 lined = lined_up(view)
+                if not lined and not task.anyway:
+                    # a task with no "anyway" (box opening) offers its button only once lined up: a press now is
+                    # one sent before the chair moved out (the panel re-sends it), never a go
+                    log(f"line-up ({task.name}): {task.button} pressed, not lined up: ignored, the guide goes on")
+                    continue
                 log(f"line-up ({task.name}): {label} pressed, {'lined up' if lined else 'NOT lined up'}")
                 spot_now = None
                 if spot_odom is not None:
