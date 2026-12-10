@@ -378,6 +378,8 @@ def _check_arc(scene, rb, wps, q0):
 
 
 FRAME_ARM = None  # KEEP_ARM_IN_FRAMES: the arm, so each saved detection frame also keeps its joints + tool pose
+LOOK_HOOK = None  # (frame, tag, attempt, detection or None, detector) after every try of a look: a live view. Its
+#   errors are swallowed; None: nothing is called
 
 
 def _save_frame(frame, tag, attempt, det):
@@ -486,6 +488,11 @@ def detect_handle(mock=False):
                     )
                 )
             _save_frame(f, tag, attempt, det)
+            if LOOK_HOOK is not None:
+                try:
+                    LOOK_HOOK(f, tag, attempt, det, detector)
+                except Exception as e:  # noqa: BLE001 -- a view must never stop a look
+                    say(f"  (look hook failed: {e!r})")
             if det is not None:
                 break
             say(f"  no detection on look {tag} (retry {attempt}/{MAX_EMPTY_RETRIES})")
