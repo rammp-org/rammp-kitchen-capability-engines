@@ -472,12 +472,12 @@ def _streamed(fk, df, p):
 
 
 def test_empty_hand_plans_lines_clear_of_the_chair(fk, monkeypatch):
-    """The 12-08 9 pm door (with its door_mid) with its handle at (0.725, -0.525): the first empty-hand plan from the
-    view pose ends its seat with half_arm_1 under the chair's 1.5 cm margin from the user's lap (1.3 cm), and the
+    """The 12-08 9 pm door (with its door_mid) with its handle at (0.675, -0.500): the first empty-hand plan from the
+    view pose takes half_arm_1 under the chair's 1.5 cm margin from the user's lap (1.3 cm), and the
     stream doesn't check the chair. With the keep-out on (as the node runs), the plan takes another way whose lines
     clear it."""
     door = dict(DOOR_1208, door_mid=[0.74412, -0.12782, 0.348])
-    dx, dy = np.r_[0.725, -0.525] - door["closed_handle"][:2]
+    dx, dy = np.r_[0.675, -0.500] - door["closed_handle"][:2]
     door = {
         k: [v[0] + dx, v[1] + dy, *v[2:]] if k in ("closed_handle", "hinge", "hinge_pivot", "door_mid") else v
         for k, v in door.items()
@@ -596,6 +596,18 @@ def test_the_gripper_and_its_camera_clear_the_door_on_the_way_down(fk, door):
     hand = cd._hand_surface(p["quat"])
     gap = min(cd._box_clearance(fk.pose(q)[0] + hand, cd.boxes(df, df["deg"])) for q in down)
     assert gap >= cd.HAND_CLEAR_M
+
+
+@pytest.mark.parametrize("door", [DOOR_1210A, DOOR_1210B, DOOR_1209PM, DOOR_1208])
+def test_an_empty_hand_pushes_with_its_camera_over_the_door(fk, door):
+    """12-10's doors measured 17.7 and 19.7 cm tall (the door is 25.4): from their middle the push came low enough
+    that, in the twin, the wrist camera pushed the door on the sweep (15-40 N). Now the push is placed from the door's
+    top and the camera stays CAMERA_ABOVE_TOP_M over it, all along the sweep and the seat (the hand's height is the
+    push's)."""
+    df = cd.door_frame(door)
+    p = cd.plan(fk, df, np.radians(VIEW_JOINTS_DEG))
+    assert p["z"] + cd.camera_bottom(p["quat"]) >= df["z"][1] + cd.CAMERA_ABOVE_TOP_M
+    assert p["z"] <= df["z"][1] - 0.04  # still on the door
 
 
 def test_the_way_down_stays_on_its_line_from_a_near_straight_elbow(fk):

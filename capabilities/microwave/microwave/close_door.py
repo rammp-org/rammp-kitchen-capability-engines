@@ -79,7 +79,13 @@ CLOSE_DEFAULTS = {
 }
 
 # -- the plan ---------------------------------------------------------------------------------------------------------
-PUSH_ZS_FROM_MID_M = (0.0, 0.03, -0.03, 0.06)  # push heights tried, from the middle of the door's height
+PUSH_ZS_FROM_MID_M = (0.0, 0.03, -0.03, 0.06)  # push heights tried holding, from the middle of the door's height
+# ... and with an empty hand, below the door's top: the edge every door file agrees on (11.6-12.5 cm over the handle in
+# the six on record; their bottoms 5.5-8.9 cm under it, the door taped 25.4 cm tall), so the wrist camera, 9-10 cm up
+# the wrist from the tool point, passes over the door's top instead of pushing it (12-10's doors measured 17.7 and
+# 19.7 cm tall: from their middle the push came 3-6 cm lower, and in the twin the camera pushed the door, 15-40 N)
+PUSH_ZS_BELOW_TOP_M = (0.055, 0.045, 0.065)
+CAMERA_ABOVE_TOP_M = 0.02  # an empty hand's wrist camera this far over the door's top on the sweep and the seat
 U_FROM_HANDLE_M = (0.12, 0.15, 0.09)  # the hand this far in from the handle toward the hinge (along the door)
 U_MIN_M = 0.10  # ... but never nearer the hinge than this
 # the hand pointing down, tipped this much: a hand straight down can't reach the closed door's front (its wrist would
@@ -289,6 +295,12 @@ def hand_tool(quat):
     """The hand's box and its camera's corners (arm_mount, from the tool point) with the hand at `quat`."""
     M = R.from_quat(quat).as_matrix()
     return np.vstack([_box_corners(HAND_BOX_TOOL), _box_corners(CAMERA_BOX_TOOL)]) @ M.T
+
+
+def camera_bottom(quat):
+    """The wrist camera's lowest point (m) over the tool point with the hand at `quat` (its box's corners)."""
+    M = R.from_quat(quat).as_matrix()
+    return float(np.min((_box_corners(CAMERA_BOX_TOOL) @ M.T)[:, 2]))
 
 
 def push_body(quat):
@@ -727,6 +739,8 @@ def plan(fk, df, q0, push_z=None, holding=False):
         [push_z]
         if push_z is not None
         else [mid + dz for dz in PUSH_ZS_FROM_MID_M if z0 + 0.04 <= mid + dz <= z1 - 0.04]
+        if holding
+        else [z1 - dz for dz in PUSH_ZS_BELOW_TOP_M if z0 + 0.04 <= z1 - dz <= z1 - 0.04]
     )
     us = [df["u_h"] - du for du in (HOLD_U_FROM_HANDLE_M if holding else U_FROM_HANDLE_M) if df["u_h"] - du >= U_MIN_M]
     if not zs or not us:
@@ -749,6 +763,11 @@ def plan(fk, df, q0, push_z=None, holding=False):
             whys["out of planning time"] = 1
             break
         quat = hands.get(toward) if holding else hand_quat(df, tilt, toward)
+        if not holding and z + camera_bottom(quat) < z1 + CAMERA_ABOVE_TOP_M:
+            whys["the wrist camera would come under the door's top"] = (
+                whys.get("the wrist camera would come under the door's top", 0) + 1
+            )
+            continue
         key = (tilt, toward, u, off)  # the point above the door is the same for every push height
         if key not in ways:
             body = np.vstack(push_body(quat)) if holding else None
