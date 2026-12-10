@@ -57,13 +57,11 @@ def fit(shot, checkpoint=lambda: None):
     deadline = time.monotonic() + (FIT_S if up else UP_S)
     answered = False
     try:
+        if not up:  # a frame sent before the process reads fills the pipe and blocks: wait for its "ready"
+            _wait(proc, conn, deadline, checkpoint)
+            conn.recv()
         conn.send((shot["depth_m"], shot["K"], shot["world_T_cam"], shot["mask"]))
-        while not conn.poll(POLL_S):
-            checkpoint()
-            if proc.poll() is not None:
-                raise det.NotDetected("the fit's process died")
-            if time.monotonic() > deadline:
-                raise det.NotDetected("the fit took too long")
+        _wait(proc, conn, deadline, checkpoint)
         kind, value = conn.recv()
         answered = worker[2] = True
     except (EOFError, OSError) as e:
@@ -78,6 +76,16 @@ def fit(shot, checkpoint=lambda: None):
     return value
 
 
+def _wait(proc, conn, deadline, checkpoint):
+    """Until the process has something to say. NotDetected when it died or the deadline passed."""
+    while not conn.poll(POLL_S):
+        checkpoint()
+        if proc.poll() is not None:
+            raise det.NotDetected("the fit's process died")
+        if time.monotonic() > deadline:
+            raise det.NotDetected("the fit took too long")
+
+
 def main():
     import traceback
 
@@ -85,6 +93,7 @@ def main():
 
     cv2.setNumThreads(1)
     conn = Connection(int(sys.argv[1]))
+    conn.send("ready")
     while True:
         try:
             depth_m, K, T, mask = conn.recv()

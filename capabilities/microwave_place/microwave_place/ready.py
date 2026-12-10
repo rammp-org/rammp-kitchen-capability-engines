@@ -24,7 +24,9 @@ TIP_MAX_DEG = 2.0  # the level move tips the container at most this
 LAST_JOINT_DEG = 45.0  # the last leg: no joint turns more than this
 LAST_HAND_M = 0.05  # ... and the hand stays within this
 LAST_SPEED_SCALE = 0.25  # x rammp_arm.JOINT_SPEED
-REACHING_M = 0.80  # m, arm_mount: the hand further out in front than this may be inside the microwave
+# m: the hand further out in front (arm_mount x) than at the start by this may be inside the microwave. At the start the
+# container is just outside the nearest opening a place can be made in: from there it fits in front of it.
+REACHING_PAST_M = 0.04
 CONTINUOUS = (0, 2, 4, 6)
 
 
@@ -47,7 +49,12 @@ def off_deg(q):
 
 def reaching(fk, q):
     """Whether the hand is out in front, where it may be inside the microwave: only a straight line back is safe."""
-    return float(fk(q)[0][0]) > REACHING_M
+    return float(fk(q)[0][0]) > pulled_back_x(fk) + REACHING_PAST_M
+
+
+def pulled_back_x(fk):
+    """How far out in front (m, arm_mount x) the hand is at the start: pulled back to there, it is out of the oven."""
+    return float(fk(np.asarray(START_JOINTS, dtype=float))[0][0])
 
 
 def _heading(R):

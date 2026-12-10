@@ -69,7 +69,7 @@ def test_already_there_plans_nothing():
 
 
 def test_a_hand_that_may_be_inside_the_microwave_is_not_moved():
-    arm = Arm(away(j1=1.4))  # x 0.83
+    arm = Arm(away(j1=0.3))  # 6 cm further out than the start
     with pytest.raises(ready.NotReady, match="maybe inside the microwave"):
         plan(arm)
     assert arm.asked == []

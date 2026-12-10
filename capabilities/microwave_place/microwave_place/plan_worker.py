@@ -90,7 +90,6 @@ def search(model, checker, q0, oven, cfg, log, held, seconds):
         q0=q0,
         oven=oven,
         cfg={k: v for k, v in cfg.items() if not callable(v)},
-        deadline=deadline,
         seconds=seconds,
     )
     checkpoint = cfg.get("checkpoint", lambda: None)
@@ -109,8 +108,8 @@ def search(model, checker, q0, oven, cfg, log, held, seconds):
             kind, *rest = conn.recv()
             if kind == "log":
                 log(rest[0])
-            elif kind == "started":  # it was up, or is now: its deadline holds
-                up_by = 0.0
+            elif kind == "started":  # the search's time runs from here, not while the process came up
+                up_by, deadline = 0.0, time.monotonic() + seconds
             elif kind == "done":
                 finished = True
                 return rest[0]
@@ -163,7 +162,7 @@ def _run(conn, job, models):
             dict(job["cfg"]),
             lambda text: conn.send(("log", text)),
             held,
-            deadline=job["deadline"],
+            deadline=time.monotonic() + job["seconds"],
             seconds=job["seconds"],
         )
     finally:

@@ -299,6 +299,11 @@ UI_DONE = {
     ),
     "place_in_microwave": "Tupperware placed in the microwave.",
 }
+# after a place whose way home didn't pass: the hand, empty, is in front of the opening
+UI_NOT_HOME = (
+    " The arm couldn't find a safe way home, so it stopped in front of the microwave. Move it home before closing the "
+    "door."
+)
 UI_TEST_DONE = "Touchscreen test passed: request reached microwave_place. No placement was performed."
 UI_RETRY = {"grab_from_microwave": "Grab", "get_ready_for_microwave": "Get Ready", "place_in_microwave": "Place"}
 # error codes a UI action offers again (when not "STOPPED ..."): checks that refused before the arm started
@@ -603,6 +608,8 @@ class Capability(CapabilityEngine):
                     ui.error(ui_text.unexpected(error, _hand_note(action_id, run_ctx.phase, site)))
                 raise
             done_message = UI_TEST_DONE if result.get("ui_test_only") else UI_DONE[ui_id]
+            if result.get("not_home"):
+                done_message += UI_NOT_HOME
             ui.done(done_message, mock=bool(result.get("mock")))
             return result
 
@@ -666,7 +673,7 @@ class Capability(CapabilityEngine):
         ctx.progress("ready", 0.0, pausable=False)
         pulled = execute and ready.reaching(fk, self.arm.raw_joints())
         if pulled:
-            place_motion.pull_back(self.arm, model, ready.REACHING_M - 0.10, self.cfg, log)
+            place_motion.pull_back(self.arm, model, ready.pulled_back_x(fk), self.cfg, log)
         try:
             legs = ready.plan(self.arm, fk, HOLD_LEVEL, log)
         except ready.NotReady as e:
@@ -1059,7 +1066,7 @@ class Capability(CapabilityEngine):
         """What the cavity place may not touch besides the oven, added to `checker`: everything left of the start
         pose (left_wall), and the chair and its occupant (the planner's own boxes)."""
         walls, info = left_wall.walls(
-            model, held, q0, oven, microwave_detection.RECESS, cfg["clear_min"], cfg["max_left_m"]
+            model, held, q0, oven, microwave_detection.RECESS, cfg["clear_min"], cfg["max_left_m"], cfg["checkpoint"]
         )
         try:
             padding, _, _ = collision_world.planner_settings(cfg["planner_config"])

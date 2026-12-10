@@ -16,6 +16,7 @@ import numpy as np
 import rammp_arm
 from capability_engine import sim
 from capability_engine.arm import IMPEDANCE, LATEST_WINS, POSITION, SUCCESSFUL
+from capability_engine.driver_state import ArmError
 from microwave_common import planner as shared_planner
 from microwave_common.payload import CONTAINER_BELOW, nose_down_deg
 from microwave_common.payload import Held as SharedHeld
@@ -1405,24 +1406,27 @@ def run_place(arm, model, q0, oven, cand, cfg, ctx, log, res):
         log("lowered as far as it goes without a touch")
     except stream.Touched as e:
         log(f"the container touched the glass ({e})")
-    except stream.Abort as e:
+    except (stream.Abort, ArmError) as e:  # ArmError: an e-stop, control taken, the stream closed
         raise Refused(f"STOPPED holding the container: {e}") from e
     z = float(model.fk(arm.raw_joints())[2, 3])
     believed = floor_z + CONTAINER_BELOW
     log(f"lowered to tool z {z:.3f}, {(believed - z) * 100:+.1f} cm under where the glass was expected")
     if z < believed - 0.001 and "lower_oven" in c:
         c["lower_oven"](believed - z)  # the hand is there, so the oven stands that much lower than it was seen
-    release_and_back_out(arm, model, cand["pre"], c, ctx, log, res)
+    not_home = release_and_back_out(arm, model, cand["pre"], c, ctx, log)
     log("Done: container placed.")
-    return {"executed": True}
+    return {"executed": True, "not_home": not_home}
 
 
+# N off the force at its start: more on the way home stops it. Over the streams' 12 N: a long move's own pose changes
+# and the chair's shake read up to 13-15 N (gen_1_5 2026-12-08); the driver's own contact stop only watches on gen_1_5
+HOME_FORCE_N = 20.0
 HOME_PLAN_S = 5.0  # s, cuRobo's way home is waited for at most this long, the hand still in the oven
 
 
-def release_and_back_out(arm, model, pre, cfg, ctx, log, res):
+def release_and_back_out(arm, model, pre, cfg, ctx, log):
     """Open to RELEASE_OPEN in place, then straight back out and home in one motion. cuRobo plans the way home
-    while the gripper opens; without one (said in the log) the hand stays in front of the opening."""
+    while the gripper opens; without one the hand stays in front of the opening. Why it did not go home, or ""."""
     from concurrent.futures import ThreadPoolExecutor
 
     from . import stream
@@ -1438,10 +1442,8 @@ def release_and_back_out(arm, model, pre, cfg, ctx, log, res):
         raise Refused(f"STOPPED in the oven, holding the container, not let go: {e}") from e
     ctx.checkpoint()
     fingers = RELEASE_OPEN * GRIPPER_FULL_RAD
-    with ThreadPoolExecutor(2) as pool:  # the gripper takes a second: the way out is worked out meanwhile
+    with ThreadPoolExecutor(1) as pool:  # the gripper takes a second: the way out is worked out meanwhile
         opening = pool.submit(open_to, arm, log, RELEASE_OPEN, ctx.checkpoint)
-        home_joints, deadline = [float(v) for v in c["home_joints"]], time.monotonic() + HOME_PLAN_S
-        way_home = pool.submit(arm.plan_to_joints, home_joints, res["out"], deadline=deadline)
         try:
             # on the glass the open lower finger all but touches it: up a little (the brim is 2 cm inside the fingers)
             up = plan_line(model, q, np.array([0.0, 0.0, RELEASE_LIFT]), "lift off")
@@ -1451,7 +1453,10 @@ def release_and_back_out(arm, model, pre, cfg, ctx, log, res):
         except Refused as e:
             opening.result()
             raise Refused(f"STOPPED, gripper open, hand NOT backed out: {e}") from e
-        motion, stages, label = plan_home(model, up, back, way_home.result(), fingers, c, log)
+        # from where the back-out really ends: a plan from where it was expected to would run shifted, unchecked
+        home_joints, deadline = [float(v) for v in c["home_joints"]], time.monotonic() + HOME_PLAN_S
+        way_home = arm.plan_to_joints(home_joints, back[-1], deadline=deadline)
+        motion, stages, label, why = plan_home(model, up, back, way_home, fingers, c, log)
         opening.result()
     aperture = float(arm.gripper_state().position)
     if not RELEASE_OPEN - RELEASE_TOL <= aperture <= RELEASE_OPEN + RELEASE_TOL:
@@ -1461,11 +1466,12 @@ def release_and_back_out(arm, model, pre, cfg, ctx, log, res):
     ctx.progress("back-out", 0.0, pausable=False)
     try:
         stream.stream_joints(arm, model.fk, motion, label, log, stages=stages)
-    except stream.Abort as e:
+    except (stream.Abort, ArmError) as e:
         raise Refused(f"STOPPED, gripper open, on the way out: {e}") from e
     finally:  # let go, however the way out ends: the gripper holds nothing (a grab is refused while this says it does)
         if not ctx.write_world_state(gripper={"holding": None}):
             log("the world state's gripper.holding could not be cleared")
+    return why
 
 
 def home_leg(plan, scale):
@@ -1480,7 +1486,7 @@ def home_leg(plan, scale):
 
 def plan_home(model, up, back, home, fingers, cfg, log):
     """Off the glass (`up`), out along `back` and on home (cuRobo's plan from its end) in one motion, or out only:
-    ((t, q, qd), stream_joints' stages, what it is)."""
+    ((t, q, qd), stream_joints' stages, what it is, why not home or "")."""
     from . import stream
 
     c = cfg
@@ -1511,8 +1517,8 @@ def plan_home(model, up, back, home, fingers, cfg, log):
         log(f"NOT going home, stopping in front of the opening: {why}")
     stages = [(0.0, stream.STOP_FORCE_N, False)]
     if not why:
-        stages.append((starts[2] + 0.2, None, False))  # out of the oven: the driver's own contact stop watches
-    return (t, q, qd), stages, "out" if why else "out and home"
+        stages.append((starts[2] + 0.2, HOME_FORCE_N, False))  # out of the oven
+    return (t, q, qd), stages, "out" if why else "out and home", why
 
 
 def pull_back(arm, model, to_x, cfg, log):
@@ -1535,7 +1541,7 @@ def pull_back(arm, model, to_x, cfg, log):
     t, qs, qd, _ = joined([timed_leg(model, line, cfg["stream_speed"])], 0.0)
     try:
         stream.stream_joints(arm, model.fk, (t, qs, qd), "pull back", log, stages=[(0.0, stream.STOP_FORCE_N, False)])
-    except stream.Abort as e:
+    except (stream.Abort, ArmError) as e:
         raise Refused(f"STOPPED on the way straight back: {e}") from e
 
 

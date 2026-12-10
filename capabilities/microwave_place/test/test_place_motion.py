@@ -97,7 +97,7 @@ def test_the_walls_stand_max_left_past_what_the_arm_has_there_at_the_start(monke
     hinge) just because the forearm, further out, is."""
     oven, at = oven_at(), {}
 
-    def left_edge(model, held, q, oven, zone, arm=True):
+    def left_edge(model, held, q, oven, zone, arm=True, checkpoint=None):
         if not arm:
             return 0.06, "the container"
         edge = 0.30 if zone[0] == left_wall.REACH_S else 0.02  # the elbow behind; the wrist beside the door
@@ -272,7 +272,7 @@ def placing(monkeypatch):
     def go(z=0.26, ends=None, q0=START, at=START, lower_oven=None):
         arm = SimpleNamespace(not_ready=lambda: None, joints=np.array(at, dtype=float))
         arm.raw_joints = lambda: arm.joints.copy()
-        seen = SimpleNamespace(stages=None, released=Mock(), progress=[])
+        seen = SimpleNamespace(stages=None, released=Mock(return_value=""), progress=[])
 
         def stream_joints(arm_, fk, motion, label, log, *, stages):
             seen.stages = stages
@@ -300,7 +300,7 @@ def placing(monkeypatch):
 def test_the_touch_lets_go_and_the_model_comes_down_with_the_hand(placing):
     lower_oven = Mock()
     seen = placing(z=0.245, ends=stream.Touched("6.2 N"), lower_oven=lower_oven)
-    assert seen.out() == {"executed": True}
+    assert seen.out() == {"executed": True, "not_home": ""}
     seen.released.assert_called_once()
     (by,) = lower_oven.call_args.args
     assert by == pytest.approx(0.20 + pm.CONTAINER_BELOW - 0.245)
@@ -308,7 +308,7 @@ def test_the_touch_lets_go_and_the_model_comes_down_with_the_hand(placing):
     assert seen.progress == [("approach", False)]  # a streamed motion is never offered to be paused
 
 
-@pytest.mark.parametrize("ends", [stream.ForceStop("force 13 N"), stream.Abort("40 mm off")])
+@pytest.mark.parametrize("ends", [stream.ForceStop("force 13 N"), stream.Abort("40 mm off"), pm.ArmError("e-stopped")])
 def test_a_stop_on_the_way_in_holds_the_container(placing, ends):
     seen = placing(ends=ends)
     with pytest.raises(pm.Refused, match="^STOPPED holding the container: "):
@@ -332,7 +332,7 @@ def test_no_room_to_open_keeps_hold():
 
     ctx = SimpleNamespace(progress=lambda *args, **kwargs: None, checkpoint=lambda: None)
     with pytest.raises(pm.Refused, match="holding the container, not let go"):
-        pm.release_and_back_out(arm, Gantry(), [0.6, 0, 0.4], dict(check_actual=check), ctx, lambda m: None, {})
+        pm.release_and_back_out(arm, Gantry(), [0.6, 0, 0.4], dict(check_actual=check), ctx, lambda m: None)
     arm.gripper.assert_not_called()
 
 
@@ -345,12 +345,12 @@ def test_once_it_has_let_go_the_world_state_holds_nothing(monkeypatch, ends, rai
     arm.gripper_state.return_value = SimpleNamespace(position=pm.RELEASE_OPEN)
     for name in ("open_to", "plan_line", "cavity_line"):
         monkeypatch.setattr(pm, name, lambda *args, **kwargs: [START])
-    monkeypatch.setattr(pm, "plan_home", lambda *args: (None, [], "out and home"))
+    monkeypatch.setattr(pm, "plan_home", lambda *args: (None, [], "out and home", ""))
     monkeypatch.setattr(stream, "stream_joints", Mock(side_effect=ends))
     ctx = SimpleNamespace(progress=lambda *a, **k: None, checkpoint=lambda: None, write_world_state=Mock())
     cfg = dict(check_actual=lambda *args, **kwargs: None, home_joints=[0.0] * 7)
     with pytest.raises(raises) if raises else contextlib.nullcontext():
-        pm.release_and_back_out(arm, Gantry(), [0.6, 0, 0.4], cfg, ctx, lambda m: None, dict(out=START))
+        pm.release_and_back_out(arm, Gantry(), [0.6, 0, 0.4], cfg, ctx, lambda m: None)
     ctx.write_world_state.assert_called_once_with(gripper={"holding": None})
 
 
@@ -362,7 +362,8 @@ def way_out(home, check_home=lambda qs, fingers: None, check_actual=lambda *args
     back = [up[-1] - [x, 0, 0, 0, 0, 0, 0] for x in np.linspace(0.0, 0.3, 31)]
     cfg = dict(stream_speed=0.15, home_speed_scale=0.5, check_home=check_home, check_actual=check_actual)
     log = []
-    (t, q, qd), stages, label = pm.plan_home(Gantry(), up, back, home, 0.4, cfg, log.append)
+    (t, q, qd), stages, label, why = pm.plan_home(Gantry(), up, back, home, 0.4, cfg, log.append)
+    assert bool(why) == (label == "out")
     return q, back[-1], stages, label, log
 
 
@@ -379,7 +380,23 @@ def test_out_and_home_is_one_motion():
     q, _, stages, label, log = way_out(home)
     assert label == "out and home" and log == []
     np.testing.assert_allclose(q[-1], home.q[-1], atol=1e-6)
-    assert stages[0] == (0.0, stream.STOP_FORCE_N, False) and stages[1][1] is None  # the force watched until it is out
+    assert stages[0] == (0.0, stream.STOP_FORCE_N, False) and stages[1][1] == pm.HOME_FORCE_N  # watched all the way
+
+
+def test_the_way_home_is_planned_from_where_the_back_out_really_ends(monkeypatch):
+    arm, end = Mock(), START + [-0.3, 0, -0.02, 0, 0, 0, 0]
+    arm.raw_joints.return_value = START
+    arm.gripper_state.return_value = SimpleNamespace(position=pm.RELEASE_OPEN)
+    arm.plan_to_joints.return_value = SimpleNamespace(success=False, message="IK_FAIL", q=[])
+    for name in ("open_to", "plan_line"):
+        monkeypatch.setattr(pm, name, lambda *args, **kwargs: [START, START + [0, 0, 0.01, 0, 0, 0, 0]])
+    monkeypatch.setattr(pm, "cavity_line", lambda *args, **kwargs: [START + [0, 0, 0.01, 0, 0, 0, 0], end])
+    monkeypatch.setattr(stream, "stream_joints", Mock())
+    ctx = SimpleNamespace(progress=lambda *a, **k: None, checkpoint=lambda: None, write_world_state=Mock())
+    cfg = dict(check_actual=lambda *args, **kwargs: None, home_joints=[0.0] * 7, stream_speed=0.15)
+    why = pm.release_and_back_out(arm, Gantry(), [0.3, 0, 0.4], cfg, ctx, lambda m: None)
+    np.testing.assert_allclose(arm.plan_to_joints.call_args.args[1], end)
+    assert why == "IK_FAIL"  # said in the result, for the panel
 
 
 @pytest.mark.parametrize("why", ["no plan", "IK_FAIL", "the wall"])
@@ -414,6 +431,37 @@ def test_a_lowering_speed_the_glass_should_not_meet_is_refused_before_anything(s
     with pytest.raises(pm.Refused, match="lowering_speed"):
         scope["_place"](node, Mock(), True, SimpleNamespace(checkpoint=lambda: None), Mock())
     node.arm.raw_joints.assert_not_called()
+
+
+# -- what is left of the start -----------------------------------------------------------------------------------------
+
+
+class FarAway:
+    """Nothing of the arm or the container is within the clearance query's reach of any wall."""
+
+    def fk(self, q):
+        return np.eye(4)
+
+    def clearance(self, *args):
+        return 9.0, ""
+
+
+def test_a_start_nowhere_near_the_oven_is_refused_and_can_be_stopped(monkeypatch):
+    """The wall was moved nearer for ever when nothing was beside it (the arm at home, the opening 1 m off)."""
+    checker = SimpleNamespace(bodies=[], clearance=lambda q, closed: (9.0, ""), close=lambda: None)
+    monkeypatch.setattr(pm, "Checker", lambda model, boxes: checker)
+    oven = SimpleNamespace(to_oven=lambda P: np.zeros((1, 3)), box=lambda *args: {})
+    passes = Mock()
+    assert left_wall.left_edge(FarAway(), FarAway(), START, oven, (-0.4, -0.3), checkpoint=passes) == (-np.inf, "")
+    assert 1 <= passes.call_count <= 10
+    with pytest.raises(pm.Refused, match="Get Ready for Microwave first"):
+        left_wall.walls(FarAway(), FarAway(), START, oven, 0.03, 0.005)
+
+    def stop():
+        raise Cancelled()
+
+    with pytest.raises(Cancelled):
+        left_wall.left_edge(FarAway(), FarAway(), START, oven, (-0.4, -0.3), checkpoint=stop)
 
 
 # -- locating --------------------------------------------------------------------------------------------------------

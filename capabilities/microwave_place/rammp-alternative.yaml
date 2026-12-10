@@ -211,6 +211,8 @@ params:
   "arm.close_stream_wait_s": 1.0
   "arm.mock_joints": [0.0, 0.26, 3.14, -2.27, 0.0, 0.96, 1.57]
   "arm.mock_urdf": ""
+# self.arm opens /setpoint/joint_velocity (the streamed motions) and /setpoint/gripper only during an action, so they
+# are not declared
 publishes: [/microwave_place/status, /microwave_place/sam3_overlay]
 subscribes:
   - /tf
@@ -226,6 +228,8 @@ subscribes:
   - /joint_states
   - /ee_state
   - /gripper_state
+  - /control_status
+  - /stream_status
   - /diagnostics
   - /rosout
   - /arm/robot_description

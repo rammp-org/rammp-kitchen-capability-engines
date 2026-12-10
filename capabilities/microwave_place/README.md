@@ -113,9 +113,9 @@ out. Nothing is compliant: in joint impedance the arm sagged 2.7 cm as it entere
    holding the container. From the end of the line in, `touch_n` (6 N) is the container on the glass: that ends the
    lowering, up to `touch_below_m` under where the glass was seen.
 1. **Release** (`release_and_back_out`): the gripper opens to 0.5 while cuRobo plans the way to `home_joints` from
-   outside the oven. Then 1 cm up, straight back out and home as one streamed motion, the force watched until the hand is
-   out of the oven. The way home is held to the oven, the door's side and the chair too; refused (or no plan in 5 s),
-   the hand stops in front of the opening and the log says why.
+   where the back-out will end. Then 1 cm up, straight back out and home as one streamed motion, the force watched all the way (12 N,
+   20 N once the hand is out of the oven). The way home is held to the oven, the door's side and the chair too; refused (or no plan in 5 s),
+   the hand stops in front of the opening; the log says why and the panel that it did.
 
 **What a stop leaves.** A Stop, a cancel, a force or a tracking error closes the stream: the driver holds the arm where
 it is, and the message says whether the hand holds the container. Nothing backs the arm out by itself. Pressing Get
@@ -134,8 +134,8 @@ they leave about 2 cm free on each side of the container's wall.
 Every joint to `START_JOINTS`, the gripper not touched, planned and checked by cuRobo before anything moves. With the
 hand held as after a grab, the container stays level: cuRobo `HOLD_LEVEL` to the start's place (refused if it would
 tip more than 2 deg), then every joint the last few degrees. With the hand turned some other way (the wrist rolled at
-home), cuRobo straight to the joints, which tips whatever is held. With the hand reaching out past 0.80 m, where it may
-be inside the microwave, the arm first comes straight back.
+home), cuRobo straight to the joints, which tips whatever is held. With the hand more than 4 cm further out
+in front than at the start, where it may be inside the microwave, the arm first comes straight back to there.
 
 ## The take-out: `rim_detection.py`, `take_out.py`
 
