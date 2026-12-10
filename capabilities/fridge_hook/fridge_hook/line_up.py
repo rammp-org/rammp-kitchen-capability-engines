@@ -85,7 +85,7 @@ REFIX_M, REFIX_DEG = 0.015, 1.5
 # it 6 cm / 5 deg at once)
 GLIDE_S = 0.5
 REMODEL_M, REMODEL_DEG = 0.015, 1.5  # the guide's goal is re-taken when the face moves this far ...
-# ... and once the chair is near, only past these: a goal re-taken resets "Lined up" to "Hold still" (that run flickered)
+# ... and once near, only past these: a goal re-taken resets "Lined up" to "Hold still" (that run flickered)
 HELD_M, HELD_DEG = 0.03, 3.0
 CAMERA_FRESH_S = 1.5  # without odom: a measurement older than this is no pose
 FEED_HZ = 15.0
