@@ -5557,6 +5557,7 @@ def test_the_grips_close_up_is_kept_with_where_the_knob_sits_and_whether_it_held
     img = cv2.imread(str(fixture_path("wrist_grip_close_flatbot_20261030_1059_air.jpg")))
     kept = []
     monkeypatch.setattr(press_demo, "_save_wrist_frame", lambda g, folder, caption, **kw: kept.append(folder) or folder)
+    monkeypatch.setenv("BOX_OPENING_MISSION_FRAMES", "1")  # the frame is kept only with the mission's frames on
     K = np.array([[398.4, 0.0, 338.0], [0.0, 398.3, 203.2], [0.0, 0.0, 1.0]])
     watcher = SimpleNamespace(grab=SimpleNamespace(color=img, k=K))
     shot = rlo._GripShot(watcher, SimpleNamespace(button_diameter_m=0.044), 2)
@@ -5571,6 +5572,13 @@ def test_the_grips_close_up_is_kept_with_where_the_knob_sits_and_whether_it_held
     assert row["knob_cam_mm"] == pytest.approx(
         [1000 * z * (u - 338.0) / 398.4, 1000 * z * (v - 203.2) / 398.3, 1000 * z], abs=0.2
     )
+    # the mission's frames off (the default): the knob measured and noted all the same, no frame kept
+    monkeypatch.delenv("BOX_OPENING_MISSION_FRAMES")
+    kept.clear()
+    notes.clear()
+    rlo._GripShot(watcher, SimpleNamespace(button_diameter_m=0.044), 3).note(runner, 3, True, "grip 0.41")
+    ((leg, off),) = notes
+    assert kept == [] and off["frame"] is None and off["knob_px"] == row["knob_px"]
     # no wrist frame: noted all the same, nothing kept
     notes.clear()
     rlo._GripShot(SimpleNamespace(), SimpleNamespace(button_diameter_m=0.044), 1).note(runner, 1, True, "grip 0.41")

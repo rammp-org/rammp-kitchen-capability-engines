@@ -570,7 +570,11 @@ def aim_button_at_staging(
 AIM_REJECTS_KEPT = 8  # the most frequent of an aim's reject reasons its row keeps
 
 CAPTURES_DIR = state_dir() / "captures"
-AIM_CAPTURES_KEPT = 20  # newest folders kept of each every-run capture (aim, pop); older ones are pruned
+AIM_CAPTURES_KEPT = 20  # newest folders kept of each capture (aim, pop); older ones are pruned
+# The run's wrist captures in CAPTURES_DIR (the aim's, the sight's, the survey's and the look's frames, a failed
+# look's, the grip's close-up) are written only with the mission's frames on (mission_frames_enabled, the
+# node's `mission_frames`): nothing reads them back, they are for looking at a run afterwards. Off, each of
+# save_aim_frame, dump_wrist_frame, survey.save_frame and the grip's close-up writes nothing and gives None.
 
 
 _PENDING_WRITES = []  # capture writes still in flight (background=True), joined by wait_capture_writes
@@ -690,7 +694,9 @@ def dump_wrist_frame(watcher, tag):
     reason, so "the wrist did not see the box" can be looked at afterwards
     instead of argued about (owner, 2026-09-16). Lands in
     ~/.ros/box_opening/captures/wrist-<tag>-<stamp>/ (capture_stamp). Returns
-    the folder or None."""
+    the folder or None (None, nothing written, with the mission's frames off: CAPTURES_DIR)."""
+    if not mission_frames_enabled():
+        return None
     folder = CAPTURES_DIR / ("wrist-%s-%s" % (tag, capture_stamp()))
     out = _save_wrist_frame(getattr(watcher, "grab", None), folder, watcher.last_reject or "no reject recorded")
     if out is None:
@@ -706,7 +712,10 @@ def save_aim_frame(grab, sighting, tag="aim", frame=None):
     ten-second look instead of a blind read of the run log (the 2026-09-17
     miss had no frame). Keeps the newest AIM_CAPTURES_KEPT folders.
     `frame`: the frame the aim judged (ButtonAimer.judged_frame), with the
-    fused depth it was judged on; None: the grabber's newest."""
+    fused depth it was judged on; None: the grabber's newest. None, nothing
+    written, with the mission's frames off (CAPTURES_DIR)."""
+    if not mission_frames_enabled():
+        return None
     folder = CAPTURES_DIR / ("wrist-%s-%s" % (tag, capture_stamp()))
 
     def draw(img):

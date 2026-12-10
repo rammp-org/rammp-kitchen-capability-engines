@@ -184,6 +184,7 @@ from box_opening.constants import (
     PLANNER_LIMIT_MARGIN_RAD,
     SANITY_MARGIN_RAD,
     TRANSIT_SPEED,
+    mission_frames_enabled,
 )
 from box_opening.models.container import ContainerPose
 from box_opening.perception import clear_table
@@ -5285,7 +5286,8 @@ class _GripShot:
     stands still before the close (Leg.when_still): the wrist's frame kept
     (captures/wrist-grip-close-*, press_demo._save_wrist_frame on a thread)
     and the knob's circle in it measured on another while the fingers
-    close; note() records both with whether the grip held."""
+    close; note() records both with whether the grip held. The frame is
+    kept only with the mission's frames on (press_demo.CAPTURES_DIR)."""
 
     def __init__(self, watcher, model, attempt):
         from box_opening.tasks.press_demo import CAPTURES_DIR, _prune_captures, _save_wrist_frame, capture_stamp
@@ -5298,13 +5300,15 @@ class _GripShot:
         k = getattr(g, "k", None)
         color, k = np.array(color, copy=True), None if k is None else np.asarray(k, float)
         try:
-            out = _save_wrist_frame(
-                g,
-                CAPTURES_DIR / ("wrist-grip-close-%s-a%d" % (capture_stamp(), attempt)),
-                "the grip's close-up, attempt %d" % attempt,
-                background=True,
-                after=lambda: _prune_captures("grip-close"),
-            )
+            out = None
+            if mission_frames_enabled():
+                out = _save_wrist_frame(
+                    g,
+                    CAPTURES_DIR / ("wrist-grip-close-%s-a%d" % (capture_stamp(), attempt)),
+                    "the grip's close-up, attempt %d" % attempt,
+                    background=True,
+                    after=lambda: _prune_captures("grip-close"),
+                )
             self.frame = None if out is None else str(out)
         except Exception:  # a frame not kept costs the record its folder, never the grip
             self.frame = None
