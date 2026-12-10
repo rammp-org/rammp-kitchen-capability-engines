@@ -196,7 +196,7 @@ PARAMS = {
     # over to the start goes at go_to_speed_scale
     "return_speed_scale": 0.3,
     # a rosbag + run.json for every action run, in <state_dir>/runs/ (bag.py); false = none
-    "record_bag": True,
+    "record_bag": False,
     # arm state / scene camera frames per second in the bag
     "bag_state_hz": 25.0,
     "bag_frame_hz": 1.0,
@@ -490,7 +490,9 @@ class _PanelContext:
     def update_user_panel(self, **kwargs):
         return self._ctx.update_user_panel(**kwargs) if self._panel else False
 
-    def progress(self, phase, pct, message="", pausable=True):
+    def progress(self, phase, pct, message="", pausable=False):
+        """No phase can be paused: a pause is only taken between motions, so one pressed during a carry or the
+        lowering would do nothing until it ended."""
         self._ctx.progress(phase, pct, message, pausable)
         self.phase = phase
         if self.bag is not None:

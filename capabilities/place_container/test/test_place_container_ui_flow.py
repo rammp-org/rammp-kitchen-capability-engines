@@ -782,3 +782,14 @@ def test_the_live_picture_is_over_when_the_picker_is(make):
     n = cam.n_live
     time.sleep(0.1)
     assert cam.n_live == n
+
+
+def test_no_phase_is_offered_as_pausable(make):
+    """A pause is only taken between motions: one pressed during a carry would do nothing until it ended."""
+    node, ctx = make()
+    seen = []
+    ctx.progress = lambda phase, pct, message="", pausable=True: seen.append((phase, pausable))
+    pctx = type(node)._place_here.__globals__["_PanelContext"](ctx, "place")
+    pctx.progress("carry", 0.0)
+    pctx.progress("look", 0.0, pausable=True)  # a step that says so still can
+    assert seen == [("carry", False), ("look", True)]

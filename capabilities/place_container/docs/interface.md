@@ -147,7 +147,7 @@ it there with a refusal, to try the error panel.
 
 ## Recorded runs
 
-Every action run writes `<state_dir>/runs/<action>_<UTC time>_<id>/` (on flatbot
+With `record_bag` on (off by default), every action run writes `<state_dir>/runs/<action>_<UTC time>_<id>/` (on flatbot
 `~/.place_container/runs/`): `bag/` (sqlite3) with `/joint_states`, `/ee_state`, `/gripper_state` at
 `bag_state_hz`, `/tf`, `/tf_static`, `/arm/robot_description`, `/diagnostics`, `/rosout` (this node's
 whole log, other nodes' warnings and errors), the scene camera's colour, camera_info and depth at
@@ -221,7 +221,7 @@ contact arming 2026-11-10).
 | `ui_error_wait_s`        | `60.0`                                       | A failure waits this long for the OK on the UI panel before the action ends with it (s); 0 = don't wait                                                                                                                                                                 |
 | `return_mode`            | `"legacy"`                                   | After letting go: `legacy` = the slow separate moves, ending by the container; `blended` = drop, back out and back to the start as one impedance cuRobo motion                                                                                                          |
 | `return_speed_scale`     | `0.3`                                        | speed_scale of that motion's legs by the container; the way up and over goes at `go_to_speed_scale`                                                                                                                                                                     |
-| `record_bag`             | `true`                                       | A rosbag + run.json for every action run in `<state_dir>/runs/`                                                                                                                                                                                                         |
+| `record_bag`             | `false`                                      | A rosbag + run.json for every action run in `<state_dir>/runs/`                                                                                                                                                                                                         |
 | `bag_state_hz`           | `25.0`                                       | Arm state messages per second in the bag                                                                                                                                                                                                                                |
 | `bag_frame_hz`           | `1.0`                                        | Scene camera frames per second in the bag                                                                                                                                                                                                                               |
 | `bag_camera`             | `true`                                       | Record the scene camera (`bag_camera_topics`: colour, camera_info, depth) for context                                                                                                                                                                                   |
