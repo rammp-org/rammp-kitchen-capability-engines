@@ -15,7 +15,8 @@ ros2 run place_container place_mug_node --ros-args -p allow_execute:=true -p mug
    can't place, the nearest spot where it can is taken instead, at most `mug_nearest_m` away, and only if the camera
    sees nothing standing on it. The circle shows it before the user presses Place here.
 1. **Levels the hand.** The arm goes to the map's start, where the hand is exactly level: a joint move at 0.2 x
-   speed. On the way the drink never tilts more than 3 deg past how it started, and the wrist keeps the same side up.
+   speed. On the way the drink never tilts more than 3 deg past how it started, and the wrist keeps the same side up. The wrist stays the way round
+   it is: the map's start and plans are taken in those joints.
 1. **Carries** the drink level to above the spot: straight, or through up to a few tool poses with a stop at each where
    the straight line runs a joint into its limit. The hand may turn about vertical. This is the map's stored plan, run
    as it is.

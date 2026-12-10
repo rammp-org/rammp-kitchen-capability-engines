@@ -57,7 +57,7 @@ class PlaceMug(Capability):
         try:
             return self._place_here(params, ctx)
         finally:  # nothing held between actions: the plans, the camera's picture
-            self._level_memo = self._map_view = None
+            self._level_memo = self._map_view = self._map_as = None
 
     def availability(self, instance_id, world_state):
         """Its one action (not Capability's place_here filter), unavailable when it would be refused."""
@@ -107,6 +107,11 @@ class PlaceMug(Capability):
         k = np.flatnonzero(view.pick & view.clear & (d <= float(self.mug["mug_nearest_m"])))
         return [int(j) for j in k[np.argsort(d[k], kind="stable")]]
 
+    _map_as = None  # the map as the arm runs it in this action (mug_path.map_for), once it is known
+
+    def _place_map(self):
+        return self._map_as or super()._place_map()
+
     # -- the place ----------------------------------------------------------------------------------
 
     def _place(self, model, params, execute, ctx, log):
@@ -119,19 +124,14 @@ class PlaceMug(Capability):
     def _get_level(self, model, execute, ctx, log):
         """The hand perfectly level, always at the same pose: the map's start, which its plans run from. Anywhere else
         the arm goes there first, checked (mug_path.to_start)."""
+        self._map_as = None
         try:
             pmap = self._place_map()
         except place_map.UNREADABLE as e:
             raise plan.Refused(f"the map {self._map_name()!r} can't be read ({e}) -- nothing moved") from e
         q = np.asarray(self.arm.raw_joints(), dtype=float)
-        R = model.fk(q)[:3, :3]
-        # the wrist's quarter turn that keeps up what the hand has up: what it holds is never turned over
-        held = level_path.up_in_tool(mug_path.squared(R))
-        goals = [pmap.q0 + np.r_[np.zeros(6), np.radians(90.0 * k)] for k in range(4)]
-        goal = min(goals, key=lambda g: level_path.tilt_from(model.fk(g)[:3, :3], held))
-        R_goal = model.fk(goal)[:3, :3]
-        if level_path.tilt_from(R_goal, held) > 1.0:
-            raise plan.Refused("can't get level from here: the map's start isn't level -- nothing moved")
+        self._map_as = mug_path.map_for(pmap, model, q)
+        goal, R, R_goal = self._map_as.q0, model.fk(q)[:3, :3], model.fk(self._map_as.q0)[:3, :3]
         self._R0 = R_goal
         off = float(np.degrees(np.max(np.abs(plan.wrap(q - goal)))))
         if off <= LEVEL_START_DEG:
@@ -158,6 +158,7 @@ class PlaceMug(Capability):
                 "STOPPED getting level, nothing let go: "
                 + plan.explain_failure(f"level ended {res.error_code} {res.error_string}", ["level"])
             )
+        self._map_as = self._map_as.near(self.arm.raw_joints())  # a joint may read a whole turn on from the goal
 
     def _place_level(self, model, spot, table_z, q_now, execute, ctx, log):
         """The place at `spot`, or where it doesn't plan, at the nearest clear map spot that does (said in the log and
