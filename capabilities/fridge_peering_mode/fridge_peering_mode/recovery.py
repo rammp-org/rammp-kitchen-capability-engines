@@ -69,10 +69,10 @@ VIEW_OFFSETS = (
     ("right", 0.0, -0.08, 0.0),
     ("up", 0.0, 0.0, 0.06),
     ("down", 0.0, 0.0, -0.06),
-    ("back", 0.06, 0.0, 0.0),
+    ("back", 0.14, 0.0, 0.0),
     ("up-left", 0.0, 0.08, 0.06),
     ("up-right", 0.0, -0.08, 0.06),
-    ("back-up", 0.06, 0.0, 0.06),
+    ("back-up", 0.14, 0.0, 0.06),
 )
 VIEW_SAME_M, VIEW_SAME_DEG = 0.01, 3.0  # a candidate this near the pre-look's camera: the same view
 VIEW_MIN_SCORE = 0.5  # a view expected to see less: not worth the move

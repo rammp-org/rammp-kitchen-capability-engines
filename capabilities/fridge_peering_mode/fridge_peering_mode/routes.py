@@ -150,7 +150,11 @@ CLEAR_FROM_M, CLEAR_RAMP_M = 0.15, 0.10
 # Alex 12-09 run 1 (lap 4.5 cm at the edge of reach): the extra 0.01 -> 0.21, the chair 20 cm
 # closer than the least drive so the move out ends short of full extension; still capped by
 # chair_room (approach_base_max_m) and the held arm's ride check, refused only short of the need
-DIRECT_DRIVE_MIN_M, DIRECT_DRIVE_EXTRA_M = 0.02, 0.21
+# Alex 12-09: keep the arm compact and un-flipped by driving the chair in whenever the pre-grasp
+# is past COMFORT_REACH_X_M (0.78 m -> item center ~0.86 m), plus 8 cm extra margin so the arm
+# stays comfortably inside its sweet spot instead of hyper-extending or flipping J1.
+COMFORT_REACH_X_M = 0.78
+DIRECT_DRIVE_MIN_M, DIRECT_DRIVE_EXTRA_M = 0.02, 0.08
 AT_POSE_M, AT_POSE_DEG = 0.01, 3.0  # the arm this near the pre-look pose: it is there
 START_TOL_RAD = 0.03  # a cached route is sent only from within this of its start (move_guard's)
 # ... and from further, up to this (every joint), blended in from where the arm is (blended): the
@@ -425,7 +429,7 @@ def _plan_ik(lv, T_cam_G, q0, T_B_S, T_pre_S, fwd_S, checkpoint, var: Variant):
     path_q = body_layers.unwrap(np.asarray(DIRECT_PATH_Q, dtype=float))
     tools = lv.cameras(path_q) @ T_cam_G
     fwd_B = np.asarray(T_B_S, dtype=float)[:3, :3] @ np.asarray(fwd_S, dtype=float)
-    reach_x = float(tools[-1, 0, 3]) + lead
+    reach_x = min(float(tools[-1, 0, 3]) + lead, COMFORT_REACH_X_M)
     excess = (float(p_t[0]) - reach_x) / max(float(fwd_B[0]), 0.5)
     out = Route(q0=q0, excess_m=excess, variant=var.name)
     if excess > DIRECT_DRIVE_MIN_M:

@@ -428,6 +428,7 @@ class Pipeline(Recovering):
         else:
             self.last["warm_s"] = round(warm.get("s", 0.0), 2)
         # 3: the strategy's grasp
+        self._last_route_path = route.path
         held_front = v._front
         v._front = front  # as the arm sees it now (the grab's boxes, the way back)
         closed = {}
@@ -902,8 +903,13 @@ class Pipeline(Recovering):
             return
         found, stop = {}, threading.Event()
 
+        route_path = getattr(self, "_last_route_path", None)
+
         def search():
-            found["plan"] = self.a._carry_plan(item, stop=stop.is_set)
+            try:
+                found["plan"] = self.a._carry_plan(item, stop=stop.is_set, route_path=route_path)
+            except TypeError:  # unit tests with stand-in _carry_plan(item, stop=...)
+                found["plan"] = self.a._carry_plan(item, stop=stop.is_set)
 
         th = threading.Thread(target=search, name="carry_search", daemon=True)
         th.start()

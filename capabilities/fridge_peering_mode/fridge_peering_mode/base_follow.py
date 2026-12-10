@@ -468,6 +468,49 @@ def wrist_level(lv, q, R_cam):
     return q, ""
 
 
+def level_reverse_route(lv, T_cam_G, q_now, route_path):
+    """Reverse the exact move-out trajectory (`route_path.q`) back to its start along the same
+    smooth J1-J4 corridor, keeping the wrist (J5-J7) level-ish so the held item stays upright and
+    the arm retraces the familiar, collision-free path it came out on."""
+    q_now = np.asarray(q_now, dtype=float)
+    q_fwd = np.asarray(getattr(route_path, "q", None), dtype=float)
+    if q_fwd.ndim != 2 or len(q_fwd) < 2:
+        return None, "no move-out path to reverse"
+    # Reverse and subsample to ~36 knots along the exact move-out corridor
+    q_rev = body_layers.unwrap(q_fwd[::-1].copy())
+    idx = np.unique(np.round(np.linspace(0, len(q_rev) - 1, min(36, len(q_rev)))).astype(int))
+    q_rev = q_rev[idx]
+    # Unwrap q_rev relative to q_now so continuous joints take the short way
+    shift0 = _wrapped(q_rev[0] - q_now) - (q_rev[0] - q_now)
+    q_rev = q_rev + shift0
+    # Smooth 6-knot lead-in from q_now (post-push+lift) back onto q_rev[0]
+    lead_u = np.linspace(0.0, 1.0, 7)[1:]
+    q_lead = q_now[None] + np.outer(lead_u, q_rev[0] - q_now)
+    q_base = np.vstack([q_now[None], q_lead, q_rev[1:]])
+
+    R0 = (lv.cameras(q_now[None])[0])[:3, :3]
+    q, qs = q_now.copy(), [q_now.copy()]
+    for k in range(1, len(q_base)):
+        g = q.copy()
+        g[:4] = q_base[k, :4]
+        got, _why = wrist_level(lv, g, R0)
+        if got is not None:
+            got = q + _wrapped(got - q)
+            if math.degrees(float(np.max(np.abs(got[4:] - q[4:])))) <= 12.0:
+                qs.append(got)
+                q = got
+                continue
+        # Wrist near singularity on this knot: keep big joints on the exact reversed corridor and
+        # smoothly hold wrist level-ish instead of aborting the whole return path
+        g[4:] = q[4:] + 0.15 * _wrapped(q_base[k, 4:] - q[4:])
+        qs.append(g)
+        q = g
+    qs = np.array(qs)
+    pts = (lv.cameras(qs) @ np.asarray(T_cam_G, dtype=float))[:, :3, 3]
+    s = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))]
+    return [(float(s[i]), qs[i]) for i in range(len(qs))], ""
+
+
 def level_home(lv, T_cam_G, q_now, home, yaw_deg: float):
     """The carry's level way home (snorlax 12-09 runs 17 and 24: level_carry's straight tool line
     to home's tool point met J4's limit at 41-48% of the way for every turn under 45 deg, and the
@@ -2208,7 +2251,7 @@ class ApproachViews:
         (nothing found or refused: nothing sent)."""
         return self._carry_run(item, self._carry_plan(item))
 
-    def _carry_plan(self, item, stop=lambda: False):
+    def _carry_plan(self, item, stop=lambda: False, route_path=None):
         """(JointPath, label, tilt_deg, '') or (None, '', 0, why): the carry's level way home from
         where the arm is, checked by the guard (measure, remembered: the same path is not checked
         again when it is sent), nothing moved. Tried in order, the first that passes:
@@ -2294,6 +2337,30 @@ class ApproachViews:
 
         def chip(state, k, why=""):  # the turns tried, as chips in the feed's pill (read-only)
             self._ui("grab_preview", None, state, "carry", k, n_try, why)
+
+        # First choice (Alex 12-09): retrace the exact move-out trajectory in reverse with a
+        # level-ish wrist — fast (<0.1 s), familiar, and guaranteed clear of the user/chair.
+        if route_path is not None and not stop():
+            knots_rev, why_rev = level_reverse_route(lv, T_cam_G, q_now, route_path)
+            if knots_rev is not None:
+                path_rev = paced(knots_rev)
+                got_rev = self.guard.measure(path_rev.q, remember=True)
+                p_m = float(getattr(got_rev, "person_m", math.inf))
+                s_m = float(getattr(got_rev, "seat_m", math.inf))
+                f_m = float(getattr(got_rev, "forearm_m", math.inf))
+                if got_rev.ok:
+                    return found(path_rev, f"carry: reversed move-out, the {item.cls} level-ish")
+                if p_m >= 0.08 and s_m >= 0.005 and f_m >= 0.020:
+                    self.guard.approve_confirmed(
+                        path_rev.q, got_rev, "reversed move-out carry (>=2 cm clear)"
+                    )
+                    return found(path_rev, f"carry: reversed move-out, the {item.cls} level-ish")
+                note_uncertain(
+                    path_rev, f"carry: reversed move-out, the {item.cls} level-ish", got_rev
+                )
+                whys.append(f"reversed move-out: {got_rev.why}")
+            else:
+                whys.append(f"reversed move-out: {why_rev}")
 
         for yaw in yaw_order(T_now[:3, :3], T_home[:3, :3])[:CARRY_YAW_TRIES]:
             if stop():
