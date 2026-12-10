@@ -188,7 +188,10 @@ PARAMS = {
     # over to the start goes at go_to_speed_scale
     "return_speed_scale": 0.3,
     # a rosbag + run.json for every action run, in <state_dir>/runs/ (bag.py); false = none
-    "record_bag": True,
+    "record_bag": False,
+    # debug files: each place's descent CSV in <state_dir>/descents/ (for plot_descent.py); false = none.
+    # The spot and the start position are kept either way (later actions read them back)
+    "debug_files": False,
     # arm state / scene camera frames per second in the bag
     "bag_state_hz": 25.0,
     "bag_frame_hz": 1.0,
@@ -1233,11 +1236,16 @@ class Capability(CapabilityEngine):
                 lower.back_out(self.arm, model, hold_q, cfg, rec, log, release=release)
                 where = "The arm is still in impedance mode, by the container."
         finally:
-            path = rec.write(self.state_dir / "descents")
-            if path is not None:
-                log(f"recorded {len(rec.rows)} /ee_state messages -> {path} (plot: plot_descent.py)")
+            path = None
+            if self.cfg["debug_files"]:
+                try:  # a debug file: a failed write is logged, never the place's outcome
+                    path = rec.write(self.state_dir / "descents")
+                except OSError as e:
+                    log(f"the descent recording was not written: {e}")
+                if path is not None:
+                    log(f"recorded {len(rec.rows)} /ee_state messages -> {path} (plot: plot_descent.py)")
         log(f"Done: container placed, hand clear. {where}")
-        return {"executed": True, "recording": str(path)}
+        return {"executed": True, "recording": "" if path is None else str(path)}
 
     def _retreat(self, model, execute, log):
         gripper = float(self.arm.gripper_state().position)
