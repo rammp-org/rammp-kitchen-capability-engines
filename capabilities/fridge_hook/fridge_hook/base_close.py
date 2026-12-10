@@ -88,9 +88,11 @@ BACK_OFF_M = 0.06  # on contact (or the line's end) the hand backs this far off 
 # straight off first did not avoid it (the joint path home crosses the handle). So the hand first backs straight off
 # the door to HOME_CLEAR_M, then the shut door with its handle (shut_door_box: out to HANDLE_OUT_M off the front) is in
 # the planner for the move home. HANDLE_OUT_M: world.HANDLE_PROTRUSION_M (8.9 cm) + 1 cm (this module imports none of
-# the package's); HOME_CLEAR_M leaves the planner's 2 cm padding and 2 cm more between the hand and that box
+# the package's). HOME_CLEAR_M (the tool point off the door, along the push's line) leaves room for the fingertips
+# (4.1 cm past the tool point), the planner's 2 cm padding and its spheres: at + 4 cm the twin's planner refused the
+# move home, the start colliding with the box (12-10, 3 of 3 empty closes)
 HANDLE_OUT_M = 3.5 * 0.0254 + 0.01
-HOME_CLEAR_M = HANDLE_OUT_M + 0.04
+HOME_CLEAR_M = HANDLE_OUT_M + 0.10
 SHUT_BOX_IN_M = 0.03  # the shut door's box reaches this far behind the cabinet front (the door, not the bins)
 V_BACK = 0.08  # m/s, that back-off
 # Holding the container, contact (hold_force_n) counts only within this of the seat: the container's first touch on the
