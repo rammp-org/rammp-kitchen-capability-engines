@@ -181,3 +181,65 @@ def test_the_close_parks_back_there_and_not_short_of_it():
     text, _ = box_sentence(p, "microwave", F.BUTTON_CLOSE, F.BUTTON_CLOSE_ANYWAY)
     assert text == "Parked at the microwave. Press Close the door."
     pickle.dumps(floorbox_overlay(p, None, appliance="microwave", button=F.BUTTON_CLOSE))
+
+
+def test_the_floor_box_subscribes_on_its_own_scope_never_the_actions(monkeypatch):
+    """#217 review: what the floor box subscribes to lives in the scope the node closes as it ends, so nothing of it
+    runs while the open or close plans after it."""
+    pytest.importorskip("rclpy")
+    from types import SimpleNamespace
+
+    from ramms_ui_tools import ros as uiros
+
+    class Scope:
+        def __init__(self):
+            self.topics = []
+
+        def create_subscription(self, msg_type, topic, callback, qos):
+            self.topics.append(topic)
+
+    class Engine:
+        def create_action_subscription(self, *a, **k):
+            raise AssertionError("subscribed for the whole action")
+
+        def get_logger(self):
+            return SimpleNamespace(info=print, warning=print)
+
+    class Buffer:
+        def lookup_transform(self, *a):
+            raise LookupError("no TF")
+
+    feed = SimpleNamespace(
+        source=None, set_overlay=lambda f: None, start=lambda: None, stop=lambda: None, set_source=lambda m: None
+    )
+    monkeypatch.setattr(uiros, "overlay_feed", lambda ctx, **k: feed)
+    ui = SimpleNamespace(
+        show_overlay=lambda: True,
+        hide_overlay=lambda: True,
+        send=lambda *a, **k: True,
+        _wait=lambda wanted, timeout: "close",
+    )
+    ctx = SimpleNamespace(progress=lambda *a, **k: None)
+    cfg = {
+        "scene_camera_info_topic": "/scene/info",
+        "scene_color_topic": "/scene/color",
+        "scene_detections_topic": "/dets",
+    }
+    scope = Scope()
+    parked = F.run(
+        Engine(),
+        ctx,
+        ui,
+        Buffer(),
+        cfg,
+        TOL,
+        5.0,
+        print,
+        _close(),
+        button=F.BUTTON_CLOSE,
+        anyway=F.BUTTON_CLOSE_ANYWAY,
+        action="close",
+        scope=scope,
+    )
+    assert parked is False  # no odom: not parked, Close anyway
+    assert sorted(scope.topics) == ["/scene/color", "/scene/info"]

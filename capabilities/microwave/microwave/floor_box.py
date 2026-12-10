@@ -245,16 +245,21 @@ def run(
     button: str = BUTTON_OPEN,
     anyway: str = BUTTON_ANYWAY,
     action: str = "open",
+    scope=None,
 ) -> bool:
     """The floor box on the UI until the person presses `button` (or `anyway`); returns whether the chair was parked
     then. `target`: fixed already (the wrist's, the close's); None: from odom3d's boxes, once BOX_MEDIAN_N have come.
-    `action`: the run's action_id (progress, the button's id). Raises Cancelled on Stop (ui), TimeoutError past
-    `timeout_s`."""
+    `action`: the run's action_id (progress, the button's id). `scope`: a capability_engine ActionScope for this
+    run's subscriptions (the scene camera, its camera_info, odom3d's boxes), which the caller closes as soon as this
+    returns, so none of them runs while the open or close plans after it; None: the action's own (they last until
+    the action ends). Raises Cancelled on Stop (ui), TimeoutError past `timeout_s`."""
     from rammp_perception_interfaces.msg import ObjectDetections
     from ramms_ui_tools import ros as uiros
     from rclpy.qos import qos_profile_sensor_data
     from scipy.spatial.transform import Rotation
-    from sensor_msgs.msg import CameraInfo
+    from sensor_msgs.msg import CameraInfo, Image
+
+    subscribe = engine.create_action_subscription if scope is None else scope.create_subscription
 
     tf, odom = tf_fns(tf_buffer)
     T_base_arm = tf("base_link", "arm_mount")
@@ -293,10 +298,10 @@ def run(
         state["K"] = np.asarray(msg.k, float).reshape(3, 3)
 
     if target is None:
-        engine.create_action_subscription(ObjectDetections, cfg["scene_detections_topic"], on_boxes, 10)
-    engine.create_action_subscription(CameraInfo, cfg["scene_camera_info_topic"], on_info, qos_profile_sensor_data)
+        subscribe(ObjectDetections, cfg["scene_detections_topic"], on_boxes, 10)
+    subscribe(CameraInfo, cfg["scene_camera_info_topic"], on_info, qos_profile_sensor_data)
     feed = uiros.overlay_feed(ctx, hz=FEED_HZ, logger=engine.get_logger())
-    uiros.subscribe_camera(engine, feed, cfg["scene_color_topic"])
+    subscribe(Image, cfg["scene_color_topic"], feed.set_source, qos_profile_sensor_data)  # as uiros.subscribe_camera
 
     def frame(_now):
         src = feed.source  # the scene image on screen: the box projected with the camera where it was then

@@ -525,21 +525,26 @@ class Capability(CapabilityEngine):
 
         cfg, log = self.cfg, self.get_logger().info
         tolerance = line_up.Tolerance(cfg["line_up_along_m"], cfg["line_up_across_m"], cfg["line_up_yaw_deg"])
-        tf_buffer = self.create_action_tf_buffer()
-        target, words = None, {}
-        if close:
-            door = json.loads(dc.DOOR_FILE.read_text()) if dc.DOOR_FILE.exists() else {}
-            T_base_arm = line_up.tf_fns(tf_buffer)[0]("base_link", "arm_mount")
-            if T_base_arm is None:
-                T_base_arm = line_up._T(*line_up.T_BASE_ARM_GEN15)
-            width = line_up.start_front().door_span()[1]
-            target = floor_box.close_target(door, T_base_arm, width, tolerance)
-            if target is None:
-                log(f"close floor box: no chair pose in {dc.DOOR_FILE} (the open's) -- the close goes on without it")
-                return
-            words = dict(button=floor_box.BUTTON_CLOSE, anyway=floor_box.BUTTON_CLOSE_ANYWAY, action="close")
+        scope = self._floor_box_scope()
         try:
-            floor_box.run(self, ctx, ui, tf_buffer, cfg, tolerance, cfg["line_up_timeout_s"], log, target, **words)
+            tf_buffer = scope.create_tf_buffer()
+            target, words = None, {}
+            if close:
+                door = json.loads(dc.DOOR_FILE.read_text()) if dc.DOOR_FILE.exists() else {}
+                T_base_arm = line_up.tf_fns(tf_buffer)[0]("base_link", "arm_mount")
+                if T_base_arm is None:
+                    T_base_arm = line_up._T(*line_up.T_BASE_ARM_GEN15)
+                width = line_up.start_front().door_span()[1]
+                target = floor_box.close_target(door, T_base_arm, width, tolerance)
+                if target is None:
+                    log(
+                        f"close floor box: no chair pose in {dc.DOOR_FILE} (the open's) -- the close goes on without it"
+                    )
+                    return
+                words = dict(button=floor_box.BUTTON_CLOSE, anyway=floor_box.BUTTON_CLOSE_ANYWAY, action="close")
+            floor_box.run(
+                self, ctx, ui, tf_buffer, cfg, tolerance, cfg["line_up_timeout_s"], log, target, scope=scope, **words
+            )
         except TimeoutError as error:
             raise EngineError("floor_box_timeout", f"{error} -- nothing moved.", recoverable=True) from None
         except Cancelled:
@@ -548,6 +553,16 @@ class Capability(CapabilityEngine):
             raise
         finally:
             ui.hide_overlay()
+            scope.close()  # the scene camera and TF off before the open or close plans
+
+    def _floor_box_scope(self):
+        """An ActionScope of the floor box's own: the engine's class and callback group, so its subscriptions are
+        made and destroyed as safely as the action's, but closed as soon as the floor box ends (the caller's finally)
+        instead of with the action. The close's plan search runs about twice as long with camera callbacks sharing
+        the interpreter (execute's comment), so nothing of the floor box's may still be subscribed when it plans."""
+        from capability_engine.action_scope import ActionScope
+
+        return ActionScope(self, self._group, default_callbacks=self._action_subscription_default_callbacks)
 
     def _line_up(self, ctx, ui, label, mode):
         """At the view pose, before the open's looks (open_door.LINE_UP): until Open is pressed, the floor box placed
@@ -584,7 +599,13 @@ class Capability(CapabilityEngine):
                 if face is None:
                     raise dc.Refused("floor box: the wrist camera found no handle from the view pose")
                 target = floor_box.wrist_target(face, T_base_arm, width, tolerance)
-                floor_box.run(self, ctx, ui, cam.tf_buffer, cfg, tolerance, cfg["line_up_timeout_s"], log, target)
+                scope = self._floor_box_scope()  # the scene camera's subscriptions: off before the open plans
+                try:
+                    floor_box.run(
+                        self, ctx, ui, cam.tf_buffer, cfg, tolerance, cfg["line_up_timeout_s"], log, target, scope=scope
+                    )
+                finally:
+                    scope.close()
         except TimeoutError as error:
             raise dc.Refused(f"{error} -- nothing moved since the view pose.") from None
         finally:
