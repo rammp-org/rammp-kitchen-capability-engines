@@ -81,6 +81,8 @@ BRIM_CONF = 0.5
 BRIM_CLASS = "grabber"
 LOCAL_BRIM_N_FRAMES = 3
 LOCAL_BRIM_MASK_IOU = 0.80
+LOCAL_BRIM_POINT_AGREE_M = 0.035  # reject single-frame depth dropouts (e.g. +12 cm back-wall flicker)
+LOCAL_BRIM_Z_AGREE_M = 0.020  # Z must agree within 2 cm across the 3 frames
 LOCAL_BRIM_TIMEOUT_S = 10.0
 LOCAL_BRIM_RADIUS_TOL_M = 0.12
 LOCAL_BRIM_FIT_RMS_M = 0.08
@@ -842,14 +844,15 @@ class LocalBrim:
             extra_lock = None
         locked_model = _LockedModel(model, self._predict_lock, extra_lock)
 
-        # Stationary multi-frame detection with exact-timestamp TF (microwave_grab method):
-        # require LOCAL_BRIM_N_FRAMES consecutive agreeing brim masks (pairwise IoU >=
-        # LOCAL_BRIM_MASK_IOU), lift the 50 nearest locally consistent depth pixels per frame
-        # at each frame's exact TF timestamp, and average those per-frame points.
+        # Stationary multi-frame detection with exact-timestamp TF (microwave_grab method +
+        # 3D point agreement gate to reject single-frame back-wall depth dropouts):
+        # keep a small rolling window and finish as soon as LOCAL_BRIM_N_FRAMES frames agree
+        # in mask IoU (>= LOCAL_BRIM_MASK_IOU), 3D position (<= LOCAL_BRIM_POINT_AGREE_M),
+        # and Z (<= LOCAL_BRIM_Z_AGREE_M).
         cam = WristCameraAdapter(self._wrist, exact_tf=True, fresh=True)
         deadline = t0 + LOCAL_BRIM_TIMEOUT_S
         last_stamp = None
-        streak: list[dict] = []
+        recent: list[dict] = []
         rejected: dict[str, int] = {}
         attempts = 0
         while time.monotonic() < deadline:
@@ -866,21 +869,18 @@ class LocalBrim:
             except Exception as exc:  # noqa: BLE001
                 why = f"no TF/intrinsics ({type(exc).__name__})"
                 rejected[why] = rejected.get(why, 0) + 1
-                streak = []
                 continue
             res = locked_model.predict(
                 bgr, conf=BRIM_CONF, retina_masks=True, verbose=False
             )[0]
             if res.masks is None or res.boxes is None or len(res.boxes) == 0:
                 rejected["no brim mask"] = rejected.get("no brim mask", 0) + 1
-                streak = []
                 continue
             classes = res.boxes.cls.tolist()
             names = getattr(res, "names", None) or {}
             idx = [i for i, c in enumerate(classes) if names.get(int(c)) == BRIM_CLASS]
             if not idx:
                 rejected[f"no {BRIM_CLASS!r} class"] = rejected.get(f"no {BRIM_CLASS!r} class", 0) + 1
-                streak = []
                 continue
             best = max(idx, key=lambda i: float(res.boxes.conf[i]))
             conf = float(res.boxes.conf[best])
@@ -906,7 +906,6 @@ class LocalBrim:
                         hold_s=4.0,
                     )
                 rejected[str(info)] = rejected.get(str(info), 0) + 1
-                streak = []
                 continue
             if hasattr(self._wrist, "show_mask"):
                 self._wrist.show_mask(
@@ -915,15 +914,37 @@ class LocalBrim:
                     clipped=False,
                     hold_s=6.0,
                 )
-            ious = [mask_iou(mask, s["mask"]) for s in streak]
-            if any(iou < LOCAL_BRIM_MASK_IOU for iou in ious):
-                rejected["masks disagree with streak"] = (
-                    rejected.get("masks disagree with streak", 0) + 1
+            shot = {"mask": mask, "point": pt, "conf": conf, "info": info}
+            # Find the largest clique in `recent` that agrees with this shot on IoU + 3D + Z
+            mates = [
+                s
+                for s in recent
+                if mask_iou(mask, s["mask"]) >= LOCAL_BRIM_MASK_IOU
+                and float(np.linalg.norm(pt - s["point"])) <= LOCAL_BRIM_POINT_AGREE_M
+                and abs(float(pt[2] - s["point"][2])) <= LOCAL_BRIM_Z_AGREE_M
+            ]
+            # Keep only pairwise-consistent mates + current shot
+            clique = [shot]
+            for s in reversed(mates):
+                if all(
+                    mask_iou(s["mask"], c["mask"]) >= LOCAL_BRIM_MASK_IOU
+                    and float(np.linalg.norm(s["point"] - c["point"])) <= LOCAL_BRIM_POINT_AGREE_M
+                    and abs(float(s["point"][2] - c["point"][2])) <= LOCAL_BRIM_Z_AGREE_M
+                    for c in clique
+                ):
+                    clique.append(s)
+                    if len(clique) >= LOCAL_BRIM_N_FRAMES:
+                        break
+            if recent and len(mates) == 0:
+                rejected["frame disagreed (IoU or 3D > 3.5 cm)"] = (
+                    rejected.get("frame disagreed (IoU or 3D > 3.5 cm)", 0) + 1
                 )
-                streak = []
-            streak.append({"mask": mask, "point": pt, "conf": conf, "info": info})
-            if len(streak) < LOCAL_BRIM_N_FRAMES:
+            recent.append(shot)
+            if len(recent) > 8:
+                recent.pop(0)
+            if len(clique) < LOCAL_BRIM_N_FRAMES:
                 continue
+            streak = list(reversed(clique))
             pts = np.asarray([s["point"] for s in streak], dtype=float)
             edge = pts.mean(axis=0)
             frames_spread = float(np.max(np.linalg.norm(pts - edge, axis=1)))
@@ -1250,7 +1271,19 @@ class ContainerStrategy:
                 "Choose it again"
             )
         ctx.progress("plan", 0.0, f"{cls.capitalize()}: planning the grasp on its brim")
-        yaw, skew = approach_yaw(centre, tool, front)
+        use_direct = (
+            bool(cfg.get("grab_container_direct_stream", True))
+            and hasattr(stream, "stream_move")
+            and hasattr(stream, "tool_state")
+            and hasattr(stream, "FilletPath")
+        )
+        if use_direct:
+            # Push straight in along the fridge normal (no 20 deg diagonal skew across the shelf)
+            n = front_axes(front)[0]
+            yaw = math.degrees(math.atan2(float(n[1]), float(n[0])))
+            skew = 0.0
+        else:
+            yaw, skew = approach_yaw(centre, tool, front)
         edge = brim.point_facing(yaw)
         d = brim_offset(front, cfg)
         point = edge + d
@@ -1286,12 +1319,6 @@ class ContainerStrategy:
 
         self.base_ok()
         ctx.checkpoint()
-        use_direct = (
-            bool(cfg.get("grab_container_direct_stream", True))
-            and hasattr(stream, "stream_move")
-            and hasattr(stream, "tool_state")
-            and hasattr(stream, "FilletPath")
-        )
         if not use_direct:
             from ..obstacles import curobo_guard_boxes
 
@@ -1396,8 +1423,15 @@ class ContainerStrategy:
 
         from ..move_guard import MoveRefused
 
-        tilt_kw = {"APPROACH_TILT_DEG": 88.0} if hasattr(grasp, "APPROACH_TILT_DEG") else {}
-        with sg.constants(grasp, **tilt_kw):
+        # Aim directly at the detected brim lip (no -2.1 cm GRASP_OFFSET_BASE drop that put the
+        # top finger into the brim on snorlax); GRASP_DEPTH_M (-5 mm) stops the tool 5 mm short
+        # of the front lip so the fingertips wrap ~30 mm onto the flat brim.
+        ov = {}
+        if hasattr(grasp, "APPROACH_TILT_DEG"):
+            ov["APPROACH_TILT_DEG"] = 88.0
+        if hasattr(grasp, "GRASP_OFFSET_BASE"):
+            ov["GRASP_OFFSET_BASE"] = np.zeros(3)
+        with sg.constants(grasp, **ov):
             _, p_grasp, _, R_grasp = grasp.grasp_targets(point, yaw)
         p_grasp = np.asarray(p_grasp, dtype=float)
         R_grasp = np.asarray(R_grasp, dtype=float)

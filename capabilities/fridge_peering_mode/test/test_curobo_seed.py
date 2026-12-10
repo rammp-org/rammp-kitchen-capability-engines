@@ -556,9 +556,13 @@ def test_nearest_50_brim_detection_rejects_outliers_and_averages_3_frames():
             if exact_tf:
                 self.exact_calls += 1
             self._n += 1
+            d_frame = depth.copy()
+            if self._n == 3:
+                # 3rd frame simulates a +12 cm back-wall depth dropout -> rejected by 3D gate
+                d_frame[22:32, 32:42] = 0.42
             return WristFrame(
                 color=np.zeros((H, W, 3), dtype=np.uint8),
-                depth=depth.copy(),
+                depth=d_frame,
                 K=K.copy(),
                 K_depth=K.copy(),
                 T_S_cam=T_S_cam.copy(),
