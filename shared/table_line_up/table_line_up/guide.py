@@ -340,7 +340,8 @@ def sentence(parking, task: Task) -> tuple[str, tuple]:
         TURN_RIGHT: "turn right",
     }.get(getattr(first, "kind", None), "line up")
     return (
-        f"Line the chair up with the table: {move}, following the arrows under the camera. Or press {task.anyway}.",
+        f"Line the chair up with the table: {move}, following the arrows under the camera."
+        + (f" Or press {task.anyway}." if task.anyway else ""),
         ("move", move),
     )
 

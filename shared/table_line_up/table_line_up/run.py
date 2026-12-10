@@ -167,11 +167,10 @@ def run(
                 view = g.view()
             text, key = G.sentence(view.parking, task)
             if key != said and time.monotonic() - said_at >= PANEL_MIN_S:
+                # a task with no "anyway" (box opening) offers its button only once the chair is lined up
                 label = task.button if view.parking.state == PARKED else task.anyway
-                ui.send(
-                    text,
-                    [{"button_id": "go", "label": label}, {"button_id": "stop", "label": "Stop"}],
-                )
+                go = [{"button_id": "go", "label": label}] if label else []
+                ui.send(text, [*go, {"button_id": "stop", "label": "Stop"}])
                 said, said_at = key, time.monotonic()
                 off = view.parking.offset
                 where = (

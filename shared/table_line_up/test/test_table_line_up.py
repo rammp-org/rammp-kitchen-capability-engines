@@ -3,6 +3,7 @@ item a look takes, the guide following the chair by odometry, and every frame dr
 
 import math
 import pickle
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -114,6 +115,9 @@ def test_guide_follows_odometry_and_parks_at_the_goal():
         g.measured(G.Look(face, TOP_Z, (*item, TOP_Z + 0.03)), odom["P"])
     v = g.view()
     assert v.parking.state != PARKED and v.target_px and v.live_px
+    # a task with no "anyway" (box opening: Open only once lined up) never offers one
+    assert G.sentence(v.parking, G.GRAB)[0].endswith(" Or press Grab anyway.")
+    assert "Or press" not in G.sentence(v.parking, replace(G.GRAB, anyway=""))[0]
     goal = g.goal_W
     seen = goal.inverse().points([item])[0]
     assert seen == pytest.approx(g.sweet_base, abs=1e-6)
