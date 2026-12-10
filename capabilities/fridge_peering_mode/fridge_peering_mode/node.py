@@ -300,7 +300,7 @@ PARAMS = {
     "pan_twitch_speed": 15.0,
     "view_standoffs_m": [0.2, 0.45],
     "view_margin_m": 0.03,
-    "grab_standoff_m": 0.36,
+    "grab_standoff_m": 0.51,
     "home_preset": "home",
     # home_preset's joints (rad, arm_joint_1..7): a copy of rammp-deployments
     # december_2026/config/robots/current/arm_presets.yaml presets.home. After the look-at in
@@ -569,7 +569,7 @@ PARAMS = {
     # were saved), moved by the chair's 1.4 cm back-out (odometry). Uncertain: out +-3 cm (the
     # window's range), up and left +-1.5 cm (odometry's yaw: 1.2 cm more right with it)
     "grab_cup_scene_offset_m": [0.008, -0.011, -0.005],
-    "grab_cup_look_back_m": 0.12,
+    "grab_cup_look_back_m": 0.27,
     # A plain cup (no blue handle) is grabbed as a can when no wider than the can
     # (shelf_grab.CAN_WIDTH_M 0.066) plus grab_cup_as_can_extra_m (m); a wider one gets no grab
     "grab_cup_as_can_extra_m": 0.01,
@@ -578,7 +578,7 @@ PARAMS = {
     # grab_container_look_up_m (m) over it (less under a low shelf); the brim point nearest the
     # gripper moved grab_container_brim_offset_m (m: in, left, up of the front; a float demo's)
     "grab_container_brim_offset_m": [0.0, 0.0, 0.0],
-    "grab_container_look_back_m": 0.36,
+    "grab_container_look_back_m": 0.51,
     "grab_container_look_up_m": 0.15,
 }
 

@@ -150,7 +150,7 @@ PARAMS = {
     "grab_cup_handle_above_bottom_m": 0.058,
     "grab_cup_height_m": 0.170,
     "grab_cup_scene_offset_m": [0.008, -0.011, -0.005],  # jog4, 12-09 (node.py)
-    "grab_cup_look_back_m": 0.05,
+    "grab_cup_look_back_m": 0.27,
     "grab_cup_as_can_extra_m": 0.01,
 }
 GRAB_MODES = ("grasp", "view")
@@ -231,8 +231,8 @@ def problems(cfg) -> list:
     off = cfg["grab_cup_scene_offset_m"]
     if len(off) != 3 or max(abs(float(v)) for v in off) > 0.10:
         out.append("grab_cup_scene_offset_m must be [up, left, out] (m), each within 0.10")
-    if not 0.0 <= cfg["grab_cup_look_back_m"] <= 0.20:
-        out.append("grab_cup_look_back_m must be in [0, 0.20]")
+    if not 0.0 <= cfg["grab_cup_look_back_m"] <= 0.40:
+        out.append("grab_cup_look_back_m must be in [0, 0.40]")
     if not 0.0 <= cfg["grab_cup_as_can_extra_m"] <= GRIPPER_OPEN_M - CAN_WIDTH_M:
         out.append(
             f"grab_cup_as_can_extra_m must be in [0, {GRIPPER_OPEN_M - CAN_WIDTH_M:.3f}] "

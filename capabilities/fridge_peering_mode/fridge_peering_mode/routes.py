@@ -151,9 +151,9 @@ CLEAR_FROM_M, CLEAR_RAMP_M = 0.15, 0.10
 # closer than the least drive so the move out ends short of full extension; still capped by
 # chair_room (approach_base_max_m) and the held arm's ride check, refused only short of the need
 # Alex 12-09: keep the arm compact and un-flipped by driving the chair in whenever the pre-grasp
-# is past COMFORT_REACH_X_M (0.78 m -> item center ~0.86 m), plus 8 cm extra margin so the arm
-# stays comfortably inside its sweet spot instead of hyper-extending or flipping J1.
-COMFORT_REACH_X_M = 0.78
+# is past COMFORT_REACH_X_M (0.88 m -> item center ~0.96 m; raised +10 cm from 0.78 m so the chair
+# drives 10 cm less far in), plus 8 cm extra margin.
+COMFORT_REACH_X_M = 0.88
 DIRECT_DRIVE_MIN_M, DIRECT_DRIVE_EXTRA_M = 0.02, 0.08
 AT_POSE_M, AT_POSE_DEG = 0.01, 3.0  # the arm this near the pre-look pose: it is there
 START_TOL_RAD = 0.03  # a cached route is sent only from within this of its start (move_guard's)

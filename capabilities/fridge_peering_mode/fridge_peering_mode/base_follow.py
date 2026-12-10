@@ -502,7 +502,7 @@ def level_reverse_route(lv, T_cam_G, q_now, route_path):
                 continue
         # Wrist near singularity on this knot: keep big joints on the exact reversed corridor and
         # smoothly hold wrist level-ish instead of aborting the whole return path
-        g[4:] = q[4:] + 0.15 * _wrapped(q_base[k, 4:] - q[4:])
+        g[4:] = q[4:] + 0.15 * _wrapped(q_base[k] - q)[4:]
         qs.append(g)
         q = g
     qs = np.array(qs)

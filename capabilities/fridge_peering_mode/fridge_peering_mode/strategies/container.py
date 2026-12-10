@@ -78,7 +78,7 @@ LOOK_MARGIN_M = 0.02  # the sight line this far under the shelf over the contain
 # ROS parameter -> default (node.py's PARAMS repeats them literally)
 PARAMS = {
     "grab_container_brim_offset_m": [0.0, 0.0, 0.0],
-    "grab_container_look_back_m": 0.30,
+    "grab_container_look_back_m": 0.51,
     "grab_container_look_up_m": 0.15,
 }
 
@@ -88,8 +88,8 @@ def problems(cfg) -> list:
     off = cfg["grab_container_brim_offset_m"]
     if len(off) != 3 or any(abs(float(v)) > 0.05 for v in off):
         out.append("grab_container_brim_offset_m must be [in, left, up], each within 0.05 m")
-    if not 0.15 <= float(cfg["grab_container_look_back_m"]) <= 0.60:
-        out.append("grab_container_look_back_m must be in [0.15, 0.60]")
+    if not 0.15 <= float(cfg["grab_container_look_back_m"]) <= 0.75:
+        out.append("grab_container_look_back_m must be in [0.15, 0.75]")
     if not LOOK_UP_MIN_M <= float(cfg["grab_container_look_up_m"]) <= 0.40:
         out.append(f"grab_container_look_up_m must be in [{LOOK_UP_MIN_M}, 0.40]")
     return out
