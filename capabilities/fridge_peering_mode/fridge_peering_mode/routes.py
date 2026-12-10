@@ -165,21 +165,30 @@ class Variant:
     """One way of following the guided route (plan): its own joints up to `level_from` of the way,
     the gripper rolled level over `roll_span` more, the route ending `lead_m` short of the pre-look
     pose along the arm's x (then a straight leg). `aim`: after `level_from` (once past the user's
-    forearm), smoothly blend lateral y and vertical z onto the target pre-look pose instead of
-    swinging right along DIRECT_PATH_Q and veering left at the end."""
+    forearm), smoothly blend lateral y and upward z onto the target pre-look pose instead of
+    swinging right along DIRECT_PATH_Q and veering left at the end. `procedural`: 2-stage smooth
+    cubic Bezier (q0 -> forearm-clear waypoint -> fridge-front staging point -> T_pre) solved with
+    an elbow-out null-space pole vector (no hand-recorded middle knots, straight +x entry)."""
 
     name: str
     level_from: float
     roll_span: float
     lead_m: float
     aim: bool = False
+    procedural: bool = False
 
+
+# Procedural staging route's two reference postures (proven forearm-clear & elbow-out reach)
+PROC_CLEAR_Q = np.asarray(DIRECT_PATH_Q[25], dtype=float)
+PROC_COMFORT_Q = np.asarray(DIRECT_PATH_Q[52], dtype=float)
+PROC_REST_GAIN = 0.04  # gentle null-space elbow-out pole vector gain in kin.Chain.ik
 
 # the route and its alternatives (recovery: a route the body check refuses, or with no local IK,
 # is replaced by the next before Grab is pressed; each is planned and checked like the first):
-# aimed (Alex 12-09: smoothly aims at the item's y/z after clearing the forearm so the arm never
-# swings right into the fridge edge and veers left), then the original guided route fallbacks
+# procedural (2-stage C2 Bezier + elbow pole vector, max|qdd| ~ 1.3 rad/s^2, straight +x entry),
+# then aimed (lateral-blended guided route), then the original guided route fallbacks
 VARIANTS = (
+    Variant("procedural", DIRECT_LEVEL_FROM, DIRECT_ROLL_SPAN, PRE_LOOK_LEAD_M, procedural=True),
     Variant("aimed", DIRECT_LEVEL_FROM, DIRECT_ROLL_SPAN, PRE_LOOK_LEAD_M, aim=True),
     Variant("guided", DIRECT_LEVEL_FROM, DIRECT_ROLL_SPAN, PRE_LOOK_LEAD_M),
     Variant("guided joints to 50%", 0.5, DIRECT_ROLL_SPAN, PRE_LOOK_LEAD_M),
@@ -315,6 +324,93 @@ class Route:
     tried: list = field(default_factory=list)  # [(variant, why)] of the ones refused before it
 
 
+def _plan_procedural_ik(lv, T_cam_G, T_G_cam, q0, T_pre, out, checkpoint):
+    """2-stage smooth procedural move-out:
+    1) Joint-space glide q0 -> PROC_CLEAR_Q (clears the user's forearm/armrest cleanly).
+    2) Tangent-continuous cubic Bezier from T_clear through a fridge-front staging point directly
+       into T_pre (straight +x entry, zero rightward swing), solved with an elbow-out null-space
+       pole vector (PROC_COMFORT_Q).
+    """
+    logs: list[str] = []
+    q_c = q0 + _wrapped(PROC_CLEAR_Q - q0)
+    u1 = np.linspace(0.0, 1.0, 17)
+    q_seg1 = q0[None] + np.outer(u1, q_c - q0)
+    pts1 = (lv.cameras(q_seg1) @ T_cam_G)[:, :3, 3]
+    s1 = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(pts1, axis=0), axis=1))]
+    knots = [(float(s1[i]), q_seg1[i].copy()) for i in range(len(q_seg1))]
+
+    T_c = lv.cameras(q_c[None])[0] @ T_cam_G
+    p_c, R_c = T_c[:3, 3], T_c[:3, :3]
+    p_t, R_t = T_pre[:3, 3], T_pre[:3, :3]
+    t_c = pts1[-1] - pts1[-2]
+    t_c = t_c / max(float(np.linalg.norm(t_c)), 1e-6)
+    span = float(np.linalg.norm(p_t - p_c))
+    p1 = p_c + 0.35 * span * t_c
+    # Staging point directly ahead of T_pre so the entry tangent is straight along +x
+    d_stage = min(0.18, 0.35 * max(0.05, float(p_t[0] - p_c[0])))
+    p2 = np.array([p_t[0] - d_stage, p_t[1], max(p_t[2] + 0.04, 0.40)])
+    R_mid = rolled(R_c)
+    slerp1 = Slerp([0.0, 1.0], Rotation.from_matrix([R_c, R_mid]))
+    slerp2 = Slerp([0.0, 1.0], Rotation.from_matrix([R_mid, R_t]))
+
+    poly = (
+        float(np.linalg.norm(p1 - p_c))
+        + float(np.linalg.norm(p2 - p1))
+        + float(np.linalg.norm(p_t - p2))
+    )
+    ang = math.degrees(Rotation.from_matrix(R_c.T @ R_t).magnitude())
+    n2 = max(14, int(math.ceil(poly / FREE_KNOT_M)), int(math.ceil(ang / 3.0)))
+    q_comfort = q_c + _wrapped(PROC_COMFORT_Q - q_c)
+    has_chain = (
+        hasattr(lv, "chain")
+        and hasattr(lv, "T_ee_cam")
+        and "goal" not in getattr(lv, "__dict__", {})
+    )
+
+    q, prev_p, arc = q_c.copy(), p_c, float(s1[-1])
+    for k in range(1, n2 + 1):
+        checkpoint()
+        u = k / n2
+        b0 = (1.0 - u) ** 3
+        b1 = 3.0 * (1.0 - u) ** 2 * u
+        b2 = 3.0 * (1.0 - u) * u * u
+        b3 = u**3
+        p_k = b0 * p_c + b1 * p1 + b2 * p2 + b3 * p_t
+        if u <= 0.35:
+            R_k = slerp1(u / 0.35).as_matrix()
+        else:
+            w = (u - 0.35) / 0.65
+            R_k = slerp2(3.0 * w * w - 2.0 * w * w * w).as_matrix()
+        T_k = geo.make_transform(R_k, p_k) @ T_G_cam
+        if has_chain:
+            q_rest = (1.0 - u) * q_c + u * q_comfort
+            got_q, gwhy = lv.chain.ik(T_k, q, lv.T_ee_cam, q_rest=q_rest, rest_gain=PROC_REST_GAIN)
+        else:
+            got_q, gwhy = lv.goal(T_k, q)
+        if got_q is None:
+            out.why = f"the procedural route: no local IK {u:.0%} of the way ({gwhy})"
+            break
+        got_q = q + _wrapped(np.asarray(got_q, dtype=float) - q)
+        jump = np.abs(got_q - q)
+        if math.degrees(float(jump.max())) > DIRECT_KNOT_JUMP_DEG:
+            out.why = (
+                f"the procedural route: J{int(jump.argmax()) + 1} jumps "
+                f"{math.degrees(float(jump.max())):.0f} deg {u:.0%} of the way"
+            )
+            break
+        arc += float(np.linalg.norm(p_k - prev_p))
+        knots.append((arc, got_q))
+        q, prev_p = got_q, p_k
+
+    if not out.why:
+        out.at_pre_look = True
+    logs.append(
+        f"route: procedural staged Bezier: {arc * 100:.0f} cm ({n2} knots, turning {ang:.0f} deg)"
+        + (f": {out.why}" if out.why else "")
+    )
+    return out, knots, logs
+
+
 def _plan_ik(lv, T_cam_G, q0, T_B_S, T_pre_S, fwd_S, checkpoint, var: Variant):
     """Pure-NumPy IK phase of plan() (no ROS, no PyBullet, no logging): safe to run in a forked
     child process off the node's GIL. Returns (Route, knots, log_lines)."""
@@ -338,6 +434,8 @@ def _plan_ik(lv, T_cam_G, q0, T_B_S, T_pre_S, fwd_S, checkpoint, var: Variant):
             f"chair drives in first"
         )
         return out, [], logs
+    if var.procedural:
+        return _plan_procedural_ik(lv, T_cam_G, T_G_cam, q0, T_pre, out, checkpoint)
     # run 11 (Alex): the guided path is the way there, not the grasp (its end sagged onto the
     # shelf in float: the can taken at its foot twisted and fell): it stops short of the pose
     m = max(1, int(np.sum(tools[:, 0, 3] <= p_t[0] - lead)))

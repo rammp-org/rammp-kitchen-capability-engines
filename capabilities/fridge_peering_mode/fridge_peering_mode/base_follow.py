@@ -173,6 +173,13 @@ def reversed_path(rec, slow: float = 1.0, last_s: float | None = None):
     qr = q[::-1].copy()
     # strictly increasing times (a held stretch adds nothing): at least 10 ms apart
     tr = np.maximum.accumulate(tr + np.arange(len(tr)) * 1e-3)
+    # Smooth on a uniform grid if long enough, eliminating step-velocity corners on relief/back-out
+    if len(tr) >= 5 and tr[-1] > 0.15:
+        tu = np.linspace(0.0, float(tr[-1]), max(5, int(math.ceil(tr[-1] / LINE_DT_S))) + 1)
+        qu = np.column_stack([np.interp(tu, tr, qr[:, j]) for j in range(qr.shape[1])])
+        qu = _smooth_joints(qu, tu, qr[0], qr[-1])
+        qu[0], qu[-1] = qr[0], qr[-1]
+        tr, qr = tu, qu
     qd = np.gradient(qr, tr, axis=0)
     qd[0] = qd[-1] = 0.0
     return JointPath(True, "", tr, qr, qd)

@@ -466,8 +466,9 @@ def test_route_cache_does_no_work_while_paused_for_grab():
 
 
 def test_aimed_route_avoids_right_swing_and_gaussian_smoothing_cuts_accel_spikes():
-    """Aimed route smoothly tracks the can's lateral y without swinging negative-y (right),
-    and paced_path's zero-phase Gaussian smoothing keeps joint accel well under 5 rad/s^2."""
+    """Procedural staged Bezier (VARIANTS[0]) and aimed route (VARIANTS[1]) smoothly track the
+    can's lateral y without swinging negative-y (right), and Gaussian smoothing keeps joint accel
+    well under 4.5 rad/s^2."""
     from fridge_peering_mode import routes
     from scipy.spatial.transform import Rotation
 
@@ -478,20 +479,24 @@ def test_aimed_route_avoids_right_swing_and_gaussian_smoothing_cuts_accel_spikes
     T_pre[:3, :3] = Rotation.from_euler("xyz", [90, 0, 90], degrees=True).as_matrix()
     q0 = np.array([0.4743, -2.0408, -2.9611, -2.1910, -0.4352, -1.2246, 1.7656])
 
-    aimed = routes.plan(
+    proc = routes.plan(
         LV, T_cam_G, q0, np.eye(4), T_pre, np.array([1.0, 0.0, 0.0]), variant=routes.VARIANTS[0]
     )
-    guided = routes.plan(
+    aimed = routes.plan(
         LV, T_cam_G, q0, np.eye(4), T_pre, np.array([1.0, 0.0, 0.0]), variant=routes.VARIANTS[1]
     )
+    guided = routes.plan(
+        LV, T_cam_G, q0, np.eye(4), T_pre, np.array([1.0, 0.0, 0.0]), variant=routes.VARIANTS[2]
+    )
+    assert proc.path is not None and proc.at_pre_look
     assert aimed.path is not None and aimed.at_pre_look
-    assert aimed.length_m < guided.length_m - 0.08
-    pts = (LV.cameras(aimed.path.q) @ T_cam_G)[:, :3, 3]
-    assert pts[:, 1].min() > 0.0, f"aimed route still swung right to y={pts[:, 1].min():.3f}"
-
-    dt = float(aimed.path.t[1] - aimed.path.t[0])
-    qdd = np.diff(aimed.path.q, n=2, axis=0) / (dt * dt)
-    assert np.max(np.abs(qdd)) < 5.0, f"jittery accel spike: {np.max(np.abs(qdd)):.1f} rad/s^2"
+    assert proc.length_m < guided.length_m - 0.08
+    for r in (proc, aimed):
+        pts = (LV.cameras(r.path.q) @ T_cam_G)[:, :3, 3]
+        assert pts[:, 1].min() > 0.0, f"{r.variant} swung right to y={pts[:, 1].min():.3f}"
+        dt = float(r.path.t[1] - r.path.t[0])
+        qdd = np.diff(r.path.q, n=2, axis=0) / (dt * dt)
+        assert np.max(np.abs(qdd)) < 4.5, f"{r.variant} accel spike: {np.max(np.abs(qdd)):.1f}"
 
 
 def test_early_backup_forwards_reverse_stick_immediately_on_gripper_closed(monkeypatch):
