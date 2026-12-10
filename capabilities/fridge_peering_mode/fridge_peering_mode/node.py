@@ -1107,6 +1107,7 @@ class Capability(UiGoalRetry, CapabilityEngine):
         `enter_base()` once the user taps "Model looks good". Returns `(front, iid, report)` or
         `(None, '', {})` if cancelled."""
         from collections import deque
+        import threading
 
         from std_msgs.msg import String
 
