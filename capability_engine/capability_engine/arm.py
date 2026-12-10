@@ -1621,7 +1621,7 @@ class ArmInterface:
                 g.seed_traj = _seed_trajectory(seed_traj)
             elif not getattr(self, "_warned_no_seed_traj", False):
                 self._warned_no_seed_traj = True
-                self._log.warning(
+                self._node.get_logger().warning(
                     "arm: seed_traj passed to plan_to_pose but installed rammp_curobo_interfaces "
                     "lacks seed_traj; planning unseeded"
                 )
@@ -1639,7 +1639,7 @@ class ArmInterface:
                 g.seed_traj = _seed_trajectory(seed_traj)
             elif not getattr(self, "_warned_no_seed_traj", False):
                 self._warned_no_seed_traj = True
-                self._log.warning(
+                self._node.get_logger().warning(
                     "arm: seed_traj passed to plan_to_joints but installed rammp_curobo_interfaces "
                     "lacks seed_traj; planning unseeded"
                 )
