@@ -478,13 +478,15 @@ def test_nearest_50_brim_detection_rejects_outliers_and_averages_3_frames():
 
     H, W = 60, 80
     mask = np.zeros((H, W), dtype=bool)
-    mask[20:40, 30:50] = True  # 400 px
+    mask[20:40, 20:60] = True  # 800 px, centerline at x = 39.5
     depth = np.full((H, W), 0.65, dtype=np.float32)  # back wall
-    depth[22:32, 32:42] = 0.30  # 100 px front brim lip
-    depth[25, 35] = 0.21  # isolated near spike -> must be rejected by 5x5 median/MAD
+    depth[22:32, 34:46] = 0.30  # 120 px front brim lip in central band
+    depth[25, 39] = 0.21  # isolated near spike -> rejected by 5x5 median/MAD
+    depth[22:34, 21:27] = 0.26  # side-edge specular reflection -> ignored by central 50% band
 
     ys, xs, stats = ct.select_depth_pixels(depth, mask)
     assert len(xs) == ct.NEAREST_POINTS
+    assert stats["center_band"] is True
     assert np.allclose(depth[ys, xs], 0.30)
     assert stats["depth_outliers_px"] >= 1
 
@@ -559,7 +561,7 @@ def test_nearest_50_brim_detection_rejects_outliers_and_averages_3_frames():
             d_frame = depth.copy()
             if self._n == 3:
                 # 3rd frame simulates a +12 cm back-wall depth dropout -> rejected by 3D gate
-                d_frame[22:32, 32:42] = 0.42
+                d_frame[22:32, 34:46] = 0.42
             return WristFrame(
                 color=np.zeros((H, W, 3), dtype=np.uint8),
                 depth=d_frame,
@@ -587,3 +589,121 @@ def test_nearest_50_brim_detection_rejects_outliers_and_averages_3_frames():
     assert abs(got.edge[0] - 0.70) < 0.005
     assert np.allclose(got.point_facing(15.0), got.edge)
     assert any("nearest-50" in s for s in logs)
+
+
+def test_direct_can_stream_picks_angled_yaw_to_avoid_wrist_singularity_and_wall():
+    """When 0 deg puts J6 on the wrist singularity (like cup_2 on snorlax), _direct_can_stream
+    searches 0/±10/±20/±30 deg and selects an angled approach with clean |J6| and wall clearance."""
+    import math
+    import types
+
+    from scipy.spatial.transform import Rotation
+
+    from fridge_peering_mode import shelf_grab as sg
+
+    # Fridge front along +x, origin at (0.85, 0.15, 0.35), inner walls at y = 0.15 ± 0.184
+    front = {
+        "origin": [0.85, 0.15, 0.35],
+        "R": [[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]],
+        "normal": [1.0, 0.0, 0.0],
+        "width": 0.4477,
+        "height": 0.8262,
+        "depth": 0.3683,
+    }
+    centre = np.array([0.92, 0.25, 0.45])  # near left wall (lat = +0.10 m)
+    p_cur = [np.array([0.65, 0.20, 0.50])]
+
+    def _can_targets(c, yaw_deg):
+        y = math.radians(yaw_deg)
+        u = np.array([math.cos(y), math.sin(y), 0.0])
+        s = np.array([-math.sin(y), math.cos(y), 0.0])
+        R = np.column_stack([s, np.array([0.0, 0.0, 1.0]), u])
+        p_g = np.asarray(c, dtype=float) + 0.045 * u
+        return p_g - 0.08 * u, p_g, p_g + [0, 0, 0.01], R
+
+    class _FakeGuard:
+        def measure(self, q_seg, remember=False):
+            return types.SimpleNamespace(ok=True, person_m=0.15, forearm_m=0.18, seat_m=0.20)
+
+    class _FakeArm:
+        guard = _FakeGuard()
+
+        def raw_joints(self):
+            return np.zeros(7)
+
+        def robot_description(self):
+            return "<robot/>"
+
+        def check_path(self, *_a, **_k):
+            return None
+
+        def gripper(self, *_a, **_k):
+            return None
+
+    class _FakeFillet:
+        def __init__(self, p0, _mid, p1):
+            self.p0, self.p1 = np.asarray(p0, float), np.asarray(p1, float)
+            self.length = float(np.linalg.norm(self.p1 - self.p0))
+
+    def _fake_stream_move(arm, path, quat, speed, label, log, rot_speed=0.25):
+        p_cur[0] = np.asarray(path.p1, dtype=float).copy()
+        return {"ok": True}
+
+    def _fake_pred(_urdf, q0, p0, R0, p1, R1, n_steps=12):
+        # Simulate J6 = 1 deg singularity when approaching straight-on (yaw ~ 0),
+        # and clean J6 = 20 deg when approaching at >= 15 deg angle.
+        yaw_deg = abs(math.degrees(math.atan2(float(R1[1, 2]), float(R1[0, 2]))))
+        j6 = math.radians(1.0 if yaw_deg < 15.0 else 20.0)
+        qs = np.zeros((n_steps + 1, 7))
+        qs[:, 5] = j6
+        return qs
+
+    fake_grasp = types.SimpleNamespace(
+        Abort=RuntimeError,
+        CAN_GRIP_OPEN=0.0,
+        GRIP_CLOSE=1.0,
+        GRIP_SETTLE_S=2.0,
+        GRIP_FORCE=0.5,
+        GRIP_SPEED=1.0,
+        HYBRID_RAISE_STOP_FORCE_N=20.0,
+        can_targets=_can_targets,
+    )
+    fake_stream = types.SimpleNamespace(
+        Abort=RuntimeError,
+        MAX_PATH_M=0.35,
+        STOP_FORCE_N=12.0,
+        FilletPath=_FakeFillet,
+        tool_state=lambda arm: (p_cur[0].copy(), Rotation.from_matrix(np.eye(3)), np.zeros(3)),
+        stream_move=_fake_stream_move,
+    )
+    orig_pred = sg._predict_can_stream_segment
+    sg._predict_can_stream_segment = _fake_pred
+    try:
+        ctx = types.SimpleNamespace(
+            checkpoint=lambda: None,
+            progress=lambda *_a, **_k: None,
+            target=lambda *_a, **_k: None,
+        )
+        item = types.SimpleNamespace(item_id="cup_2", cls="cup")
+        out = sg._direct_can_stream(
+            item,
+            sg.PARAMS,
+            _FakeArm(),
+            ctx,
+            lambda _s: None,
+            True,
+            fake_grasp,
+            fake_stream,
+            centre,
+            0.0,
+            0.01,
+            lambda: None,
+            front=front,
+        )
+    finally:
+        sg._predict_can_stream_segment = orig_pred
+
+    # Must pick a POSITIVE yaw (+20 or +30 deg) to enter from fridge center away from left wall
+    # AND clear the J6 wrist singularity (min_j6_deg >= 10 deg).
+    assert out["approach_dyaw_deg"] in (20.0, 30.0)
+    assert out["min_j6_deg"] >= 10.0

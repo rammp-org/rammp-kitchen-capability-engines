@@ -495,8 +495,10 @@ def mask_iou(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.count_nonzero(a & b) / union) if union else 0.0
 
 
-def select_depth_pixels(depth_m: np.ndarray, mask: np.ndarray):
-    """50 nearest locally consistent depth pixels inside `mask` (microwave_grab.rim_detection).
+def select_depth_pixels(depth_m: np.ndarray, mask: np.ndarray, *, center_band: float = 0.50):
+    """50 nearest locally consistent depth pixels inside `mask` (microwave_grab.rim_detection),
+    preferring the central horizontal band (`center_band` of the upright brim mask's width)
+    so specular reflections on the left/right edges of the brim cannot drag the aim sideways.
 
     Filters out sparse neighborhoods (< 5 valid pixels in a 5x5 masked window) and isolated
     depth spikes (|d - local_median| > max(1 cm, 3 * 1.4826 * local_MAD)) before ranking by
@@ -504,30 +506,50 @@ def select_depth_pixels(depth_m: np.ndarray, mask: np.ndarray):
     """
     dm = np.asarray(depth_m, dtype=np.float32)
     m = np.asarray(mask, dtype=bool)
-    valid = (
-        m
-        & np.isfinite(dm)
-        & (dm > NEAREST_DEPTH_RANGE[0])
-        & (dm < NEAREST_DEPTH_RANGE[1])
-    )
-    ys, xs = np.nonzero(valid)
-    if not len(xs):
-        return ys, xs, {"valid_depth_px": 0, "depth_outliers_px": 0}
-    image = np.where(valid, dm, np.nan)
-    pad = DEPTH_WINDOW // 2
-    windows = np.lib.stride_tricks.sliding_window_view(
-        np.pad(image, pad, constant_values=np.nan), (DEPTH_WINDOW, DEPTH_WINDOW)
-    )[ys, xs].reshape(len(xs), -1)
-    median = np.nanmedian(windows, axis=1)
-    mad = np.nanmedian(np.abs(windows - median[:, None]), axis=1)
-    tolerance = np.maximum(DEPTH_OUTLIER_FLOOR_M, DEPTH_OUTLIER_MAD_SCALE * mad)
-    keep = (np.isfinite(windows).sum(axis=1) >= DEPTH_MIN_NEIGHBORS) & (
-        np.abs(dm[ys, xs] - median) <= tolerance
-    )
-    stats = {"valid_depth_px": int(len(xs)), "depth_outliers_px": int((~keep).sum())}
-    ys, xs = ys[keep], xs[keep]
-    pick = np.argsort(dm[ys, xs], kind="stable")[:NEAREST_POINTS]
-    return ys[pick], xs[pick], stats
+    xm_all = np.nonzero(m)[1]
+    x_center = float(0.5 * (xm_all.min() + xm_all.max())) if len(xm_all) else 0.0
+    x_span = float(xm_all.max() - xm_all.min()) if len(xm_all) else 0.0
+
+    def _run(sub_mask: np.ndarray):
+        valid = (
+            sub_mask
+            & np.isfinite(dm)
+            & (dm > NEAREST_DEPTH_RANGE[0])
+            & (dm < NEAREST_DEPTH_RANGE[1])
+        )
+        ys, xs = np.nonzero(valid)
+        if not len(xs):
+            return ys, xs, {"valid_depth_px": 0, "depth_outliers_px": 0}
+        image = np.where(valid, dm, np.nan)
+        pad = DEPTH_WINDOW // 2
+        windows = np.lib.stride_tricks.sliding_window_view(
+            np.pad(image, pad, constant_values=np.nan), (DEPTH_WINDOW, DEPTH_WINDOW)
+        )[ys, xs].reshape(len(xs), -1)
+        median = np.nanmedian(windows, axis=1)
+        mad = np.nanmedian(np.abs(windows - median[:, None]), axis=1)
+        tolerance = np.maximum(DEPTH_OUTLIER_FLOOR_M, DEPTH_OUTLIER_MAD_SCALE * mad)
+        keep = (np.isfinite(windows).sum(axis=1) >= DEPTH_MIN_NEIGHBORS) & (
+            np.abs(dm[ys, xs] - median) <= tolerance
+        )
+        stats = {"valid_depth_px": int(len(xs)), "depth_outliers_px": int((~keep).sum())}
+        ys, xs = ys[keep], xs[keep]
+        pick = np.argsort(dm[ys, xs], kind="stable")[:NEAREST_POINTS]
+        return ys[pick], xs[pick], stats
+
+    if 0.0 < center_band < 1.0 and x_span >= 8.0:
+        half_w = 0.5 * center_band * x_span
+        cols = np.arange(m.shape[1], dtype=float)[None, :]
+        band_mask = m & (np.abs(cols - x_center) <= half_w)
+        ys_b, xs_b, stats_b = _run(band_mask)
+        if len(xs_b) >= NEAREST_POINTS:
+            stats_b["x_center_px"] = x_center
+            stats_b["center_band"] = True
+            return ys_b, xs_b, stats_b
+
+    ys, xs, stats = _run(m)
+    stats["x_center_px"] = x_center
+    stats["center_band"] = False
+    return ys, xs, stats
 
 
 def nearest_brim_point(
@@ -537,7 +559,9 @@ def nearest_brim_point(
     R_cam: np.ndarray,
     t_cam: np.ndarray,
 ):
-    """Mean of 50 nearest locally consistent brim depth pixels in arm_mount.
+    """Mean of 50 nearest locally consistent brim depth pixels in arm_mount, with horizontal
+    pixel pinned to the brim mask's centerline (`x_center_px`) so side reflections never pull
+    the grasp off the container's centerline.
 
     Returns (point_3d, info_dict) or (None, reason_str).
     """
@@ -549,7 +573,9 @@ def nearest_brim_point(
         )
     zs = np.asarray(depth_m[ys, xs], dtype=float)
     fx, fy, cx, cy = intr
-    cam = np.column_stack(((xs - cx) * zs / fx, (ys - cy) * zs / fy, zs))
+    # Pin horizontal pixel to the upright brim mask's centerline so side reflections cannot bias Y
+    xs_use = np.full_like(xs, float(stats.get("x_center_px", float(np.mean(xs)))), dtype=float)
+    cam = np.column_stack(((xs_use - cx) * zs / fx, (ys - cy) * zs / fy, zs))
     pts = cam @ np.asarray(R_cam, dtype=float).T + np.asarray(t_cam, dtype=float)
     point = pts.mean(axis=0)
     return point, {
@@ -559,6 +585,7 @@ def nearest_brim_point(
         "spread_m": round(float(np.max(np.linalg.norm(pts - point, axis=1))), 4),
         "valid_depth_px": stats["valid_depth_px"],
         "depth_outliers_px": stats["depth_outliers_px"],
+        "center_band": bool(stats.get("center_band", False)),
         "mask_px": int(np.count_nonzero(mask)),
     }
 
@@ -1331,7 +1358,20 @@ class ContainerStrategy:
         try:
             if use_direct:
                 out = self._direct_stream(
-                    grasp, stream, item, front, cfg, arm, ctx, log, execute, point, yaw, lift, held
+                    grasp,
+                    stream,
+                    item,
+                    front,
+                    cfg,
+                    arm,
+                    ctx,
+                    log,
+                    execute,
+                    edge,
+                    yaw,
+                    lift,
+                    held,
+                    brim_radius=brim.radius,
                 )
             else:
                 out = self._hybrid(
@@ -1410,69 +1450,192 @@ class ContainerStrategy:
         return np.asarray(qs, dtype=float)
 
     def _direct_stream(
-        self, grasp, stream, item, front, cfg, arm, ctx, log, execute, point, yaw, lift, held
+        self,
+        grasp,
+        stream,
+        item,
+        front,
+        cfg,
+        arm,
+        ctx,
+        log,
+        execute,
+        edge,
+        yaw,
+        lift,
+        held,
+        brim_radius: float = BRIM_RADIUS_M,
     ) -> dict:
         """Simple, flip-free brim grasp from the pre-look photo pose (Alex 12-10):
-          1. Open gripper to GRIP_OPEN (0.35).
-          2. Stream straight down/laterally from the photo pose to p_level (exact brim height,
-             aligned in front of the brim, pitching smoothly to R_grasp — no cuRobo flip).
-          3. Stream a straight horizontal line velocity IN to p_grasp.
-          4. Close gripper, verify hold (held()), lift straight up `lift` m, then resume normal
-             retreat + carry home."""
+          1. Search approach angles (0, ±10, ±20, ±30 deg around the fridge normal) around the
+             circular brim for IK feasibility, wrist singularity avoidance (|J6| >= 10 deg),
+             fridge side-wall clearance, and MoveGuard body/forearm clearance.
+          2. Drive gripper to 40% closed (~5.1 cm jaw gap).
+          3. Stream straight down/laterally from the photo pose to p_level (exact brim height).
+          4. Stream a straight horizontal line velocity IN to p_grasp.
+          5. Close gripper, verify hold (held()), lift straight up `lift` m, then retreat."""
         from scipy.spatial.transform import Rotation
 
         from ..move_guard import MoveRefused
 
+        p_now, R_now_rot, _ = stream.tool_state(arm)
+        p_now = np.asarray(p_now, dtype=float)
+        R_now = R_now_rot.as_matrix()
+        max_seg = float(getattr(stream, "MAX_PATH_M", 0.35)) - 0.01
+        min_wrist_deg = float(cfg.get("grab_min_wrist_deg", 10.0))
+
+        edge_arr = np.asarray(edge, dtype=float)
+        y0 = math.radians(float(yaw))
+        centre_brim = edge_arr + float(brim_radius) * np.array(
+            [math.cos(y0), math.sin(y0), 0.0], dtype=float
+        )
+        off = [float(v) for v in cfg["grab_container_brim_offset_m"]]
+
         # Aim directly at the detected brim lip (no -2.1 cm GRASP_OFFSET_BASE drop that put the
-        # top finger into the brim on snorlax); GRASP_DEPTH_M (-5 mm) stops the tool 5 mm short
-        # of the front lip so the fingertips wrap ~30 mm onto the flat brim.
+        # top finger into the brim on snorlax); GRASP_DEPTH_M (-5 mm) + brim_offset[0] sets depth.
         ov = {}
         if hasattr(grasp, "APPROACH_TILT_DEG"):
             ov["APPROACH_TILT_DEG"] = 88.0
         if hasattr(grasp, "GRASP_OFFSET_BASE"):
             ov["GRASP_OFFSET_BASE"] = np.zeros(3)
-        with sg.constants(grasp, **ov):
-            _, p_grasp, _, R_grasp = grasp.grasp_targets(point, yaw)
-        p_grasp = np.asarray(p_grasp, dtype=float)
-        R_grasp = np.asarray(R_grasp, dtype=float)
+
+        body = getattr(arm, "check_path", None) if execute else None
+        urdf_xml = (
+            (
+                self.robot_description()
+                if self.robot_description is not None
+                else arm.robot_description()
+            )
+            if body is not None
+            else None
+        )
+        q_start = np.asarray(arm.raw_joints(), dtype=float) if body is not None else None
+
+        cands = []
+        rejects = []
+        for dyaw in sg.DIRECT_YAW_OFFSETS_DEG:
+            cand_yaw = float(yaw) + float(dyaw)
+            cy = math.radians(cand_yaw)
+            u_dir = np.array([math.cos(cy), math.sin(cy), 0.0], dtype=float)
+            l_dir = np.array([-math.sin(cy), math.cos(cy), 0.0], dtype=float)
+            cand_edge = centre_brim - float(brim_radius) * u_dir
+            cand_point = cand_edge + off[0] * u_dir + off[1] * l_dir + np.array([0.0, 0.0, off[2]])
+            with sg.constants(grasp, **ov):
+                _, p_grasp, _, R_grasp = grasp.grasp_targets(cand_point, cand_yaw)
+            p_grasp = np.asarray(p_grasp, dtype=float)
+            R_grasp = np.asarray(R_grasp, dtype=float)
+            u_in = np.array([R_grasp[0, 2], R_grasp[1, 2], 0.0], dtype=float)
+            u_in /= max(float(np.linalg.norm(u_in)), 1e-6)
+            d_in = float((p_grasp - p_now) @ u_in)
+            standoff = max(0.06, min(d_in, 0.28))
+            p_level = p_grasp - standoff * u_in
+            p_raise = p_grasp + np.array([0.0, 0.0, float(lift)], dtype=float)
+
+            len_level = float(np.linalg.norm(p_level - p_now))
+            len_push = float(np.linalg.norm(p_grasp - p_level))
+            if len_level > max_seg:
+                rejects.append(f"{dyaw:+.0f}°: level {len_level * 100:.0f} cm > {max_seg * 100:.0f} cm")
+                continue
+            if len_push > max_seg:
+                rejects.append(f"{dyaw:+.0f}°: push {len_push * 100:.0f} cm > {max_seg * 100:.0f} cm")
+                continue
+            wall_m = sg._fridge_wall_clearance(front, cfg, p_level, p_grasp, half_w=0.040)
+            if wall_m < -0.12:
+                rejects.append(f"{dyaw:+.0f}°: fridge wall ({wall_m * 100:+.1f} cm)")
+                continue
+
+            do_level = len_level >= 0.005
+            q_lvl = q_push = q_lift = None
+            j6_deg = 90.0
+            body_m = math.inf
+            if body is not None:
+                q_cur = q_start
+                try:
+                    if do_level:
+                        q_lvl = self._predict_stream_segment(
+                            urdf_xml, q_cur, p_now, R_now, p_level, R_grasp
+                        )
+                        q_cur = q_lvl[-1]
+                    q_push = self._predict_stream_segment(
+                        urdf_xml,
+                        q_cur,
+                        p_level if do_level else p_now,
+                        R_grasp if do_level else R_now,
+                        p_grasp,
+                        R_grasp,
+                    )
+                    q_lift = self._predict_stream_segment(
+                        urdf_xml, q_push[-1], p_grasp, R_grasp, p_raise, R_grasp, n_steps=6
+                    )
+                except sg.GrabRefused as e:
+                    rejects.append(f"{dyaw:+.0f}°: {e}")
+                    continue
+                j6_deg = sg._min_j6_deg(q_lvl, q_push, q_lift)
+                ok_g, body_m, why_g = sg._measure_segments(arm, (q_lvl, q_push, q_lift))
+                if not ok_g:
+                    rejects.append(f"{dyaw:+.0f}°: {why_g}")
+                    continue
+
+            clear_m = min(wall_m, body_m)
+            cands.append(
+                {
+                    "dyaw": float(dyaw),
+                    "yaw": cand_yaw,
+                    "p_grasp": p_grasp,
+                    "p_level": p_level,
+                    "p_raise": p_raise,
+                    "R_grasp": R_grasp,
+                    "len_level": len_level,
+                    "len_push": len_push,
+                    "do_level": do_level,
+                    "q_lvl": q_lvl,
+                    "q_push": q_push,
+                    "q_lift": q_lift,
+                    "j6_deg": j6_deg,
+                    "wall_m": wall_m,
+                    "clear_m": clear_m,
+                }
+            )
+            if body is None and dyaw == 0.0:
+                break
+
+        if not cands:
+            raise sg.GrabRefused(
+                f"no clear brim approach in 0/±10/±20/±30° ({'; '.join(rejects[:4])}): Adjust closer"
+            )
+
+        def _rank(c):
+            return (
+                c["j6_deg"] >= min_wrist_deg,
+                c["wall_m"] >= 0.0,
+                round(min(c["clear_m"], 0.25), 2),
+                round(min(c["j6_deg"], 25.0), 0),
+                -abs(c["dyaw"]),
+            )
+
+        best = max(cands, key=_rank)
+        dyaw = best["dyaw"]
+        p_grasp, p_level, R_grasp = best["p_grasp"], best["p_level"], best["R_grasp"]
+        len_level, len_push, do_level = best["len_level"], best["len_push"], best["do_level"]
         quat_grasp = Rotation.from_matrix(R_grasp).as_quat()
 
-        p_now, R_now_rot, _ = stream.tool_state(arm)
-        p_now = np.asarray(p_now, dtype=float)
-        R_now = R_now_rot.as_matrix()
-
-        # Horizontal approach unit vector into the brim along yaw
-        u_in = np.array([R_grasp[0, 2], R_grasp[1, 2], 0.0], dtype=float)
-        u_in /= max(float(np.linalg.norm(u_in)), 1e-6)
-        d_in = float((p_grasp - p_now) @ u_in)
-        standoff = max(0.06, min(d_in, 0.28))
-        p_level = p_grasp - standoff * u_in
-        p_raise = p_grasp + np.array([0.0, 0.0, float(lift)], dtype=float)
-
-        len_level = float(np.linalg.norm(p_level - p_now))
-        len_push = float(np.linalg.norm(p_grasp - p_level))
-        max_seg = float(getattr(stream, "MAX_PATH_M", 0.35)) - 0.01
-        if len_level > max_seg:
-            raise sg.GrabRefused(
-                f"brim level step {len_level * 100:.0f} cm > {max_seg * 100:.0f} cm: Adjust closer"
-            )
-        if len_push > max_seg:
-            raise sg.GrabRefused(
-                f"brim push {len_push * 100:.0f} cm > {max_seg * 100:.0f} cm: Adjust closer"
-            )
-
+        rej_note = f"; rejected: {', '.join(rejects[:4])}" if rejects else ""
         log(
-            f"grab: {item.item_id} direct brim stream: down {len_level * 100:.1f} cm to brim level "
-            f"{np.round(p_level, 3).tolist()}, straight in {len_push * 100:.1f} cm to "
-            f"{np.round(p_grasp, 3).tolist()}, raise {lift * 100:.1f} cm"
+            f"grab: {item.item_id} direct brim stream (yaw {dyaw:+.0f}°, |J6| >= "
+            f"{best['j6_deg']:.1f}°, clear {min(best['clear_m'], 0.99) * 100:.1f} cm{rej_note}): "
+            f"down {len_level * 100:.1f} cm to brim level {np.round(p_level, 3).tolist()}, "
+            f"straight in {len_push * 100:.1f} cm to {np.round(p_grasp, 3).tolist()}, "
+            f"raise {lift * 100:.1f} cm"
             + ("" if execute else " -- planned only")
         )
         show_target = getattr(ctx, "target", None)
         if show_target is not None:
-            show_target(p_grasp, p_level, f"GRASP {item.cls}")
+            show_target(p_grasp, p_level, f"GRASP {item.cls} {dyaw:+.0f}deg")
         out = {
             "executed": bool(execute),
             "route": "direct_stream",
+            "approach_dyaw_deg": dyaw,
+            "min_j6_deg": round(best["j6_deg"], 1),
             "grasp_point": p_grasp.tolist(),
             "level_point": p_level.tolist(),
             "approach": R_grasp[:, 2].tolist(),
@@ -1483,36 +1646,13 @@ class ContainerStrategy:
         if not execute:
             return out
 
-        # Body-check every streamed segment via MoveGuard before moving (grants 1 permit/stream)
-        body = getattr(arm, "check_path", None)
-        do_level = len_level >= 0.005
+        # Grant MoveGuard stream permits on the winning candidate (cache hit from measure(remember=True))
         if body is not None:
-            urdf_xml = (
-                self.robot_description()
-                if self.robot_description is not None
-                else arm.robot_description()
-            )
-            q_cur = np.asarray(arm.raw_joints(), dtype=float)
             try:
                 if do_level:
-                    q_lvl = self._predict_stream_segment(
-                        urdf_xml, q_cur, p_now, R_now, p_level, R_grasp
-                    )
-                    body(q_lvl, "grab: brim level (predicted joints)", "stream")
-                    q_cur = q_lvl[-1]
-                q_push = self._predict_stream_segment(
-                    urdf_xml,
-                    q_cur,
-                    p_level if do_level else p_now,
-                    R_grasp if do_level else R_now,
-                    p_grasp,
-                    R_grasp,
-                )
-                body(q_push, "grab: brim push in (predicted joints)", "stream")
-                q_lift = self._predict_stream_segment(
-                    urdf_xml, q_push[-1], p_grasp, R_grasp, p_raise, R_grasp, n_steps=6
-                )
-                body(q_lift, "grab: brim raise (predicted joints)", "stream")
+                    body(best["q_lvl"], "grab: brim level (predicted joints)", "stream")
+                body(best["q_push"], "grab: brim push in (predicted joints)", "stream")
+                body(best["q_lift"], "grab: brim raise (predicted joints)", "stream")
             except MoveRefused as e:
                 raise sg.GrabRefused(str(e)) from e
 

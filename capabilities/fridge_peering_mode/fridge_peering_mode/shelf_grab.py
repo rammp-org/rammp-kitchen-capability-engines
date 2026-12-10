@@ -1083,58 +1083,210 @@ def _predict_can_stream_segment(urdf_xml, q_start, p0, R0, p1, R1, n_steps: int 
     return np.asarray(qs, dtype=float)
 
 
-def _direct_can_stream(item, cfg, arm, ctx, log, execute, grasp, stream, centre, yaw, lift, held):
+DIRECT_YAW_OFFSETS_DEG = (0.0, 10.0, -10.0, 20.0, -20.0, 30.0, -30.0)
+
+
+def _fridge_wall_clearance(front, cfg, p_level, p_grasp, half_w: float = 0.055) -> float:
+    """Minimum lateral clearance (m) from the fridge's inner side walls along the portion of
+    p_level -> p_grasp near or inside the fridge mouth (depth > -0.05 m). Negative means a side
+    wall collision; returns +inf when front is None or no sample is inside the mouth."""
+    if front is None:
+        return math.inf
+    from .items import to_front
+
+    width = float(front.get("width", cfg.get("fridge_width_m", 0.4477)))
+    wall = float(cfg.get("obstacle_wall_m", 0.04))
+    inner_half = max(0.05, 0.5 * width - wall)
+    p0 = np.asarray(p_level, dtype=float)
+    p1 = np.asarray(p_grasp, dtype=float)
+    best = math.inf
+    for u in (0.0, 0.25, 0.5, 0.75, 1.0):
+        d, lat, _ = to_front(front, (1.0 - u) * p0 + u * p1)
+        if d > -0.05:
+            best = min(best, inner_half - abs(float(lat)) - half_w)
+    return best
+
+
+def _min_j6_deg(*q_segs) -> float:
+    """Minimum |J6| (wrist pitch, deg) across predicted joint segments (near 0 = wrist singularity)."""
+    vals = []
+    for seg in q_segs:
+        if seg is not None and len(seg):
+            vals.append(float(np.min(np.abs(np.asarray(seg, dtype=float)[:, 5]))))
+    return math.degrees(min(vals)) if vals else 90.0
+
+
+def _measure_segments(arm, q_segs) -> tuple[bool, float, str]:
+    """Measure person/forearm/seat clearance across predicted joint segments via arm.guard.measure
+    (remember=True so the winning path's check_path is a free cache hit)."""
+    guard = getattr(arm, "guard", None)
+    if guard is None or not hasattr(guard, "measure"):
+        return True, math.inf, ""
+    worst = math.inf
+    for seg in q_segs:
+        if seg is None:
+            continue
+        got = guard.measure(seg, remember=True)
+        if not got.ok:
+            return False, -1.0, str(getattr(got, "why", "guard refused"))
+        for attr in ("person_m", "forearm_m", "seat_m"):
+            v = getattr(got, attr, math.inf)
+            if v is not None and math.isfinite(float(v)):
+                worst = min(worst, float(v))
+    return True, worst, ""
+
+
+def _direct_can_stream(
+    item, cfg, arm, ctx, log, execute, grasp, stream, centre, yaw, lift, held, front=None
+):
     """Flip-free, jolt-free can / plain-cup grasp from the pre-look photo pose (Alex 12-10):
-      1. Open gripper wide (CAN_GRIP_OPEN = 0.0) in free space.
-      2. Stream straight down/laterally to p_level (exact grasp height, centered laterally,
-         staying >= 12 cm back from p_grasp so open fingertips stay >= 4.5 cm clear of the cup).
-      3. Stream a straight horizontal velocity line IN to p_grasp (with palm-contact early stop).
-      4. Close gripper, verify hold (held()), lift straight up `lift` m, then resume retreat."""
+      1. Search approach angles (0, ±10, ±20, ±30 deg around fridge normal) for IK feasibility,
+         wrist singularity avoidance (|J6| >= grab_min_wrist_deg), fridge side-wall clearance,
+         and MoveGuard body/forearm clearance.
+      2. Open gripper wide (CAN_GRIP_OPEN = 0.0) in free space.
+      3. Stream straight down/laterally to p_level (exact grasp height, >= 12 cm standoff).
+      4. Stream a straight horizontal velocity line IN to p_grasp (with palm-contact early stop).
+      5. Close gripper, verify hold (held()), lift straight up `lift` m, then resume retreat."""
     from scipy.spatial.transform import Rotation
 
     from .move_guard import MoveRefused
 
-    _, p_grasp, _, R_grasp = grasp.can_targets(centre, yaw)
-    p_grasp = np.asarray(p_grasp, dtype=float)
-    R_grasp = np.asarray(R_grasp, dtype=float)
-    quat_grasp = Rotation.from_matrix(R_grasp).as_quat()
-
     p_now, R_now_rot, _ = stream.tool_state(arm)
     p_now = np.asarray(p_now, dtype=float)
     R_now = R_now_rot.as_matrix()
-
-    u_in = np.array([R_grasp[0, 2], R_grasp[1, 2], 0.0], dtype=float)
-    u_in /= max(float(np.linalg.norm(u_in)), 1e-6)
-    d_in = float((p_grasp - p_now) @ u_in)
-    # Keep >= 12 cm standoff from p_grasp (can_depth 4.5 cm + fingertips 3 cm + cup radius 3.5 cm)
-    standoff = max(0.12, min(d_in, 0.28))
-    p_level = p_grasp - standoff * u_in
-    p_raise = p_grasp + np.array([0.0, 0.0, float(lift)], dtype=float)
-
-    len_level = float(np.linalg.norm(p_level - p_now))
-    len_push = float(np.linalg.norm(p_grasp - p_level))
     max_seg = float(getattr(stream, "MAX_PATH_M", 0.35)) - 0.01
-    if len_level > max_seg:
-        raise GrabRefused(
-            f"{item.cls} level step {len_level * 100:.0f} cm > {max_seg * 100:.0f} cm: Adjust closer"
+    min_wrist_deg = float(cfg.get("grab_min_wrist_deg", 10.0))
+
+    body = getattr(arm, "check_path", None) if execute else None
+    urdf_xml = arm.robot_description() if body is not None else None
+    q_start = np.asarray(arm.raw_joints(), dtype=float) if body is not None else None
+
+    cands = []
+    rejects = []
+    for dyaw in DIRECT_YAW_OFFSETS_DEG:
+        cand_yaw = float(yaw) + float(dyaw)
+        _, p_grasp, _, R_grasp = grasp.can_targets(centre, cand_yaw)
+        p_grasp = np.asarray(p_grasp, dtype=float)
+        R_grasp = np.asarray(R_grasp, dtype=float)
+        u_in = np.array([R_grasp[0, 2], R_grasp[1, 2], 0.0], dtype=float)
+        u_in /= max(float(np.linalg.norm(u_in)), 1e-6)
+        d_in = float((p_grasp - p_now) @ u_in)
+        standoff = max(0.12, min(d_in, 0.28))
+        p_level = p_grasp - standoff * u_in
+        p_raise = p_grasp + np.array([0.0, 0.0, float(lift)], dtype=float)
+        len_level = float(np.linalg.norm(p_level - p_now))
+        len_push = float(np.linalg.norm(p_grasp - p_level))
+        if len_level > max_seg:
+            rejects.append(f"{dyaw:+.0f}°: level {len_level * 100:.0f} cm > {max_seg * 100:.0f} cm")
+            continue
+        if len_push > max_seg:
+            rejects.append(f"{dyaw:+.0f}°: push {len_push * 100:.0f} cm > {max_seg * 100:.0f} cm")
+            continue
+        wall_m = _fridge_wall_clearance(front, cfg, p_level, p_grasp, half_w=0.055)
+        if wall_m < -0.12:
+            rejects.append(f"{dyaw:+.0f}°: fridge wall ({wall_m * 100:+.1f} cm)")
+            continue
+        do_level = len_level >= 0.005
+        q_lvl = q_push = q_lift = None
+        j6_deg = 90.0
+        body_m = math.inf
+        if body is not None:
+            q_cur = q_start
+            try:
+                if do_level:
+                    q_lvl = _predict_can_stream_segment(
+                        urdf_xml, q_cur, p_now, R_now, p_level, R_grasp
+                    )
+                    q_cur = q_lvl[-1]
+                q_push = _predict_can_stream_segment(
+                    urdf_xml,
+                    q_cur,
+                    p_level if do_level else p_now,
+                    R_grasp if do_level else R_now,
+                    p_grasp,
+                    R_grasp,
+                )
+                q_lift = _predict_can_stream_segment(
+                    urdf_xml, q_push[-1], p_grasp, R_grasp, p_raise, R_grasp, n_steps=6
+                )
+            except GrabRefused as e:
+                rejects.append(f"{dyaw:+.0f}°: {e}")
+                continue
+            j6_deg = _min_j6_deg(q_lvl, q_push, q_lift)
+            ok_g, body_m, why_g = _measure_segments(arm, (q_lvl, q_push, q_lift))
+            if not ok_g:
+                rejects.append(f"{dyaw:+.0f}°: {why_g}")
+                continue
+        clear_m = min(wall_m, body_m)
+        cands.append(
+            {
+                "dyaw": float(dyaw),
+                "yaw": cand_yaw,
+                "p_grasp": p_grasp,
+                "p_level": p_level,
+                "p_raise": p_raise,
+                "R_grasp": R_grasp,
+                "standoff": standoff,
+                "len_level": len_level,
+                "len_push": len_push,
+                "do_level": do_level,
+                "q_lvl": q_lvl,
+                "q_push": q_push,
+                "q_lift": q_lift,
+                "j6_deg": j6_deg,
+                "wall_m": wall_m,
+                "body_m": body_m,
+                "clear_m": clear_m,
+            }
         )
-    if len_push > max_seg:
+        # Fast path when there is no guard/IK (dry-run or mock test): 0 deg is immediately fine
+        if body is None and dyaw == 0.0:
+            break
+
+    if not cands:
         raise GrabRefused(
-            f"{item.cls} push {len_push * 100:.0f} cm > {max_seg * 100:.0f} cm: Adjust closer"
+            f"no clear {item.cls} approach in 0/±10/±20/±30° ({'; '.join(rejects[:4])}): Adjust closer"
         )
 
+    # Prefer non-singular wrist (|J6| >= min_wrist_deg), clear of fridge side walls (wall_m >= 0),
+    # higher combined clearance (capped at 25 cm), healthier |J6| margin, then smaller angle.
+    def _rank(c):
+        return (
+            c["j6_deg"] >= min_wrist_deg,
+            c["wall_m"] >= 0.0,
+            round(min(c["clear_m"], 0.25), 2),
+            round(min(c["j6_deg"], 25.0), 0),
+            -abs(c["dyaw"]),
+        )
+
+    best = max(cands, key=_rank)
+    dyaw = best["dyaw"]
+    p_grasp, p_level, R_grasp = best["p_grasp"], best["p_level"], best["R_grasp"]
+    standoff, len_level, len_push, do_level = (
+        best["standoff"],
+        best["len_level"],
+        best["len_push"],
+        best["do_level"],
+    )
+    quat_grasp = Rotation.from_matrix(R_grasp).as_quat()
+
+    rej_note = f"; rejected: {', '.join(rejects[:4])}" if rejects else ""
     log(
-        f"grab: {item.item_id} direct {item.cls} stream: down {len_level * 100:.1f} cm to level "
-        f"{np.round(p_level, 3).tolist()} ({standoff * 100:.0f} cm back), straight in "
-        f"{len_push * 100:.1f} cm to {np.round(p_grasp, 3).tolist()}, raise {lift * 100:.1f} cm"
+        f"grab: {item.item_id} direct {item.cls} stream (yaw {dyaw:+.0f}°, |J6| >= "
+        f"{best['j6_deg']:.1f}°, clear {min(best['clear_m'], 0.99) * 100:.1f} cm{rej_note}): "
+        f"down {len_level * 100:.1f} cm to level {np.round(p_level, 3).tolist()} "
+        f"({standoff * 100:.0f} cm back), straight in {len_push * 100:.1f} cm to "
+        f"{np.round(p_grasp, 3).tolist()}, raise {lift * 100:.1f} cm"
         + ("" if execute else " -- planned only")
     )
     show_target = getattr(ctx, "target", None)
     if show_target is not None:
-        show_target(p_grasp, p_level, f"GRASP {item.cls}")
+        show_target(p_grasp, p_level, f"GRASP {item.cls} {dyaw:+.0f}deg")
     out = {
         "executed": bool(execute),
         "route": "direct_stream",
+        "approach_dyaw_deg": dyaw,
+        "min_j6_deg": round(best["j6_deg"], 1),
         "grasp_point": p_grasp.tolist(),
         "level_point": p_level.tolist(),
         "approach": R_grasp[:, 2].tolist(),
@@ -1142,29 +1294,13 @@ def _direct_can_stream(item, cfg, arm, ctx, log, execute, grasp, stream, centre,
     if not execute:
         return out
 
-    body = getattr(arm, "check_path", None)
-    do_level = len_level >= 0.005
+    # Grant MoveGuard stream permits on the winning candidate (cache hit from measure(remember=True))
     if body is not None:
-        urdf_xml = arm.robot_description()
-        q_cur = np.asarray(arm.raw_joints(), dtype=float)
         try:
             if do_level:
-                q_lvl = _predict_can_stream_segment(urdf_xml, q_cur, p_now, R_now, p_level, R_grasp)
-                body(q_lvl, f"grab: {item.cls} level (predicted joints)", "stream")
-                q_cur = q_lvl[-1]
-            q_push = _predict_can_stream_segment(
-                urdf_xml,
-                q_cur,
-                p_level if do_level else p_now,
-                R_grasp if do_level else R_now,
-                p_grasp,
-                R_grasp,
-            )
-            body(q_push, f"grab: {item.cls} push in (predicted joints)", "stream")
-            q_lift = _predict_can_stream_segment(
-                urdf_xml, q_push[-1], p_grasp, R_grasp, p_raise, R_grasp, n_steps=6
-            )
-            body(q_lift, f"grab: {item.cls} raise (predicted joints)", "stream")
+                body(best["q_lvl"], f"grab: {item.cls} level (predicted joints)", "stream")
+            body(best["q_push"], f"grab: {item.cls} push in (predicted joints)", "stream")
+            body(best["q_lift"], f"grab: {item.cls} raise (predicted joints)", "stream")
         except MoveRefused as e:
             raise GrabRefused(str(e)) from e
 
@@ -1269,7 +1405,8 @@ def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve=N
             and hasattr(grasp, "can_targets")
         ):
             return _direct_can_stream(
-                item, cfg, arm, ctx, log, execute, grasp, stream, centre, yaw, lift, held
+                item, cfg, arm, ctx, log, execute, grasp, stream, centre, yaw, lift, held,
+                front=front,
             )
         log(
             f"grab: {item.item_id} by grab_container's grab_can (hybrid): centre "
