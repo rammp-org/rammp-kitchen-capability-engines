@@ -72,6 +72,31 @@ DOOR_1209PM = {
     "open_sign": -1.0,
 }
 CARRY_1209PM = np.radians((26.99545, -114.88397, 178.80797, -125.18245, 3.51666, -67.582, 156.7473))
+# 12-10's two empty-hand closes on the arm (data/microwave_runs_20261209_night_20261210_morning), their door files as
+# the opens wrote them (door_mid rebuilt from the close's logged plan). On the arm the hand met the shut door with the
+# tool 3.5 cm (A, the first 10 N) and 4.0 cm (B, 13 N) out from the pivot along the normal; A's seat ended 1.6 cm past
+# that
+DOOR_1210A = {
+    "closed_normal": [-1.0, 0.0005, 0.0],
+    "closed_handle": [0.6776, -0.1646, 0.3229],
+    "door_z": [0.2455, 0.442],
+    "hinge": [0.718, 0.1116, 0.2552],
+    "hinge_pivot": [0.7371, 0.1324, 0.2552],
+    "door_mid": [0.7083, -0.0176, 0.3438],
+    "door_open_deg": 101.256,
+    "open_sign": -1.0,
+}
+DOOR_1210B = {
+    "closed_normal": [-0.9995, 0.0319, 0.0],
+    "closed_handle": [0.728, -0.1707, 0.3383],
+    "door_z": [0.2835, 0.46],
+    "hinge": [0.7633, 0.1393, 0.3364],
+    "hinge_pivot": [0.7817, 0.1597, 0.3364],
+    "door_mid": [0.7763, 0.0098, 0.3718],
+    "door_open_deg": 99.63,
+    "open_sign": -1.0,
+}
+MET_1210 = {"A": 0.035, "B": 0.040}
 
 
 @pytest.fixture(scope="module")
@@ -83,9 +108,11 @@ def fk():
 def test_plans_from_the_view_pose(fk, door, deg):
     df = cd.door_frame(door, deg)
     p = cd.plan(fk, df, VIEW)
-    # the seat goes straight into the closed door's face, past where the hand's side meets it
+    # the seat goes straight into the closed door's face, past where the hand's side meets it -- on the deeper of the
+    # door file's face and the pivot's
     into = (p["near"] - p["end"])[:2] @ df["n"]
-    assert into == pytest.approx(cd.SEAT_FROM_M + cd.EXT_M, abs=1e-6)
+    assert into == pytest.approx(cd.SEAT_FROM_M + cd.EXT_M + df["face"] - cd.seat_face(df), abs=1e-6)
+    assert cd.seat_face(df) <= min(df["face"], cd.HINGE_BEHIND_FACE)
     np.testing.assert_allclose(fk.pose(p["knots"][-1])[0], p["above"], atol=0.005)
 
 
@@ -441,15 +468,16 @@ def _streamed(fk, df, p):
     sweep, _ = cd.follow(fk, down[-1], p["pre"], p["near"], p["quat"])
     seat, _ = cd.follow(fk, sweep[-1], p["near"], p["end"], p["quat"])
     back, _ = cd.follow(fk, seat[-1], p["end"], p["end"] + np.r_[df["n"], 0.0] * cd.BACK_OFF_M, p["quat"])
-    return [*down, *sweep, *seat, *back]
+    return [*down, *sweep, *seat, *(back or [])]
 
 
 def test_empty_hand_plans_lines_clear_of_the_chair(fk, monkeypatch):
-    """The 12-08 9 pm door (with its door_mid) with its handle at (0.725, -0.50): the first empty-hand plan from the
-    view pose ends its seat with half_arm_1 under the chair's 1.5 cm margin from the user's lap, and the stream doesn't
-    check the chair. With the keep-out on (as the node runs), the plan takes another way whose lines clear it."""
+    """The 12-08 9 pm door (with its door_mid) with its handle at (0.725, -0.525): the first empty-hand plan from the
+    view pose ends its seat with half_arm_1 under the chair's 1.5 cm margin from the user's lap (1.3 cm), and the
+    stream doesn't check the chair. With the keep-out on (as the node runs), the plan takes another way whose lines
+    clear it."""
     door = dict(DOOR_1208, door_mid=[0.74412, -0.12782, 0.348])
-    dx, dy = np.r_[0.725, -0.50] - door["closed_handle"][:2]
+    dx, dy = np.r_[0.725, -0.525] - door["closed_handle"][:2]
     door = {
         k: [v[0] + dx, v[1] + dy, *v[2:]] if k in ("closed_handle", "hinge", "hinge_pivot", "door_mid") else v
         for k, v in door.items()
@@ -545,3 +573,46 @@ def test_the_plan_search_builds_the_sim_before_it_forks(fk, monkeypatch):
     finally:
         if sim._SIM is not None:
             pybullet.disconnect(physicsClientId=sim._SIM[1].physics_client_id)
+
+
+@pytest.mark.parametrize(("name", "door"), [("A", DOOR_1210A), ("B", DOOR_1210B)])
+def test_the_seat_goes_on_well_past_where_the_hand_met_the_door_on_the_arm(fk, name, door):
+    """12-10: the seat's line ended 1.6 cm past where the hand met the shut door (door_mid's face 2.9 cm out from the
+    pivot), the force reached 6 N of 20 and the close failed. It now ends at least 3 cm past it on both doors."""
+    df = cd.door_frame(door)
+    p = cd.plan(fk, df, np.radians(VIEW_JOINTS_DEG))
+    end_out = float((p["end"][:2] - df["H"]) @ df["n"])
+    assert end_out <= MET_1210[name] - 0.03
+
+
+@pytest.mark.parametrize("door", [DOOR_1210A, DOOR_1210B, DOOR_1209PM, DOOR_1208])
+def test_the_gripper_and_its_camera_clear_the_door_on_the_way_down(fk, door):
+    """12-10 on the arm: the tilted gripper reaches 7.6 cm toward the open door (the capsules' 5), its box 0.4 cm off
+    the door at the bottom of the way down, and the hand met the door at 25 N there. Now HAND_CLEAR_M off it all the
+    way down."""
+    df = cd.door_frame(door)
+    p = cd.plan(fk, df, np.radians(VIEW_JOINTS_DEG))
+    down, _ = cd.follow(fk, p["knots"][-1], p["above"], p["pre"], p["quat"])
+    hand = cd._hand_surface(p["quat"])
+    gap = min(cd._box_clearance(fk.pose(q)[0] + hand, cd.boxes(df, df["deg"])) for q in down)
+    assert gap >= cd.HAND_CLEAR_M
+
+
+def test_the_way_down_stays_on_its_line_from_a_near_straight_elbow(fk):
+    """12-10 B on the arm: the way down started with the elbow nearly straight (J4 -18 deg); three joints at QD_MAX,
+    clipped one by one, and the hand left the line by 4-5 cm. Scaled together, a perfect arm stays on it."""
+    df = cd.door_frame(DOOR_1210B)
+    p = cd.plan(fk, df, np.radians(VIEW_JOINTS_DEG))
+    q = np.asarray(p["knots"][-1], float)
+    assert np.linalg.svd(fk.jacobian(q), compute_uv=False)[-1] < 0.05  # near singular
+    line = cd.Line(fk, p["pre"], p["quat"])
+    line.anchor(fk.pose(q)[0])
+    t, off, fastest = 0.0, 0.0, 0.0
+    while not line.why and t < 10.0:
+        qd = line.tick(t, q, np.zeros(3))
+        q, t = q + qd * cd.DT, t + cd.DT
+        v = fk.pose(q)[0] - line.start
+        off, fastest = max(off, float(np.linalg.norm(v - (v @ line.u) * line.u))), max(fastest, np.abs(qd).max())
+    assert line.done
+    assert fastest == pytest.approx(cd.QD_MAX)  # it did need to slow
+    assert off < 0.002

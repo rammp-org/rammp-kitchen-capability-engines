@@ -115,8 +115,12 @@ past the microwave's back (`close_door.WALL_*`); the open's move home has it in 
 (through three points of the checked way where cuRobo has no such move). The whole plan is checked
 on the arm's model before anything moves (`close_door.py`), in a forked process of its own, as the open's plan
 search; the streamed lines are checked there against the chair's keep-out too (the stream doesn't check them), so a
-candidate that grazes the chair or its user gives way to the next. It needs the door file the open saved, and the door not
-moved since. Its settings:
+candidate that grazes the chair or its user gives way to the next. The way down passes the open door with the
+gripper's and its camera's boxes 1.5 cm clear of it (`HAND_CLEAR_M`), laid out 2-3 cm off beyond them (`HAND_PRE_M`);
+the seat goes on 8 cm past the deeper of the door file's face and the hinge pivot's (`EXT_M`, `seat_face`); on the
+stream, a joint that would pass `QD_MAX` slows every joint by the same factor, so the hand stays on its line (12-10 on
+the arm: clipped joint by joint from a near-straight elbow, it left the way down by 4-5 cm). It needs the door file
+the open saved, and the door not moved since. Its settings:
 
 | Setting        | Default  | Meaning                                                                          |
 | -------------- | -------- | -------------------------------------------------------------------------------- |

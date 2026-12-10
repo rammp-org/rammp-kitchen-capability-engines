@@ -24,7 +24,9 @@ way by local IK from where the arm is (it keeps its shape), the lines by running
 over them (joints kept LIMIT_MARGIN_DEG inside their limits), and the arm kept ARM_CLEAR_M clear of the open door, its
 handle, the microwave body and the wall beside it (boxes from the door file; WALL_*) on the way down, and of the body,
 the wall and the door where the hand has it during the sweep and the seat; and the lines (down, sweep, seat, back-off)
-clear of the chair's keep-out (the stream doesn't check it). The hand's tilt, the way it leans, the
+clear of the chair's keep-out (the stream doesn't check it); and the gripper's and its camera's boxes HAND_CLEAR_M clear
+of the open door, the handle, the body and the wall on the way down (the way laid out HAND_PRE_M off the door beyond
+them, tried in that order). The hand's tilt, the way it leans, the
 distance from the hinge and the push height are searched in that order of preference; the first that passes is run.
 The search runs in a forked process of its own (plan_apart), off the node's callbacks.
 
@@ -94,13 +96,14 @@ APPROACH_KNOTS = 3  # ... run as one blended cuRobo motion through this many of 
 APPROACH_BLEND_M = 0.05
 PLAN_BUDGET_S = 30.0
 HAND_HALF_M = 0.05  # the hand's half width across the push (the gripper's base, the widest part)
-PRE_M = 0.03  # the way down passes this far off the door's outer face (beyond HAND_HALF_M)
+PRE_M = 0.03  # the way down passes this far off the door's outer face (beyond the hand's reach toward it: points())
 HANDLE_OUT_M = 0.05  # the handle sticks out this far from the door's face
 ABOVE_TOP_M = 0.08  # the hand's lowest point this far over the door's top above it (12-08: at 0.05 cuRobo, the door in
 #   its world padded DOOR_BOX_PAD_M, found the hand there 1 cm inside it and had no move there)
 FINGER_BELOW_TOOL_M = 0.03  # the fingertips this far past the tool point
 SEAT_FROM_M = 0.04  # the sweep ends this far out from the closed door's face (the door may meet its frame early)
-EXT_M = 0.06  # the seat goes on this far into the face (the hand meets it within a few cm): it ends on the force
+EXT_M = 0.08  # the seat goes on this far into the face (the hand meets it within a few cm): it ends on the force
+#   (12-10: at 0.06 a seat met the door 1.6 cm before its line's end and stopped at 6 N; the force builds over ~1 cm)
 BACK_OFF_M = 0.12  # after the push, straight out from the closed door this far (12-09: at 0.08 cuRobo took the start
 # of the move home, the tool 11 cm off the face, to be in the padded shut-door box)
 BODY_DEPTH_M = 0.40  # the microwave's body behind the door's face
@@ -119,6 +122,14 @@ WALL_BELOW_M = 0.10
 WALL_ABOVE_M = 0.60
 OBSTACLE_NAMES = ("door", "handle", "body", "wall")  # boxes()'s, in its order (cuRobo's world)
 ARM_CLEAR_M = 0.01  # the arm's capsules this far clear of the door, handle and body boxes
+# ... and the gripper's and its camera's boxes this far on the way down (the capsules stop at the tool point's line:
+# 12-10 the tilted gripper's box passed 0.4 cm off the door where the capsules said 2.1, and the stream left the line
+# by 2-4 cm there; the hand met the door at 25 N on the way down). The 12-06 door at 105 deg allows 1.6 cm (its handle)
+HAND_CLEAR_M = 0.015
+# ... the way down laid out this far off the door beyond them (points()), tried in this order: the door's angle is the
+# push-open's, not measured (a 5 deg error moves the door ~1.3 cm at the hand), but further out the point above the
+# door can be out of the arm's reach
+HAND_PRE_M = (0.03, 0.025, 0.02)
 ARM_RADIUS_M = 0.05  # the arm's links as capsules of this radius
 LIMIT_MARGIN_DEG = 8.0  # every joint this far inside its limits all along both lines
 LINE_STEP_M = 0.01
@@ -172,6 +183,9 @@ V_SWEEP = 0.10  # ... this fast on the sweep (pushing the door near its hinge ta
 V_SEAT = 0.04  # ... and this slow on the seat
 HAND_ACCEL = 0.6  # m/s^2, speeding up and slowing down
 LEAD_M = 0.02  # the commanded point at most this far ahead of the tool: it bounds the push force (~ stiffness x lead)
+# QD_MAX: no joint faster (rad/s); when one would be, every joint slows by the same factor, so the tool stays on its
+# line (12-10 on the arm: clipped joint by joint, three joints at the cap from a near-straight elbow, the hand left
+# the way down by 4-5 cm)
 KP, KR, QD_MAX, EMAX = 4.0, 1.5, 0.6, 0.04
 NO_PROGRESS_S = 3.0
 
@@ -401,6 +415,23 @@ def clearance(points, obstacles):
     return best - ARM_RADIUS_M
 
 
+def _box_clearance(points, obstacles):
+    """Smallest distance (m) from any of `points` (N, 3) to the obstacle boxes (< 0 never: 0 inside)."""
+    return clearance(points, obstacles) + ARM_RADIUS_M
+
+
+def _hand_surface(quat, k=5):
+    """Points over the surfaces of the hand's box and its camera's (arm_mount, from the tool point) at `quat`."""
+    M = R.from_quat(quat).as_matrix()
+    out = []
+    for box in (HAND_BOX_TOOL, CAMERA_BOX_TOOL):
+        g = [np.linspace(a, b, k) for a, b in box]
+        pts = np.array(list(itertools.product(*g)))
+        lo, hi = np.array([a for a, _ in box]), np.array([b for _, b in box])
+        out.append(pts[np.any(np.isclose(pts, lo) | np.isclose(pts, hi), axis=1)])
+    return np.vstack(out) @ M.T
+
+
 def hand_quat(df, tilt_deg, toward_deg):
     """The hand pointing down, tipped `tilt_deg` so its wrist leans toward `toward_deg` (round from the closed door's
     normal n toward the open door's outer side), the fingers closing across the open door's face."""
@@ -469,17 +500,23 @@ def reach_above(fk, q0, pos, quat, steps=APPROACH_STEPS, lift=False):
     return out, ""
 
 
-def points(df, u, z, body=None, axis=None):
+def points(df, u, z, body=None, axis=None, hand=None, hand_pre=HAND_PRE_M[0]):
     """The motion's points for a push u from the hinge at height z: above the door, the push start beside it (pre),
-    the sweep's end (SEAT_FROM_M out from the hand's side on the closed door's face) and the seat's end. `body`
+    the sweep's end (SEAT_FROM_M out from the hand's side on the closed door's face) and the seat's end (EXT_M past
+    the closed face: of the two estimates, the deeper -- seat_face()). `body`
     (holding: everything the hand carries, arm_mount, from the tool point): what reaches furthest toward the door
     and lowest (the container) sets the offsets in place of the hand's HAND_HALF_M and FINGER_BELOW_TOOL_M; and
     `axis` (container_axis()): u is the container's, not the tool's, on the open door and on the closed one (with a
-    level heading its offset along the door changes as the door turns under it)."""
+    level heading its offset along the door changes as the door turns under it). `hand` (the empty hand:
+    hand_tool() at its orientation): the way down passes `hand_pre` off the open door beyond the furthest the hand
+    and its camera reach toward it, if that is further out than PRE_M beyond HAND_HALF_M (12-10 on the arm: the
+    tilted gripper reached 7.6 cm toward the door, its box 0.4 cm off it at the bottom of the way down)."""
     d, f = along(df, df["deg"]), outward(df, df["deg"])
     c = np.zeros(2) if axis is None else np.asarray(axis[:2], float)
     if body is None:
         out_open = out_shut = HAND_HALF_M
+        if hand is not None:  # the way down HAND_PRE_M off the door beyond the hand's (and camera's) real reach
+            out_open = max(HAND_HALF_M, float(np.max(-(np.asarray(hand)[:, :2] @ f))) + hand_pre - PRE_M)
         below = FINGER_BELOW_TOOL_M
     else:
         out_open = float(np.max(-(body[:, :2] @ f)))
@@ -490,17 +527,28 @@ def points(df, u, z, body=None, axis=None):
     # the tool, the hand's (or the container's) side on the closed door
     shut = np.r_[df["H"] + df["e"] * (u - c @ df["e"]) + df["n"] * (df["face"] + out_shut), z]
     n = np.r_[df["n"], 0.0]
-    return above, pre, shut + n * SEAT_FROM_M, shut - n * EXT_M
+    return above, pre, shut + n * SEAT_FROM_M, shut - n * (EXT_M + df["face"] - seat_face(df))
 
 
-def plan_one(fk, df, q0, z, u, tilt, toward, approach=None, quat=None):
-    """One candidate: the push at height z, u from the hinge, the hand's tilt (toward). `approach`: reach_above's
-    result for it, if known. `quat` (holding): the level hand's orientation, in place of tilt and toward (then the
-    heading, deg); the container is in the checks. Returns (plan dict, "") or (None, why)."""
+def seat_face(df):
+    """The closed door's face (its offset from the pivot along n) as far as the seat goes: the deeper of the door
+    file's (door_mid's) and the pivot's own (the open puts the pivot HINGE_BEHIND_FACE behind the face it saw). 12-10
+    on the arm the hand met the shut door with the tool 3.5 and 4.0 cm out from the pivot, but door_mid put the face
+    2.9 cm out in one and 0.1 in the other: the first seat ran out of line 1.6 cm past where it met the door (6 N, no
+    progress) and failed."""
+    return min(df["face"], HINGE_BEHIND_FACE)
+
+
+def plan_one(fk, df, q0, z, u, tilt, toward, approach=None, quat=None, hand_pre=HAND_PRE_M[0]):
+    """One candidate: the push at height z, u from the hinge, the hand's tilt (toward), the way down `hand_pre` off
+    the door (the empty hand: points()). `approach`: reach_above's result for it, if known. `quat` (holding): the
+    level hand's orientation, in place of tilt and toward (then the heading, deg); the container is in the checks.
+    Returns (plan dict, "") or (None, why)."""
     holding = quat is not None
     quat = quat if holding else hand_quat(df, tilt, toward)
     body = np.vstack(push_body(quat)) if holding else None
-    above, pre, near, end = points(df, u, z, body, container_axis(quat) if holding else None)
+    hand = None if holding else hand_tool(quat)
+    above, pre, near, end = points(df, u, z, body, container_axis(quat) if holding else None, hand, hand_pre)
     approach, why = approach or reach_above(fk, q0, above, quat, lift=holding)
     if approach is None:
         return None, f"the way above the door: {why}"
@@ -531,6 +579,7 @@ def plan_one(fk, df, q0, z, u, tilt, toward, approach=None, quat=None):
         "u": u,
         "tilt": tilt,
         "toward": toward,
+        "hand_pre": None if holding else hand_pre,
         "holding": holding,
         "quat": quat,
         "above": above,
@@ -560,6 +609,11 @@ def _check(fk, df, approach, above, pre, near, end, quat, holding=False):
         gap = clearance(_capsule_points(fk, q), obstacles)
         if gap < ARM_CLEAR_M:
             return f"the way over and down passes {100 * gap:.1f} cm from the door, its handle, the body or the wall"
+    hand = _hand_surface(quat)
+    for q in down:
+        gap = _box_clearance(fk.pose(q)[0] + hand, obstacles)
+        if gap < HAND_CLEAR_M:
+            return f"the way down takes the gripper or its camera {100 * gap:.1f} cm from the door, handle, body, wall"
         if holding:
             gap = _container_clearance(fk, q, obstacles)
             if gap < ARM_CLEAR_M:
@@ -689,17 +743,19 @@ def plan(fk, df, q0, push_z=None, holding=False):
         poses = [(0.0, h) for h in HOLD_HEADINGS_DEG]  # (tilt 0: the container level)
     else:
         hands, poses = {}, list(itertools.product(TILTS_DEG, TOWARD_DEG))
-    for (tilt, toward), u, z in itertools.product(poses, us, zs):
+    offs = HAND_PRE_M[:1] if holding else HAND_PRE_M  # (holding: the container's reach sets the way down)
+    for (tilt, toward), u, off, z in itertools.product(poses, us, offs, zs):
         if time.monotonic() - t0 > PLAN_BUDGET_S:
             whys["out of planning time"] = 1
             break
         quat = hands.get(toward) if holding else hand_quat(df, tilt, toward)
-        key = (tilt, toward, u)  # the point above the door is the same for every push height
+        key = (tilt, toward, u, off)  # the point above the door is the same for every push height
         if key not in ways:
             body = np.vstack(push_body(quat)) if holding else None
             axis = container_axis(quat) if holding else None
-            ways[key] = reach_above(fk, q0, points(df, u, z, body, axis)[0], quat, lift=holding)
-        p, why = plan_one(fk, df, q0, z, u, tilt, toward, ways[key], quat if holding else None)
+            hand = None if holding else hand_tool(quat)
+            ways[key] = reach_above(fk, q0, points(df, u, z, body, axis, hand, off)[0], quat, lift=holding)
+        p, why = plan_one(fk, df, q0, z, u, tilt, toward, ways[key], quat if holding else None, off)
         if p is not None:
             return p
         why = re.sub(r"-?[\d.]+ (cm|mm|deg)|\d+% (along|of the way)", "..", why)
@@ -808,7 +864,8 @@ class Line:
         lin = np.clip(self.v * self.u + KP * err, -0.25, 0.25)
         ang = np.clip(KR * (self.quat * R.from_quat(quat).inv()).as_rotvec(), -0.3, 0.3)
         J = self.fk.jacobian(q)
-        qd = np.clip(J.T @ np.linalg.solve(J @ J.T + 1e-4 * np.eye(6), np.r_[lin, ang]), -QD_MAX, QD_MAX)
+        qd = J.T @ np.linalg.solve(J @ J.T + 1e-4 * np.eye(6), np.r_[lin, ang])
+        qd *= min(1.0, QD_MAX / max(float(np.max(np.abs(qd))), 1e-9))  # slower, not off the line
         self.trace.append((now, s, self.s_cmd, fmag, *pos, *target))
         return qd
 
