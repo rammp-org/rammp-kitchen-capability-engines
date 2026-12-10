@@ -81,9 +81,9 @@ def _stop_bag(rec):
 
 
 def logged_run(what, ai, log_args, speed, task):
-    """`task()` -> ok, logged to RUNS_DIR/<time>_<what> (RunLog) with a camera frame before and after, everything the
-    node logs meanwhile in its console.log, and a rosbag (BAG) in its bag/. `speed` (0..1] scales every arm
-    motion for this run only. Returns ok; a refusal passes through."""
+    """`task()` -> ok, logged (with debug files on, common.DEBUG_FILES) to RUNS_DIR/<time>_<what> (RunLog) with a
+    camera frame before and after and everything the node logs meanwhile in its console.log, and (BAG) a rosbag in its
+    bag/. `speed` (0..1] scales every arm motion for this run only. Returns ok; a refusal passes through."""
     saved = (rammp_arm.CART_SPEED, rammp_arm.JOINT_SPEED, rammp_arm.GO_TO_SPEED_SCALE)
     rammp_arm.CART_SPEED *= speed
     rammp_arm.JOINT_SPEED *= speed
@@ -92,7 +92,7 @@ def logged_run(what, ai, log_args, speed, task):
     ok = False
     try:
         log = RunLog(what, log_args, ai)
-        _set_console(log.dir / "console.log")
+        _set_console(log.dir / "console.log" if dc.DEBUG_FILES else None)
         to_console("INFO", f"run log: {log.dir}")
         bag = _start_bag(log.dir)
         log.frame(f"{what}_start")
@@ -106,11 +106,14 @@ def logged_run(what, ai, log_args, speed, task):
             to_console("ERROR", f"stopped: {e}")
         raise
     finally:
-        if log is not None:
-            log.close(ok)
-        _stop_bag(bag)
-        _set_console(None)
         rammp_arm.CART_SPEED, rammp_arm.JOINT_SPEED, rammp_arm.GO_TO_SPEED_SCALE = saved
+        # every step runs even if one before it raised, and a failed step never replaces the run's own outcome
+        # (its exception, a cancel, or its return)
+        for step in (lambda: log is not None and log.close(ok), lambda: _stop_bag(bag), lambda: _set_console(None)):
+            try:
+                step()
+            except Exception as e:  # noqa: BLE001
+                say(f"  (after the run: {e!r})")
 
 
 def opened(door, deg):

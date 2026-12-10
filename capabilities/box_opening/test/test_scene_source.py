@@ -1316,8 +1316,19 @@ class _World:
             selected = rest[3] if len(rest) > 3 else None
             mine = rest[4] if len(rest) > 4 else None
             resolved = rest[5] if len(rest) > 5 else None
+            tracked = rest[6] if len(rest) > 6 else None
             self.rung.latest = SegFrame(
-                t, stamp_ns(_stamp(shot)), frame_id, wh, tuple(objects), len(objects), selected, mine, None, resolved
+                t,
+                stamp_ns(_stamp(shot)),
+                frame_id,
+                wh,
+                tuple(objects),
+                len(objects),
+                selected,
+                mine,
+                None,
+                resolved,
+                tracked=tracked,
             )
             self.rung.count += 1  # as the rung's callback counts what it heard
 
@@ -2206,3 +2217,61 @@ def test_a_real_look_lifts_through_the_placement_the_cameras_check_has_in_force(
     assert np.allclose(loc.base_to_link(), cc.rotation(SIDE_CAM[:2], off + d.turn_rad) @ T_true @ np.linalg.inv(T_lc))
     assert loc.look_record()["camera_check"]["by"] == "run"
     assert np.hypot(*(np.array(cc.raw_xyz(loc, again.top_xyz)[:2]) - wrong)) < 0.015  # what is kept for a refit
+
+
+def _tracked_world(lag_s, msgs_t=(0.3, 0.5, 0.7, 0.9)):
+    """The tracker's pose of the selected container, `lag_s` behind the camera, over a scene whose depth holds
+    a lid at z 0.31 round (0.60, -0.25) on a table at 0.19 (base); the pose and the points in the colour frame."""
+    centre, R, t = np.array([0.60, -0.25, 0.25]), UPRIGHT[:3, :3], UPRIGHT[:3, 3]
+    rng = np.random.default_rng(0)
+    lid = np.c_[centre[:2] + rng.uniform(-0.04, 0.04, (200, 2)), np.full(200, 0.31)]
+    table = np.c_[rng.uniform(0.3, 0.9, (2000, 1)), rng.uniform(-0.6, 0.1, (2000, 1)), np.full(2000, 0.19)]
+    pts = np.r_[lid, table]
+    tracked = tuple(R.T @ (centre - t))
+    sel = ("food container", 0.88, _holder())
+    world = _World(
+        seg_msgs=[(m, [sel], SCENE_FRAME, (640, 400), m - lag_s, True, _holder(), None, tracked) for m in msgs_t]
+    )
+    world.grab.cloud_in_color_frame = lambda depth=None, stride=1: ((pts - t) @ R, np.zeros((len(pts), 2)))
+    return world
+
+
+def test_the_selected_container_is_placed_where_the_tracker_has_it_first(monkeypatch):
+    """Owner 2026-12-09: the orchestrator's pose (the tracker's) first. 1.2 s behind the camera, the segmenter
+    is stale to the run's own lift (snorlax 12-09: every line-up look said "vision is not working"), and the
+    tracker's pose of the selected container still places it, its lid top read off the scene depth there."""
+    world = _tracked_world(lag_s=1.2)
+    loc, gated = _locator(monkeypatch, world, {_band(_holder()): SEG_TOP}, instance_id="food_container_1")
+    loc.table_z = 0.19
+    told = []
+    loc.on_sighting = lambda sighting, age_s: told.append((sighting, age_s))
+    fix = loc.locate(2.0)
+    assert fix is not None, loc.last_why
+    assert fix.source == "tracker" and not fix.rough and gated == []  # the run's own lift never ran
+    assert fix.top_xyz == pytest.approx((0.60, -0.25, 0.31), abs=1e-6)
+    assert fix.n_points == 200 and fix.table_z_scene == pytest.approx(0.19)
+    # the line-up hears it as a sighting it may ask on (not "rough"), with how far it is behind
+    assert [s.lift for s, _age in told] == ["tracker"] and told[0][1] == pytest.approx(1.2, abs=0.08)
+    # with no surveyed table, the table is read in the ring round the box, as a side lift reads it
+    loc, _gated = _locator(monkeypatch, _tracked_world(lag_s=1.2), {}, instance_id="food_container_1")
+    fix = loc.locate(2.0)
+    assert fix is not None and fix.source == "tracker" and fix.table_z_scene == pytest.approx(0.19, abs=0.002)
+
+
+def test_a_tracker_pose_far_behind_the_camera_is_not_taken(monkeypatch):
+    world = _tracked_world(lag_s=4.0)
+    loc, gated = _locator(monkeypatch, world, {_band(_holder()): SEG_TOP}, instance_id="food_container_1")
+    loc.table_z = 0.19
+    assert loc.locate(1.0) is None and "older than the scene camera's" in loc.last_why
+
+
+def test_no_lid_where_the_tracker_has_it_falls_back_to_the_runs_own_lift(monkeypatch):
+    world = _tracked_world(lag_s=0.075, msgs_t=tuple(np.arange(0.3, 3.0, 0.2)))
+    world.grab.cloud_in_color_frame = lambda depth=None, stride=1: (
+        np.c_[np.zeros((50, 2)), np.ones(50)],
+        np.zeros((50, 2)),
+    )
+    loc, gated = _locator(monkeypatch, world, {_band(_holder()): SEG_TOP}, instance_id="food_container_1")
+    loc.table_z = 0.19
+    fix = loc.locate(5.0)
+    assert fix is not None and fix.source == "segmenter" and gated

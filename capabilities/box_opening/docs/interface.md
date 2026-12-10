@@ -49,8 +49,12 @@ beside the container, and goes home. It has one action, `open_box`:
    home.
 1. **Look:** the arm moves to a pose looking down at the lid at 45 degrees, and
    the wrist camera aims at the button. It judges the lid against the lid top
-   the wrist's own container finder measures in a frame from that pose, where
-   that frame has one lid within half a lid of where the look was aimed; else
+   measured in a frame from that pose: by grab_container's lid net
+   (`perception/lid_net`, on the GPU: the node loads it once as it starts and
+   serves it to its runs), where that frame has exactly one lid; where the net
+   is not ready (still loading, or no GPU: the node needs `runtime: nvidia`), by the
+   wrist's own container finder, where the frame has one lid within half a lid
+   of where the look was aimed; else
    against the find's top, moved by how far the table the aim sees stands from
    the run's. The top it is judged against changes nothing else: the run's
    box, its table and what the press starts from stay as they are. Where it
@@ -61,10 +65,10 @@ beside the container, and goes home. It has one action, `open_box`:
    look is planned again over it, as every look is, and flown, and the aim
    asked there (see "The look again"). At most two looks again; with no lid in
    that frame, or no button from them either, `no_button`.
-1. **Press:** the fingers, closed, press the button in joint impedance. Where
-   it can, the hand first stops over the button with the wrist camera looking
-   straight down at it, and the pads are moved over the button it sees there
-   before they come down (see "The sight before the press"). The press is a
+1. **Press:** the fingers, closed, press the button in joint impedance. The
+   hand flies from the look pose straight to the stroke's start over the aimed
+   button; the stop over the button to look again ("The sight before the
+   press") is off since 2026-12-09 (owner). The press is a
    touch (owner 2026-12-03: "touch to 7 N, then lift"; owner 2026-12-04:
    press to 12 N, never past 15 N): the pads come
    straight down until they meet the button and it carries about 12 N, read
@@ -228,14 +232,16 @@ beside the container, and goes home. It has one action, `open_box`:
    the run ends there, nothing pressed (`no_spot`). After the lift the carry
    goes to that spot, planned again from where the arm stands; another spot
    is looked for on the same map only where that carry does not plan. From
-   the grip to the set-down the hand is turned so its wrist camera heads from
-   the spot to the container's centre: it trails the lid and never leads
-   into table the camera did not map. The grip turns the hand so about the
-   knob (it is round), as far as the arm turns it there with the hand and
-   the wrist clear of what the map shows standing beside the container (the
-   whole turn, half of it, or none); the set-down comes down so turned at
-   every spot straight down (a leaning set-down faces its spot from the arm,
-   as before). The camera's own room on a carry is asked where it really is,
+   the set-down the hand is turned so its wrist camera heads from the spot
+   to the container's centre. Since 2026-12-09 (owner) the grip, the lift
+   and the clear keep the press's heading and the carry, planned by cuRobo
+   to the set-down's attitude, turns the hand on its way; the set-down
+   comes down so turned at every spot straight down (a leaning set-down
+   faces its spot from the arm, as before). `GRIP_TURN_TRIES` in
+   `tasks/reach_lid_off.py` turns the hand at the grip again instead (about
+   the knob, the whole turn, half of it or none, with the hand and the wrist
+   clear of what the map shows standing beside the container): the camera
+   then trails the lid from the grip on. The camera's own room on a carry is asked where it really is,
    by the arm's body model along the path, not as the disc a hand that may
    turn any way would sweep (that disc refused every carry of 2026-12-03's
    first run: over the container's middle, 100 mm from a cabinet beside it).
@@ -849,16 +855,17 @@ panel whose container was seen within the last second; then the panel is the
 run's. `Ready` is kept through half a second of frames that cannot be judged or
 say no, so one bad frame does not take the button away. **Stop** is the
 orchestrator's cancel, as on the run's panel, and is read from the first panel
-to the run's last. With `wrist_first` off nothing moves while lining up; with
-it on the fingers close and the wrist turns to look as soon as the line-up
-starts, and turns back if it ends without **Open** (see below). No world state
+to the run's last. With `wrist_first` off nothing moves while lining up but an
+arm off its rest pose, which goes there first; with it on the fingers close and
+the wrist turns to look as soon as the line-up starts, and turns back if it
+ends without **Open** (see below). No world state
 is written while lining up, but for an arm left holding (`arm_holds`).
 
 The 35 s are what an orchestrator's 120 s leave where it counts them from the goal: the run's 90 s budget less
 a long run after its go (55 s: about 37 s clean by the two runs of 2026-11-12
 and the pacing since, more where a press or a grip is made twice), so a run
 started on the last second still ends its own way and is not stopped part way.
-Under that rule a run's own budget is shortened by what its line-up took. Either way the run is told the time
+The run is started as the goal comes, its line-up inside its budget. Either way the run is told the time
 it has as it is started (`BOX_OPENING_RUN_BUDGET`: it takes the lid on to a further
 spot only while that budget holds the spot and the way back to the box). After the go of a
 line-up whose wrist held the container, the run's first scene look is 2 s, not
@@ -888,10 +895,13 @@ one ahead of time: run in the image the node runs in and without `--table-z`
 cannot start, the line-up ends at once (`line_up_unavailable`, with what it
 said), never a whole line-up of `Hold still, checking`.
 
-What follows the container while the panel is up depends on `wrist_first`:
+The run's own command line is started at once with `--line-up` and follows the
+container while the panel is up, so that one process alone ever commands the
+arm, and the run is set up (its kinematics, the planner's world, the cameras)
+while the user lines up rather than after **Open**. How it follows the
+container depends on `wrist_first`:
 
-- **`wrist_first` on (the wrist looks):** the run's own command line is started
-  at once with `--line-up`, so that one process alone ever commands the arm. If
+- **`wrist_first` on (the wrist looks):** if
   the arm stands at rest, or at rest but for a wrist an earlier line-up left
   turned, it closes the fingers, as every run does at its start, and turns the
   wrist to the front view that shows the most of where the arm presses: the
@@ -912,9 +922,9 @@ What follows the container while the panel is up depends on `wrist_first`:
   with nothing moved does no waiting bring its **Ready**: the panel says to
   home it and the action ends at once, `not_home`, recoverable; one that stops
   after the arm has moved ends `arm_holds`.
-- **`wrist_first` off:** `box_watch` follows the container by the scene camera
-  alone and holds no client for the arm or the gripper; nothing moves before
-  **Open**, and the run starts after it.
+- **`wrist_first` off:** the scene camera alone follows the container, the
+  wrist at rest. An arm off its rest pose is brought there first, as above;
+  nothing else moves before **Open**, and the run goes on from rest.
 
 Either way `reach_probe --serve` judges where the container stands (the grid,
 and the run's proof for the box itself once it is inside), and can move nothing.
@@ -1254,8 +1264,8 @@ view: one line each time what it says changes (a distance that only shrinks,
 or `Hold still, checking` and an instruction by turns, no oftener than once a
 second), and the question as `y / n`. Each is on the console once: the node's
 own copy of a line-up's line (`line-up: Move closer, about 15 cm`) is kept in
-the goal's file of full lines (`runs/console-<stamp>.log`), not on the console
-beside the flight view's:
+the goal's file of full lines (`runs/console-<stamp>.log`, with `console_file`
+on; off, it is not kept), not on the console beside the flight view's:
 
 ```text
  1 FIND      ok    box 0.79 m out (wrist camera, 1 view)                 8.0 s
@@ -1439,7 +1449,7 @@ passes them as a params file.
 | `state_dir`           | `""`                   | Where runs keep their logs, captures and videos; `""` = `~/.ros/box_opening`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `video`               | `false`                | Record both cameras from the grip to the set-down (the newest 20 kept); on for attended data collection                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `viz`                 | `false`                | Draw what the perception sees and decides for Foxglove                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `mission_frames`      | `false`                | Debug: each executed run keeps its camera frames (~10 MB, the newest 20), and its run record's flight files and room maps                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `mission_frames`      | `false`                | Debug: each executed run keeps its camera frames (~10 MB, the newest 20), and its run record's flight files and room maps; and every run (a preview too) its wrist captures in `captures/wrist-*` (the aim's, the survey's, a failed look's, the grip's close-up; the newest 20 of each). Off: none of them                                                                                                                                                                                                                                                                                                                                  |
 | `speed_scale`         | `1.0`                  | Every motion slowed to this fraction of its speed (0 \< x \<= 1)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `body_layers`         | see below              | The planner config whose chair and user the arm is held out of; `""` turns the check off (a bench with no chair)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `rest_pose`           | see below              | A file in the arm driver's presets format whose `presets.home` is the robot's rest pose, where a run starts and ends; `""`: the built-in pose; `BOX_OPENING_REST_POSE` in the environment beats it                                                                                                                                                                                                                                                                                                                                                                                                                                           |
@@ -1448,7 +1458,8 @@ passes them as a params file.
 | `wrist_first`         | `false`                | Facing a table: the wrist camera finds the container in front of the arm, the wrist turned where the arm rests (see below)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `wrist_alone`         | `false`                | With `wrist_first`: a selection the scene camera's detections do not hold (a list typed by hand) is looked for by the wrist alone, taken only where it sees one container (see below)                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `camera_check`        | `"run"`                | The scene camera checked against the wrist camera within a run: `"run"` (measured where both are known to have the same container, the run's own reading of the scene camera turned by it for the rest of that run; nothing kept from run to run), `"none"` (off). `"keep"` is refused. See "The two cameras checked against each other"                                                                                                                                                                                                                                                                                                     |
-| `full_console`        | `false`                | A run's full lines on the node's console too, between the flight view's. Off: they are kept in `runs/console-<stamp>.log` of the state folder (the result's last line names it; the newest 100 kept), and the console is the flight view                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `full_console`        | `false`                | A run's full lines on the node's console too, between the flight view's. Off, with `console_file` on: they are kept in that file, and the console is the flight view                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `console_file`        | `false`                | Debug: each goal's full lines in `runs/console-<stamp>.log` of the state folder (the result's last line names it; the newest 100 kept). Off: no file, and the full lines are on the node's console, as with `full_console`                                                                                                                                                                                                                                                                                                                                                                                                                   |
 
 ### The free air before the press
 
@@ -1484,6 +1495,11 @@ the run as flown; any other value is refused before anything runs
 (`bad_config`). `position` has not been flown.
 
 ### The sight before the press
+
+Off since 2026-12-09 (owner: one look before the press; on the chair the
+sight moved the pads at most 3.6 mm and cost some 1.5-2 s a press).
+`SIGHT_BEFORE_PRESS` in `tasks/reach_press.py` turns it back on; the rest of
+this section describes it on.
 
 The button is aimed once, from the look pose some 0.30 m off and 25-45
 degrees oblique, and on its own that aim can be 2-3 cm off a 44 mm button.
@@ -1572,7 +1588,7 @@ footing (a height read straight down and one read 30 degrees aslant are not
 one reading). The run says each on the console (`HOVER AFTER PRESS n: ...`,
 `HOVER: not planned (...)`), in the flight view's CHECK (`rising over the lid to look at the knob`, `knob is up: the box is open (seen from over the lid)`, or a note and on to the look pose) and in the run log's `hover` row
 (planned or why not, where the lens stood, what it read, whether the grip
-went from there). The frame it read is saved as the aim's are
+went from there). The frame it read is saved as the aim's are, with `mission_frames`
 (`wrist-reach-hover-*`). A grip from there that closes on air backs out to
 the hover and re-aims from there. Any stop with the hand at the hover (a grip
 from there that failed and backed out to it, a box the re-aim finds moved, a
@@ -1794,7 +1810,7 @@ the poses (about 10 s), up to two survey poses and two looks again, each a
 planned move, a still frame and the finder (`tasks/survey.py`,
 `perception/wrist_finder.py`). It runs only for a
 run without a selection (see the gap below), only with the body model on, and
-the survey's frames are kept as captures (`captures/wrist-survey-*`). The
+with `mission_frames` the survey's frames are kept as captures (`captures/wrist-survey-*`). The
 heights the wrist reads are its own (its mount's error, more the more its view
 tilts): the press goes by the higher of the survey's top and the aim's, and
 the press's contact band refuses the rest (`contact_early`).
@@ -1820,8 +1836,8 @@ finds is taken over the scene camera's; where it finds none the scene camera's
 fix is used, and with neither the run has found no container and says what each
 camera said (what follows, guidance or `not_found`, is in "A container no
 camera sees"; a run by hand stops with `not_found`). It adds about 3 s where the first view shows the container and
-up to about 15 s where none does (estimates from the look's re-timing); its frames are kept as captures
-(`captures/wrist-survey-*`). Only with the body model on.
+up to about 15 s where none does (estimates from the look's re-timing); with `mission_frames` its frames are kept as
+captures (`captures/wrist-survey-*`). Only with the body model on.
 
 With the orchestrator's selection the wrist looks too, and what it finds is the
 selected container only where it is tied to the selection. The selection is one
@@ -1902,7 +1918,7 @@ Where the aim finds no button (a compliant run, which every run is by default):
 
 - The wrist's finder (the survey's, by the lid's geometry; no button is asked
   of this frame) is asked of a still frame from the look pose, kept as a
-  capture (`captures/wrist-survey-*`). It is not told where the look was aimed.
+  capture with `mission_frames` (`captures/wrist-survey-*`). It is not told where the look was aimed.
 - A lid-sized top within half a lid of where the look was aimed is left out of
   everything: the look stood over it and the aim found no button on it. Of the
   tops elsewhere, the lid is the one the run's own rule takes, alone: with a
@@ -2130,9 +2146,11 @@ The engine base declares the `arm.*` parameters too; box opening does not use
 ## Hardware
 
 The Kinova Gen3 and its Robotiq 2F-85 through the arm driver, and the wrist and
-the scene OAK-D cameras through their own nodes. No GPU: box opening runs no
-model; the container's box comes from sheppy's scene segmenter (RF-DETR), which
-the deployment must run.
+the scene OAK-D cameras through their own nodes. The GPU (`runtime: nvidia`)
+for one model, the look's lid net (grab_container's segmentation net), which
+the node loads as it starts; without a GPU the look uses its geometry finder.
+The container's box comes from sheppy's scene segmenter (RF-DETR), which the
+deployment must run.
 
 ## Alternatives
 

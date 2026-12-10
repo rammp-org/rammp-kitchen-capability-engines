@@ -1238,6 +1238,14 @@ ROUGH_VOTE_TOL_M = 0.030
 # ... and only once the look has had this long to pass a box the careful way (press_demo.SCENE_LOCATE_S):
 # the run's first look keeps at a box for 15 s, and a cut one would wait it all out for nothing
 ROUGH_AFTER_S = 5.0
+# THE TRACKER'S POSE FIRST (owner 2026-12-09: "the orchestrator gives us a pose ... use that first"): with a
+# selection, perception's tracker publishes the selected container's own pose in the scene segmenter's message
+# (SegFrame.tracked), the pose the orchestrator's world state holds. The look places the box at it, its lid top
+# measured off the scene depth there, before any lift of the run's own. The tracker runs behind the camera
+# (snorlax 12-09: 1.1-1.3 s, past SEG_FRESH_S, which had every look refuse the segmenter as stale): a box that
+# stands still is where it was that long ago, so its pose is taken up to TRACKED_FRESH_S behind the camera
+TRACKED_FRESH_S = 3.0
+TRACKED_R_M = 0.06  # the lid top: the scene points this far round the tracker's centre (m, across the table)
 SEG_DOWN = ("unavailable", "absent", "silent", "wrong_camera", "wrong_size", "stale")  # SegmenterRung.state
 
 
@@ -1504,6 +1512,81 @@ class SceneLocator:
         except Exception:  # noqa: BLE001 - what cannot be counted is not "only one"
             return False
 
+    def _tracked_fix(self, m_seg, seg_args):
+        """The box where perception's tracker has the selected container (`m_seg.tracked`, its centre in the
+        scene camera's colour frame), placed by this locator's own calibration, its lid top the scene depth's
+        highest within TRACKED_R_M of that centre: a SceneFix, told to on_sighting as any sighting is. None
+        where it does not place it (too far behind the camera, no calibration or depth yet, too few lid points
+        there, a top outside the lid's band): the look then goes on with the run's own lift."""
+        if seg_args[3] is not None and m_seg.stamp_ns is not None:
+            if (seg_args[3] - m_seg.stamp_ns) / 1e9 > TRACKED_FRESH_S:
+                return None
+        T_base_color = self.base_to_color()
+        g = self.grab
+        cloud = None if T_base_color is None else g.cloud_in_color_frame(depth=g.depth_median(), stride=2)
+        if cloud is None:
+            return None
+        pc, uv = cloud
+        pts_base = pc @ T_base_color[:3, :3].T + T_base_color[:3, 3]
+        centre = T_base_color[:3, :3] @ np.asarray(m_seg.tracked, dtype=float) + T_base_color[:3, 3]
+        d = np.hypot(pts_base[:, 0] - centre[0], pts_base[:, 1] - centre[1])
+        near = pts_base[d < TRACKED_R_M]
+        if len(near) < MIN_LID_POINTS:
+            return None
+        table_z = self.table_z
+        if table_z is None:  # the table in the ring round the box, under its top (as a side lift reads it)
+            table_z = table_around(pts_base, centre[:2], float(np.percentile(near[:, 2], TOP_PCTL)) - LID_BELOW_M)
+        lid = near[near[:, 2] > table_z + 0.02] if math.isfinite(table_z) else near
+        if len(lid) < MIN_LID_POINTS:
+            return None
+        top = (float(centre[0]), float(centre[1]), float(np.percentile(lid[:, 2], TOP_PCTL)))
+        if math.isfinite(table_z) and lid_band_off(top[2], table_z, self.model) is not None:
+            return None
+        slab = lid[lid[:, 2] >= top[2] - TOP_SLAB_M]
+        pose = container_pose_from_top(
+            top, fitted_yaw(slab[:, :2], len(slab), self.model), self.model, table_z if math.isfinite(table_z) else None
+        )
+        extent = None
+        if self.table_z is None and math.isfinite(table_z):
+            extent, _assumed = seen_table_extent(pts_base, table_z, top[:2])
+        score = float(m_seg.objects[0][1]) if m_seg.selected and m_seg.objects else 0.0
+        if getattr(self, "_tracked_said", None) != self.instance_id:
+            self._tracked_said = self.instance_id
+            log.info(
+                "[scene] placed by perception's tracker: %s at [%.3f, %.3f], its lid top %.3f from %d scene points "
+                "(%.1f s behind the camera)"
+                % (
+                    self.instance_id,
+                    top[0],
+                    top[1],
+                    top[2],
+                    len(lid),
+                    float("nan")
+                    if seg_args[3] is None or m_seg.stamp_ns is None
+                    else (seg_args[3] - m_seg.stamp_ns) / 1e9,
+                )
+            )
+        follow = getattr(self.seg, "follow", None)
+        if follow is not None:
+            follow(m_seg.mine)
+        self._tell(
+            Sighting("tracker", score, top, pose, len(lid), (), table_z, "tracker", box_key(m_seg.mine or ()), None),
+            m_seg,
+            seg_args,
+        )
+        return SceneFix(
+            pose=pose,
+            top_xyz=top,
+            n_points=len(lid),
+            score=score,
+            table_z_scene=table_z,
+            table_extent=extent,
+            table_points=pts_base[d < MAP_R_M].astype(np.float32),
+            source="tracker",
+            n_sightings=1,
+            sources=("tracker",),
+        )
+
     def locate(self, timeout_s):
         """The box (_locate), as the check against the wrist camera has the container itself where one is
         in force (camera_check.own_fix: moved along the line of sight by what the two cameras differ by
@@ -1558,6 +1641,7 @@ class SceneLocator:
         since = stamp_ns(getattr(g, "color_stamp", None))
         t_ready = None
         last_seg = None  # the message gated last
+        last_tracked = None  # the message whose tracker pose was tried last (TRACKED_FRESH_S)
         n_seg = n_seg_boxes = 0  # segmenter frames gated in this call, and the boxes of its classes in them
         n_selected = 0  # of those frames, the ones the selected container was in (with an instance_id)
         # (top, rivals) of each message that passed in two places. Such a message
@@ -1615,6 +1699,12 @@ class SceneLocator:
             self.last_seg_state = look["state"] = state
             if state in ("absent", "unavailable"):
                 break  # nothing publishes the boxes: no word is coming
+            if state in ("live", "stale") and m_seg is not last_tracked and getattr(m_seg, "tracked", None):
+                last_tracked = m_seg
+                fix = self._tracked_fix(m_seg, seg_args)
+                if fix is not None:
+                    self.last_timing["fix_s"] = round(clock() - t_ready, 2)
+                    return fix
             if state != "live" or m_seg is last_seg or not _newer(m_seg.stamp_ns, since, last_seg):
                 continue
             last_seg = m_seg

@@ -46,12 +46,6 @@ The fragment's defaults are the gen_1_5 chair's: the 30° mount
 fridge with the extended handle (`handle_length_m` and the hinge and door
 dimensions). Another cell overrides those in its profile.
 
-The image also carries a learned handle detector (`handle_model.py`, weights
-and results in [`models/`](models/README.md)) and the TensorRT stack to run
-it on the GPU. The node does not use it yet. Build its engine once per robot
-with `ros2 run fridge_hook build_handle_engine`; it is kept in
-`/fridge_data/engines`.
-
 The arm looks twice, fits the bar and door in the arm mount frame, and checks
 the full sweep against the planner's collision world. It closes firmly and
 pulls through the seal to 8°. Expect a stop of about a second while the jaws
@@ -92,6 +86,8 @@ and a planned straight withdrawal from the settled arm pose.
 | `planner_poll_s`                                 | `0.0` (= `arm.poll_s`). How often a planner request polls for its answer, in seconds, up to 0.05.       |
 | `planner_fork_local_legs`                        | `true`. The node's own IK and door checks in a forked child, clear of its other threads.                |
 | `detect_fork_fit`                                | `true`. Each look's handle fit in a forked child, clear of the node's other threads.                    |
+| `record_bag`                                     | `false`. `true` records a rosbag of the cameras and TF into each run's folder under `data_dir/runs`.    |
+| `debug_files`                                    | `false`. `true` writes each run's log, console, frames and `close_base` plan. Off: only state files.    |
 | `open_execute` / `allow_execute`                 | `true` / `false`. A default goal requests motion. The deployment gate makes it a dry run until enabled. |
 
 On December 1, 2026, the hook took 27–39 s from goal to result at speed scales

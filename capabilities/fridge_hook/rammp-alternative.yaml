@@ -28,9 +28,6 @@ container:
     - /tmp/fridge_hook_data:/fridge_data
     # Same robot config and chair layer files as the planner, for door-sweep preflight.
     - ./config/robots/current:/config/robot:ro
-  # The GPU, through JetPack's NVIDIA runtime, not --gpus (as the microwave's): for the learned handle detector's
-  # TensorRT engine (handle_model.py), built into /fridge_data/engines with `ros2 run fridge_hook build_handle_engine`.
-  runtime: nvidia
 # Defaults for every value a deployment may change per robot or from the sheppy
 # TUI; a profile can override only keys listed here. Hosts, ports and file
 # paths go here too, never hard-coded in the node.
@@ -235,8 +232,12 @@ params:
   # boxer's 3D boxes and TF (~150 MB a minute at 1). "" for any scene topic: no scene camera; for boxes_topic: no boxes.
   # wrist_infra*: the wrist camera's rectified stereo pair with its camera_infos, for running FoundationStereo on later
   # (~30 MB a minute more at 1; any "": not recorded). The wrist OAK publishes them only with
-  # depth.i_left_rect_publish_topic and depth.i_right_rect_publish_topic true.
-  record_bag: true
+  # depth.i_left_rect_publish_topic and depth.i_right_rect_publish_topic true. Off by default: no disk writes in a demo.
+  record_bag: false
+  # debug_files: each run's debug files under <data_dir>/runs (run.json, arm.npz, frames, console.log), each look's
+  # detection frame and close_base's plan.json and close.csv. false: none written. door.json, the relocalization
+  # reference and the proven opens, which later actions read back, are written either way.
+  debug_files: false
   bag_frame_hz: 1.0
   scene_color_topic: /scene_camera/color/image_raw
   scene_camera_info_topic: /scene_camera/color/camera_info

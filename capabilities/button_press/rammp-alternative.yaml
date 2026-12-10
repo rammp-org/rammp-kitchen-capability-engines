@@ -24,7 +24,8 @@ container:
   # which as PID 1 swallows the stop signal and leaves the node to be SIGKILLed.
   command: ["/module_ws/install/button_press/lib/button_press/button_press_node"]
   volumes:
-    # Every run's folder (run.jsonl, console.log, bag/), kept on the host. /tmp on the Jetson: copy it off.
+    # Every run's folder (run.jsonl, console.log, bag/) when log_dir is set, kept on the host. /tmp on the
+    # Jetson: copy it off.
     - /tmp/button_press_data:/button_press_data
     # The button model's TensorRT engine, built once per robot and kept across restarts (button_engine_dir).
     - /config/button_press:/config/button_press
@@ -50,10 +51,11 @@ params:
   scene_depth_topic: depth/image_rect_raw
   # Narrow the scene camera's search to the segmenter's microwave box (/perception/object_detections).
   detections: true
-  # A folder per action in this directory (the volume above): run.jsonl (every check), console.log (every
-  # progress line and how the run ended) and, record_bag, bag/ (a rosbag: cameras at bag_frame_hz, arm state,
-  # WARN+ logs of every node, tf). "" = none.
-  log_dir: /button_press_data
+  # "" (the default): no files are written during a run. /button_press_data (the volume above): a folder per
+  # action there: run.jsonl (every check), console.log (every progress line and how the run ended) and, with
+  # record_bag, bag/ (a rosbag: cameras at bag_frame_hz, arm state, WARN+ logs of every node, tf). Set it for
+  # a debugging session, not for a demo.
+  log_dir: ""
   # The button model (the wrist look) runs the TensorRT engine built into this directory (the volume above;
   # `ros2 run button_press build_button_engine`, once per robot), else its weights on torch. "" = torch.
   button_engine_dir: /config/button_press/engines
@@ -61,7 +63,7 @@ params:
   # this moves it off the button's detected centre, x right / y up, mm. gen_1_5's: one fingertip on the button (the closed fingers have a gap
   # between them) and the fingertips' top edge on its centre line. Change it if a presses-0 run stops off it.
   prepress_aim_mm: [7.0, -11.0]
-  record_bag: true
+  record_bag: false
   bag_frame_hz: 1.0
   # arm.*: every tunable of self.arm; see Parameters in docs/interface.md.
   "arm.dt": 0.02

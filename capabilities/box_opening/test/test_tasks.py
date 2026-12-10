@@ -900,6 +900,7 @@ def _aim_frame_env(ctx, tmp_path, monkeypatch):
     from box_opening.tasks import press_demo
 
     monkeypatch.setattr(press_demo, "CAPTURES_DIR", tmp_path)
+    monkeypatch.setenv("BOX_OPENING_MISSION_FRAMES", "1")  # the captures are the mission frames' (CAPTURES_DIR)
     grab, pose = _hop_frame(ctx, 0.0)
     monkeypatch.setattr(depth_source, "camera_pose_at", lambda g, offset_s=None, stamp=None: pose)
     gate, real = threading.Event(), press_demo.write_frame
@@ -962,6 +963,27 @@ def test_the_aim_frame_is_written_off_the_critical_path(ctx, tmp_path, monkeypat
     assert np.allclose(saved["trans_cam"], pose[1])
     assert np.array_equal(saved["color"], color) and np.array_equal(saved["depth"], depth)
     assert (folder / "frame_000.jpg").exists()
+
+
+def test_no_wrist_capture_is_written_with_the_mission_frames_off(ctx, tmp_path, monkeypatch):
+    """REVIEW_RULES R6: no images written in a run unless a debug parameter turns them on. With the mission's
+    frames off (the default) the aim's, a failed look's and the survey's captures write nothing and give None,
+    and the mission goes on as with a capture that found no frame."""
+    from types import SimpleNamespace
+
+    from box_opening.perception.d405 import frame_snapshot
+    from box_opening.tasks import survey
+
+    press_demo, grab, pose, sighting, gate = _aim_frame_env(ctx, tmp_path, monkeypatch)
+    gate.set()
+    monkeypatch.delenv("BOX_OPENING_MISSION_FRAMES")
+    watcher = SimpleNamespace(grab=grab, last_reject="no circle", status=lambda: "0 frames")
+    frame = SimpleNamespace(tag="survey", depth=grab.depth)
+    assert press_demo.save_aim_frame(grab, sighting, "aim") is None
+    assert press_demo.dump_wrist_frame(watcher, "reach-look") is None
+    assert survey.save_frame(watcher, frame_snapshot(grab), pose, frame, "none") is None
+    press_demo.wait_capture_writes()
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_the_aim_frame_is_the_one_the_aim_judged_with_the_depth_it_judged(ctx, tmp_path, monkeypatch):
