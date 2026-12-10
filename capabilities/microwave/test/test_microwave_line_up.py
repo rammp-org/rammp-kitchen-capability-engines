@@ -170,7 +170,7 @@ def test_with_odom_nothing_is_drawn_before_the_lock():
     assert view.parking.state == NO_POSE and view.live_px is None
 
 
-@pytest.mark.parametrize("guide", ("ghost_top", "ghost", "top", "gauges", "arrow"))
+@pytest.mark.parametrize("guide", () if L is None else L.STYLES)
 @pytest.mark.parametrize("pose", [(-0.12, -0.07, math.radians(-7)), (0, 0, 0)])
 def test_every_style_draws(guide, pose):
     view = Chair(Pose2D(*pose)).look()
@@ -178,3 +178,102 @@ def test_every_style_draws(guide, pose):
     pickle.dumps(ov)  # it goes to the feed's worker process
     frame = render(np.full((400, 640, 3), 128, np.uint8), ov, bgr=True, aspect=1.0, height=720)
     assert frame.shape == (720, 720, 3)
+
+
+# ---------------------------------------------------------------------------- the park box
+
+
+def test_the_box_is_the_floor_boxes_box_at_the_reference_placement():
+    """The same box as the floor_box modes' (floor_box.floor_box, as fridge_hook #215): the chair's footprint at the
+    reference placement (base_link at the origin here) grown by the tolerance."""
+    from microwave import floor_box
+
+    chair = Chair(Pose2D(0.0, 0.0, 0.0))
+    view = chair.look(12)
+    box = view.parking.box  # in the chair's frame: the chair is at the reference, so the box is the reference's
+    want = floor_box.floor_box(Pose2D(0.0, 0.0, 0.0), TOL)
+    assert np.allclose(box.corners(), want.corners(), atol=1e-9)
+    assert box.footprint.front > L.FOOTPRINT.front and box.footprint.left > L.FOOTPRINT.left
+
+
+@pytest.mark.parametrize(
+    "pose, lined",
+    [
+        ((0.0, 0.0, 0.0), True),
+        ((0.01, 0.015, 1.0), True),  # off the reference, the whole chair still inside: lined up
+        ((-0.015, -0.02, -1.5), True),
+        ((0.0, 0.0, 3.5), True),
+        ((0.0, 0.06, 0.0), False),  # 6 cm left: past the box's side (4 cm of slack)
+        ((-0.05, 0.0, 0.0), False),  # 5 cm short: the back sticks out
+        ((0.0, 0.0, 8.0), False),  # turned past the box's corners
+    ],
+)
+def test_lined_up_is_the_whole_chair_inside_the_box(pose, lined):
+    p = Pose2D(pose[0], pose[1], math.radians(pose[2]))
+    view = Chair(p).look(12)
+    assert (view.parking.state == PARKED) is lined
+    inside = view.parking.box.contains(Pose2D(0, 0, 0), L.FOOTPRINT)  # the box in the chair's frame, the chair at 0
+    assert inside is lined
+
+
+def test_once_lined_up_it_holds_until_the_chair_is_clearly_out():
+    chair = Chair(Pose2D(0.0, 0.0, 0.0))
+    chair.look(12)
+    side = chair.guide.spot.box_footprint.left - L.FOOTPRINT.left  # the box's room on the left
+    chair.pose = Pose2D(0.0, side + 0.5 * L.BOX_OUT_M, 0.0)  # a little over the edge: still lined up
+    chair.t += 0.1
+    assert chair.guide.view().parking.state == PARKED
+    chair.pose = Pose2D(0.0, side + 1.5 * L.BOX_OUT_M, 0.0)
+    chair.t += 0.1
+    assert chair.guide.view().parking.state != PARKED
+
+
+def test_the_card_draws_the_box_the_model_decides_on():
+    chair = Chair(Pose2D(-0.12, 0.05, math.radians(-4.0)))
+    view = chair.look()
+    ov = L.overlay(view, "ghost_top")
+    (card,) = (layer for layer in ov.layers if type(layer).__name__ == "MiniMap")
+    box_W = chair.guide.spot.box(chair.guide.model_face)
+    assert np.allclose(card.box.corners(), box_W.moved(chair.pose.inverse()).corners(), atol=1e-9)
+    assert not any(type(layer).__name__ == "TopView" for layer in ov.layers)
+    old = L.overlay(view, "ghost_top_line")  # #173's door line card, one param away
+    assert any(type(layer).__name__ == "TopView" for layer in old.layers)
+
+
+def _data(tmp_path, ok):
+    """A ramms-placement/1 file whose mw_open works on the cells `ok(x, y, yaw)` says."""
+    from ramms_ui_tools.placement import Axis, PlacementData, TaskInfo
+
+    xs, ys, yaws = np.arange(0.50, 0.91, 0.05), np.arange(-0.40, 0.11, 0.05), np.arange(-10.0, 10.1, 5.0)
+    rows = [[x, y, w, 1, int(ok(x, y, w))] for x in xs for y in ys for w in yaws]
+    data = PlacementData(
+        "microwave",
+        0.502,
+        Axis.fit(xs),
+        Axis.fit(ys),
+        Axis.fit(yaws),
+        {"mw_open": TaskInfo("open the door")},
+        {("mw_open", "sim_plan"): np.asarray(rows, float)},
+    )
+    return str(data.save(tmp_path / "placement.json"))
+
+
+def test_the_box_slack_is_the_tolerance_without_data():
+    s = L.box_slack(TOL)
+    assert (s.ahead, s.left, s.yaw) == ((-0.03, 0.03), (-0.04, 0.04), (-4.0, 4.0))
+
+
+def test_the_box_slack_comes_from_data_that_covers_the_reference(tmp_path):
+    said = []
+    s = L.box_slack(TOL, _data(tmp_path, lambda x, y, w: True), ["mw_open"], said.append)
+    assert s.ahead[1] > 0.03 and s.left[0] < -0.04  # the data's room, wider than the tolerance
+    assert "slack at the reference" in said[-1]
+
+
+def test_data_that_misses_the_reference_keeps_the_tolerance(tmp_path):
+    said = []
+    s = L.box_slack(TOL, _data(tmp_path, lambda x, y, w: x > 0.78), ["mw_open"], said.append)  # 11 cm back, as sim
+    assert (s.ahead, s.left, s.yaw) == ((-0.03, 0.03), (-0.04, 0.04), (-4.0, 4.0))
+    assert "outside the zone" in said[-1]
+    s = L.box_slack(TOL, _data(tmp_path, lambda x, y, w: True), ["mw_close"], said.append)  # no such task
+    assert s.ahead == (-0.03, 0.03) and "the box from the tolerance" in said[-1]

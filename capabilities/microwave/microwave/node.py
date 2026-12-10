@@ -130,7 +130,9 @@ PARAMS = {
     # guided on the UI's camera overlay by the wrist camera with the open's own handle detector (line_up.py), until
     # they press Open the door (or Open anyway). Needs ramms_ui_tools in the image
     "ui_line_up": False,
-    "ui_line_up_style": "ghost_top",  # line_up.STYLES: ghost_top (both), ghost, top, gauges, arrow
+    # line_up.STYLES: ghost_top (both), ghost, top (the park box from above), gauges, arrow, ghost_top_line (#173's
+    # door line from above)
+    "ui_line_up_style": "ghost_top",
     # how (12-10, try both floor boxes): floor_box_scene -- before the arm moves, the scene camera with a box on the
     # floor to drive into, placed once from odom3d's microwave box (floor_box.py); floor_box_wrist -- the same box,
     # placed once from the wrist camera's looks at the view pose; wrist_guide -- the wrist camera's ghost (line_up.py).
@@ -140,12 +142,19 @@ PARAMS = {
     # when the open took the handle (the close plans from that open's door file, in arm_mount), on the scene camera.
     # Without that pose in the door file (an older open, no odom) the close runs as without it
     "ui_close_line_up": False,
-    # lined up: the chair within these of the placement the open was tuned at (config/start_placement.json).
-    # Provisional, from 12-09's chair runs: opens worked from 2.5 and 3.2 cm further out and 8 cm further right of it;
-    # one 3.5 cm closer was refused (hinge fit 23 cm). The envelope itself is not measured
+    # the park box: the chair's outline at the placement the open was tuned at (config/start_placement.json), grown
+    # by these (each side by the move or the corners' sweep through the turn); lined up: the whole chair inside it
+    # (wrist_guide; the floor_box modes and the close's box: within these of the goal). Provisional, from 12-09's
+    # chair runs: opens worked from 2.5 and 3.2 cm further out and 8 cm further right of it; one 3.5 cm closer was
+    # refused (hinge fit 23 cm). The envelope itself is not measured
     "line_up_along_m": 0.03,
     "line_up_across_m": 0.08,
     "line_up_yaw_deg": 6.0,
+    # wrist_guide: the park box grown by a placement data file's slack instead (ramms-placement/1, ramms_ui_tools
+    # example 13; relative: in the package's config/) for these tasks, when the reference placement is in their zone;
+    # else by the params above. "": the params (line_up.box_slack)
+    "line_up_data": "",
+    "line_up_tasks": ["mw_open"],
     "line_up_timeout_s": 300.0,
     # an open from the UI shows its steps on the Stop panel, and its looks and cuRobo's plans on the UI's camera
     # overlay until the hand takes the handle (ui_view.py, door_common.ui_view). Off: the panel says only that the
@@ -589,6 +598,7 @@ class Capability(CapabilityEngine):
                     tolerance,
                     cfg["line_up_timeout_s"],
                     log,
+                    slack=line_up.box_slack(tolerance, cfg["line_up_data"], cfg["line_up_tasks"], log),
                 )
             else:
                 T_base_arm = tf("base_link", cam.base_frame)
