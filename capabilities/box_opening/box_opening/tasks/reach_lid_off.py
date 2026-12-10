@@ -6038,14 +6038,9 @@ def hand_carry_and_place(ctx, cfg, runner):
     (watch_setdown), and _release_and_home with the retreat back up to there, the joystick's path reversed and
     home planned from its end. No Place here (the hand-over refused, its time, the stream refused): the lid goes
     back on the box (put_lid_back). Returns the exit code."""
-    from types import SimpleNamespace
-
-    from scipy.spatial.transform import Rotation
-
     from box_opening.runtime import approach
     from box_opening.tasks import hand_carry as hc
 
-    world = _full_world(ctx)
     table_z = getattr(ctx, "hand_table_z", None)  # the scene camera's table the box stands on (reach_press)
     if table_z is None:
         return put_lid_back(ctx, cfg, runner, "the joystick's carry has no table height from the scene camera")
@@ -6054,6 +6049,32 @@ def hand_carry_and_place(ctx, cfg, runner):
     runner.note("hand_carry", stage="placed" if placed else "ended", why=why, path_points=len(path))
     if not placed:
         return put_lid_back(ctx, cfg, runner, "the joystick's carry ended without Place here (%s)" % why)
+    # The counter's edges as keep-out boxes (press_demo.keep_out_counter) are not held against the set-down at the
+    # user's spot, its retreat and the way back: on a table with things on it the edge finder reads their sides as
+    # counter edges (snorlax 12-10 08:59: 8 "edges", one 74 mm deep, and the touch refused 1 mm into one's 25 mm
+    # padding). The hand goes no lower than SETDOWN_PAST_M under the table there, and lets go only where it felt
+    # the table (no let-go at the touch's end with nothing felt: _release_and_home, ctx.hand_carry). The chair and
+    # its user stay kept out. Put back as the run ends, for nothing after it
+    every = [b for bs in (getattr(ctx, "counter_boxes", None) or {}).values() for b in bs]
+    if every:
+        log.info("[press_demo] the joystick's set-down: the %d counter-edge keep-out boxes are not held" % len(every))
+    approach.set_obstacles([])
+    try:
+        return _hand_set_down(ctx, cfg, runner, path, table_z)
+    finally:
+        approach.set_obstacles(every)
+
+
+def _hand_set_down(ctx, cfg, runner, path, table_z):
+    """hand_carry_and_place's set-down, release, way back and home, from where Place here was pressed."""
+    from types import SimpleNamespace
+
+    from scipy.spatial.transform import Rotation
+
+    from box_opening.runtime import approach
+    from box_opening.tasks import hand_carry as hc
+
+    world = _full_world(ctx)
     chain = approach._chain()
     q = ctx.client.joints()
     R, p = chain.fk(q)
@@ -8013,6 +8034,7 @@ def _release_and_home(ctx, cfg, runner, carry, drop, tier, home, why, search=Non
     # there, a spot the cameras measured, off the box: let go (LET_GO_AT_TOUCH_END)
     let_go_at_end = (
         LET_GO_AT_TOUCH_END
+        and not getattr(ctx, "hand_carry", False)  # the user's spot: nothing says the table is under it
         and not met
         and kept
         and refused is not None
