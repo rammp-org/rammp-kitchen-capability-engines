@@ -245,3 +245,125 @@ def test_the_runner_knows_both_styles():
     from table_line_up import run
 
     assert run.STYLES == ("floor_box", "ghost_top")
+
+
+# -- the runner (run.run) with fakes: its own scope, a beat that takes no pause, the place's spot needs odom
+
+
+def _engine_error(monkeypatch):
+    """capability_engine's EngineError, or a stand-in where its messages aren't built (the error's code and
+    recoverable are all these tests read)."""
+    import sys
+    import types
+
+    try:
+        from capability_engine import EngineError
+
+        return EngineError
+    except ImportError:
+
+        class EngineError(Exception):
+            def __init__(self, error_code, message, recoverable=False):
+                super().__init__(message)
+                self.error_code, self.recoverable = error_code, recoverable
+
+        monkeypatch.setitem(sys.modules, "capability_engine", types.SimpleNamespace(EngineError=EngineError))
+        return EngineError
+
+
+def _run_with_fakes(monkeypatch, *, spot_arm=None, odom_at_press=True, beat=False):
+    pytest.importorskip("rclpy")
+    _engine_error(monkeypatch)
+    from types import SimpleNamespace
+
+    from ramms_ui_tools import ros as uiros
+
+    from table_line_up import run as R
+
+    subs = []
+
+    class Buffer:
+        def lookup_transform(self, target, source, _t):
+            if (target, source) == ("odom", "base_link") and not state["odom"]:
+                raise LookupError("no odom")
+            q = SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0)
+            return SimpleNamespace(
+                transform=SimpleNamespace(translation=SimpleNamespace(x=0.0, y=0.0, z=0.0), rotation=q)
+            )
+
+    class Scope:
+        def create_subscription(self, msg_type, topic, cb, qos):
+            subs.append(topic)
+            if topic == "/scene/info":
+                cb(SimpleNamespace(k=K.ravel().tolist(), width=640, height=400))
+            if topic == "/scene/depth":
+                cb(
+                    SimpleNamespace(
+                        header=SimpleNamespace(frame_id="cam", stamp=SimpleNamespace(sec=0, nanosec=0)),
+                        encoding="32FC1",
+                        data=np.zeros(4, np.float32).tobytes(),
+                        height=2,
+                        width=2,
+                    )
+                )
+
+        def create_tf_buffer(self):
+            return Buffer()
+
+    class Engine:
+        def create_action_subscription(self, *a, **k):
+            raise AssertionError("subscribed for the whole action")
+
+        def create_action_tf_buffer(self):
+            raise AssertionError("a tf buffer for the whole action")
+
+        def get_logger(self):
+            return SimpleNamespace(info=lambda *a: None, warning=lambda *a: None)
+
+    state = {"odom": True, "waits": 0}
+    progress = []
+
+    def wait(wanted, timeout):
+        state["waits"] += 1
+        if state["waits"] < 3:
+            return None
+        state["odom"] = odom_at_press
+        return "go"
+
+    feed = SimpleNamespace(
+        source=None, set_overlay=lambda f: None, start=lambda: None, stop=lambda: None, set_source=lambda m: None
+    )
+    monkeypatch.setattr(uiros, "overlay_feed", lambda ctx, **k: feed)
+    if beat:
+        monkeypatch.setattr(R, "BEAT_S", 0.0)
+    ui = SimpleNamespace(show_overlay=lambda: True, send=lambda *a, **k: True, _wait=wait)
+    ctx = SimpleNamespace(progress=lambda *a, **k: progress.append(k.get("pausable", True)), checkpoint=lambda: None)
+    out = R.run(
+        Engine(),
+        ctx,
+        ui,
+        G.PLACE if spot_arm else G.GRAB,
+        ("/scene/color", "/scene/depth", "/scene/info"),
+        lambda *a: None,
+        spot_arm=spot_arm,
+        timeout_s=30.0,
+        scope=Scope(),
+    )
+    return out, subs, progress
+
+
+def test_the_runner_subscribes_on_its_own_scope(monkeypatch):
+    _, subs, _ = _run_with_fakes(monkeypatch)
+    assert sorted(subs) == sorted(["/perception/object_detections", "/scene/depth", "/scene/info", "/scene/color"])
+
+
+def test_the_beat_is_not_pausable(monkeypatch):
+    _, _, progress = _run_with_fakes(monkeypatch, beat=True)
+    assert progress and not any(progress)
+
+
+def test_place_pressed_without_odom_is_refused_not_placed_at_the_old_spot(monkeypatch):
+    EngineError = _engine_error(monkeypatch)
+    with pytest.raises(EngineError) as e:
+        _run_with_fakes(monkeypatch, spot_arm=(0.75, -0.13, 0.75), odom_at_press=False)
+    assert e.value.error_code == "line_up_no_tf" and e.value.recoverable

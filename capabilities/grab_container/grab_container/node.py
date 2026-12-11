@@ -78,6 +78,7 @@ FREE_SPACE_PARAMS = {
     "free_space_edge_end_m": ("EDGE_END_M", 0.0, 0.5),
 }
 
+LINE_UP_STYLES = ("floor_box", "ghost_top")  # table_line_up.run.STYLES (checked at start-up: no ramms_ui_tools needed)
 PARAMS = {
     "allow_execute": False,
     # The UI's run first shows a line-up guide on the camera overlay (shared/table_line_up): the person drives the chair
@@ -247,6 +248,8 @@ class Capability(CapabilityEngine):
     def __init__(self, **node_kwargs):
         super().__init__("grab_container", **node_kwargs)
         self.cfg = {name: self.declare_parameter(name, default).value for name, default in PARAMS.items()}
+        if self.cfg["ui_line_up_style"] not in LINE_UP_STYLES:
+            raise ValueError(f"ui_line_up_style {self.cfg['ui_line_up_style']!r}: one of {LINE_UP_STYLES}")
         # the detector's loading (a Future): from startup, so the first grab finds it warm; a grab
         # starts it again after a failed load
         self.model = None if self.mock else ThreadPoolExecutor(1).submit(self._load_model)
@@ -443,8 +446,9 @@ class Capability(CapabilityEngine):
                 f"{ui_text.TITLE} is disabled: launch with allow_execute:=true for an attended run.",
                 recoverable=True,
             )
-        if self.cfg.get("ui_line_up", False) and not self.mock:
-            self._line_up(ctx, ui)
+        # the line-up, until it has run once: a retry after the grab's own refusal doesn't line up again, one after the
+        # line-up's refusal does
+        line_up = self.cfg.get("ui_line_up", False) and not self.mock
         kept = []
 
         def sensors():
@@ -463,6 +467,9 @@ class Capability(CapabilityEngine):
             run_ctx = _PhaseCtx(ctx, ui)
             tries += 1  # a retry finds the container again, from home: the selection's point is the failed try's
             try:
+                if line_up:  # inside the try: a timeout or missing TF is shown and offered again, as any refusal
+                    self._table_line_up(ctx, ui)
+                    line_up = False
                 result = ui.motion(
                     ui_text.MOVING,
                     lambda run_ctx=run_ctx, first=tries == 1: self._direct(
@@ -501,7 +508,16 @@ class Capability(CapabilityEngine):
                 ui.done(ui_text.DONE if result.get("returned", True) else ui_text.DONE_NOT_RETURNED)
             return result
 
-    def _line_up(self, ctx, ui, spot_arm=None):
+    def _line_up_scope(self):
+        """An ActionScope of the line-up's own: the engine's class and callback group, so its subscriptions and tf
+        buffer are made and destroyed as safely as the action's, but closed as soon as the line-up ends (the
+        caller's finally) instead of with the action: none of them runs while the arm plans and moves, and a retry
+        opens no second set (as microwave's _floor_box_scope)."""
+        from capability_engine.action_scope import ActionScope
+
+        return ActionScope(self, self._group, default_callbacks=self._action_subscription_default_callbacks)
+
+    def _table_line_up(self, ctx, ui, spot_arm=None):
         """The line-up guide before the grab (ui_line_up): until the person presses Grab or Grab anyway. Returns the
         spot in arm_mount now (the place's, moved by the chair's drive) or None. Refused, nothing moved, if no one
         lines up within line_up_timeout_s."""
@@ -510,6 +526,7 @@ class Capability(CapabilityEngine):
 
         c = self.cfg
         tolerance = line_up_guide.Tolerance(c["line_up_along_m"], c["line_up_across_m"], c["line_up_yaw_deg"])
+        scope = self._line_up_scope()
         try:
             _, spot = line_up_run.run(
                 self,
@@ -522,11 +539,13 @@ class Capability(CapabilityEngine):
                 timeout_s=c["line_up_timeout_s"],
                 tolerance=tolerance,
                 style=c["ui_line_up_style"],
+                scope=scope,
             )
         except TimeoutError as error:
             raise EngineError("refused", f"{error} -- nothing moved", recoverable=True) from None
         finally:
             ui.hide_overlay()
+            scope.close()  # the scene camera, odom3d's objects and TF off before the arm plans
         return spot
 
     def _grab(

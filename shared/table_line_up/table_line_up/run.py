@@ -50,13 +50,20 @@ def run(
     timeout_s=300.0,
     tolerance=G.TOLERANCE,
     style="floor_box",
+    scope=None,
 ):
     """Until the person presses task.button (or task.anyway). `topics`: (colour, depth, camera_info) of the scene
     camera. `spot_arm`: the place's spot (x, y, z in arm_mount, now), None for the grab (the container is measured).
-    `style`: STYLES, the picture only (the measurement, the goal and the words' moves are the same).
-    Returns (lined up when pressed, the spot in arm_mount now or None). Raises Cancelled on Stop, TimeoutError."""
+    `style`: STYLES, the picture only (the measurement, the goal and the words' moves are the same; the engines check
+    it at start-up). `scope`: a capability_engine ActionScope for this run's subscriptions and tf buffer, which the
+    caller closes as soon as this returns (none of them runs while the grab or place plans); None: the action's own.
+    `ctx`: the action's plain context (its progress beat must not put up a panel of its own).
+    Returns (lined up when pressed, the spot in arm_mount now or None). Raises Cancelled on Stop, TimeoutError,
+    EngineError (recoverable, nothing moved) without the TF or odometry it needs."""
+    from capability_engine import EngineError
+
     if style not in STYLES:
-        raise ValueError(f"line-up: style {style!r}, not one of {STYLES}")
+        raise EngineError("line_up_style", f"line-up: style {style!r}, not one of {STYLES}", recoverable=False)
     from rammp_perception_interfaces.msg import ObjectDetections
     from ramms_ui_tools import ros as uiros
     from rclpy.qos import qos_profile_sensor_data
@@ -64,7 +71,8 @@ def run(
     from scipy.spatial.transform import Rotation
     from sensor_msgs.msg import CameraInfo, Image
 
-    tfbuf = engine.create_action_tf_buffer()
+    subscribe = engine.create_action_subscription if scope is None else scope.create_subscription
+    tfbuf = engine.create_action_tf_buffer() if scope is None else scope.create_tf_buffer()
 
     def tf(target, source, t=None):
         try:
@@ -83,13 +91,9 @@ def run(
         return None if T is None else Pose2D(float(T[0, 3]), float(T[1, 3]), math.atan2(T[1, 0], T[0, 0]))
 
     latest = {}
-    engine.create_action_subscription(ObjectDetections, OBJECTS_TOPIC, lambda m: latest.__setitem__("obj", m), 10)
-    engine.create_action_subscription(
-        Image, topics[1], lambda m: latest.__setitem__("depth", m), qos_profile_sensor_data
-    )
-    engine.create_action_subscription(
-        CameraInfo, topics[2], lambda m: latest.__setitem__("info", m), qos_profile_sensor_data
-    )
+    subscribe(ObjectDetections, OBJECTS_TOPIC, lambda m: latest.__setitem__("obj", m), 10)
+    subscribe(Image, topics[1], lambda m: latest.__setitem__("depth", m), qos_profile_sensor_data)
+    subscribe(CameraInfo, topics[2], lambda m: latest.__setitem__("info", m), qos_profile_sensor_data)
     t0 = time.monotonic()
     while "info" not in latest or "depth" not in latest:
         ctx.checkpoint()
@@ -101,17 +105,23 @@ def run(
     cam_frame = latest["depth"].header.frame_id
     T_base_arm, T_base_cam = tf("base_link", "arm_mount"), tf("base_link", cam_frame)
     if T_base_arm is None or T_base_cam is None:
-        raise RuntimeError(f"line-up: no TF base_link <- arm_mount / {cam_frame}")
+        raise EngineError(
+            "line_up_no_tf", f"line-up: no TF base_link <- arm_mount / {cam_frame} -- nothing moved", recoverable=True
+        )
     g = G.Guide(task, T_base_arm, T_base_cam, K, (info.width, info.height), odom, tolerance)
     spot_odom = None
     if spot_arm is not None:
         P = odom()
         if P is None:
-            raise RuntimeError("line-up: the place's spot needs odom (odom <- base_link) to follow the chair")
+            raise EngineError(
+                "line_up_no_tf",
+                "line-up: the place's spot needs odom (odom <- base_link) to follow the chair -- nothing moved",
+                recoverable=True,
+            )
         sb = G.apply(T_base_arm, spot_arm)[0]
         spot_odom = (*P.points([sb[:2]])[0], float(sb[2]))
     feed = uiros.overlay_feed(ctx, hz=FEED_HZ, logger=engine.get_logger())
-    uiros.subscribe_camera(engine, feed, topics[0])
+    subscribe(Image, topics[0], feed.set_source, qos_profile_sensor_data)  # as uiros.subscribe_camera
     lock = threading.Lock()  # the guide is read on the feed's thread every frame and fed looks on this one
 
     boxes = FB.Boxes(tolerance, G.FOOTPRINT)
@@ -144,7 +154,8 @@ def run(
             if now - t0 > timeout_s:
                 raise TimeoutError(f"line-up: not lined up in {timeout_s:.0f} s")
             if now - beat >= BEAT_S:
-                ctx.progress("line_up", 0.0, "lining up the chair")
+                # not pausable: this loop never takes a pause; on the plain context, so no panel of its own
+                ctx.progress("line_up", 0.0, "lining up the chair", pausable=False)
                 beat = now
             g.watch(odom(), time.monotonic())  # still long enough: look again (odometry drifts over a drive)
             m = latest.get("obj")
@@ -218,9 +229,14 @@ def run(
                 spot_now = None
                 if spot_odom is not None:
                     P = odom()
-                    if P is not None:
-                        sb = P.inverse().points([spot_odom[:2]])[0]
-                        spot_now = tuple(G.apply(np.linalg.inv(T_base_arm), [sb[0], sb[1], spot_odom[2]])[0])
+                    if P is None:  # the spot has moved with the chair, and where to is unknown now
+                        raise EngineError(
+                            "line_up_no_tf",
+                            "line-up: no odometry as Place was pressed, so the spot can't be followed -- nothing moved",
+                            recoverable=True,
+                        )
+                    sb = P.inverse().points([spot_odom[:2]])[0]
+                    spot_now = tuple(G.apply(np.linalg.inv(T_base_arm), [sb[0], sb[1], spot_odom[2]])[0])
                 return lined, spot_now
     finally:
         feed.stop()
