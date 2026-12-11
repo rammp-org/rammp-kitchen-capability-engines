@@ -86,3 +86,214 @@ def test_the_grasp_frame_draws():
     out = render(np.full((400, 640, 3), 128, np.uint8), ov, bgr=False, aspect=1.0, height=720)
     assert out.shape[0] == 720
     assert (out != 128).any()
+
+
+# -- cuRobo's plans (GraspView.watch_arm) ----------------------------------------------------------------------------
+
+
+class _Plan:
+    def __init__(self, success, q=None, message=""):
+        self.success, self.message = success, message
+        self.q = np.zeros((0, 7)) if q is None else np.asarray(q, float)
+
+
+class _Arm:
+    """self.arm's two planner calls, answering what `answers` says (a _Plan or an exception)."""
+
+    def __init__(self):
+        self.answers = []
+        self.calls = []
+
+    def plan_to_pose(self, pos, quat, start_joints, hold=0, *, deadline=None):
+        self.calls.append(("pose", pos, quat, start_joints, hold, deadline))
+        return self._answer()
+
+    def plan_to_joints(self, q_goal, start_joints, *, deadline=None):
+        self.calls.append(("joints", q_goal, start_joints, deadline))
+        return self._answer()
+
+    def _answer(self):
+        out = self.answers.pop(0)
+        if isinstance(out, Exception):
+            raise out
+        return out
+
+
+def _fk(qs):
+    """Joints -> tool points ahead of _camera_looking_along_x: x = 1 + q0, y = q1, z = q2."""
+    qs = np.atleast_2d(qs)
+    return np.column_stack((1.0 + qs[:, 0], qs[:, 1], qs[:, 2]))
+
+
+class _Clock:
+    def __init__(self):
+        self.t = 100.0
+
+    def __call__(self):
+        return self.t
+
+
+def _view(clock=None):
+    logged = []
+    view = gv.GraspView(None, None, None, lambda: "plan", logged.append, clock=clock or _Clock())
+    return view, logged
+
+
+def _line(n=50):
+    q = np.zeros((n, 7))
+    q[:, 0] = np.linspace(0.0, 0.3, n)
+    q[:, 1] = np.linspace(-0.1, 0.1, n)
+    return q
+
+
+def test_watching_wraps_the_planner_calls_and_stop_puts_them_back():
+    arm = _Arm()
+    own = lambda q_goal, start_joints, **kw: _Plan(False)  # noqa: E731 -- an attribute of the instance's own
+    arm.plan_to_joints = own
+    view, _ = _view()
+    view.watch_arm(arm, _fk)
+    assert "plan_to_pose" in vars(arm) and arm.plan_to_joints is not own
+    view.stop()  # no feed started: still unwatches
+    assert "plan_to_pose" not in vars(arm)  # the class's again
+    assert arm.plan_to_joints is own
+    assert arm.plan_to_pose.__func__ is _Arm.plan_to_pose
+
+
+def test_a_plan_that_works_is_drawn_along_its_tool_path_and_its_answer_goes_back_untouched():
+    arm, plan = _Arm(), _Plan(True, _line())
+    arm.answers.append(plan)
+    view, _ = _view()
+    view.watch_arm(arm, _fk)
+    out = arm.plan_to_pose([1.2, 0.0, 0.0], [0, 0, 0, 1], np.zeros(7), 2, deadline=5.0)
+    assert out is plan
+    assert arm.calls == [("pose", [1.2, 0.0, 0.0], [0, 0, 0, 1], arm.calls[0][3], 2, 5.0)]
+    (leg,) = view._legs
+    assert leg["ok"] and leg["points"].shape == (gv.FK_SAMPLES, 3)
+    np.testing.assert_allclose(leg["points"][0], [1.0, -0.1, 0.0])
+    np.testing.assert_allclose(leg["points"][-1], [1.3, 0.1, 0.0])
+    ((points, kind, _),) = view.state()["paths"]
+    assert kind == gv.CHOSEN and points is leg["points"]
+
+
+def test_a_refused_plan_is_drawn_start_to_goal_and_fades_out():
+    clock = _Clock()
+    arm = _Arm()
+    arm.answers.append(_Plan(False, message="no plan"))
+    view, _ = _view(clock)
+    view.watch_arm(arm, _fk)
+    goal = np.r_[0.2, 0.05, 0.0, np.zeros(4)]
+    assert not arm.plan_to_joints(goal, np.zeros(7)).success
+    (leg,) = view._legs
+    assert not leg["ok"]
+    np.testing.assert_allclose(leg["points"], [[1.0, 0.0, 0.0], [1.2, 0.05, 0.0]])
+    assert [k for _, k, _ in view.state()["paths"]] == [gv.REFUSED]
+    clock.t += gv.REFUSED_FADE_S + 0.1
+    assert "paths" not in view.state()
+
+
+def test_the_plan_being_checked_marches_and_the_last_few_that_worked_stay():
+    arm = _Arm()
+    view, _ = _view()
+    seen = []
+
+    def answer():
+        seen.append([k for _, k, _ in view.state()["paths"]])
+        return _Plan(True, _line())
+
+    arm._answer = answer
+    view.watch_arm(arm, _fk)
+    for _ in range(gv.PATHS_KEPT + 2):
+        arm.plan_to_pose([1.2, 0.0, 0.0], [0, 0, 0, 1], np.zeros(7))
+    assert seen[0] == [gv.TRYING] and seen[1] == [gv.CHOSEN, gv.TRYING]
+    kinds = [k for _, k, _ in view.state()["paths"]]
+    assert kinds == [gv.EARLIER] * (gv.PATHS_KEPT - 1) + [gv.CHOSEN]
+    assert sum(len(p) for p, _, _ in view.state()["paths"]) <= 200  # the feed's cost stays small
+
+
+def test_a_failing_fk_or_planner_never_changes_what_the_planner_says():
+    def bad_fk(qs):
+        raise RuntimeError("no model")
+
+    arm, plan = _Arm(), _Plan(True, _line())
+    arm.answers += [plan, plan, ValueError("cuRobo down")]
+    view, logged = _view()
+    view.watch_arm(arm, bad_fk)
+    assert arm.plan_to_pose([1.2, 0, 0], [0, 0, 0, 1], np.zeros(7)) is plan
+    assert arm.plan_to_joints(np.zeros(7), np.zeros(7)) is plan
+    assert view._legs == [] and len(logged) == 2  # logged once each place, not once each plan
+    with pytest.raises(ValueError, match="cuRobo down"):
+        arm.plan_to_pose([1.2, 0, 0], [0, 0, 0, 1], np.zeros(7))
+    assert view._trying is None
+
+
+def test_without_the_arms_model_the_plans_still_go_through():
+    class _NoModel(_Arm):
+        def robot_description(self):
+            raise TimeoutError("no /arm/robot_description")
+
+    arm, plan = _NoModel(), _Plan(True, _line())
+    arm.answers.append(plan)
+    view, logged = _view()
+    view.watch_arm(arm)
+    assert arm.plan_to_pose([1.2, 0, 0], [0, 0, 0, 1], np.zeros(7)) is plan
+    assert logged and "model" in logged[0]
+
+
+def test_paths_are_drawn_under_the_grasp_and_titled_while_planning():
+    view, _ = _view()
+    arm = _Arm()
+    arm.answers += [_Plan(True, _line()), _Plan(False)]
+    view.watch_arm(arm, _fk)
+    arm.plan_to_pose([1.2, 0, 0], [0, 0, 0, 1], np.zeros(7))
+    arm.plan_to_pose([1.4, 0.2, 0], [0, 0, 0, 1], np.zeros(7))
+    view.set_container(dict(outline=_state()["outline"]))
+    state = view.state()
+    assert gv.title_for(state, "plan") == (gv.PLANNING, gv.HINTS_PATHS)
+    drawn = gv.layers({**_state(), **state}, _camera_looking_along_x(), K, 1, (640, 400))
+    lines = [x for x in drawn if isinstance(x, gv.PathLine)]
+    assert [x.kind for x in lines] == [gv.REFUSED, gv.CHOSEN]
+    assert all(x.z < 24.0 for x in lines)  # under the outline and the gripper
+
+
+def test_a_path_behind_the_camera_is_cut_at_the_near_plane():
+    T = _camera_looking_along_x()
+    (run,) = gv.project_path([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.1]], T, K)
+    assert len(run) == 2  # the part ahead only, cut where it reaches PATH_NEAR_M
+    np.testing.assert_allclose(run[0], [320, 200])
+    assert gv.project_path([[-1.0, 0.0, 0.0], [-0.5, 0.2, 0.0]], T, K) == ()
+    state = dict(paths=((np.array([[-1.0, 0.0, 0.0], [-0.5, 0.2, 0.0]]), gv.CHOSEN, 0.0),))
+    assert gv.layers(state, T, K, 0, (640, 400)) == ()
+    # a path that leaves the camera's front and comes back: two runs, nothing of it behind
+    runs = gv.project_path([[1.0, 0.1, 0.0], [-1.0, 0.0, 0.0], [1.0, -0.1, 0.0]], T, K)
+    assert len(runs) == 2
+
+
+@pytest.mark.skipif(render is None, reason="ramms_ui_tools not installed")
+def test_the_paths_draw():
+    paths = (
+        (_fk(_line())[::2], gv.EARLIER, 3.0),
+        (np.array([[1.0, 0.0, 0.0], [1.3, 0.3, 0.1]]), gv.REFUSED, 0.5),
+        (_fk(_line())[::2] + [0, 0, 0.1], gv.CHOSEN, 1.0),
+        (np.array([[1.0, 0.0, 0.0], [1.3, -0.2, -0.1]]), gv.TRYING, 0.3),
+    )
+    layers = gv.layers(dict(paths=paths), _camera_looking_along_x(), K, 0, (640, 400))
+    assert len(layers) == 4
+    ov = pickle.loads(pickle.dumps(Overlay(title=gv.PLANNING, hints=gv.HINTS_PATHS, layers=layers)))
+    out = render(np.full((400, 640, 3), 128, np.uint8), ov, bgr=False, aspect=1.0, height=720)
+    assert (out != 128).any()
+
+
+def test_the_chain_puts_the_tool_where_its_joints_say():
+    from microwave_grab.kinematics import Chain
+
+    urdf = """<robot name="r">
+      <link name="arm_mount"/><link name="a"/><link name="b"/><link name="arm_tool_frame"/>
+      <joint name="up" type="fixed"><parent link="arm_mount"/><child link="a"/><origin xyz="0 0 0.1"/></joint>
+      <joint name="j1" type="revolute"><parent link="a"/><child link="b"/><axis xyz="0 0 1"/>
+        <limit lower="-3" upper="3"/></joint>
+      <joint name="out" type="fixed"><parent link="b"/><child link="arm_tool_frame"/><origin xyz="0.5 0 0"/></joint>
+    </robot>"""
+    chain = Chain(urdf, joints=["j1"])
+    np.testing.assert_allclose(chain.positions([[0.0], [np.pi / 2]]), [[0.5, 0, 0.1], [0, 0.5, 0.1]], atol=1e-9)
+    pos, quat = chain.poses([np.pi / 2])
+    np.testing.assert_allclose(quat[0], [0, 0, np.sin(np.pi / 4), np.cos(np.pi / 4)], atol=1e-9)

@@ -37,6 +37,14 @@ BRIM_HEIGHT_MIN_PX = 200  # kept brim pixels with depth a frame needs for a heig
 BRIM_DEPTH_FRACTION_MIN = 0.7  # kept brim pixels / brim mask pixels
 BRIM_DEPTH_MIN_M = 0.45  # the brim's median depth from the camera
 BRIM_Z_AGREE_M = 0.01  # a streak's frame heights all within this of their median
+# brim_yolo: this many wrist frames in a row run through the model without a brim mask end the detection (as its
+# timeout does) instead of waiting out rim_timeout_s: a few seconds on the GPU. Frames the model did not see (no TF,
+# the model still loading) do not count, and one frame with a brim starts the count again.
+RIM_NO_BRIM_FRAMES = 25
+NO_BRIM = "YOLO found no brim"  # the start of _brim_shot's reason for a frame without a brim mask
+# the wrist image as brim_mask predicts on it, upright or on its side (the 12-06 take-outs' wrist frames: 400x640, as
+# grab_container warms): torch's first prediction on each input shape is slow, on the GPU too
+WARM_SHAPES = ((400, 640, 3), (640, 400, 3))
 OUTLINE_POINTS = 400  # brim points kept (arm_mount) for the UI's outline of the container
 
 
@@ -169,13 +177,20 @@ def overlay_image(rgb, container, pixels, status):
     return out
 
 
+def _predict(model, image):
+    """The model's prediction on `image`: on cuda:0 (the weights in FP16) when torch has CUDA, brim_engine.runs_on."""
+    from microwave_grab import brim_engine
+
+    return model.predict(image, conf=BRIM_CONF, retina_masks=True, verbose=False, **brim_engine.predict_args(model))
+
+
 def brim_mask(model, bgr, arm_T_camera):
     """Predict on the nearest upright quarter-turn and return a mask in the raw image."""
     # As in grab_container: choose where image up (-y) points nearest to arm_mount up.
     camera_z = arm_T_camera[2, :2]
     turns = int(np.argmax([-camera_z[1], camera_z[0], camera_z[1], -camera_z[0]]))
     upright = np.ascontiguousarray(np.rot90(bgr, turns))
-    result = model.predict(upright, conf=BRIM_CONF, retina_masks=True, verbose=False)[0]
+    result = _predict(model, upright)[0]
     if result.masks is None:
         return None
     candidates = [
@@ -188,7 +203,7 @@ def brim_mask(model, bgr, arm_T_camera):
     return np.rot90(mask, -turns), float(result.boxes.conf[best])
 
 
-def load_brim_model(model_path, engine_dir, log):
+def load_brim_model(model_path, engine_dir, log, warn=None):
     """The brim model from model_path's weights ("": those installed with the package), see brim_engine.load."""
     from pathlib import Path
 
@@ -197,20 +212,33 @@ def load_brim_model(model_path, engine_dir, log):
     path = Path(model_path) if model_path else brim_engine.packaged_weights()
     if not path.is_file():
         raise FileNotFoundError(path)
-    return brim_engine.load(path, engine_dir, log)
+    return brim_engine.load(path, engine_dir, log, warn or log)
 
 
-def warm_brim_model(model_path, engine_dir, log):
-    """Load the brim model and run one image through it. The node does this when it starts: the first take-out
-    after a start otherwise waits at the view for the imports, the engine and the first prediction (about 40 s on
-    an AGX Orin). A take-out that starts meanwhile waits for this one (brim_engine.LOCK)."""
+def warm_brim_model(model_path, engine_dir, log, warn=None):
+    """Load the brim model and run an image of each shape the wrist frame takes through it (upright and on its
+    side: a new input shape costs the first prediction again), then time one more of each; log where it runs, the
+    warm-up and the time per image. The node does this when it starts: the first take-out after a start otherwise
+    waits at the view for the imports, the engine and the first prediction (about 40 s on an AGX Orin). A take-out
+    that starts meanwhile waits for this one (brim_engine.LOCK). `warn` (default `log`): the CPU warning."""
     from microwave_grab import brim_engine
 
     t0 = time.monotonic()
     with brim_engine.LOCK:
-        model = load_brim_model(model_path, engine_dir, log)
-        brim_mask(model, np.zeros((480, 640, 3), np.uint8), np.eye(4))
-    log(f"brim YOLO: loaded, and one image through it, in {time.monotonic() - t0:.0f} s")
+        model = load_brim_model(model_path, engine_dir, log, warn)
+        for shape in WARM_SHAPES:
+            _predict(model, np.zeros(shape, np.uint8))
+        warm_s = time.monotonic() - t0
+        t1 = time.monotonic()
+        for shape in WARM_SHAPES:
+            _predict(model, np.zeros(shape, np.uint8))
+        per_image_ms = (time.monotonic() - t1) / len(WARM_SHAPES) * 1000
+    how = brim_engine.described(model) or dict(kind="model", device="unknown device")
+    log(
+        f"brim YOLO ready: {how['kind']} on {how['device']}; warm-up (load and one image of each shape) "
+        f"{warm_s:.1f} s; {per_image_ms:.0f} ms per image after"
+    )
+    return dict(how, warm_s=warm_s, per_image_ms=per_image_ms)
 
 
 class WristCamera:
@@ -268,7 +296,7 @@ class WristCamera:
             self._brim_model = None
 
     def _load_brim_model(self):
-        return load_brim_model(self._brim_model_path, self._brim_engine_dir, self._log.info)
+        return load_brim_model(self._brim_model_path, self._brim_engine_dir, self._log.info, self._log.warning)
 
     def _wait_brim_model(self, deadline):
         """Imports and engine loading may take 40 s; Stop must not wait for them."""
@@ -331,7 +359,7 @@ class WristCamera:
             return None, None
         if best is None:
             self._publish_overlay(color, status="YOLO found no brim mask")
-            return None, f"YOLO found no brim at score >= {BRIM_CONF}"
+            return None, f"{NO_BRIM} at score >= {BRIM_CONF}"
         shot, why = self._depth_shot(color, depth, best)
         if shot is not None:
             # kept with the frame: tf2 holds 10 s, less than a slow streak of frames can take
@@ -443,9 +471,13 @@ def detect_container(camera, whole_prompt, threshold, frames, mask_iou_min, time
 
     Average 50 nearest locally consistent points per frame, transformed at each frame's
     timestamp, then average those frame points. No new point-distance gate.
+    brim_yolo: brim heights that disagree drop the streak's oldest frames until the rest agree (the newest stays), and
+    RIM_NO_BRIM_FRAMES frames in a row without a brim end it early (NotDetected, as the timeout).
     """
-    deadline = time.monotonic() + timeout_s
-    streak, rejected, attempts = [], {}, 0
+    start = time.monotonic()
+    deadline = start + timeout_s
+    streak, rejected, attempts, no_brim = [], {}, 0, 0
+    brim_yolo = getattr(camera, "detector", "sam3") == "brim_yolo"
     while time.monotonic() < deadline:
         checkpoint()
         attempts += 1
@@ -455,7 +487,16 @@ def detect_container(camera, whole_prompt, threshold, frames, mask_iou_min, time
                 break
             rejected[why] = rejected.get(why, 0) + 1
             streak = []
+            # only frames the model saw and found no brim in count; a frame it did not see (no TF) leaves the count
+            if brim_yolo and why.startswith(NO_BRIM):
+                no_brim += 1
+                if no_brim >= RIM_NO_BRIM_FRAMES:
+                    raise NotDetected(
+                        f"the container not seen: {NO_BRIM} in the last {no_brim} frames "
+                        f"({attempts} tries in {time.monotonic() - start:.0f} s; rejected: {_rejections(rejected)})"
+                    )
             continue
+        no_brim = 0
         ious = [mask_iou(shot["container"], s["container"]) for s in streak]
         if any(iou < mask_iou_min for iou in ious):
             rejected["masks disagree with the streak"] = rejected.get("masks disagree with the streak", 0) + 1
@@ -483,7 +524,7 @@ def detect_container(camera, whole_prompt, threshold, frames, mask_iou_min, time
             kept.append(
                 dict(mask=s_["container"], depth_m=s_["depth_m"], pose=T, stamp_ns=None if msg is None else _stamp(msg))
             )
-            if getattr(camera, "detector", "sam3") == "brim_yolo" and height_why is None:
+            if brim_yolo and height_why is None:
                 h_, hinfo_ = brim_height(s_["depth_m"], s_["container"], camera.K(), T)
                 if h_ is None:
                     height_why = hinfo_
@@ -491,8 +532,16 @@ def detect_container(camera, whole_prompt, threshold, frames, mask_iou_min, time
                     heights.append((h_, hinfo_))
         if why is None and len(heights) == len(streak):
             zs_ = np.array([h for h, _ in heights])
-            if float(np.max(np.abs(zs_ - np.median(zs_)))) > BRIM_Z_AGREE_M:
-                why = f"brim heights disagree ({np.round(zs_, 3).tolist()} m)"
+            if not _heights_agree(zs_):
+                rejected_why = f"brim heights disagree ({np.round(zs_, 3).tolist()} m)"
+                rejected[rejected_why] = rejected.get(rejected_why, 0) + 1
+                # a sliding window: drop the oldest frames until the rest (the newest among them) agree, so the
+                # agreeing frames can come from a longer run instead of three fresh ones after every outlier
+                drop = 1
+                while not _heights_agree(zs_[drop:]):
+                    drop += 1
+                streak = streak[drop:]
+                continue
         if why is not None:
             rejected[why] = rejected.get(why, 0) + 1
             streak = []
@@ -519,9 +568,17 @@ def detect_container(camera, whole_prompt, threshold, frames, mask_iou_min, time
         return result
     raise NotDetected(
         f"the container not seen in {frames} agreeing frames within {timeout_s:.0f} s ({attempts} tries; rejected: "
-        + ("; ".join(f"{k} x{n}" for k, n in rejected.items()) or "none")
-        + ")"
+        f"{_rejections(rejected)})"
     )
+
+
+def _heights_agree(zs):
+    """A streak's brim heights all within BRIM_Z_AGREE_M of their median (one frame always agrees)."""
+    return float(np.max(np.abs(zs - np.median(zs)))) <= BRIM_Z_AGREE_M
+
+
+def _rejections(rejected):
+    return "; ".join(f"{k} x{n}" for k, n in rejected.items()) or "none"
 
 
 def brim_measurement(heights, why, detector, log):

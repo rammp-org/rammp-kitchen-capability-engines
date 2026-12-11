@@ -11,7 +11,9 @@ id: microwave_grab_real
 tier: experimental
 kind: docker
 container:
-  gpus: all  # used by the optional brim YOLO detector
+  # The GPU for the brim YOLO detector, through JetPack's NVIDIA runtime, not --gpus (as the microwave and
+  # grab_container fragments; on snorlax `gpus: all` fails at start). Without it YOLO runs on the CPU.
+  runtime: nvidia
   # :dev is mutable and overwritten on every merge to dev. A demo profile needs
   # a release tag or digest; `tier: demo-ready` is rejected without one.
   image: ghcr.io/rammp-org/rammp-kitchen-capability-engines/microwave_grab:dev
@@ -161,7 +163,7 @@ params:
   # Consecutive agreeing masks from the selected detector.
   rim_frames: 3
   rim_mask_iou: 0.85
-  rim_timeout_s: 60.0
+  rim_timeout_s: 20.0  # 3 frames take < 2 s on the GPU; brim_yolo also ends after 25 frames without a brim
   # the grasp: the tool frame this far (m) past the detected container point along the hand's heading (- = short of it) ...
   grasp_depth: 0.0
   # ... and this far (m) above it

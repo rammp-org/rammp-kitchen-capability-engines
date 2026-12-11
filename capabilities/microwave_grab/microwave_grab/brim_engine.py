@@ -21,7 +21,7 @@ IMGSZ = 640  # the engine's input (square: Ultralytics letterboxes the wrist ima
 ENGINE_DIR = "/config/microwave_grab/engines"
 WEIGHTS = "food_container_brim_seg.pt"  # in the package share directory, models/
 
-_MODELS = {}  # loaded models by file, kept for the node's life: loaded once
+_MODELS = {}  # loaded models by file, kept for the node's life: loaded once; (model, how it runs: see runs_on)
 # held while a model loads, and by the node's warm-up at start (rim_detection.warm_brim_model): a take-out that
 # starts meanwhile waits for that model instead of loading a second one
 LOCK = threading.RLock()
@@ -58,9 +58,44 @@ def build(weights, engine_dir, log=print):
     return out
 
 
-def load(weights, engine_dir, log=print):
+def runs_on(path):
+    """How the model in `path` runs: dict(kind, device (words, for the log), gpu, predict (its keyword arguments
+    for every predict)). On the GPU when torch has CUDA: the weights in FP16 on cuda:0 there, explicitly; a TensorRT
+    engine is GPU by construction (FP16, built so). Without CUDA in torch (a container started without the NVIDIA
+    runtime) the weights run on the CPU, several times slower, and an engine does not load at all."""
+    try:
+        import torch
+
+        gpu = bool(torch.cuda.is_available())
+        name = torch.cuda.get_device_name(0) if gpu else ""
+    except ImportError:
+        gpu, name = False, ""
+    engine = Path(path).suffix == ".engine"
+    kind = "TensorRT engine" if engine else "torch weights (.pt)"
+    if gpu:
+        predict = dict(device=0) if engine else dict(device=0, half=True)
+        return dict(kind=kind, device=f"cuda:0 ({name})", gpu=True, predict=predict)
+    return dict(kind=kind, device="CPU", gpu=False, predict={} if engine else dict(device="cpu"))
+
+
+def described(model):
+    """runs_on's dict for a model load() gave, else None."""
+    for loaded, how in _MODELS.values():
+        if loaded is model:
+            return how
+    return None
+
+
+def predict_args(model):
+    """The keyword arguments `model`'s predictions take (runs_on), {} for a model load() did not give."""
+    how = described(model)
+    return dict(how["predict"]) if how else {}
+
+
+def load(weights, engine_dir, log=print, warn=None):
     """The brim model for `weights`: its TensorRT engine from engine_dir when one was built for these weights and
-    this image, else the weights on torch (the GPU when the container has it). engine_dir "": torch."""
+    this image, else the weights on torch (the GPU when the container has it). engine_dir "": torch. With `warn`,
+    the first load of a model says where it runs: on `log`, or loudly on `warn` when that is the CPU."""
     with LOCK:
         from ultralytics import YOLO
 
@@ -76,8 +111,19 @@ def load(weights, engine_dir, log=print):
                 else:
                     log(f"brim YOLO: no engine {engine}, running the weights on torch (build_brim_engine builds it)")
         if path not in _MODELS:
-            _MODELS[path] = YOLO(str(path), task="segment")  # an engine file does not say what its task is
-        return _MODELS[path]
+            how = runs_on(path)
+            model = YOLO(str(path), task="segment")  # an engine file does not say what its task is
+            _MODELS[path] = (model, how)
+            if warn is not None and how["gpu"]:
+                log(f"brim YOLO: {how['kind']} {path.name} on {how['device']}")
+            elif warn is not None:
+                warn(
+                    "brim YOLO IS ON THE CPU: torch sees no CUDA GPU in this container, so every wrist frame takes "
+                    "seconds and the take-out's container detection is slow. The container needs the NVIDIA "
+                    "runtime (`runtime: nvidia` in the sheppy manifest; JetPack does not expose the GPU through "
+                    "`gpus: all`)."
+                )
+        return _MODELS[path][0]
 
 
 def packaged_weights():

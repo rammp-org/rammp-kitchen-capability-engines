@@ -145,6 +145,7 @@ def test_inside_planner_refusal_reaches_panel_without_chair_advice():
         place_motion=SimpleNamespace(Refused=refused),
         ArmRefused=type("ArmRefused", (Exception,), {}),
         rim_detection=SimpleNamespace(WristCamera=Mock(), detect_container=Mock(return_value={"point": [0, 0, 0]})),
+        BRIM_DETECTOR="brim_yolo",
     )
     node = dock_node(cls, fit_at(0.89, -0.25, 0))
     node.cfg.update(

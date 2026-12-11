@@ -129,6 +129,11 @@ PARAMS = {
     # ceiling, walls and back, compensated for cuRobo's gripper spheres; false: the shell without floor and back
     "cavity_model": True,
     "dock_check": True,
+    # outside the dock zone, the UI's floor box (dock_line_up.py) shows where to park while the person drives (the
+    # joystick handed back for it), until the chair is in the zone and the person presses Take out
+    "ui_line_up": True,
+    "line_up_timeout_s": 300.0,  # ... the floor box gives up after this long (s), nothing moved
+    # without the floor box (no UI, or ui_line_up off): the text guide for this long (s; 0: refuse with the advice)
     "dock_line_up_s": 20.0,
     "dock_back_up_m": 0.0,
     # ... the hand pitched this far nose-down (deg) for the reach in: with the fingers over and under the brim it lifts
@@ -260,7 +265,10 @@ PARAMS = {
         "/wrist_camera/depth/image_rect_raw",
         "/wrist_camera/color/camera_info",
     ],
-    "container_detector": "sam3",
+    # the wrist's container detector: always the brim model (brim_yolo), whose mask also measures the brim's height.
+    # "sam3" is no longer used: on 12-10 SAM3 found no container on the wrist view in any of 53 frames, and its
+    # whole-container mask gives no brim height. A deployment that still says sam3 gets the brim model and a warning.
+    "container_detector": "brim_yolo",
     "brim_model_path": "",  # empty: the weights installed in the package share directory
     # brim_yolo runs the TensorRT engine built from those weights into this directory (brim_engine.py:
     # `ros2 run microwave_grab build_brim_engine`, once per robot), else the weights on torch; empty: torch
@@ -339,6 +347,8 @@ MICROWAVE_CLASSES = ["microwave"]
 # The UI's buttons (the orchestrator labels them with the id): what each runs, with fixed params, and on which tapped
 # class it is offered. The grab is offered on the microwave and runs take_out from take_home_joints (wherever
 # that viewing pose looks); the fridge site stays a direct take_out goal, not a button.
+BRIM_DETECTOR = "brim_yolo"  # the wrist's container detector, whatever container_detector says (PARAMS)
+
 UI_ACTIONS = {
     "pick_from_microwave": ("take_out", "Pick from microwave", {"execute": True}, MICROWAVE_CLASSES),
     # the driver lines the open hand up with the brim (manual_pick.py): pick_ready, then pick_close
@@ -505,7 +515,8 @@ class Capability(CapabilityEngine):
     display_name = "Grab from microwave"
     # A microwave tap offers pick_from_microwave; placement has no UI action in this engine.
     perception_classes = list(MICROWAVE_CLASSES)
-    required_resources = ["arm", "gripper"]
+    # the base: only to hand the joystick the chair while the floor box guides it (request_mode("manual"))
+    required_resources = ["arm", "gripper", "base"]
     actions = [
         Action("place", "Place the held container in the open microwave", params_schema=PLACE),
         Action(
@@ -545,6 +556,8 @@ class Capability(CapabilityEngine):
             # The deployment supplies the bounds. An unset typed parameter has no value.
             self.cfg[name] = self.declare_parameter(name, Parameter.Type.DOUBLE_ARRAY).value
         self.cfg["take_home_dock_m"] = self.declare_parameter("take_home_dock_m", Parameter.Type.DOUBLE_ARRAY).value
+        # the floor box steers the opening to this (depth_m, lateral_m, yaw_deg) in the zone; unset: its centre
+        self.cfg["dock_target"] = self.declare_parameter("dock_target", Parameter.Type.DOUBLE_ARRAY).value
         # where the microwave take-out carries the container to (rad, the driver's home preset); unset: it stays
         # where the withdrawal ends
         self.cfg["take_return_joints"] = self.declare_parameter("take_return_joints", Parameter.Type.DOUBLE_ARRAY).value
@@ -565,7 +578,12 @@ class Capability(CapabilityEngine):
             f"allow_execute={self.cfg['allow_execute']}: "
             + ("the arm WILL move on execute goals" if self.cfg["allow_execute"] else "every goal is a dry run")
         )
-        if not self.mock and self.cfg["container_detector"] == "brim_yolo":
+        if self.cfg["container_detector"] != BRIM_DETECTOR:
+            self.get_logger().warning(
+                f"container_detector {self.cfg['container_detector']!r} is ignored: the take-out uses the brim model "
+                f"({BRIM_DETECTOR}; SAM3 saw no container on the wrist view and gives no brim height)"
+            )
+        if not self.mock:
             threading.Thread(target=self._warm_brim_model, daemon=True).start()
 
     def _warm_brim_model(self):
@@ -802,6 +820,7 @@ class Capability(CapabilityEngine):
         )
         if short <= 0:
             return False
+        self._drive_by_hand(log)
         try:
             back_up.run(
                 self,
@@ -1425,6 +1444,8 @@ class Capability(CapabilityEngine):
     def _take_out(self, model, execute, ctx, log, *args, **kwargs):
         """_take_out_run with the grasp drawn on the UI's wrist feed (_grasp_view) while it runs, taken down after."""
         view = self._grasp_view(ctx, log)
+        if view is not None:
+            view.watch_arm(self.arm)  # cuRobo's plans drawn on the grasp view; view.stop() in the finally undoes it
         try:
             return self._take_out_run(model, execute, ctx, log, *args, view=view, **kwargs)
         finally:
@@ -1512,12 +1533,12 @@ class Capability(CapabilityEngine):
         ctx.progress("detect", 0.0)
         wrist = _goal_camera(
             self,
-            ("wrist", *c["wrist_topics"], c["container_detector"], c["brim_model_path"], c["brim_engine_dir"]),
+            ("wrist", *c["wrist_topics"], BRIM_DETECTOR, c["brim_model_path"], c["brim_engine_dir"]),
             lambda: rim_detection.WristCamera(
                 self,
                 rammp_arm.FRAME,
                 c["wrist_topics"],
-                c["container_detector"],
+                BRIM_DETECTOR,
                 c["brim_model_path"],
                 ctx.checkpoint,
                 c["brim_engine_dir"],
@@ -1955,7 +1976,20 @@ class Capability(CapabilityEngine):
             checker.close()
 
     def _live_dock(self):
-        return self.cfg.get("cavity_model") and self.cfg.get("dock_check") and self.cfg.get("dock_line_up_s", 0) > 0
+        c = self.cfg
+        guided = c.get("ui_line_up") or c.get("dock_line_up_s", 0) > 0
+        return bool(c.get("cavity_model") and c.get("dock_check") and guided)
+
+    def _drive_by_hand(self, log):
+        """Hand the chair to the joystick (the base's manual mode): the person drives while a guide shows where.
+        The orchestrator puts the base in IDLE after every action, so a retry would otherwise find it stopped."""
+        if self.mock:
+            return
+        try:
+            self.base.request_mode("manual")
+            log("the joystick drives the chair (base: manual)")
+        except Exception as error:  # noqa: BLE001 -- the guide still shows; the person may enable the chair
+            log(f"could not hand the chair to the joystick ({error!r}): the guide shows anyway")
 
     def _check_dock(self, fit, log, *, refuse=True, persist=True):
         pose = dock_zone.pose_from_fit(fit)
@@ -1981,15 +2015,16 @@ class Capability(CapabilityEngine):
         """Fit without touching the arm or planner. Use a new steady fit after confirmation."""
         cfg = self.cfg
         bounds = [cfg[f"dock_{axis}"] for axis in dock_zone.AXES]
+        ui = getattr(ctx, "dock_ui", None)
+        floor_box = bool(ui is not None and cfg.get("ui_line_up"))
         guide = dock_guide.Guide(
             time.monotonic(),
-            cfg["dock_line_up_s"],
+            cfg["line_up_timeout_s"] if floor_box else cfg["dock_line_up_s"],
             bounds,
             cfg["agree_m"],
             cfg["agree_deg"],
             back_up_m=cfg.get("dock_back_up_m", 0.0),
         )
-        ui = getattr(ctx, "dock_ui", None)
         stillness = dock_guide.ChairStillness()
         shown = None
 
@@ -2098,6 +2133,11 @@ class Capability(CapabilityEngine):
             if initial and record["inside"] and still:
                 self._save("last_dock.json", record)
                 return loc, record
+            if floor_box and not record["inside"]:
+                done = self._dock_floor_box(ctx, log, ui, camera, topics, loc, stillness, frames)
+                if done is not None:
+                    return done
+                floor_box = False  # no floor box after all (no TF, no UI session): the text guide
             initial = False
             press = ctx.dock_press if ui is not None else None
             ready = guide.accepts(press, now) if press is not None else False
@@ -2140,6 +2180,76 @@ class Capability(CapabilityEngine):
         message = guide.timeout_message()
         show(message)
         raise EngineError("refused", message, recoverable=True)
+
+    def _dock_floor_box(self, ctx, log, ui, camera, topics, loc, stillness, frames):
+        """The floor box (dock_line_up.py) from the fit `loc`, until a press of Take out is confirmed by a fresh fit
+        inside the zone: returns (loc, dock record). None: no floor box here (no TF or no UI), the text guide
+        instead. Raises a recoverable refusal past line_up_timeout_s; Stop cancels."""
+        c = self.cfg
+        try:
+            from . import dock_line_up  # ramms_ui_tools: only for this
+        except ImportError as error:
+            log(f"dock line-up: no floor box ({error!r})")
+            return None
+        tf, odom = dock_line_up.tf_fns(camera._tf)
+        stamp = loc.get("scene", {}).get("stamp")
+        T_odom_arm, T_base_arm = tf("odom", rammp_arm.FRAME, stamp), tf("base_link", rammp_arm.FRAME)
+        if T_odom_arm is None or T_base_arm is None:
+            log("dock line-up: no odom or base_link TF -- the text guide instead")
+            return None
+        bounds = [c[f"dock_{axis}"] for axis in dock_zone.AXES]
+        spot = dock_line_up.DockSpot(loc["fit"], T_odom_arm, T_base_arm, bounds, c.get("dock_target"))
+        log(f"dock line-up: the floor box, steering the opening to {list(spot.target)} in {bounds}")
+        self._drive_by_hand(log)
+
+        def confirm():
+            started = time.monotonic()
+            try:
+                final = microwave_detection.locate(
+                    self,
+                    rammp_arm.FRAME,
+                    topics,
+                    frames,
+                    c["timeout_s"],
+                    c["agree_m"],
+                    c["agree_deg"],
+                    log,
+                    camera=camera,
+                    checkpoint=ctx.checkpoint,
+                )
+            except microwave_detection.NotLocated as error:
+                log(f"dock line-up: no fresh fit after Take out ({error}): still lining up")
+                return None, None, None
+            now = time.monotonic()
+            still = stillness.still_since(now, started) or not stillness.available(now)
+            record = self._check_dock(final["fit"], log, refuse=False, persist=False)
+            pose = np.round(list(record["pose"].values()), 3).tolist()
+            if record["inside"] and still:
+                log(f"dock line-up: confirmed, the opening at {pose}")
+                self._save("last_dock.json", record)
+                return (final, record), None, None
+            log(f"dock line-up: after Take out the opening is at {pose} (inside {record['inside']}, still {still})")
+            return None, final["fit"], tf("odom", rammp_arm.FRAME, final.get("scene", {}).get("stamp"))
+
+        try:
+            return dock_line_up.run(
+                self,
+                ctx,
+                ui,
+                tf,
+                odom,
+                spot,
+                c,
+                microwave_detection.SAM3_IMAGE_TOPIC,
+                c["line_up_timeout_s"],
+                confirm,
+                log,
+            )
+        except dock_line_up.NoUI as error:
+            log(f"dock line-up: {error}")
+            return None
+        except TimeoutError as error:
+            raise EngineError("refused", f"{error}. Nothing moved.", recoverable=True) from None
 
     @contextmanager
     def _grab_collision_world(self, ctx, log, use_saved_scene=False, *, check_dock=False):
