@@ -31,11 +31,6 @@ params:
   # The arm moves only with this true AND `execute` in the goal; otherwise every goal is a dry run.
   # true only for attended runs, someone on the e-stop.
   allow_execute: false
-  # A run from the UI first shows a line-up guide (shared/table_line_up): the person drives the chair, guided on the
-  # UI by the scene camera, until the tapped spot sits where the place has worked, then they press Place.
-  ui_line_up: false
-  # floor_box (a box on the floor and a map from above) or ghost_top
-  ui_line_up_style: floor_box
   # Flange face to the closed fingertips (m): where the container centre lands. Not ruler-measured yet.
   tip_past_tool: 0.05955
   # The hand points this many deg down while placing, so the container touches before the fingers.
@@ -284,5 +279,3 @@ subscribes:
   - /scene_camera/depth/image_rect_raw
   - /perception/object_detections_raw
   - /perception/table_clear
-  # the line-up guide (ui_line_up): odom3d's tracked objects, for the table's box and the container
-  - /perception/object_detections

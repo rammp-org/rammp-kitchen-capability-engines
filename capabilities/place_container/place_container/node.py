@@ -80,24 +80,8 @@ LOW_REACH_M, LOW_OUT_M, START_HOLD_DEG, START_JOINT_DEG = 0.80, 0.03, 2.0, 45.0
 START_JOINT_SPEED = 0.25  # speed_scale of those last joints
 
 # ROS parameter -> default: the flatbot's values (2026-10-26, unless noted).
-LINE_UP_STYLES = ("floor_box", "ghost_top")  # table_line_up.run.STYLES (checked at start-up: no ramms_ui_tools needed)
 PARAMS = {
     "allow_execute": False,
-    # The UI's run first shows a line-up guide on the camera overlay (shared/table_line_up): the person drives the chair
-    # until the tapped spot sits where the place has worked, guided by the scene camera, then presses Place (or Place
-    # anyway).
-    # Off by default; needs ramms_ui_tools in the image. Targets: provisional, from one success; tolerances loose, as
-    # the microwave's guide found on the chair (12-09)
-    # (gen_1_5, 2026-12-08 dry run); the chair's outline is ramms_ui_tools' Gen1.5 stand-in
-    "ui_line_up": False,
-    # its picture (table_line_up.run.STYLES): floor_box, a box on the floor where the chair has to be with a map from
-    # above (as the microwave's and the fridge's line-ups), or ghost_top, the table's edge and the item where they
-    # have to be with a card from above
-    "ui_line_up_style": "floor_box",
-    "line_up_along_m": 0.06,
-    "line_up_across_m": 0.08,
-    "line_up_yaw_deg": 8.0,
-    "line_up_timeout_s": 300.0,
     # flange face to the closed fingertips (m): sets where the container centre lands
     "tip_past_tool": plan.TIP_PAST_TOOL,
     # the hand points this many deg down while placing, so the container touches first
@@ -555,8 +539,6 @@ class Capability(CapabilityEngine):
     def __init__(self, **node_kwargs):
         super().__init__(self.ENGINE_ID, **node_kwargs)
         self.cfg = {name: self.declare_parameter(name, default).value for name, default in PARAMS.items()}
-        if self.cfg["ui_line_up_style"] not in LINE_UP_STYLES:
-            raise ValueError(f"ui_line_up_style {self.cfg['ui_line_up_style']!r}: one of {LINE_UP_STYLES}")
         self.cfg["gains"] = {
             "kq": [float(v) for v in self.cfg["impedance_kq"]],
             "zeta": float(self.cfg["impedance_zeta"]),
@@ -624,13 +606,6 @@ class Capability(CapabilityEngine):
         while True:
             choice = given or self._pick_spot(pctx, run_ui, note)
             try:
-                if self.cfg.get("ui_line_up", False) and not self.mock and not given and choice:
-                    # the tapped spot stays where it is on the table; the line-up says where it is after the drive.
-                    # The plain ctx: its progress beat must not put up pctx's Stop-only panel over Place. Inside
-                    # the try: a timeout or missing TF goes back to the picker with its reason, as any refusal
-                    spot = self._table_line_up(ctx, run_ui, (choice["x"], choice["y"], choice["table_z"]))
-                    if spot is not None:
-                        choice = {**choice, "x": float(spot[0]), "y": float(spot[1])}
                 result = run_ui.motion(
                     ui.MOVING,
                     lambda choice=choice: self._place_here_run(pctx, choice),
@@ -655,46 +630,6 @@ class Capability(CapabilityEngine):
                 raise
         run_ui.done(ui.placed_message(result.get("not_back"), result.get("not_home")), mock=self.mock)
         return result
-
-    def _line_up_scope(self):
-        """An ActionScope of the line-up's own: the engine's class and callback group, so its subscriptions and tf
-        buffer are made and destroyed as safely as the action's, but closed as soon as the line-up ends (the
-        caller's finally) instead of with the action: none of them runs while the arm plans and moves, and a retry
-        opens no second set (as microwave's _floor_box_scope)."""
-        from capability_engine.action_scope import ActionScope
-
-        return ActionScope(self, self._group, default_callbacks=self._action_subscription_default_callbacks)
-
-    def _table_line_up(self, ctx, ui, spot_arm=None):
-        """The line-up guide before the place (ui_line_up): until the person presses Place or Place anyway. Returns the
-        spot in arm_mount now (the place's, moved by the chair's drive) or None. Refused, nothing moved, if no one
-        lines up within line_up_timeout_s."""
-        from table_line_up import guide as line_up_guide
-        from table_line_up import run as line_up_run
-
-        c = self.cfg
-        tolerance = line_up_guide.Tolerance(c["line_up_along_m"], c["line_up_across_m"], c["line_up_yaw_deg"])
-        scope = self._line_up_scope()
-        try:
-            _, spot = line_up_run.run(
-                self,
-                ctx,
-                ui,
-                line_up_guide.PLACE,
-                (c["scene_color_topic"], c["scene_depth_topic"], c["scene_info_topic"]),
-                self.get_logger().info,
-                spot_arm=spot_arm,
-                timeout_s=c["line_up_timeout_s"],
-                tolerance=tolerance,
-                style=c["ui_line_up_style"],
-                scope=scope,
-            )
-        except TimeoutError as error:
-            raise EngineError("refused", f"{error} -- nothing moved", recoverable=True) from None
-        finally:
-            ui.hide_overlay()
-            scope.close()  # the scene camera, odom3d's objects and TF off before the arm plans
-        return spot
 
     def _place_here_run(self, pctx, choice):
         """The place itself (recorded): at `choice` (x, y, table_z), or {} for the marked spot."""
