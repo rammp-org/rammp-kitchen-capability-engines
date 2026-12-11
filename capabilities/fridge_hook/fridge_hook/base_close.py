@@ -90,11 +90,17 @@ BACK_OFF_M = 0.06  # on contact (or the line's end) the hand backs this far off 
 # straight off first did not avoid it (the joint path home crosses the handle). So the hand first backs straight off
 # the door to HOME_CLEAR_M, then the shut door with its handle (shut_door_box: out to HANDLE_OUT_M off the front) is in
 # the planner for the move home. HANDLE_OUT_M: world.HANDLE_PROTRUSION_M (8.9 cm) + 1 cm (this module imports none of
-# the package's). HOME_CLEAR_M (the tool point off the door, along the push's line) leaves room for the fingertips
+# the package's). HOME_CLEAR_M: the tool point this far out from the cabinet front, along its normal, before the move
+# home (_go_home), measured from the box itself, not from where the push ended. It leaves room for the fingertips
 # (4.1 cm past the tool point), the planner's 2 cm padding and its spheres: at + 4 cm the twin's planner refused the
-# move home, the start colliding with the box (12-10, 3 of 3 empty closes)
+# move home, the start colliding with the box (12-10, 3 of 3 empty closes); at + 10 cm along the push's slanted line
+# the robot's refused it, the start 11 mm in the box (12-10 10 pm). The microwave's close backs off to 12 cm off its
+# door for the same refusal (its BACK_OFF_M, 12-09).
 HANDLE_OUT_M = 3.5 * 0.0254 + 0.01
-HOME_CLEAR_M = HANDLE_OUT_M + 0.10
+HOME_CLEAR_M = HANDLE_OUT_M + 0.14
+HOME_BACK_MAX_M = 0.30  # the straight back-off before the move home goes at most this far
+HOME_BACK_STEP_M = 0.05  # a start still deep in the box: the hand backs this much further, then home again
+HOME_TRIES = 4  # the move home asked this many times round the shut door, then once without it (_go_home)
 SHUT_BOX_IN_M = 0.03  # the shut door's box reaches this far behind the cabinet front (the door, not the bins)
 V_BACK = 0.08  # m/s, that back-off
 # Holding the container, contact (hold_force_n) counts only within this of the seat: the container's first touch on the
@@ -1257,37 +1263,65 @@ class _NoView:
 NO_VIEW = _NoView()
 
 
-def _go_home(arm, fk, world, door, close, arm_speed):
-    """After the push: off the handle first, from BACK_OFF_M off the door on out to HOME_CLEAR_M straight back along
-    the line, then the home preset with the shut door and its handle in the planner. Returns the report's "home" when
-    the arm doesn't go (None: it went); raises dc.Refused (or the arm's ArmError) if the arm stops on the way."""
-    from fridge_hook._door import common as dc
+def shut_box_front(door, close=None):
+    """The shut door's box's outer face (toward the chair: HANDLE_OUT_M off the cabinet front) as (a point on it
+    (2,), its outward normal (2,)) in arm_mount; with the push's `close`, in the mount where the base is now
+    (shut_door_box)."""
+    out = np.asarray(door["front_n"], float)[:2]
+    out = out / np.linalg.norm(out)
+    hinge = np.asarray(door["hinge"], float)[:2]
+    face = hinge - out * float((hinge - np.asarray(door["front_c"], float)[:2]) @ out) + out * HANDLE_OUT_M
+    p, n = np.r_[face, 0.0], np.r_[out, 0.0]
+    if close is not None:
+        Rm, pm = close.mount_pose()
+        p, n = Rm.T @ (close.R0 @ p + close.p0 - pm), Rm.T @ (close.R0 @ n)
+    return p[:2], n[:2] / np.linalg.norm(n[:2])
 
-    pos, quat = fk.pose(np.asarray(arm.joint_states().position, float))
-    mount_rot, _ = close.mount_pose()
-    clear = pos - (HOME_CLEAR_M - BACK_OFF_M) * (mount_rot.T @ close.u_o)
-    if not arm.go_to_ee_pose(clear, quat, speed_scale=arm_speed):
-        # not swung home from beside the handle: the door is shut, the arm stays where it is
-        return "not taken: the hand couldn't back clear of the handle; the arm stays"
+
+def _go_home(arm, fk, world, door, close, arm_speed):
+    """After the push, always home: the hand backs straight out along the cabinet front's normal until the tool point
+    is HOME_CLEAR_M off the front (the box's own face, wherever the push ended), then the home preset with the shut
+    door and its handle in the planner. A start cuRobo finds inside that box (the look's error: the arm just moved
+    there freely) slides the box back by the depth (up to SHUT_SLIDE_MAX_MM), or backs the hand HOME_BACK_STEP_M
+    further; after HOME_TRIES, home without the box (the hand is then well clear of the handle). Returns None once
+    home; raises dc.Refused (or the arm's ArmError: an abort, an e-stop) if the arm doesn't get there."""
     from capability_engine import ArmError
 
-    world.push([shut_door_box(door, close)], "close_base: home, round the shut door and its handle")
-    try:
-        went = arm.go_to_preset("home", speed_scale=arm_speed)
-    except ArmError as e:
-        inside = start_inside_mm(str(e), "door_shut")
-        if inside is None or inside > SHUT_SLIDE_MAX_MM:
-            raise
-        # The arm just backed straight out to here without touching anything, so the box is the look's error, not the
-        # door: slid back into the fridge until the arm stands clear of it, the move home is planned once more.
-        back = inside / 1000.0 + SHUT_SLIDE_PAD_M
+    from fridge_hook._door import common as dc
+
+    def back_off(by, why):
+        world.push([], f"close_base: {why}, no door (the hand is at it)")
+        pos, quat = fk.pose(np.asarray(arm.joint_states().position, float))
+        face, out = shut_box_front(door, close)
+        step = min(HOME_BACK_MAX_M, by(float((pos[:2] - face) @ out)))
+        if step <= 0.005:
+            return
+        if not arm.go_to_ee_pose(pos + np.r_[out * step, 0.0], quat, speed_scale=arm_speed):
+            dc.say(f"close_base: couldn't back {100 * step:.0f} cm off the door ({why}); home from here")
+
+    back_off(lambda off: HOME_CLEAR_M - HANDLE_OUT_M - off, "backing clear of the handle")
+    back = 0.0
+    for _ in range(HOME_TRIES):
         world.push(
             [shut_door_box(door, close, back_m=back)],
-            f"close_base: home, the shut door's box {100 * back:.1f} cm further in (the arm stood {inside:.0f} mm "
-            "inside it)",
+            "close_base: home, round the shut door and its handle"
+            + (f" (its box {100 * back:.1f} cm further in)" if back else ""),
         )
-        went = arm.go_to_preset("home", speed_scale=arm_speed)
-    if not went:
+        try:
+            if arm.go_to_preset("home", speed_scale=arm_speed):
+                return None
+            raise dc.Refused("the arm stopped on the way home")
+        except ArmError as e:
+            inside = start_inside_mm(str(e), "door_shut")
+            if inside is None:
+                raise
+            dc.say(f"close_base: home refused, the arm's start {inside:.0f} mm inside the shut door's box")
+        if inside <= SHUT_SLIDE_MAX_MM:
+            back += inside / 1000.0 + SHUT_SLIDE_PAD_M  # the box is the look's: slid back until the arm is clear
+        else:
+            back_off(lambda off: HOME_BACK_STEP_M, "backing further off the door")
+    world.push([], "close_base: home without the shut door's box (the hand is clear of the handle)")
+    if not arm.go_to_preset("home", speed_scale=arm_speed):
         raise dc.Refused("the arm stopped on the way home")
     return None
 
@@ -1295,7 +1329,7 @@ def _go_home(arm, fk, world, door, close, arm_speed):
 # The move home's start check (12-10 10 pm, robot): after a close that shut the door and the straight back-off, cuRobo
 # refused the home preset, "start collides with fridge_hook_door_shut (11 mm)" -- the box built from the scene look sat
 # 11 mm into an arm that had just moved there freely. Slid back by that much and SHUT_SLIDE_PAD_M more, it is planned
-# once more; a start deeper than SHUT_SLIDE_MAX_MM in the box is left a failure (the look is that far off).
+# again; a start deeper than SHUT_SLIDE_MAX_MM in the box backs the hand further off instead (_go_home).
 SHUT_SLIDE_PAD_M = 0.015
 SHUT_SLIDE_MAX_MM = 40.0
 
@@ -1560,9 +1594,7 @@ def run(
             ctx.checkpoint()
             dc.say("close_base: moving the arm back home")
             try:
-                note = _go_home(arm, fk, world, door, close, arm_speed)
-                if note:
-                    report["home"] = note
+                _go_home(arm, fk, world, door, close, arm_speed)
             except (dc.Refused, ArmError) as e:
                 if not report["seated"]:
                     raise

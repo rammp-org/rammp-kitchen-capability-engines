@@ -282,10 +282,9 @@ def test_a_push_that_backed_off_itself_backs_clear_of_the_handle_then_goes_home(
     assert arm.events == [door_in, "reach", no_boxes, "push", "back-off", shut_in, "home", no_boxes]
     assert report["backed_off"] and "home" not in report
     assert json.loads(json.dumps(report)) == report  # the goal's result payload: plain JSON, or the engine fails it
-    # from BACK_OFF_M off the door on out to HOME_CLEAR_M, straight back along the (level) line, the hand's turn kept
+    # straight out along the cabinet front's normal until the tool is HOME_CLEAR_M off the front, the hand's turn kept
     moved = np.asarray(arm.back_off_args[0]) - [0.6, 0.2, 0.6]
-    assert np.linalg.norm(moved) == pytest.approx(bc.HOME_CLEAR_M - bc.BACK_OFF_M, abs=1e-9)
-    assert moved[2] == pytest.approx(0.0, abs=1e-9)
+    np.testing.assert_allclose(moved, [-(bc.HOME_CLEAR_M - bc.HANDLE_OUT_M), 0.0, 0.0], atol=1e-9)
     np.testing.assert_allclose(arm.back_off_args[1], [0.0, 0.0, 0.0, 1.0])
 
 
@@ -323,10 +322,18 @@ def test_the_shut_door_box_moves_with_the_base_during_the_push(door):
     assert bc.shut_door_box(door, close)["position"][0] == pytest.approx(still["position"][0] - 0.13)
 
 
-def test_a_hand_that_cant_back_clear_of_the_handle_stays_rather_than_swing_home(monkeypatch, tmp_path, door):
+def test_a_hand_that_cant_back_clear_of_the_handle_still_goes_home(monkeypatch, tmp_path, door):
+    # the planner, the shut door's box in its world, decides whether home is reachable from there
     arm = _Arm(back_off_ok=False)
     report = _run(monkeypatch, tmp_path, door, arm, backed_off=True)
-    assert "home" not in arm.events and "clear of the handle" in report["home"]
+    assert arm.events[-3:] == [("world", ["fridge_hook_door_shut"]), "home", ("world", [])]
+    assert "home" not in report and "arm_not_home" not in report
+
+
+def test_a_hand_already_clear_of_the_box_goes_straight_home(monkeypatch, tmp_path, door):
+    arm = _Arm()
+    _run(monkeypatch, tmp_path, door, arm, backed_off=True, off=bc.HOME_CLEAR_M - bc.HANDLE_OUT_M + 0.01)
+    assert "back-off" not in arm.events and "home" in arm.events
 
 
 def test_holding_the_first_touch_on_the_door_is_not_the_door_seating():
@@ -548,9 +555,12 @@ class _Arm:
         return self.home
 
 
-def _run(monkeypatch, tmp_path, door, arm, container=False, backed_off=False, view=None, why="line end", gap=None):
+def _run(
+    monkeypatch, tmp_path, door, arm, container=False, backed_off=False, view=None, why="line end", gap=None, off=0.0
+):
     """bc.run executed on `door`, its look, planning checks and push replaced; the node's own PlannerWorld. The push
-    ends on `why` with the hand `gap` m short of the seat (None: where it started)."""
+    ends on `why` with the hand `gap` m short of the seat (None: where it started), the tool point `off` m out from
+    the shut door's box (its outer face along -x)."""
     from fridge_hook import base_drive, motion
     from fridge_hook._door import common as dc
     from fridge_hook.world import PlannerWorld
@@ -592,6 +602,8 @@ def _run(monkeypatch, tmp_path, door, arm, container=False, backed_off=False, vi
     monkeypatch.setattr(bc, "reach", lambda *args: 1.0)
     monkeypatch.setattr(bc, "odom_pose", lambda msg: (0.0, 0.0, 0.0))
     monkeypatch.setattr(bc, "stream_close", push)
+    face = pre[:2, 3] + [off, 0.0]  # the box's outer face `off` m beyond the hand, facing -x (toward the chair)
+    monkeypatch.setattr(bc, "shut_box_front", lambda d, c=None: (face, np.array([-1.0, 0.0])))
     node = types.SimpleNamespace(
         arm=arm,
         base=Mock(),
@@ -967,12 +979,31 @@ def test_home_from_inside_the_shut_doors_box_slides_it_back_and_goes(monkeypatch
     assert pushed == [0.0, pytest.approx(0.011 + bc.SHUT_SLIDE_PAD_M)]
 
 
-@pytest.mark.parametrize("first", ["deep", "other"])
-def test_home_is_not_retried_deep_in_the_box_or_for_other_refusals(monkeypatch, tmp_path, door, first):
+def test_home_from_deep_in_the_box_backs_further_off_and_goes(monkeypatch, tmp_path, door):
     from capability_engine.driver_state import Refused as ArmRefused
 
-    message = START_IN_SHUT.format(mm=55) if first == "deep" else "go_to_preset home ended ABORTED"
-    arm = _HomeArm([ArmRefused(message), True])
+    arm = _HomeArm([ArmRefused(START_IN_SHUT.format(mm=55)), True])
+    report = _run(monkeypatch, tmp_path, door, arm, backed_off=True)
+    assert arm.events.count("home") == 2 and arm.events.count("back-off") == 2  # clear, then HOME_BACK_STEP_M more
+    moved = np.asarray(arm.back_off_args[0]) - [0.6, 0.2, 0.6]  # the fake hand never moves: the last step alone
+    np.testing.assert_allclose(moved, [-bc.HOME_BACK_STEP_M, 0.0, 0.0], atol=1e-9)
+    assert "arm_not_home" not in report
+
+
+def test_home_always_inside_the_box_goes_without_it_at_last(monkeypatch, tmp_path, door):
+    from capability_engine.driver_state import Refused as ArmRefused
+
+    arm = _HomeArm([ArmRefused(START_IN_SHUT.format(mm=11))] * bc.HOME_TRIES + [True])
+    report = _run(monkeypatch, tmp_path, door, arm, backed_off=True)
+    assert arm.events.count("home") == bc.HOME_TRIES + 1 and len(_shut_boxes(arm)) == bc.HOME_TRIES
+    assert arm.events[-3:] == [("world", []), "home", ("world", [])]  # the last ask: no shut door's box
+    assert "arm_not_home" not in report
+
+
+def test_home_is_not_retried_for_other_refusals(monkeypatch, tmp_path, door):
+    from capability_engine.driver_state import Refused as ArmRefused
+
+    arm = _HomeArm([ArmRefused("go_to_preset home ended ABORTED"), True])
     report = _run(monkeypatch, tmp_path, door, arm, backed_off=True)
     assert arm.events.count("home") == 1 and report["arm_not_home"].startswith("the arm stopped on the way home")
 

@@ -31,11 +31,17 @@ goal settings are `base_close.SETTINGS`). cuRobo plans the reach with the
 door, as that look saw it, in its world; the back-off and the move home are
 planned without it. When the planner rejects its own reach-round plan
 (`LIBRARY_VALIDATION_FAILED`) before the arm has moved, close_base plans it
-once more (`base_close.reach_round`). After the push the hand backs straight
-out, then plans home round a box for the shut door and its handle, built from
-the look. If cuRobo refuses because the arm's start sits inside that box (12-10
-robot: 11 mm), the box is slid back by that depth plus 1.5 cm and home is
-planned once more; deeper than 4 cm stays a failure. On its button, a close that doesn't end on the shut door
+once more (`base_close.reach_round`). After the push the arm always goes
+home (`base_close._go_home`). The hand backs straight out along the cabinet
+front's normal until the tool point is `HOME_CLEAR_M` (23 cm) off the front,
+measured from the shut door's box, not from where the push ended; then cuRobo
+plans home round that box (the shut door and its handle, built from the look).
+If it refuses because the arm's start sits inside the box (12-10 robot: 11 mm),
+the box is slid back by that depth plus 1.5 cm (up to 4 cm), or the hand backs
+5 cm further, and home is asked again, up to 4 times; then once without the
+box, the hand by then well clear of the handle. An abort or an e-stop on the way
+still fails the goal (`arm_not_home`). The microwave's close backs off its door
+for the same refusal. On its button, a close that doesn't end on the shut door
 is shown as a failure. The push ends on the shut door when the hand meets it
 (contact), when its line runs out past the seat, or when a force stop or a
 stall comes with the hand's furthest point within 3 cm of the seat
