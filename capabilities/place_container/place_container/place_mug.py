@@ -15,7 +15,7 @@ import rammp_arm
 from capability_engine import Action, run
 from capability_engine.arm import SUCCESSFUL
 
-from . import level_path, mug_path, place_map, plan
+from . import level_path, lower, mug_path, place_map, plan
 from .node import Capability
 
 PARAMS = {
@@ -23,8 +23,11 @@ PARAMS = {
     "mug_radius_m": 0.045,  # the drink's: the picker's outline, spot_edge_margin from the table's edge
     "mug_nearest_m": 0.30,  # a tap, or a spot that won't plan, goes to a clear spot that works at most this far; 0: no
     "mug_nearest_s": 30.0,  # ... a spot that won't plan: looked for at most this long
+    "mug_carry_speed": 0.14,  # m/s, the hand's on the way to above the spot, without stopping (mug_path.chained)
+    "mug_lower_speed": 0.04,  # m/s, down to the table; the last 3 cm above it at half of it (lower.lower_until_touch)
 }
-LEVEL_SPEED = 0.2  # speed_scale of getting level: gently, there is a drink in the hand
+MAX_SPEED = {"mug_carry_speed": 0.25, "mug_lower_speed": 0.10}  # m/s
+LEVEL_SPEED = 0.3  # speed_scale of getting level: gently, there is a drink in the hand
 LEVEL_START_DEG = 0.1  # within this of the map's start, the hand is there
 NO_PLAN = "no hand angle plans"  # _place_level's refusal when the spot doesn't plan: nothing has moved
 
@@ -52,6 +55,9 @@ class PlaceMug(Capability):
     def __init__(self, **node_kwargs):
         super().__init__(**node_kwargs)
         self.mug = {name: self.declare_parameter(name, default).value for name, default in PARAMS.items()}
+        for name, most in MAX_SPEED.items():
+            if not 0.0 < float(self.mug[name]) <= most:
+                raise ValueError(f"{name} is {self.mug[name]} m/s: it must be above 0 and at most {most}")
 
     def execute(self, action_id, params, ctx):
         try:
@@ -208,6 +214,22 @@ class PlaceMug(Capability):
 
         ctx = _AtPhase(ctx, "open", touched)
         return super()._lower_and_let_go(model, spot, table_z, q_now, descent, info, ctx, log, up_tool=up_tool)
+
+    def _as_run(self, model, chair, p, up, table_z, speed, log):
+        """The carry and the approach as one motion that doesn't stop on the way."""
+        before = p.carry[0][-1] + (p.appr[0][-1] if p.appr is not None else 0.0)
+        try:
+            p = mug_path.chained(model, chair, p, up, table_z, speed, float(self.mug["mug_carry_speed"]))
+        except plan.Refused as e:
+            log(f"the carry can't be run without its stops ({e}): run with them, {before:.1f} s")
+            return p
+        log(f"the carry and the approach in one motion: {p.carry[0][-1]:.1f} s instead of {before:.1f} s")
+        return p
+
+    def _lower(self, model, descent, cfg, rec, log):
+        below = mug_path.hand_below(model, descent[1][0])
+        cfg = {**cfg, "mug_lower_speed": self.mug["mug_lower_speed"]}
+        return lower.lower_until_touch(self.arm, model, descent, cfg, below, rec, log)
 
     # -- its planning -------------------------------------------------------------------------------
 
