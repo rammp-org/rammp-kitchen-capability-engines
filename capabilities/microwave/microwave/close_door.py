@@ -885,11 +885,14 @@ class Line:
     The force is measured from `f0`: the line's first sample, or (carry_f0) the one the line before it started with --
     the seat starts with the hand already on the door. `offset`: the goal is this far from where the line starts."""
 
-    def __init__(self, fk, goal, quat, force_done=math.inf, v=None, seat=False, offset=None, carry_f0=False):
+    def __init__(
+        self, fk, goal, quat, force_done=math.inf, v=None, seat=False, offset=None, carry_f0=False, always=False
+    ):
         self.fk, self.goal, self.quat = fk, None if goal is None else np.asarray(goal, float), R.from_quat(quat)
         self.force_done, self.seat = force_done, seat
         self.v_max = (V_SEAT if seat else V_LINE) if v is None else v
         self.offset, self.carry_f0 = offset, carry_f0
+        self.always = always  # stream_lines runs it after the line before it however that ended (the back-off)
         self.s_cmd = self.v = 0.0
         self.f0, self.touch, self.why, self.done = None, 0, None, False
         self.prog, self.peak = None, 0.0
@@ -940,16 +943,24 @@ class Line:
         return qd
 
 
+STALE_WHY = "stale or invalid arm state"
+
+
 def stream_lines(arm, lines, clock=time):
     """Run `lines` one after another on ONE joint_velocity_impedance stream, a tick every DT, each anchored where the
     tool is when it starts. Stops at the first line that ends not done: its last command is zeros, and leaving the
-    stream holds the arm. A stale or non-finite arm state stops it the same way. Returns the lines run."""
-    ran = []
+    stream holds the arm -- except that a line marked `always` (the back-off) right after it still runs first, then
+    the stream ends: a seat that ran to its line's end or stopped making progress has the hand pressed on the door,
+    and leaving the stream there hands it back to the driver's default contact limits (J6 4 N.m) still pressed in,
+    which trips them. A stale or non-finite arm state stops it at once, nothing more run. Returns the lines run."""
+    ran, stopped = [], False
     with arm.stream("joint_velocity_impedance", gains=GAINS, timeout_s=0.2) as stream:
         for _ in range(round(SETTLE_S / DT)):  # the impedance takes the arm's weight: then anchor
             stream.send(np.zeros(7))
             clock.sleep(DT)
         for line in lines:
+            if stopped and not line.always:
+                break
             ran.append(line)
             if line.carry_f0 and len(ran) > 1:
                 line.f0 = ran[-2].f0
@@ -961,16 +972,18 @@ def stream_lines(arm, lines, clock=time):
                 if max(float(js.age_s), float(ee.age_s)) > 0.2 or not (
                     np.isfinite(q).all() and np.isfinite(force).all()
                 ):
-                    line.why = "stale or invalid arm state"
+                    line.why = STALE_WHY
                     break
                 if first:
                     line.anchor(line.fk.pose(q)[0])
                     first = False
                 stream.send(line.tick(now, q, force))
                 clock.sleep(max(0.0, DT - (clock.monotonic() - now)))
-            if not line.done:
+            if not line.done or stopped:
                 stream.send(np.zeros(7))
-                break
+                if stopped or line.why == STALE_WHY:
+                    break
+                stopped = True
     return ran
 
 
@@ -1219,7 +1232,8 @@ def run(
                 fk, p["end"], q, s["push_force_n"], v=HOLD_V_SEAT if holding else None, seat=True, carry_f0=True
             ),
             # off the door: its peak force logged from the seat's (the hand still pressed on it)
-            "back-off": Line(fk, None, q, offset=p["back_dir"] * BACK_OFF_M, carry_f0=True),
+            # ... and off the door whatever the seat ended with (stream_lines: `always`), inside pushing()'s limits
+            "back-off": Line(fk, None, q, offset=p["back_dir"] * BACK_OFF_M, carry_f0=True, always=True),
         }
         with pushing():
             ran = stream_lines(ai, list(legs.values()))
@@ -1227,11 +1241,16 @@ def run(
             say(f"close: {name} ended: {line.why} (peak force {line.peak:.1f} N)")
             log.event(name, why=line.why, peak_n=line.peak, trace=[[float(v) for v in t] for t in line.trace[::10]])
         last = ran[-1]
+        if not legs["seat"].done:
+            name, first = next((n, ln) for n, ln in zip(legs, ran, strict=False) if not ln.done)
+            off = ""
+            if legs["back-off"] in ran and name != "back-off":
+                b = legs["back-off"]
+                off = " -- backed off the door" if b.done else f" -- the back-off stopped too ({b.why})"
+            say(f"close: the {name} stopped ({first.why}){off}; the arm holds where it is.")
+            return False
         if not last.done:
             name = list(legs)[len(ran) - 1]
-            if not legs["seat"].done:
-                say(f"close: the {name} stopped ({last.why}); the arm holds where it is.")
-                return False
             # the door is shut: the close did its job; only the way back didn't happen
             say(f"close: the {name} stopped ({last.why}) -- the door is shut; the arm holds where it is.")
             RETURNED_HOME = False

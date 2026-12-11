@@ -203,6 +203,40 @@ def test_lines_run_on_one_stream_and_stop_at_the_first_failure(fk):
     assert np.linalg.norm(b.start - a.goal) < 0.005  # a stopped at its end, not past it: b starts there
 
 
+@pytest.mark.parametrize("force", [0.0, 5.0])  # never meets the door / pressed on it under the seat's threshold
+def test_the_back_off_runs_after_a_seat_that_was_not_done(fk, force):
+    """12-11 on the arm: a seat that ran to its line's end (or stopped making progress) left the stream with the hand
+    pressed on the door; leaving the stream restored the driver's default contact limits (J6 4 N.m) and tripped them.
+    The back-off (`always`) runs first, on the same stream, then the stream ends."""
+    quat = fk.pose(VIEW)[1]
+    arm = FakeArm(fk, _push(fk, 0.02, force))
+    seat = cd.Line(fk, None, quat, 10.0, seat=True, offset=(0.06, 0.0, 0.0))
+    back = cd.Line(fk, None, quat, offset=(-cd.BACK_OFF_M, 0.0, 0.0), carry_f0=True, always=True)
+    after = cd.Line(fk, None, quat, offset=(0.0, 0.0, 0.02))
+    ran = cd.stream_lines(arm, [seat, back, after], clock=arm)
+    assert ran == [seat, back] and not seat.done and seat.why == "line end, no contact"
+    assert back.done and np.linalg.norm(fk.pose(arm.q)[0] - back.goal) < 0.005
+    assert np.allclose(arm.sent[-1], 0.0)
+
+
+def test_the_back_off_does_not_run_on_a_stale_arm_state(fk):
+    quat = fk.pose(VIEW)[1]
+    arm = FakeArm(fk, lambda pos: (float("nan"), 0.0, 0.0))
+    seat = cd.Line(fk, None, quat, 10.0, seat=True, offset=(0.06, 0.0, 0.0))
+    back = cd.Line(fk, None, quat, offset=(-cd.BACK_OFF_M, 0.0, 0.0), carry_f0=True, always=True)
+    assert cd.stream_lines(arm, [seat, back], clock=arm) == [seat] and seat.why == cd.STALE_WHY
+
+
+def test_only_the_back_off_follows_a_line_that_stopped(fk):
+    """A sweep that stopped: the seat isn't run, nor the back-off (it follows the seat only)."""
+    quat = fk.pose(VIEW)[1]
+    arm = FakeArm(fk, _push(fk, 0.02, 30.0))
+    sweep = cd.Line(fk, None, quat, 8.0, offset=(0.06, 0.0, 0.0))
+    seat = cd.Line(fk, None, quat, 10.0, seat=True, offset=(0.06, 0.0, 0.0))
+    back = cd.Line(fk, None, quat, offset=(-cd.BACK_OFF_M, 0.0, 0.0), carry_f0=True, always=True)
+    assert cd.stream_lines(arm, [sweep, seat, back], clock=arm) == [sweep] and not sweep.done
+
+
 def test_a_non_finite_force_stops_the_stream(fk):
     arm = FakeArm(fk, lambda pos: (float("nan"), 0.0, 0.0))
     line = _seat(fk, arm)
@@ -450,12 +484,15 @@ def _shut_then(fk, tmp_path, monkeypatch, done=("down", "sweep", "seat", "back-o
     monkeypatch.setattr(cd, "reach", lambda *a, **kw: True)
     monkeypatch.setattr(cd, "return_home", lambda ai, df, found_m=0.0: home)
 
-    def stream(ai, lines):
+    def stream(ai, lines):  # as stream_lines: after a line that stopped, only an `always` one (the back-off)
         names = ["down", "sweep", "seat", "back-off"]
-        for name, line in zip(names, lines, strict=True):
+        for k, (name, line) in enumerate(zip(names, lines, strict=True)):
             line.done, line.why = name in done, "line end" if name in done else "stopped"
             if not line.done:
-                return lines[: names.index(name) + 1]
+                nxt = lines[k + 1] if k + 1 < len(lines) and lines[k + 1].always else None
+                if nxt is not None:
+                    nxt.done, nxt.why = names[k + 1] in done, "line end"
+                return lines[: k + 2] if nxt is not None else lines[: k + 1]
         return lines
 
     monkeypatch.setattr(cd, "stream_lines", stream)
@@ -497,6 +534,11 @@ def test_a_back_off_that_stopped_after_the_seat_is_a_done_close_not_home(fk, tmp
 
 def test_a_close_that_never_seated_the_door_stopped_short(fk, tmp_path, monkeypatch):
     assert _shut_then(fk, tmp_path, monkeypatch, done=("down", "sweep")) == (False, None)
+
+
+def test_a_seat_not_done_still_backs_off_and_stops_short(fk, tmp_path, monkeypatch, capsys):
+    assert _shut_then(fk, tmp_path, monkeypatch, done=("down", "sweep", "back-off")) == (False, None)
+    assert "the seat stopped (stopped) -- backed off the door" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
