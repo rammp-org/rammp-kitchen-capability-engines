@@ -1,0 +1,6 @@
+# ramms_ui_tools/ is vendored from rammp-org/ramms-demo-ui-tools (SOURCE): fix it there, not here.
+# Its own ruff (newer than this repo's 0.3.0) no longer flags UP038, which four of its lines trip.
+extend = "../../ruff.toml"
+
+[lint]
+extend-ignore = ["UP038"]

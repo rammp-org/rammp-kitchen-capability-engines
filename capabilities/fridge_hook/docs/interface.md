@@ -15,6 +15,9 @@ The touchscreen has one open button, **Open**: it moves to the start
 pose and opens with the wheelchair still. There is no wheelchair-drive open
 button. There is one close button, **Close**: it runs `close_base`,
 which reads the gripper and, holding the container, runs its level close.
+With `ui_close_line_up` on, that button first shows the scene camera with a
+box on the floor where the close plans (empty-handed or holding), until the
+person presses Close the door or Close anyway.
 
 The fragment lists the topics and the ROS parameters accepted from Sheppy.
 The node reads aligned wrist RGB-D, queries SAM 3, and looks up the stamped

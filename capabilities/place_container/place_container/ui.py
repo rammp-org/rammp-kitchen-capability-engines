@@ -336,15 +336,6 @@ _FAILURES = (
         r"\bmap '[^']*' can't be read",
         lambda m: ("The robot's map of the table is missing.", "Ask the operator to load it."),
     ),
-    (r"line-up: not lined up", lambda m: ("Lining up took too long.", "Try again.")),
-    (
-        r"line-up: no scene camera",
-        lambda m: ("The wheelchair camera isn't sending images.", "Ask the operator to check it."),
-    ),
-    (
-        r"line-up: (no TF|the place's spot needs odom|no odometry)",
-        lambda m: ("The robot can't tell where the wheelchair is.", "Ask the operator for help."),
-    ),
     (
         r"maybe inside the microwave",
         lambda m: (
@@ -399,7 +390,7 @@ _FAILURES = (
         ),
     ),
     (
-        r"the hand came down to the table's height .* without feeling|went down \d+ cm without stopping on anything",
+        r"the hand came down .* the table's height .* without feeling|went down \d+ cm without stopping on anything",
         lambda m: ("It lowered the container but didn't feel the table, so it didn't let go.", HOLD_IT),
     ),
     (

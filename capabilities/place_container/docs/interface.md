@@ -371,6 +371,8 @@ the counter.
   control and does not feel what it meets, so the picker asks for a clear spot. No new picture for 2 s: no spot can
   be picked until one comes. The arm's
   collisions are the map's (the chair, the person) and cuRobo's at Place here.
+- **Speed:** Place Container runs its motions 1.5 x as fast as the speed parameters say (`SPEED_UP` in `node.py`; at most
+  the arm's full speed); Place Drink doesn't. The stored plans are still matched on `go_to_speed_scale`.
 - **A tap** on the picture (or the scene camera's own image) meets the fitted plane and snaps to the nearest
   pickable spot; the container's outline is drawn there. Place here measures the table again; if it or the
   chair has moved (the picture shifted, the table's height, its outline), the user is asked to tap again.
@@ -383,11 +385,10 @@ the counter.
   many turns on.
   Within `place_map_lineup_deg`, a minimum-jerk joint move to the start, checked like the plan, goes
   in front of it as one trajectory. Further, the arm goes to the map's start first: cuRobo plans the hand there with the
-  container held level (`HOLD_LEVEL`), the joints turn the last few degrees to the map's, and every sample is checked
-  before it moves (the container's tilt, the padded chair and user boxes, joint limits, and its height over the table:
-  no lower than it starts). Refused, nothing moved, if there is no such way, or if the container is low and far out
-  (it may be in the microwave). A container held at another angle than the map's start holds it is taken to the start's
-  pose and the spot planned live from there.
+  container held level (`HOLD_LEVEL`), then the joints to the map's own. A container held at another angle than the map's
+  start holds it tips by the difference in that last part (22 deg from the microwave's manual pick-up, 2026-12-10): the
+  log says how much. cuRobo's collision check is the only one on this motion. Where cuRobo has no such way, the spot is
+  planned from where the arm is. Refused, nothing moved, if the container is low and far out (it may be in the microwave).
   cuRobo's end check runs as for any place; a stored plan that passed it once is not asked again for the rest of
   the node's life (nothing is kept across restarts: the planner's volumes may have changed). The descent onto the
   table

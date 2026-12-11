@@ -84,7 +84,7 @@ def test_the_drinks_panels_say_drink():
     assert said["title"] == "Placing the drink" and said["message"].startswith("The drink will go in the yellow circle")
     assert said["buttons"] == panel["buttons"] and ui.about("container", panel) == panel
     failed = ui.failure_message(
-        "place_here", "STOPPED: the hand came down to the table's height (x) without feeling it"
+        "place_here", "STOPPED: the hand came down to tool z=0.194 (the table's height is 0.193) without feeling it"
     )
     assert ui.about("drink", {"message": failed})["message"].startswith(
         "The arm has stopped and is still holding the drink."

@@ -289,7 +289,7 @@ def test_it_is_on_for_an_open_from_the_ui():
     fragment = (ROOT / "capabilities/fridge_hook/rammp-alternative.yaml").read_text()
     assert "\n  ui_planning_view: true\n" in fragment
     on = 'self.cfg.get("ui_planning_view") and getattr(self, "_ui", None) is not None:'
-    assert f'if action_id == "open" and {on}' in node  # an open from the UI only
-    assert node.count("view.end(failed=") == 1
+    assert f'if action_id == "open" and {on}' in node  # an open from the UI (close_base's: test_fridge_hook_close_view)
+    assert node.count("view.end(failed=") == 2  # the open's, close_base's
     retry = node.index("if not self._ui_ask_retry(ui, leg[0], label, error):")
     assert node.index("ui.hide_overlay()  # the failed try's last picture", retry) - retry < 300

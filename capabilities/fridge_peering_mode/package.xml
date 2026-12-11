@@ -3,28 +3,38 @@
 <package format="3">
   <name>fridge_peering_mode</name>
   <version>0.1.0</version>
-  <description>Reference kitchen capability: one action that counts up with progress</description>
-  <maintainer email="swapnil.pande98@gmail.com">Swapnil Pande</maintainer>
+  <description>Shelf view of an open fridge: the wrist camera scans it (SAM 3), the user steps between the items with the wheelchair joystick, then the arm stops in front of the one to grab, or goes home</description>
+  <maintainer email="TODO@example.com">TODO</maintainer>
   <license>Proprietary</license>
 
   <exec_depend>capability_engine</exec_depend>
-  <!-- the touchscreen's panels (RunUI: Stop on every panel, bounded waits), shared -->
   <exec_depend>capability_ui</exec_depend>
+  <!-- the feed's drawing: the demo's UI toolkit (shared/ramms_ui_tools, vendored) -->
+  <exec_depend>ramms_ui_tools</exec_depend>
+  <!-- Grab runs their code as a library (shelf_grab.py): grab_container's grab_can, microwave_grab's take-out -->
+  <exec_depend>grab_container</exec_depend>
+  <exec_depend>microwave_grab</exec_depend>
+  <!-- the cup: the drinking task's handle finder and grasp poses (cup_grab.py) -->
+  <exec_depend>rammp_drinking</exec_depend>
+  <exec_depend>rammp_feeding</exec_depend>
+  <exec_depend>python3-scipy</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
-
-  <depend>tf2_ros</depend>
-  <depend>tf2_geometry_msgs</depend>
-  <depend>tf_transformations</depend>
-  <depend>python3-numpy</depend>
-  <depend>cv_bridge</depend>
-
-  <!-- tap-to-pick reuses microwave_place's take-out (take_out, rim_detection, place_motion) -->
-  <exec_depend>microwave_place</exec_depend>
-  <exec_depend>rammp_perception_interfaces</exec_depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
   <exec_depend>sensor_msgs</exec_depend>
   <exec_depend>std_msgs</exec_depend>
-  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>rammp_orchestrator_interfaces</exec_depend>
+  <exec_depend>rammp_perception_interfaces</exec_depend>
+  <exec_depend>rammp_peripheral_interfaces</exec_depend>
+  <exec_depend>rammp_base_interfaces</exec_depend>
+  <exec_depend>rammp_common_interfaces</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-opencv</exec_depend>
+  <exec_depend>python3-pil</exec_depend>
 
   <export>
     <build_type>ament_python</build_type>

@@ -100,10 +100,19 @@ def make(workers, sim_refuses=(), curobo_refuses=(), angles=(-30.0, -15.0, -45.0
     """A node whose _place_level runs on fakes: (node, state, run). run(spot, table_z) is _place_level as a dry run
     (result, logs, the chosen plan, the angles cuRobo was asked about, in order). `state`: the arm's joints `q`,
     the refusals (changeable between runs), and the directions planned in this process (`planned`; workers 0)."""
-    Capability = load(np=np, time=time, plan=plan, level_path=LEVEL_PATH, forked=forked, contextlib=contextlib)
+    Capability = load(
+        np=np,
+        time=time,
+        plan=plan,
+        level_path=LEVEL_PATH,
+        forked=forked,
+        contextlib=contextlib,
+        SimpleNamespace=SimpleNamespace,
+    )
     node = Capability.__new__(Capability)
     node.cfg = dict(
         go_to_speed_scale=0.6,
+        speed_up=1.0,
         plan_workers=workers,
         hand_angles_deg=list(angles),
         back_out_back_m=0.03,
