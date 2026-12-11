@@ -93,8 +93,11 @@ def test_hook_refuses_if_the_door_sweep_gate_is_blocked():
     assert planner.deadline is None
 
 
-def run_hook_pull(swing_ok, end_closure, *, finished=True, moment=-0.010, end_deg=94.0, polls=(), let_go=False):
-    """execute_open's hook branch on stand-ins. `polls`: gripper readings the grip watch sees while the pull runs."""
+def run_hook_pull(
+    swing_ok, end_closure, *, finished=True, moment=-0.010, end_deg=94.0, polls=(), let_go=False, grip_until=None
+):
+    """execute_open's hook branch on stand-ins. `polls`: gripper readings the grip watch sees while the pull runs.
+    `grip_until`: HOOK_GRIP_CHECK_UNTIL_DEG (None: the watch judges the whole pull, as before it)."""
     from contextlib import nullcontext
 
     from fridge_hook import pull_checks
@@ -127,6 +130,7 @@ def run_hook_pull(swing_ok, end_closure, *, finished=True, moment=-0.010, end_de
         HOOK_LET_GO=let_go,
         HOOK_CLOSURE=0.82,
         HOOK_FORCE=0.15,
+        HOOK_GRIP_CHECK_UNTIL_DEG=grip_until,
         GRIP_CHECK="off",
         DOOR_ANGLE_CHECK="off",
         LAST_CHECKS={},
@@ -139,6 +143,14 @@ def run_hook_pull(swing_ok, end_closure, *, finished=True, moment=-0.010, end_de
     states = [opened, opened, opened, closed]
     states += [dict(closed, gripper_pos=value) for value in polls]  # a loss reads one more, for the door's angle
     arm.get_state.side_effect = [*states, dict(closed, gripper_pos=end_closure)]
+    if grip_until is not None:  # the watch also reads the door's angle: only a gripper reading takes the next value
+        values, before = iter([*polls, end_closure]), iter(states[:4])
+
+        class Reading(dict):
+            def __getitem__(self, key):
+                return next(values, end_closure) if key == "gripper_pos" else dict.__getitem__(self, key)
+
+        arm.get_state.side_effect = lambda: next(before, None) or Reading(closed)
     planner = Mock()
 
     def run(motion, label, **kwargs):
@@ -233,6 +245,33 @@ def test_with_let_go_off_a_grip_loss_stops_at_the_handle():
         scope["execute_open"](arm, planner, plan, fast=True)
     push._release.assert_not_called()
     assert saved.call_args.kwargs["door_open_deg"] == pytest.approx(82.0)
+
+
+@pytest.mark.parametrize("end_deg", [94.0, 82.0])  # the 12-09 losses: past HOOK_GRIP_CHECK_UNTIL_DEG
+def test_a_loosening_most_of_the_way_through_the_pull_is_not_a_loss(end_deg):
+    polls = (0.728, 0.80, 0.82, 0.82, 0.82)
+    scope, arm, planner, plan, push, saved = run_hook_pull(
+        True, 0.82, end_deg=end_deg, polls=polls, let_go=True, grip_until=70.0
+    )
+    assert scope["execute_open"](arm, planner, plan, fast=True)  # the pull ran to its end
+    assert planner.finished
+    grip = scope["LAST_CHECKS"]["grip"]
+    assert "lost" not in grip and grip["held"] and grip["loosened_unchecked"]["closure"] == pytest.approx(0.82)
+    assert "hook_grip_lost_deg" not in plan  # the open is judged by the angle the hand reached, as any other
+    assert plan["hook_short"] is (end_deg < 90.0)
+    push._release.assert_called_once_with(arm, early=True, hold=True)
+    assert saved.call_args.kwargs["door_open_deg"] == pytest.approx(end_deg)
+
+
+def test_a_loss_before_the_pull_is_most_of_the_way_still_stops_it():
+    polls = (0.728, 0.80, 0.82, 0.82, 0.82)
+    scope, arm, planner, plan, push, saved = run_hook_pull(
+        True, 0.82, end_deg=30.0, polls=polls, let_go=False, grip_until=70.0
+    )
+    with pytest.raises(GripLost, match="GRIP LOST with the door about 30 deg open"):
+        scope["execute_open"](arm, planner, plan, fast=True)
+    assert not planner.finished
+    push._release.assert_not_called()
 
 
 def test_the_jaws_closing_on_the_bar_marks_the_grasp():
@@ -463,6 +502,7 @@ def run_firm_pull(
         HOOK_LET_GO=False,
         HOOK_CLOSURE=0.82,
         HOOK_FORCE=0.15,
+        HOOK_GRIP_CHECK_UNTIL_DEG=None,
         HOOK_FIRM_DEG=8.0,
         HOOK_FIRM_SHORT_DEG=2.0,
         HOOK_RELAX_OPEN=0.04,

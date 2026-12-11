@@ -86,6 +86,10 @@ HOOK_FORCE = 0.15
 HOOK_FIRM_DEG = 0.0
 HOOK_FIRM_RANGE_DEG = (6.0, 30.0)  # what open_hook_firm_deg may be when it is not 0
 HOOK_FIRM_SHORT_DEG = 2.0  # the firm pull counts when the hand ends within this of HOOK_FIRM_DEG
+# Past this door angle (from the hand) the hook pull no longer judges its grip: the door is most of the way open, and
+# a bar loosening in the jaws there (12-09 at 82 and 94 deg, 12-10 at 84 deg) stopped the pull or failed an open the
+# hook was still carrying. A loosening after it is only logged; the open is judged by the angle the hand reached.
+HOOK_GRIP_CHECK_UNTIL_DEG = 70.0
 # The 2F-85 holds its squeeze when only the force setting drops (a current ceiling on a screw that does not back-drive),
 # so the jaws open this much of their travel (3.4 mm of gap) and close again at HOOK_FORCE, the arm still.
 HOOK_RELAX_OPEN = 0.04
@@ -1721,7 +1725,7 @@ def confirm_grasp(ai, *, hold_on_failure=False):
             raise GraspUnconfirmed(
                 f"Grasp unconfirmed (empty close, estimated gap {gap * 1000:.1f} mm). Gripper opened."
             )
-        raise Refused(
+        raise GraspUnconfirmed(
             f"Grasp unconfirmed (closure too wide or invalid, estimated gap {gap * 1000:.1f} mm). Gripper opened."
         )
 
@@ -1904,6 +1908,7 @@ def hook_firm_pull(ai, planner, plan, watch, rest):
         empty=HOOK_CLOSURE,
         angle=angle,
         force=watch.force,
+        quiet_from_deg=HOOK_GRIP_CHECK_UNTIL_DEG,
     )
     return light, relatched, position
 
@@ -2086,6 +2091,7 @@ def execute_open(ai, planner, plan, *, fast=False, on_contact=None):
             empty=HOOK_CLOSURE if hook and not firm else None,
             angle=lambda: model.df.sign * hand_angle(plan["door"], ai.get_state()["ee_pos"]),
             force=(lambda: np.linalg.norm(ai.ee_state().force)) if hasattr(ai, "ee_state") else None,
+            quiet_from_deg=HOOK_GRIP_CHECK_UNTIL_DEG if hook else None,
         )
     if confirm is not None:
         confirm("pull")
@@ -2126,7 +2132,7 @@ def execute_open(ai, planner, plan, *, fast=False, on_contact=None):
         if not np.isfinite(closure) or closure <= 0.2:
             say("  hook: the fingers reopened during the pull -- the hand is not holding the handle")
             return False
-        if watch.lost is not None or watch.is_empty(closure):
+        if watch.lost is not None or (not watch.ignores_end() and watch.is_empty(closure)):
             # the door file first: the angle the door had reached, so release_only backs off against it and a close
             # sees the door open, not the firm pull's HOOK_FIRM_DEG (12-09: a close refused at "open only ~8 deg")
             lost_deg = save_lost_door_angle(watch, inferred, model.df.sign)
@@ -2952,7 +2958,22 @@ def run(
             )
         except GraspUnconfirmed as first:
             if plan["cand"].get("hook") and not hook_fallback:  # the retry below plans the push-open
-                raise Refused(f"{first} The goal set hook_fallback false: no other open tried.") from first
+                # the jaws are open and off the bar: back out to the wrist look (the start pose), as the retry does,
+                # instead of leaving the hand at the handle
+                if on_contact is not None:
+                    on_contact(False)
+                try:
+                    retry_grasp_view(ai, planner, plan)
+                except Refused as e:
+                    raise Refused(
+                        f"{first} Going back to the start pose failed ({e}): the arm holds at the handle, the jaws "
+                        "open."
+                    ) from first
+                say(f"  {first} Back at the start pose.")
+                raise Refused(
+                    f"{first} The arm went back to the start pose; the door is closed. The goal set hook_fallback "
+                    "false: no other open tried."
+                ) from first
             say(f"  {first} Taking one new wrist look before trying again.")
             if on_contact is not None:
                 on_contact(False)  # the retreat, the new look and the way back in are free moves

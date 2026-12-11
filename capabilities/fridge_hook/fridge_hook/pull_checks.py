@@ -40,11 +40,16 @@ class GripWatch:
     `read()`: the gripper's position, 0 open to 1 closed. `closure`: what it read at the grasp. `empty`: the closure
     the jaws were sent to when that is short of 1 (the hook's partial close). `angle()`: the door's angle from the
     hand (deg), for the report. `force()`: the driver's hand force estimate (N), for the report only. Returns True --
-    stop the motion -- on a loss when `stop`; else it only records."""
+    stop the motion -- on a loss when `stop`; else it only records. `quiet_from_deg`: once `angle()` reaches this the
+    watch stops judging losses (the hook, most of the way through its pull, where a loose bar stopped opens that went on
+    to open the door); a loosening after it is only recorded (`late`)."""
 
-    def __init__(self, read, closure, *, stop=False, empty=None, angle=None, force=None, period_s=0.02):
+    def __init__(
+        self, read, closure, *, stop=False, empty=None, angle=None, force=None, period_s=0.02, quiet_from_deg=None
+    ):
         self.read, self.closure, self.stop, self.empty = read, float(closure), stop, empty
         self.angle, self.force, self.period_s = angle, force, period_s
+        self.quiet_from_deg, self.quiet_at, self.late = quiet_from_deg, None, None
         self.samples, self.highest, self.lost = 0, 0.0, None
         self.rest_force = self.peak_force = self.peak_force_deg = None
         self._over, self._next = 0, 0.0
@@ -78,9 +83,21 @@ class GripWatch:
         self._sample_force()
         over = position > self.closure + GRIP_LOST_MARGIN or self.is_empty(position)
         self._over = self._over + 1 if over else 0
+        if self.lost is None and self.quiet_at is None and self.quiet_from_deg is not None:
+            deg = self._angle()
+            if deg is not None and np.isfinite(deg) and abs(deg) >= self.quiet_from_deg:
+                self.quiet_at = abs(deg)
         if self.lost is None and self._over >= GRIP_LOST_SAMPLES:
-            self.lost = {"closure": position, "door_deg": self._angle()}
+            if self.quiet_at is None:
+                self.lost = {"closure": position, "door_deg": self._angle()}
+            elif self.late is None:
+                self.late = {"closure": position, "door_deg": self._angle()}
         return bool(self.stop and self.lost)
+
+    def ignores_end(self):
+        """Whether the pull's end skips its own empty-jaws check: the watch had stopped judging (quiet_from_deg) with
+        the grip held up to then."""
+        return self.lost is None and self.quiet_at is not None
 
     def _angle(self):
         try:
@@ -116,6 +133,10 @@ class GripWatch:
         }
         if self.lost is not None:
             out["lost"] = self.lost
+        if self.quiet_at is not None:
+            out["unchecked_from_deg"] = self.quiet_at
+        if self.late is not None:
+            out["loosened_unchecked"] = self.late
         if self.peak_force is not None:
             out.update(hand_force_rest_n=self.rest_force, hand_force_peak_n=self.peak_force)
             if self.peak_force_deg is not None:
@@ -135,9 +156,16 @@ class GripWatch:
             )
         if not self.held:
             return f"grip not verified: only {self.samples} gripper sample(s) during the pull"
-        return (
+        held = (
             f"grip held: jaws {self.closure:.3f} at the grasp, at most {self.highest:.3f} over {self.samples} samples"
         )
+        if self.quiet_at is None:
+            return held
+        late = ""
+        if self.late is not None:
+            at = "" if self.late["door_deg"] is None else f" at {abs(self.late['door_deg']):.0f} deg"
+            late = f"; the jaws loosened{at} ({self.late['closure']:.3f}), not counted"
+        return f"{held} (checked to {self.quiet_at:.0f} deg{late})"
 
 
 def arc_check(fit, radius_m):

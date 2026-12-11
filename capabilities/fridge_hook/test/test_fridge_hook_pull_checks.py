@@ -103,3 +103,34 @@ def test_modes_are_checked():
     assert C.mode("stop", "open_grip_check") == "stop"
     with pytest.raises(ValueError, match="open_grip_check"):
         C.mode("on", "open_grip_check")
+
+
+def test_a_loosening_late_in_the_hook_pull_neither_stops_it_nor_counts_as_lost():
+    angles = iter([40.0, 60.0, 72.0, 80.0, 84.0, 88.0, 90.0])
+    w, stops = watch(
+        [0.69, 0.69, 0.69, 0.69, 0.80, 0.98, 0.98],
+        0.69,
+        stop=True,
+        empty=1.0,
+        angle=lambda: next(angles, 90.0),
+        quiet_from_deg=70.0,
+    )
+    assert not any(stops) and w.lost is None and w.held
+    assert w.quiet_at == 72.0 and w.ignores_end()
+    assert w.late is not None and w.late["closure"] == pytest.approx(0.98)
+    assert "checked to 72 deg; the jaws loosened" in w.words() and "not counted" in w.words()
+    assert w.report()["unchecked_from_deg"] == 72.0 and "loosened_unchecked" in w.report()
+
+
+def test_a_loss_before_the_hook_pull_is_most_of_the_way_still_stops_it():
+    w, stops = watch(
+        [0.69, 0.69, 0.80, 0.98, 0.98], 0.69, stop=True, empty=1.0, angle=lambda: 40.0, quiet_from_deg=70.0
+    )
+    assert stops[-1] and w.lost is not None and w.quiet_at is None and not w.ignores_end()
+    assert "GRIP LOST with the door about 40 deg open" in w.words()
+
+
+def test_a_grip_held_past_the_angle_says_how_far_it_was_checked():
+    w, stops = watch([0.69] * 6, 0.69, stop=True, angle=lambda: 75.0, quiet_from_deg=70.0)
+    assert not any(stops) and w.held and w.late is None
+    assert w.words().endswith("(checked to 75 deg)")
