@@ -7,6 +7,8 @@ from types import SimpleNamespace
 import numpy as np
 from test_grab_container_ui_flow import NODE, FakeCtx, make_real, scope  # noqa: F401 (scope: the fixture)
 
+from grab_container import floor
+
 EE = [0.62, -0.10, 0.33, 0.0, 0.7071, 0.0, 0.7071]
 
 
@@ -25,6 +27,7 @@ def with_carry(scope):  # noqa: F811
     ]
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Capability")
     keep += [m for m in cls.body if isinstance(m, ast.FunctionDef) and m.name == "_carry"]
+    scope.update(floor=floor)
     exec(compile(ast.fix_missing_locations(ast.Module(body=keep, type_ignores=[])), str(NODE), "exec"), scope)
     scope["Capability"]._carry = scope.pop("_carry")
 
@@ -37,12 +40,12 @@ def grab_with(scope, preset_error, carry_errors=(), stream_stop=None, approach=(
     errors = list(carry_errors)
     arm.last_error = preset_error
 
-    def go_to_ee_pose(pos, quat, label="", **kw):
-        poses.append((np.asarray(pos), list(quat), label, kw))
-        if label == "carry" and errors:
-            arm.last_error = errors.pop(0)
-            return False
-        return True
+    def plan_to_pose(pos, quat, start, hold=0):
+        """cuRobo's plan to a carry pose; refused with the next of carry_errors when that is a planning error."""
+        poses.append((np.asarray(pos), list(quat), "carry", {"orientation_hold": hold}))
+        refused = bool(errors) and "PLANNING_FAILED" in errors[0]
+        message = errors.pop(0) if refused else ""
+        return SimpleNamespace(success=not refused, message=message, q=np.zeros((2, 7)), t=[0.0, 1.0])
 
     def stream_move(arm_, path, quat, speed, label, log, **kw):
         streamed.append((path, list(quat), speed, label))
@@ -51,7 +54,8 @@ def grab_with(scope, preset_error, carry_errors=(), stream_stop=None, approach=(
         return {}
 
     arm.go_to_preset = lambda *a, **kw: arm.presets.append((a, kw)) or not preset_error
-    arm.go_to_ee_pose = go_to_ee_pose
+    arm.plan_to_pose = plan_to_pose
+    node._run_plan = lambda plan, motion: errors.pop(0) if errors else ""
     arm.get_state = lambda: {"ee_pos": EE}
     real = scope["grasp"].grab
     scope["grasp"].grab = lambda *a, **kw: {**real(*a, **kw), "approach": list(approach)}

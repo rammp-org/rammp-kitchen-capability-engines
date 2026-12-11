@@ -55,6 +55,32 @@ def reason(raw, where="microwave"):
         return W.explain(inner)[1]
 
     rules = (
+        # the place the driver drives in
+        (
+            r"from the microwave ready pose: run",
+            lambda m: (
+                "The arm isn't reaching out for the microwave.",
+                "Run Manual Place in Microwave again.",
+            ),
+        ),
+        (
+            r"on the way home, the container placed",
+            lambda m: ("The tupperware is placed, but the arm couldn't go home.", "Move the arm clear by hand."),
+        ),
+        (
+            r"without it standing on anything",
+            lambda m: (
+                "The container didn't touch the bottom of the microwave, so the hand didn't let go.",
+                "Check that it's inside the microwave.",
+            ),
+        ),
+        (
+            r"microwave ready pose",
+            lambda m: (
+                "The arm didn't get to where the microwave is reached from.",
+                "Try Manual Place in Microwave again.",
+            ),
+        ),
         # before anything moved: setup, perception, planning
         (
             r"rosbag|run bag|RecordingError",

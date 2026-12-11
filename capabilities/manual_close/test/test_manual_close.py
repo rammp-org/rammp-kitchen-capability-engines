@@ -9,6 +9,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "shared/capability_ui"))
+sys.path.insert(0, str(ROOT / "shared/door_common"))
 sys.path.insert(0, str(ROOT / "capabilities/manual_close"))
 
 
@@ -99,7 +100,19 @@ class Log:
     def info(self, *_):
         pass
 
-    warning = info
+    warning = error = info
+
+
+class Driver:
+    """/set_contact_thresholds, in place of ContactThresholds._set: records each request with how many arm goals came
+    before it. `restore_ok` False: the driver refuses the default."""
+
+    def __init__(self, arm, restore_ok=True):
+        self.arm, self.restore_ok, self.calls = arm, restore_ok, []
+
+    def __call__(self, custom):
+        self.calls.append((custom, len(self.arm.goals)))
+        return (True, "ok") if custom is not None or self.restore_ok else (False, "refused")
 
 
 @pytest.fixture(autouse=True)
@@ -114,8 +127,14 @@ def cap(arm, ctx, orchestrated=True, instance_id="microwave_1"):
     c.cfg = dict(node.PARAMS, fridge_joints=[0.1] * 7)
     c.arm, c.instance_id, c.orchestrated = arm, instance_id, orchestrated
     c.get_logger = Log
+    c.driver = Driver(arm)
+    c._contact = node.ContactThresholds(c, arm)
+    c._contact._set = c.driver
     node.cancel_own_run = lambda _engine: setattr(ctx, "is_cancelled", True)
     return c
+
+
+RAISED = [30.0, 30.0, 22.0, 22.0, 9.0, 9.0, 9.0]
 
 
 def buttons(ctx):
@@ -211,3 +230,51 @@ def test_standalone_goes_out_and_ends_there():
     c = cap(arm, ctx, orchestrated=False)
     assert c.execute("microwave_manual_close", {}, ctx) == {"closed": False, "home": False}
     assert len(arm.goals) == 1 and ctx.updates == []
+
+
+def test_thresholds_raised_once_out_and_the_default_back_after_home():
+    arm, ctx = Arm(), Ctx(taps=["clear", "closed"])
+    c = cap(arm, ctx)
+    c.execute("microwave_manual_close", {}, ctx)
+    assert c.driver.calls == [(RAISED, 1), (None, 2)]  # raised after the move out, default after the move home
+
+
+@pytest.mark.parametrize(
+    "taps, arm",
+    [
+        ([("clear", "stop")], Arm()),  # Stop before anything moved
+        (["clear", "closed"], Arm(out=False)),  # the arm never got out
+    ],
+)
+def test_thresholds_untouched_until_the_arm_is_out(taps, arm):
+    ctx = Ctx(taps=taps)
+    c = cap(arm, ctx)
+    with pytest.raises((Cancelled, EngineError)):
+        c.execute("microwave_manual_close", {}, ctx)
+    assert c.driver.calls == []
+
+
+def test_the_default_comes_back_after_a_stop_on_closed():
+    arm, ctx = Arm(), Ctx(taps=["clear", ("closed", "stop")])
+    c = cap(arm, ctx)
+    with pytest.raises(Cancelled):
+        c.execute("fridge_manual_close", {}, ctx)
+    assert c.driver.calls == [(RAISED, 1), (None, 1)]
+
+
+def test_standalone_never_raises_them():
+    arm, ctx = Arm(), Ctx()
+    c = cap(arm, ctx, orchestrated=False)
+    c.execute("microwave_manual_close", {}, ctx)
+    assert c.driver.calls == []
+
+
+def test_a_refused_default_is_asked_for_again_at_the_next_start():
+    arm, ctx = Arm(), Ctx(taps=["clear", "closed"])
+    c = cap(arm, ctx)
+    c.driver.restore_ok = False
+    c.execute("microwave_manual_close", {}, ctx)
+    c.driver.restore_ok, ctx.taps = True, [("clear", "stop")]
+    with pytest.raises(Cancelled):
+        c.execute("microwave_manual_close", {}, ctx)
+    assert c.driver.calls == [(RAISED, 1), (None, 2), (None, 2)]

@@ -22,9 +22,9 @@ WORKDIR /module_ws
 RUN pip install --no-cache-dir pybullet==3.2.7
 
 # rammp_curobo_interfaces (the cuRobo planner's messages) is not in the base:
-# build it from the RAMMP-CuRobo v2.1.0 release (the table box and
+# build it from the RAMMP-CuRobo v2.2.0 release (the table box and
 # self.arm.set_obstacles need its UpdateScene) alongside the packages below.
-ADD https://github.com/rammp-org/RAMMP-CuRobo/archive/refs/tags/v2.1.0.tar.gz /tmp/curobo.tar.gz
+ADD https://github.com/rammp-org/RAMMP-CuRobo/archive/refs/tags/v2.2.0.tar.gz /tmp/curobo.tar.gz
 RUN mkdir -p src && tar -xzf /tmp/curobo.tar.gz -C src --strip-components=1 --wildcards '*/rammp_curobo_interfaces' && rm /tmp/curobo.tar.gz
 
 # The look's lid (perception/lid_net): grab_container's segmentation net and the ultralytics it runs with, pinned
@@ -35,9 +35,24 @@ RUN mkdir -p src && tar -xzf /tmp/curobo.tar.gz -C src --strip-components=1 --wi
 # which the net runs on.
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN pip freeze | grep -iE '^(torch|torchvision|numpy)==' > /tmp/keep.txt \
-    && pip install --no-cache-dir -c /tmp/keep.txt ultralytics==8.4.174 \
+    && pip install --no-cache-dir -c /tmp/keep.txt ultralytics==8.4.174 onnx==1.23.2 onnxslim==0.1.98 \
     && pip uninstall -y opencv-python \
     && rm /tmp/keep.txt
+
+# The lid net runs a TensorRT engine when one was built on the robot (perception/lid_net: engines are specific to
+# the machine and the TensorRT version, so none is in the image). TensorRT 10.3 runtime, builder and Python
+# bindings, as JetPack 6.2.1 ships them (L4T r36.4), as in grab_container's image; onnx and onnxslim above are
+# what the build exports through.
+ARG TRT_VERSION=10.3.0.30-1+cuda12.5
+RUN curl -fsSL https://repo.download.nvidia.com/jetson/jetson-ota-public.asc \
+        -o /etc/apt/trusted.gpg.d/jetson-ota-public.asc \
+    && echo "deb https://repo.download.nvidia.com/jetson/common r36.4 main" \
+        > /etc/apt/sources.list.d/nvidia-l4t-common.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        "libnvinfer10=${TRT_VERSION}" "libnvinfer-plugin10=${TRT_VERSION}" "libnvinfer-vc-plugin10=${TRT_VERSION}" \
+        "libnvonnxparsers10=${TRT_VERSION}" "python3-libnvinfer=${TRT_VERSION}" \
+    && rm -rf /var/lib/apt/lists/*
 # Never pip-install or download at run time: what the image has is what runs.
 ENV YOLO_AUTOINSTALL=false YOLO_OFFLINE=true YOLO_CONFIG_DIR=/tmp/ultralytics
 COPY capabilities/grab_container/models/food_container_brim_seg.pt /module_ws/models/food_container_brim_seg.pt
@@ -46,6 +61,15 @@ COPY capability_engine/ src/capability_engine/
 # capability_ui: the run's final notices (RunUI: Done, failed, Stopped; bounded waits) and the UI's line wrap,
 # shared with the other capabilities
 COPY shared/capability_ui/ src/capability_ui/
+# table_line_up: the chair's line-up with the table on the UI (ui_line_up_table), the shared guide, and
+# ramms_ui_tools for its frames, pinned as grab_container's (the floor box's lineup module); its dependencies are
+# here already (numpy, OpenCV, Pillow from ultralytics), so none are installed with it (pip's OpenCV would shadow
+# the system cv2)
+COPY shared/table_line_up/ src/table_line_up/
+RUN pip install --no-cache-dir --no-deps \
+    https://github.com/rammp-org/ramms-demo-ui-tools/archive/1f9e6b3b3e69b0be7b936cece005276cb75cd675.tar.gz
+# glibc's malloc keeps a frame's memory instead of faulting it in again every frame (ramms_ui_tools docs/performance.md)
+ENV MALLOC_MMAP_THRESHOLD_=33554432 MALLOC_TRIM_THRESHOLD_=268435456 MALLOC_TOP_PAD_=67108864
 COPY capabilities/box_opening/ src/box_opening/
 
 # /module_ws is an overlay on the base's /ros2_ws (the RAMMP interfaces); the

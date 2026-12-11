@@ -570,7 +570,7 @@ def lower(arm, model, descent, cfg, rec, log):
     return hold_q
 
 
-def open_to(arm, rec, log, position=RELEASE_OPEN):
+def open_to(arm, rec, log, position=RELEASE_OPEN, checkpoint=lambda: None):
     """Open the gripper to `position` (0 = fully open); Refused (hand NOT backed out) unless it gets within
     RELEASE_TOL of it (the command is sent twice at most, OPEN_WAIT_S each)."""
     rec.phase = "open"
@@ -582,6 +582,7 @@ def open_to(arm, rec, log, position=RELEASE_OPEN):
             pos = float(arm.gripper_state().position)
             if pos <= position + RELEASE_TOL:
                 break
+            checkpoint()
             time.sleep(0.05)
         if pos <= position + RELEASE_TOL:
             break

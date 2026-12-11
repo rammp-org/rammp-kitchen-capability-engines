@@ -15,6 +15,9 @@ presses Open the door (or Open anyway at any time).
   (`Front`): the handle, the door's outward normal (toward the chair), its hinge (none: the hinge is placed later) and
   height, in arm_mount.
 - Pinned in odom, the words (ParkModel) and the picture (ghost, top, gauges, arrow; `STYLES`): as the microwave's.
+- Lined up (node param `line_up_region`, on by default): wherever the hook plan library hooked the handle round the
+  reference (line_up_region.py: ParkModel's placement region), the words still steering to the reference. Off: within
+  the tolerance of the reference (`line_up_along_m` 5 cm, `line_up_across_m` 8 cm, `line_up_yaw_deg` 6 deg).
 
 The arm holds still at the start pose all along; nothing here moves it or the chair.
 """
@@ -48,7 +51,10 @@ from ramms_ui_tools.parking import (
     Tolerance,
     turn_level,
 )
+from ramms_ui_tools.placement import RegionSpot
 from ramms_ui_tools.render import Z_LAYER
+
+from . import line_up_region
 
 # floor_box: the scene camera, a box on the floor and a map (floor_box.py, #173's view); the rest on the wrist camera
 STYLES = ("ghost_top", "ghost", "top", "gauges", "arrow", "floor_box")
@@ -638,12 +644,27 @@ class Guide:
     """The guide's state: the reference front, the tracker, ParkModel, and the View for any instant."""
 
     def __init__(
-        self, ref: Front, T_base_arm, T_arm_cam, K, src_size, tolerance: Tolerance, odom, clock=time.monotonic
+        self,
+        ref: Front,
+        T_base_arm,
+        T_arm_cam,
+        K,
+        src_size,
+        tolerance: Tolerance,
+        odom,
+        clock=time.monotonic,
+        library=None,
     ):
+        """`library`: the hook plan library's handles (plan_library entries): lined up is wherever the open hooks
+        round the reference (line_up_region); None: within `tolerance` of the reference."""
         self.ref, self.T_base_arm, self.T_arm_cam, self.K = ref, np.asarray(T_base_arm), np.asarray(T_arm_cam), K
         self.width = ref.door_span()[1]
         self.ref_face = ref.face(self.T_base_arm, self.width)
         self.tolerance = tolerance
+        self.slices = None if library is None else line_up_region.slices(library)
+        self.region = None  # the library's region round the reference (_region)
+        self.anchor = None if library is None else line_up_region.anchor_of(ref, self.T_base_arm, self.width)
+        self.box_W = None  # with the library: the box to park inside (odom), round the reference
         self.tracker = Tracker(odom, clock)
         self.clock = clock
         self.model = None
@@ -680,12 +701,16 @@ class Guide:
             # the goal: base_link where the reference saw the face, i.e. the reference's chair moved onto this face
             goal = face_W.frame * self.ref_face.frame.inverse()
             self.goal_W = goal  # (the floor box's view draws its box there)
-            spot = spot_for(face_W, goal, self.tolerance)
+            spot, region = spot_for(face_W, goal, self.tolerance), None
+            if self.slices is not None:  # lined up wherever the open hooks; the words still steer to the reference
+                spot, region = None, RegionSpot(self._region(), self.anchor, aim="box")
+                self.box_W = region.box(face_W)
             self.model, self.model_face = (
                 ParkModel(
                     spot,
                     face_W,
                     FOOTPRINT,
+                    region=region,
                     task="open the door",
                     settle_s=0.6,
                     aim_deg=12.0,
@@ -696,6 +721,16 @@ class Guide:
                 face_W,
             )
         return self.model
+
+    def _region(self):
+        """The library's region round the reference, aimed at it: one region and one spot for the whole line-up. The
+        library slice nearest the reference's bar (0.328 m for its 0.336), not the looks': the looks' bar heights
+        (0.30-0.35 m on the robot) straddle the library's two, and the other slice (0.368 m) doesn't hold the reference,
+        so the guide would steer somewhere else than the ghost it draws."""
+        if self.region is None:
+            aim = line_up_region.placement_of(self.ref)
+            self.region, _ = line_up_region.region_for(self.slices, self.ref.handle[2], self.T_base_arm, FOOTPRINT, aim)
+        return self.region
 
     def _draw_face(self) -> Face:
         """The face the live outline is drawn from: the model's, or on its way there for GLIDE_S after a re-fix."""
@@ -737,18 +772,23 @@ class Guide:
             lb = live.moved(self.T_base_arm)
             a, b = lb.door_span(self.width)
             live_top = tuple(tuple((np.asarray(lb.handle) + lb.tangent() * s)[:2]) for s in (a, b))
-        return View(parking, self.target_px, live_px, self.target_top, live_top, self.crop, self.tolerance)
+        zone = getattr(parking, "zone", None)  # with the library: the words' tolerance there (the region's slack)
+        tolerance = self.tolerance if zone is None else zone.tolerance
+        return View(parking, self.target_px, live_px, self.target_top, live_top, self.crop, tolerance)
 
 
 # ---------------------------------------------------------------------------- the floor box's view
 
 
-def _box_overlay(parking, goal, tolerance, scene, src, pose, tf):
+def _box_overlay(parking, goal, tolerance, scene, src, pose, tf, box=None):
     """The floor_box style's frame for the scene image `src`: the box at `goal` (odom), its pixels by the camera's TF at
-    that image's stamp. `scene`: {"K", "box", "goal"}, the box rebuilt only when the goal moves."""
+    that image's stamp. `scene`: {"K", "box", "goal"}, the box rebuilt only when the goal moves. `box`: this box (odom)
+    instead (the library's region round the reference)."""
     from . import floor_box
 
-    if goal is not None and scene["goal"] is not goal:
+    if box is not None:
+        scene["box"], scene["goal"] = box, goal
+    elif goal is not None and scene["goal"] is not goal:
         scene["box"], scene["goal"] = floor_box.floor_box(goal, tolerance, FOOTPRINT), goal
     T_W_cam = None if src is None else tf("odom", src.header.frame_id, src.header.stamp)
     T_cam_W = None if T_W_cam is None else np.linalg.inv(T_W_cam)
@@ -805,12 +845,14 @@ def run(
     timeout_s: float,
     log,
     scene_topics=None,
+    library=None,
 ):
     """The line-up at the open's start pose, on the UI: until the person presses Open the door (or Open anyway).
     Returns whether the chair was lined up when they pressed. Raises Cancelled on Stop (ui), TimeoutError past
     `timeout_s`. `cam`: the open's WristCamera (grab(), sam3_detect(), tf_buffer, base_frame); `detector`: the open's
     handle detector (fridge_hook._door.open_door.MAKE_DETECTOR()). `scene_topics` (colour, camera_info): the scene
-    camera's, for the floor_box style, which shows it instead of the wrist camera (the measurement is the same)."""
+    camera's, for the floor_box style, which shows it instead of the wrist camera (the measurement is the same).
+    `library`: the hook plan library's handles: lined up wherever the open hooks round the reference (Guide)."""
     from ramms_ui_tools import ros as uiros
     from rclpy.time import Time
     from scipy.spatial.transform import Rotation
@@ -844,7 +886,8 @@ def run(
     if T_base_arm is None:
         log(f"line-up: no TF base_link <- {cam.base_frame}: gen_1_5's {T_BASE_ARM_GEN15}")
         T_base_arm = _T(*T_BASE_ARM_GEN15)
-    g = Guide(ref, T_base_arm, f["base_T_cam"], f["K"], (f["rgb"].shape[1], f["rgb"].shape[0]), tolerance, odom)
+    size = (f["rgb"].shape[1], f["rgb"].shape[0])
+    g = Guide(ref, T_base_arm, f["base_T_cam"], f["K"], size, tolerance, odom, library=library)
     boxed = guide_style == "floor_box"
     if boxed and not scene_topics:
         raise RuntimeError("line-up: the floor_box style needs the scene camera's topics")
@@ -870,8 +913,8 @@ def run(
             state["view"] = g.view(at=at) if at is not None else g.view()
             if not boxed:
                 return overlay(state["view"], guide_style)
-            goal = g.goal_W
-        return _box_overlay(state["view"].parking, goal, tolerance, scene, src, at or odom(), tf)
+            goal, box = g.goal_W, g.box_W
+        return _box_overlay(state["view"].parking, goal, tolerance, scene, src, at or odom(), tf, box)
 
     feed.set_overlay(frame)
     feed.start()

@@ -136,6 +136,16 @@ params:
   impedance_speed: 0.08
   # after closing: straight up this far (m), then the level line back out
   take_lift: 0.03
+  # the place the driver drives in: Get Ready's pose (rad, arm_joint_1..7), the held container in front of the chair at
+  # the height it goes into the microwave at. Per robot and microwave: found by hand on gen_1_5, 2026-12-10
+  drive_in_joints: [0.31241, 0.06458, -2.87107, -2.19911, 0.47124, 1.35438, -0.50265]
+  # ... then lowered at most this far (m), at this speed (m/s: the container meets the glass at it; over 0.03 is refused)
+  drive_in_lower_m: 0.08
+  drive_in_lower_speed: 0.015
+  # ... after letting go: once the driver reverses this far (m, from /base/odom), the arm retracts to "home"
+  # automatically (0 disables auto-retract); waited at most this long (s)
+  drive_in_retract_m: 0.25
+  drive_in_retract_timeout_s: 120.0
   # arm.*: every tunable of self.arm; see Parameters in docs/interface.md.
   "arm.dt": 0.02
   "arm.joint_speed": 0.85
@@ -198,7 +208,9 @@ subscribes:
   - /joint_states
   - /ee_state
   - /gripper_state
+  - /stream_status
   - /diagnostics
   - /rosout
   - /arm/robot_description
   - /microwave_place/sam3_overlay
+  - /base/odom

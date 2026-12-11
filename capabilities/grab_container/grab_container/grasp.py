@@ -25,15 +25,19 @@ radius must be the brim's (RING_RADIUS_M), which rejects partial and wrong masks
 """
 
 import math
+import threading
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, wait
 
 import cv2
 import numpy as np
-from capability_engine.arm import HOLD_FIXED, PoseTarget
+import rammp_arm
+from capability_engine.arm import HOLD_FIXED, PoseTarget, Refused
+from capability_engine.arm_messages import GripperTarget
 from scipy.spatial.transform import Rotation
 
-from . import gpd, stream
+from . import floor, gpd, stream
 
 GRAB_CLASS = "grabber"
 
@@ -90,6 +94,7 @@ GRIP_CLOSE = 1.0  # CLOSE stalls on the ring at the force ceiling
 GRIP_SPEED = 1.0
 GRIP_FORCE = 0.5  # force = motor-current ceiling, not a force setpoint
 GRIP_SETTLE_S = 2.0
+GRIP_MOVE_S = 1.5  # at most this long after the arm sets off, hybrid's fingers are at GRIP_OPEN from wherever they were
 BLEND_M = 0.02  # view -> pre-grasp -> grasp is one motion (go_to_ee_poses): the pre-grasp corner cut
 APPROACH_SPEED_SCALE = 0.6  # that approach's speed_scale; the free-space moves run at arm.go_to_speed_scale
 # ---- grab's routes from the view into the grasp:
@@ -114,16 +119,16 @@ HYBRID_STANDOFFS_M = (HYBRID_STANDOFF_M, 0.06, 0.04)
 # the chair's shake read 11-13 N on earlier streamed raises, so the raise alone stops at HYBRID_RAISE_STOP_FORCE_N.
 HYBRID_RAISE_M = 0.15
 HYBRID_RAISE_STOP_FORCE_N = 20.0
-# its average speed: twice the streamed route's raise (STREAM_RAISE_SPEED_MPS), 5 s for the 15 cm. A min-jerk move peaks
-# at 1.875x (5.6 cm/s); its peak acceleration (0.035 m/s^2) adds ~0.02 N on a held bowl, against the force stop above
+# its average speed: STREAM_MAX_MPS, 3 s for the 15 cm. A min-jerk move peaks
+# at 1.875x (9.4 cm/s); its peak acceleration (0.10 m/s^2) adds ~0.02 N on a held bowl, against the force stop above
 # (gen_1_5 2026-12-08 17:11: the raise read 14.7 N at 1.5 cm/s)
-HYBRID_RAISE_SPEED_MPS = 0.03
+HYBRID_RAISE_SPEED_MPS = 0.05
 # Where the brim's edge comes from: "gpd" (GPD in the gripper's plane, the ring detector when it finds no grasp) or
 # "ring" (the YOLO ring detector only)
 GRASP_SOURCES = ("ring", "gpd")  # the first is the default: GPD is opt-in until attended runs confirm it
 APPROACH_RADIUS_M = 0.10  # the fillet: large, so the default is as near one arc as the lines allow
 APPROACH_STRAIGHT_M = 0.04  # the approach's last straight stretch, square to the brim
-STREAM_APPROACH_SPEED_MPS = 0.02  # average; a min-jerk move peaks at 1.875x
+STREAM_APPROACH_SPEED_MPS = 0.03  # average; a min-jerk move peaks at 1.875x
 STREAM_RAISE_SPEED_MPS = 0.015
 STREAM_SPEED_SCALE = 1.0  # scales both streamed speeds above and stream.ROT_SPEED_RADPS
 # the fastest any streamed move may go on average, scaled: the approach at stream_speed_scale's limit 2.5 (3x, 6 cm/s,
@@ -133,7 +138,7 @@ STREAM_MAX_MPS = 0.05
 
 def check_stream_speed_scale(scale):
     """ValueError unless stream_speed_scale `scale` is in (0, the largest scale, to 0.01 rounded down, that keeps every
-    streamed move's average speed at most STREAM_MAX_MPS]: 1.66, with the hybrid raise the fastest."""
+    streamed move's average speed at most STREAM_MAX_MPS]: 1.0, with the hybrid raise the fastest."""
     name, fastest = max(
         [
             ("the streamed approach", STREAM_APPROACH_SPEED_MPS),
@@ -246,6 +251,9 @@ def detect_ring(camera, model, yaw_deg, checkpoint=lambda: None):
         raise Abort(f"frames disagree by {spread * 1000:.0f} mm (> {AGREE_M * 1000:.0f}) -- not grasping")
     return edge, {
         "radius": float(np.median([r for _, r, *_ in rings])),
+        # the brim's circle (median of the frames): any other point on it for the hybrid route's alternatives
+        "centre": np.median([c for c, *_ in rings], axis=0).tolist(),
+        "height": float(np.median([h for _, _, h, _ in rings])),
         "spread_m": spread,
         "fit_rms_m": max(rms for *_, rms in rings),
         "conf": min(confs),
@@ -394,6 +402,7 @@ def grab(
     get_model=None,
     gpd_threads=gpd.THREADS,
     checkpoint=lambda: None,
+    free_yaws=None,
     **motion,
 ):
     """Detect the ring from the view (the arm at tool position `view`), open to GRIP_OPEN, go into the
@@ -406,6 +415,8 @@ def grab(
 
     The brim's edge: locate_edge by `grasp_source` (GRASP_SOURCES), GPD round the coarse `container` point in the
     gripper's plane through `view`, or the ring detector (`model`, or `get_model()` only when it runs).
+    `free_yaws`: the approach yaws the table's free space leaves (None: not asked); hybrid's other brim points are
+    only those within half AROUND_STEP_DEG of one.
 
     mock (mock: true, mock_outcome: one MOCK_OUTCOME_CYCLE entry from node.py, or None): the SAME checks
     run, in the SAME order, as a real call -- `arm`'s own calls stay unconditional (ArmInterface is itself
@@ -469,7 +480,15 @@ def grab(
             checked,
         )
     if route == "hybrid":
-        return _grab_hybrid(arm, execute, log, progress, result, p_grasp, R, mock, mock_outcome, pace, held, motion)
+        points = None if not ring or "centre" not in ring else brim_points(ring, yaw_deg, edge, view)
+        if points is not None and free_yaws is not None:
+            near = []  # each other point's angle to the nearest free one
+            for _, yaw, _ in points[1:]:
+                near.append(min((abs((f - yaw + 180) % 360 - 180) for f in free_yaws), default=180.0))
+            points = points[:1] + [pt for pt, off in zip(points[1:], near, strict=True) if off <= AROUND_STEP_DEG / 2]
+        return _grab_hybrid(
+            arm, execute, log, progress, result, p_grasp, R, mock, mock_outcome, pace, held, motion, points
+        )
     quat_raise = Rotation.from_matrix(level(R)).as_quat()
     pre = p_grasp - PLANNED_STANDOFF_M * R[:, 2]
     through = [
@@ -626,44 +645,41 @@ _ROT_WEIGHT = 0.15  # rotation error's weight against position (m per rad), as r
 _SEED_WEIGHT = 0.001  # the pull toward each seed, as route_check.ToolModel._residual
 
 
-def _ik_many(model, p, R, seeds, lo, hi):
+def _ik_many(model, p, R, seeds, lo, hi, iterations=None):
     """IK on route_check.ToolModel from every row of `seeds` (n, 7) at once within [lo, hi]: the joints (n, 7) and
-    whether each row reached (p, R) within IK_POSITION_TOL_M / IK_ROTATION_TOL_RAD. Each row minimises
-    route_check.ToolModel._residual (position, weighted rotation, a small pull to its seed) by Levenberg-Marquardt
-    steps clipped to the bounds; all rows step together, so the cost is one numpy pass per step, not per seed."""
-    p = np.asarray(p, dtype=float)
-    target_inv = R.inv().as_matrix()
-    q = np.clip(np.asarray(seeds, dtype=float), lo + 1e-6, hi - 1e-6)
-    anchor = q.copy()
-    n = len(q)
+    whether each row reached (p, R), one for all or one per row, within IK_POSITION_TOL_M / IK_ROTATION_TOL_RAD. Each
+    row minimises route_check.ToolModel._residual (position, weighted rotation, a small pull to its seed) by
+    Levenberg-Marquardt steps clipped to the bounds; all rows step together, so the cost is one numpy pass per step, not
+    per seed, and a row that is done leaves the batch."""
+    q_all = np.clip(np.asarray(seeds, dtype=float), lo + 1e-6, hi - 1e-6)
+    n = len(q_all)
+    p_all = np.broadcast_to(np.asarray(p, dtype=float), (n, 3))
+    inv_all = np.broadcast_to(R.inv().as_matrix(), (n, 3, 3))
+    r_all = np.empty((n, 13))
     eye = np.eye(7)
 
-    def evaluate(q):
+    def evaluate(q, rows):
         position, rotation, linear, angular = model.fk_many(q)
         r = np.concatenate(
             (
-                position - p,
-                _ROT_WEIGHT * Rotation.from_matrix(rotation @ target_inv).as_rotvec(),
-                _SEED_WEIGHT * (q - anchor),
+                position - p_all[rows],
+                _ROT_WEIGHT * Rotation.from_matrix(rotation @ inv_all[rows]).as_rotvec(),
+                _SEED_WEIGHT * (q - anchor[rows]),
             ),
             axis=1,
         )
         J = np.concatenate(
-            (linear, _ROT_WEIGHT * angular, np.broadcast_to(_SEED_WEIGHT * eye, (n, 7, 7))),
+            (linear, _ROT_WEIGHT * angular, np.broadcast_to(_SEED_WEIGHT * eye, (len(q), 7, 7))),
             axis=1,
         )
         return r, J
 
-    def reached(r):
-        return (np.linalg.norm(r[:, :3], axis=1) <= IK_POSITION_TOL_M) & (
-            np.linalg.norm(r[:, 3:6], axis=1) <= _ROT_WEIGHT * IK_ROTATION_TOL_RAD
-        )
-
-    r, J = evaluate(q)
+    anchor, rows, q = q_all.copy(), np.arange(n), q_all.copy()
+    r, J = evaluate(q, rows)
     cost = np.einsum("ij,ij->i", r, r)
     damping = np.full(n, 1e-2)
     done = np.zeros(n, dtype=bool)
-    for _ in range(IK_ITERATIONS):
+    for _ in range(IK_ITERATIONS if iterations is None else iterations):
         JT = J.transpose(0, 2, 1)
         JTJ = JT @ J
         g = (JT @ r[:, :, None])[:, :, 0]
@@ -673,7 +689,7 @@ def _ik_many(model, p, R, seeds, lo, hi):
         A = np.where(both, JTJ + damping[:, None, None] * (JTJ * eye + 1e-9 * eye), eye)
         step = -np.linalg.solve(A, np.where(free, g, 0.0)[:, :, None])[:, :, 0]
         q_new = np.clip(q + step, lo, hi)
-        r_new, J_new = evaluate(q_new)
+        r_new, J_new = evaluate(q_new, rows)
         cost_new = np.einsum("ij,ij->i", r_new, r_new)
         better = (cost_new < cost) & ~done
         q[better], r[better], J[better] = q_new[better], r_new[better], J_new[better]
@@ -686,7 +702,16 @@ def _ik_many(model, p, R, seeds, lo, hi):
         done |= damping >= 1e7
         if done.all():
             break
-    return q, reached(r)
+        if 4 * done.sum() >= len(rows):
+            q_all[rows[done]], r_all[rows[done]] = q[done], r[done]
+            keep = ~done
+            rows, q, r, J, cost, damping = rows[keep], q[keep], r[keep], J[keep], cost[keep], damping[keep]
+            done = np.zeros(len(rows), dtype=bool)
+    q_all[rows], r_all[rows] = q, r
+    reached = (np.linalg.norm(r_all[:, :3], axis=1) <= IK_POSITION_TOL_M) & (
+        np.linalg.norm(r_all[:, 3:6], axis=1) <= _ROT_WEIGHT * IK_ROTATION_TOL_RAD
+    )
+    return q_all, reached
 
 
 def ik_near(model, p, quat, q_ref, seeds=PRE_SEEDS, rng=None, j2_max_deg=None, spread=0.6):
@@ -730,37 +755,282 @@ def nearest_pre(model, pre, quat, q_now, seeds=PRE_SEEDS, rng=None):
     return found
 
 
-def _grab_hybrid(arm, execute, log, progress, result, p_grasp, R, mock, mock_outcome, pace, held, motion):
-    """grab's hybrid route: cuRobo to the pre-grasp (a joint goal, nearest_pre at the longest of HYBRID_STANDOFFS_M
-    that has one), a streamed straight push into the grasp, close, and a streamed raise HYBRID_RAISE_M straight up with
-    the tool as it gripped. A refused plan or a stop on the push holds where the arm is; a stop on the raise holds the
+# The hybrid route's alternatives when the brim point it aims at has no pre-grasp cuRobo plans (the view near the
+# brim: 8 cm back from it is behind the hand, or the arm can't fold there): other points round the same circle,
+# AROUND_STEP_DEG apart up to AROUND_MAX_DEG either side of the approach; the first one first, then the nearest the hand
+AROUND_STEP_DEG = 15.0
+AROUND_MAX_DEG = 90.0
+OPTION_SEEDS = 24  # IK seeds for the detected brim point
+ALTERNATIVE_SEEDS = 16  # ... and per brim point for the others, all in ONE batch (_ik_many), solved while cuRobo plans
+#   the detected point's
+OPTION_ITERATIONS = 30  # the pre-grasps' IK steps: more find the same ones, only later
+PUSH_MAX_CHANGE_DEG = 30.0  # the grasp's joints within this of the pre-grasp's: the straight push stays on that shape
+# cuRobo, in the background
+_BACKGROUND = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pre-grasp search")
+_ALTERNATIVES = ThreadPoolExecutor(max_workers=1, thread_name_prefix="brim points IK")  # ... and the other points' IK
+SEARCH_BEAT_S = 20.0  # s: while the search is still planning, progress this often
+
+
+def brim_points(ring, yaw_deg, edge, tool):
+    """[(around offset deg, approach yaw deg, brim edge xyz)] round the detected circle (`ring`: detect_ring's evidence,
+    its centre, radius and height), AROUND_STEP_DEG apart within AROUND_MAX_DEG of `yaw_deg`: the detected `edge`
+    (offset 0) first, then the rest by their distance from the hand (`tool`, its position), nearest first."""
+    c, r, h = np.asarray(ring["centre"], dtype=float), float(ring["radius"]), float(ring["height"])
+    others = []
+    n = int(round(AROUND_MAX_DEG / AROUND_STEP_DEG))
+    for k in range(-n, n + 1):
+        if k == 0:
+            continue
+        yaw = yaw_deg + k * AROUND_STEP_DEG
+        a = grasp_orientation(yaw)[:2, 2]
+        others.append((k * AROUND_STEP_DEG, yaw, np.r_[c - r * a / np.linalg.norm(a), h]))
+    tool = np.asarray(tool, dtype=float)
+    others.sort(key=lambda o: (float(np.linalg.norm(o[2] - tool)), abs(o[0])))
+    return [(0.0, float(yaw_deg), np.asarray(edge, dtype=float)), *others]
+
+
+def pre_grasp_options(model, points, q_now, standoffs=HYBRID_STANDOFFS_M, seeds=OPTION_SEEDS, rng=None):
+    """The brim points (brim_points) that have a pre-grasp, in their order: for each, the longest of `standoffs` whose
+    pre-grasp has IK joints in the grabbing shape (J2 <= PRE_J2_MAX_DEG, within PRE_LIMIT_DEG) within PRE_MAX_CHANGE_DEG
+    of `q_now` (the nearest), and whose grasp is reached from them within PUSH_MAX_CHANGE_DEG (the push stays on that
+    shape). All the points solved together, one _ik_many batch per push length, the longest first: a shorter one only
+    for the points that have none yet.
+    [dict(around, yaw, p_grasp, R, standoff, q_pre, change)]."""
+    rng = np.random.default_rng(0) if rng is None else rng
+    hi = np.radians(PRE_LIMIT_DEG).copy()
+    lo = -hi
+    hi[1] = min(hi[1], np.radians(PRE_J2_MAX_DEG))
+    q_now = np.asarray(q_now, dtype=float)
+    span_lo, span_hi = np.where(np.isfinite(lo), lo, -np.pi), np.where(np.isfinite(hi), hi, np.pi)
+    aims = [grasp_targets(edge, yaw)[1::2] for _, yaw, edge in points]  # (grasp position, rotation)
+    found = {}  # point -> its option
+
+    def seed(k):
+        if k == 0:
+            return q_now
+        return q_now + rng.normal(0.0, 0.6, 7) if k < seeds * 2 // 3 else rng.uniform(span_lo, span_hi)
+
+    for s in standoffs:
+        left = [i for i in range(len(points)) if i not in found]
+        if not left:
+            break
+        starts = [seed(k) for _ in left for k in range(seeds)]
+        p, R = np.array([aims[i][0] for i in left]), np.array([aims[i][1] for i in left])
+        pre = np.repeat(p - s * R[:, :, 2], seeds, axis=0)
+        rot = Rotation.from_matrix(np.repeat(R, seeds, axis=0))
+        q, ok = _ik_many(model, pre, rot, np.array(starts), lo, hi, OPTION_ITERATIONS)
+        q, ok = q.reshape(len(left), seeds, 7), ok.reshape(len(left), seeds)
+        change = np.where(ok, np.max(np.abs(_wrap(q - q_now)), axis=2), np.inf)
+        nearest = np.argmin(change, axis=1)
+        near = [n for n in range(len(left)) if change[n, nearest[n]] <= np.radians(PRE_MAX_CHANGE_DEG)]
+        if not near:
+            continue
+        q_pre = np.array([q_now + _wrap(q[n, nearest[n]] - q_now) for n in near])
+        # the pushes: the grasp's IK from each pre-grasp found (one seed each)
+        q_grasp, ok = _ik_many(model, p[near], Rotation.from_matrix(R[near]), q_pre, lo, hi)
+        turned = np.max(np.abs(_wrap(q_grasp - q_pre)), axis=1)
+        for m, n in enumerate(near):
+            if ok[m] and turned[m] <= np.radians(PUSH_MAX_CHANGE_DEG):
+                around, yaw, _ = points[left[n]]
+                found[left[n]] = dict(
+                    around=around,
+                    yaw=yaw,
+                    p_grasp=p[n],
+                    R=R[n],
+                    standoff=s,
+                    q_pre=[float(x) for x in q_pre[m]],
+                    change=float(change[n, nearest[n]]),
+                )
+    return [found[i] for i in sorted(found)]
+
+
+LINE_STEP_M = 0.01  # the push and the lift are solved at points this far apart ...
+LINE_STEP_MAX_DEG = 10.0  # ... and neighbours further apart than this in a joint are not one smooth move
+
+
+def _line_joints(model, q, start, end, R):
+    """The arm's joints along straight lines, the tool's rotation kept, as the streamed moves go: from `start` (m, 3),
+    where it is at joints `q` (m, 7), to `end` (m, 3), rotations `R` (m, 3, 3). One batch for every point of every line.
+    A list of (n, 7) arrays, None for a line the arm can't follow."""
+    q, start, end, R = (np.asarray(a, dtype=float) for a in (q, start, end, R))
+    hi = np.radians(PRE_LIMIT_DEG)
+    n = max(1, int(np.ceil(np.max(np.linalg.norm(end - start, axis=1)) / LINE_STEP_M)))
+    part = np.arange(1, n + 1)[None, :, None] / n
+    goals = start[:, None] + (end - start)[:, None] * part
+    at, ok = _ik_many(
+        model, goals.reshape(-1, 3), Rotation.from_matrix(np.repeat(R, n, axis=0)), np.repeat(q, n, axis=0), -hi, hi
+    )
+    at, ok = at.reshape(len(q), n, 7), ok.reshape(len(q), n)
+    lines = [np.vstack([a, b]) for a, b in zip(q, at, strict=True)]
+    smooth = [np.degrees(np.max(np.abs(_wrap(np.diff(x, axis=0))))) <= LINE_STEP_MAX_DEG for x in lines]
+    return [x if o.all() and s else None for x, o, s in zip(lines, ok, smooth, strict=True)]
+
+
+def _add_pick_ups(model, options):
+    """`options` (pre_grasp_options), each with the joints of its pick-up: at the grasp (q_grasp, None when there are
+    none), on the push (from the grasp back to the pre-grasp) and on the lift (None: the arm can't follow it). All of
+    them solved together."""
+    if not options:
+        return options
+    hi = np.radians(PRE_LIMIT_DEG)
+    p = np.array([o["p_grasp"] for o in options], dtype=float)
+    R = np.array([o["R"] for o in options], dtype=float)
+    back = np.array([o["standoff"] for o in options])[:, None] * R[:, :, 2]
+    q, ok = _ik_many(model, p, Rotation.from_matrix(R), np.array([o["q_pre"] for o in options], dtype=float), -hi, hi)
+    m = len(options)
+    lines = _line_joints(
+        model,
+        np.vstack([q, q]),
+        np.vstack([p, p]),
+        np.vstack([p - back, p + [0.0, 0.0, HYBRID_RAISE_M]]),
+        np.concatenate([R, R]),
+    )
+    for i, o in enumerate(options):
+        o.update(q_grasp=q[i] if ok[i] else None, push=lines[i], lift=lines[m + i])
+    return options
+
+
+def _pick_up_low(o):
+    """Why option `o`'s pick-up (_add_pick_ups) may not be done, or None: the hand under the lowest point it has at the
+    grasp itself (floor.py), which is put in `o`, on the push or the lift."""
+    if o["q_grasp"] is None:
+        return "no joints for the pick-up itself"
+    if o["push"] is None or o["lift"] is None:
+        return "no joints for the straight push and lift"
+    R = np.asarray(o["R"], dtype=float)
+    ahead = np.r_[R[:2, 2] / np.linalg.norm(R[:2, 2]), 0.0]
+    o["floor"] = dict(
+        z=floor.hand_low(o["q_grasp"], GRIP_OPEN)[0],
+        container=(np.asarray(o["p_grasp"], dtype=float) + floor.BASE_AHEAD_M * ahead).tolist(),
+    )
+    try:
+        with floor.Floor(**o["floor"]) as lowest:
+            lowest.check(o["push"][::-1], GRIP_OPEN, "the push")
+            lowest.check(o["lift"], 1.0, "the lift", floor.held_points(R))
+    except floor.TooLow as e:
+        return str(e)
+    return None
+
+
+def _way_low(o, plan, gripper):
+    """Why cuRobo's `plan` to option `o`'s pre-grasp may not run, or None: the hand under o's floor (_pick_up_low). The
+    fingers go from `gripper` (where they are now) to GRIP_OPEN as the arm sets off: its first GRIP_MOVE_S is checked at
+    both. Wider open they hang lower."""
+    setting_off = np.asarray(plan.t, dtype=float) <= GRIP_MOVE_S * float(rammp_arm.GO_TO_SPEED_SCALE)
+    n = min(int(np.count_nonzero(setting_off)) + 1, len(plan.q))  # ... to the first point after it
+    try:
+        with floor.Floor(**o["floor"]) as lowest:
+            lowest.check(plan.q[:n], gripper, "the start of the way to the brim")
+            lowest.check(plan.q, GRIP_OPEN, "the way to the brim")
+    except floor.TooLow as e:
+        return str(e)
+    return None
+
+
+def _grab_hybrid(arm, execute, log, progress, result, p_grasp, R, mock, mock_outcome, pace, held, motion, points=None):
+    """grab's hybrid route: cuRobo to the pre-grasp (a joint goal), a streamed straight push into the grasp, close, and
+    a streamed raise HYBRID_RAISE_M straight up with the tool as it gripped. The pre-grasp: of the brim `points`
+    (brim_points: the detected one first, then the others round the brim nearest the hand; None: the detected one only)
+    those with one (pre_grasp_options: solved together, the longest of HYBRID_STANDOFFS_M each) are tried in that order
+    until one's pick-up and cuRobo's way to it stay over the floor: a refused one (the arm not moved) goes on to the
+    next. A move that fails once started, or a stop on the push, holds where the arm is; a stop on the raise holds the
     grip where it stopped."""
     quat = Rotation.from_matrix(R).as_quat()
-    pre, q_pre, change = p_grasp - HYBRID_STANDOFF_M * R[:, 2], None, None
+    pre, options, change, standoff = p_grasp - HYBRID_STANDOFF_M * R[:, 2], None, None, HYBRID_STANDOFF_M
+    alternatives_done, model, t0 = points is None, None, time.monotonic()
     if execute and not mock:
-        # the pre-grasp's joints nearest the view's (a joint goal for cuRobo), at the longest push that has one
         from . import route_check  # route_check imports this module
 
-        t0, model, why = time.monotonic(), route_check.ToolModel(arm.robot_description()), None
-        for standoff in HYBRID_STANDOFFS_M:
-            try:
-                pre = p_grasp - standoff * R[:, 2]
-                q_pre, change = nearest_pre(model, pre, quat, arm.raw_joints())
-                break
-            except Abort as e:
-                why = e
-        if q_pre is None:
-            if "none solved" in str(why):  # no IK at all at any push: the elbow cannot fold that far
-                raise Abort(
-                    f"approach: the container is too close to reach with the gripper this level (grab point "
-                    f"{np.linalg.norm(np.asarray(p_grasp)[:2]):.2f} m from the arm; about 0.70 m is needed) -- move it "
-                    "further out -- HOLDING HERE"
-                )
-            raise why
+        model = route_check.ToolModel(arm.robot_description())
+        if points is None:
+            points = [(0.0, float(np.degrees(np.arctan2(R[1, 2], R[0, 2]))), None)]
+            options = []
+            for s in HYBRID_STANDOFFS_M:  # the detected point only (no circle: GPD's grasp): as before
+                try:
+                    q_pre, change = nearest_pre(model, p_grasp - s * R[:, 2], quat, arm.raw_joints())
+                    options = [
+                        dict(around=0.0, yaw=points[0][1], p_grasp=p_grasp, R=R, standoff=s, q_pre=q_pre, change=change)
+                    ]
+                    break
+                except Abort:
+                    continue
+        else:  # the detected point first (fast); the others only when it has none (more below, if cuRobo refuses it)
+            options = pre_grasp_options(model, points[:1], arm.raw_joints())
+            if not options:
+                options = pre_grasp_options(model, points[1:], arm.raw_joints(), seeds=ALTERNATIVE_SEEDS)
+                alternatives_done = True
+        if not options:
+            log(
+                f"approach: no pre-grasp on any of {len(points)} brim points, pushes "
+                f"{', '.join(f'{s * 100:.0f}' for s in HYBRID_STANDOFFS_M)} cm (grab point "
+                f"{np.linalg.norm(np.asarray(p_grasp)[:2]):.2f} m from the arm; about 0.70 m is needed)"
+            )
+            raise Abort("approach: the arm can't reach the brim this close -- move it further out -- HOLDING HERE")
         log(
-            f"pre-grasp {standoff * 100:.0f} cm back, joints (deg) {np.round(np.degrees(q_pre)).astype(int).tolist()}, "
-            f"at most {np.degrees(change):.0f} deg from the view ({time.monotonic() - t0:.1f} s)"
+            f"pre-grasps: {len(options)} ({time.monotonic() - t0:.2f} s)"
+            f"{'' if alternatives_done else ' for the detected brim point'}"
+            "; in order: "
+            + ", ".join(
+                f"{o['around']:+.0f} deg ({o['standoff'] * 100:.0f} cm, {np.degrees(o['change']):.0f} deg)"
+                for o in options
+            )
         )
+
+    quit_search = threading.Event()  # this grab ended some other way: the search stops at its next brim point
+
+    def others(q_now):
+        return _add_pick_ups(model, pre_grasp_options(model, points[1:], q_now, seeds=ALTERNATIVE_SEEDS))
+
+    def search(options, alternatives_done):
+        """The brim points' pre-grasps in order until cuRobo plans a way to one that stays over the floor (in the
+        background). Every point is tried, with no time limit on the whole search (each plan has
+        arm.PLAN_TIMEOUT_S; a Stop ends it). A point whose push or lift goes under the floor (_pick_up_low) costs no
+        cuRobo plan."""
+        # cuRobo asked directly (plan_to_joints: nothing moves while it plans), then exactly the plan it returned runs
+        # (execute_joint_trajectory)
+        refused, k, t_plan, options = [], 0, time.monotonic(), _add_pick_ups(model, list(options))
+        gripper = float(arm.gripper_state().position)
+        # the other brim points' IK (this process's CPU) solved while cuRobo (the planner's GPU) plans the first: ready
+        # at once if it is refused
+        alternatives = None if alternatives_done else _ALTERNATIVES.submit(others, arm.raw_joints())
+        while True:
+            if k == len(options) and alternatives is not None:  # the detected point refused: the others, one batch
+                t1 = time.monotonic()
+                more, alternatives = alternatives.result(), None
+                options += more
+                log(
+                    f"pre-grasps round the brim: {len(more)} of {len(points) - 1} other points have one "
+                    f"(waited {time.monotonic() - t1:.2f} s: solved alongside cuRobo); in order: "
+                    + ", ".join(f"{m['around']:+.0f} deg ({m['standoff'] * 100:.0f} cm)" for m in more)
+                )
+            if k == len(options) or quit_search.is_set():
+                break
+            o, t1 = options[k], time.monotonic()
+            k += 1
+            who, why, planning = "the floor", _pick_up_low(o), 0.0
+            if why is None:
+                t2 = time.monotonic()
+                plan = arm.plan_to_joints(o["q_pre"], arm.raw_joints())
+                planning = time.monotonic() - t2
+                if not plan.success or len(plan.q) < 2:
+                    who, why = "cuRobo", plan.message
+                else:
+                    why = _way_low(o, plan, gripper)
+            took = f"cuRobo {planning:.2f} s, checks {time.monotonic() - t1 - planning:.2f} s"
+            if why is None:
+                log(
+                    f"approach: cuRobo planned the pre-grasp at {o['around']:+.0f} deg round the brim ({took}), "
+                    f"{time.monotonic() - t_plan:.2f} s in all ({len(refused)} refused before it)"
+                )
+                return o, plan
+            refused.append(f"{o['around']:+.0f} deg: {why}")
+            log(f"approach: {who} refused the pre-grasp at {o['around']:+.0f} deg round the brim ({why}) -- {took}")
+        log(
+            f"approach: no safe way to the pre-grasp of any of the {len(refused)} brim points tried in "
+            f"{time.monotonic() - t_plan:.1f} s (" + "; ".join(refused) + ")"
+        )
+        raise Abort("approach: no safe way to the brim from here -- move the container -- HOLDING HERE")
+
     push = stream.FilletPath(pre, None, p_grasp)
     result["approach_path"] = {"planned_to_pre_grasp": True, "push_m": push.length}
     if not execute:
@@ -773,21 +1043,58 @@ def _grab_hybrid(arm, execute, log, progress, result, p_grasp, R, mock, mock_out
             f"{push.length * 100:.1f} cm, streamed raise {HYBRID_RAISE_M * 100:.0f} cm"
         )
         return result
-    progress("grasp", 10.0, "opening")
-    arm.gripper(GRIP_OPEN, timeout_s=GRIP_SETTLE_S, force=GRIP_FORCE, speed=GRIP_SPEED)
+    searched = None if options is None else _BACKGROUND.submit(search, options, alternatives_done)
     pace()
-    progress("approach", 25.0, "view -> pre-grasp, planned")
+    progress("approach", 25.0, "view -> pre-grasp, planning")
+    # the fingers go to GRIP_OPEN as the arm sets off for the pre-grasp, not before it: the arm doesn't stand still for
+    # them. The move ends once they have stopped too, so the push starts with them there.
+    fingers = GripperTarget(GRIP_OPEN, force=GRIP_FORCE, speed=GRIP_SPEED)
     if mock_outcome is not None and mock_outcome.step == "approach":
         raise Abort(mock_outcome.message)
-    if q_pre is None:  # mock
-        ok = arm.go_to_ee_pose(pre, quat, "approach: view -> pre-grasp", **motion)
+    if options is None:  # mock
+        if not arm.go_to_ee_pose(pre, quat, "approach: view -> pre-grasp", gripper=fingers, **motion):
+            raise Abort(f"approach: {arm.last_error} -- HOLDING HERE")
     else:
         # a joint goal: a pose goal let cuRobo take another IK solution, and the wrist spun ~180 deg (J5, J7) right
-        # before the push (gen_1_5 2026-12-07 plswork)
-        ok = arm.go_to_joint_config(q_pre, "approach: view -> pre-grasp", **motion)
-    if not ok:
-        raise Abort(f"approach: {arm.last_error} -- HOLDING HERE")
+        # before the push (gen_1_5 2026-12-07 plswork). The brim points in order until cuRobo plans one.
+        # while it plans: progress, which keeps the orchestrator from ending a quiet action (120 s)
+        try:
+            while not wait([searched], timeout=SEARCH_BEAT_S).done:
+                progress("approach", 25.0, "view -> pre-grasp, still planning")
+        except BaseException:  # this grab ended some other way: so does the search, at its next brim point
+            quit_search.set()
+            wait([searched])
+            raise
+        o, plan = searched.result()
+        try:
+            run = arm.execute_joint_trajectory(
+                rammp_arm.JOINTS,
+                zip(plan.t, plan.q, plan.qd, strict=True),
+                speed_scale=float(rammp_arm.GO_TO_SPEED_SCALE),  # as a go_to goal's (arm.go_to_speed_scale)
+                gripper=fingers,
+                **motion,
+            )
+        except Refused as e:
+            raise Abort(f"approach: the driver refused the pre-grasp move ({e}) -- HOLDING HERE") from e
+        if run.error_code != 0:
+            raise Abort(f"approach: {run.error_string or run.error_code} -- HOLDING HERE")
+        p_grasp, R, standoff = np.asarray(o["p_grasp"], dtype=float), o["R"], o["standoff"]
+        quat, pre = Rotation.from_matrix(R).as_quat(), p_grasp - standoff * R[:, 2]
+        result.update(
+            grasp_point=p_grasp.tolist(),
+            approach=R[:, 2].tolist(),
+            around_deg=o["around"],
+            floor=o["floor"],
+            grasp_rotation=np.asarray(R).tolist(),
+        )
+        log(
+            f"pre-grasp at {o['around']:+.0f} deg round the brim, {standoff * 100:.0f} cm back, joints (deg) "
+            f"{np.round(np.degrees(o['q_pre'])).astype(int).tolist()}, at most {np.degrees(o['change']):.0f} deg from "
+            f"the view; grab point {np.round(p_grasp, 3).tolist()}"
+        )
     pace()
+    push = stream.FilletPath(pre, None, p_grasp)
+    result["approach_path"] = {"planned_to_pre_grasp": True, "push_m": push.length}
     progress("approach", 45.0, f"pre-grasp -> grasp, a {push.length * 100:.0f} cm streamed push", pausable=False)
     try:
         result["approach_stream"] = (
