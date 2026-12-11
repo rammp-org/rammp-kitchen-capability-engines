@@ -212,10 +212,10 @@ class FakeCurobo:
         self.q = np.asarray(points[-1][1], float)
         return types.SimpleNamespace(error_code=0, error_string="", final_error=np.zeros(7))
 
-    def gripper(self, position, timeout_s=4.0, force=None, *, speed=None):
+    def gripper(self, position, timeout_s=4.0, force=None, *, speed=None, open_threshold=None):
         self.grips.append((position, force, speed))
         self.gripper_pos = 0.8 if position > 0.5 else 0.0
-        return True
+        return True if open_threshold is None else self.gripper_pos <= open_threshold
 
 
 def _events_now(events, on_error):

@@ -441,6 +441,31 @@ def test_the_open_does_not_back_off_while_the_gripper_is_still_closed(fridge):
     assert len(arm.sent) == 2  # the approach and the swing: no back-off with the hand on the handle
 
 
+def test_jaws_that_open_late_are_waited_for_and_the_open_backs_off(fridge):
+    # 12-10 22:30: the stream judged the fingers still before they moved (the door's load on the
+    # bar); they opened on the latched command after the open had refused, the hand at the handle
+    arm, planner, _ = fridge
+    grip = arm.gripper
+    late = []
+
+    def slow(position, *a, open_threshold=None, **kw):
+        grip(position, *a, **kw)
+        if (
+            position == 0.0 and len(arm.sent) >= 2 and open_threshold is None
+        ):  # after the swing: not open yet
+            arm.gripper_pos = 0.8
+            return True
+        if open_threshold is not None:  # the wait for the jaws: they get there
+            late.append(open_threshold)
+            arm.gripper_pos = 0.0
+        return True if open_threshold is None else arm.gripper_pos <= open_threshold
+
+    arm.gripper = slow
+    open_door.run(arm, planner, True, push=False, around=False, swing_deg=60)
+    assert late == [push_open.RELEASED]  # one wait, after the stream stopped with the jaws closed
+    assert len(arm.sent) == 3  # the approach, the swing and the back-off
+
+
 def test_the_open_refuses_a_pull_that_leaves_nothing_to_push(fridge):
     arm, planner, _ = fridge
     with pytest.raises(dc.Refused, match="too little to push"):

@@ -916,17 +916,38 @@ def hold_measured(ai):
     return True
 
 
+RELEASED = 0.2  # the jaws count as off the handle at or below this (0 open, 1 closed)
+
+
+def _released(ai, opened):
+    """(whether the gripper reads open, its position) after a gripper command that returned `opened`."""
+    state = ai.gripper_state() if opened is not False and hasattr(ai, "gripper_state") else None
+    position = float(state.position if state is not None else ai.get_state()["gripper_pos"])
+    ok = opened is not False and (state is None or state.present) and 0.0 <= position <= RELEASED
+    return ok, position
+
+
 def _release(ai, *, early=False, hold=False):
     """Open the gripper, slowly, the hand still (the swing has stopped at its angle). Refused if the gripper's own
-    reported position (its joint state, not a camera) still says closed after the command: backing off then would drag
-    the door. `hold`: a hook's release, which holds the measured joints first when HOLD_BEFORE_RELEASE is set."""
+    reported position (its joint state, not a camera) still says closed: backing off then would drag the door. `hold`:
+    a hook's release, which holds the measured joints first when HOLD_BEFORE_RELEASE is set.
+
+    The open command streams until the fingers look still, judged 0.5 s after it starts. Jaws that start late (12-10
+    22:30, the door at 94 deg loading the bar: still judged at 0.86 s with them yet to move, the open refused, then they
+    opened on the latched command with the arm left at the handle) get up to the gripper's timeout more to reach
+    RELEASED, the command resent; refused only if they never do."""
     if hold and HOLD_BEFORE_RELEASE:
         hold_measured(ai)
-    kwargs = {"open_threshold": 0.2} if early else {}
+    kwargs = {"open_threshold": RELEASED} if early else {}
     opened = ai.gripper(0.0, speed=F.GRIP_OPEN_SPEED, **kwargs)
-    state = ai.gripper_state() if opened is not False and hasattr(ai, "gripper_state") else None
-    position = state.position if state is not None else ai.get_state()["gripper_pos"]
-    if opened is False or (state is not None and not state.present) or not 0.0 <= float(position) <= 0.2:
+    ok, position = _released(ai, opened)
+    if not ok and opened is not False and not early:
+        say(f"  the jaws read {position:.2f} when the gripper stream stopped -- waiting for them to open")
+        opened = ai.gripper(0.0, speed=F.GRIP_OPEN_SPEED, open_threshold=RELEASED)
+        ok, position = _released(ai, opened)
+        if ok:
+            say(f"  the jaws opened late: {position:.2f}")
+    if not ok:
         raise Refused("the gripper did not open -- the hand is still on the handle.")
 
 
