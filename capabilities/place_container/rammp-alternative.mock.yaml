@@ -22,3 +22,5 @@ subscribes:
   - /scene_camera/depth/image_rect_raw
   - /perception/object_detections_raw
   - /perception/table_clear
+  # Manual Place on Table's auto-retract (manual_retract_m): the chair's odometry, read only, during that action
+  - /base/odom

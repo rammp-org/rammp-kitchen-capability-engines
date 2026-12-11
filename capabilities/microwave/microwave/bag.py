@@ -7,9 +7,11 @@ Optionally a camera's rectified stereo pair (`stereo`): both images and both cam
 `frame_hz` too, so a learned stereo matcher (FoundationStereo) can be run later on the same views as the camera's own
 depth. The camera_infos carry the rectified projections: the baseline, and which image is the left one (the right
 camera's P[0][3] = -fx * baseline). Don't assume it from the topic names: the OAK driver names its left mono infra2.
-The arm's joints, tool pose and gripper are not here: the run's arm.npz has them at 25 Hz. Raw, lossless, sqlite3.
-`max_mb`: once the bag holds this much, no more camera frames, stereo pairs or extra topics go in (TF still does, a few
-KB a second), so a long or stuck run can't fill the disk.
+The run's own record (`state`, as button_press's bag): the arm's /joint_states, /ee_state and /gripper_state at
+ARM_HZ, /control_status as it changes, and /rosout: this node's lines from INFO (the run's progress, what console.log
+holds with debug files on) and every other node's from WARN (the driver's and the planner's refusals). Raw, lossless,
+sqlite3. `max_mb`: once the bag holds this much, no more camera frames, stereo pairs or extra topics go in (TF and the
+run's record still do, a few KB a second), so a long or stuck run can't fill the disk.
 """
 
 import threading
@@ -24,10 +26,30 @@ from tf2_msgs.msg import TFMessage
 SYNC_SLOP_S = 0.05  # colour, depth and camera_info within this of each other are one frame (perception.WristCamera's)
 STEREO_SLOP_S = 0.01  # a stereo pair's two images and infos: one exposure, one stamp (frames are 67 ms apart at 15 Hz)
 TF_HZ = 5.0
+ARM_HZ = 10.0
+ROSOUT_OWN_MIN_LEVEL = 20  # rcl_interfaces/Log: 20 INFO, 30 WARN, 40 ERROR, 50 FATAL -- this node's lines
+ROSOUT_MIN_LEVEL = 30  # ... and every other node's
+EVERY = 0.0  # a state topic's hz: every message
 TF_QOS = QoSProfile(depth=100, reliability=ReliabilityPolicy.RELIABLE)
 TF_STATIC_QOS = QoSProfile(
     depth=100, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL
 )
+
+
+def state_topics():
+    """The run's own record for RunBag(state=): [(topic, type name, message class, hz, qos)]."""
+    from rammp_arm_interfaces.msg import EeState, GripperState
+    from rammp_common_interfaces.msg import ControlStatus
+    from rcl_interfaces.msg import Log
+    from sensor_msgs.msg import JointState
+
+    return [
+        ("/joint_states", "sensor_msgs/msg/JointState", JointState, ARM_HZ, qos_profile_sensor_data),
+        ("/ee_state", "rammp_arm_interfaces/msg/EeState", EeState, ARM_HZ, qos_profile_sensor_data),
+        ("/gripper_state", "rammp_arm_interfaces/msg/GripperState", GripperState, ARM_HZ, qos_profile_sensor_data),
+        ("/control_status", "rammp_common_interfaces/msg/ControlStatus", ControlStatus, EVERY, TF_STATIC_QOS),
+        ("/rosout", "rcl_interfaces/msg/Log", Log, EVERY, 100),
+    ]
 
 
 class _Input(message_filters.SimpleFilter):
@@ -42,11 +64,15 @@ class RunBag:
     """Records into `run_dir`/bag from now until `close()`. Make it inside the action (its subscriptions are the
     action's, as create_action_subscription's)."""
 
-    def __init__(self, node, run_dir, cameras, frame_hz, extra=(), stereo=(), max_mb=None):
+    def __init__(self, node, run_dir, cameras, frame_hz, extra=(), stereo=(), max_mb=None, state=()):
         """`cameras`: [(colour, camera_info, depth topic)], the first the wrist camera's (close() counts its frames).
         `extra`: [(topic, type name, message class)] thinned to `frame_hz` (no publisher: nothing recorded).
         `stereo`: [(image, camera_info, other image, other camera_info)], each a rectified pair recorded as one set at
-        `frame_hz` (stereo_pairs counts them; no publisher: nothing recorded)."""
+        `frame_hz` (stereo_pairs counts them; no publisher: nothing recorded).
+        `state`: [(topic, type name, message class, hz, qos)] (state_topics()), at `hz` each (EVERY: all), past
+        max_mb too; /rosout keeps this node's lines from ROSOUT_OWN_MIN_LEVEL, the others' from ROSOUT_MIN_LEVEL."""
+        self._own = node.get_name()
+        self._state_period_ns = {topic: int(1e9 / hz) if hz else 0 for topic, _, _, hz, _ in state}
         self.node, self.period_ns = node, int(1e9 / frame_hz)
         self.max_bytes = None if max_mb is None else int(max_mb * 1e6)
         self.bytes, self.full = 0, False  # written so far; whether max_mb stopped the frames
@@ -75,6 +101,7 @@ class RunBag:
                 dict(zip(pair, ("sensor_msgs/msg/Image", "sensor_msgs/msg/CameraInfo") * 2, strict=True))
             )
         self.topics.update({topic: type_name for topic, type_name, _ in extra})
+        self.topics.update({topic: type_name for topic, type_name, _, _, _ in state})
         for name, msg_type in self.topics.items():
             self._writer.create_topic(rosbag2_py.TopicMetadata(name=name, type=msg_type, serialization_format="cdr"))
         self._syncs = []
@@ -97,6 +124,8 @@ class RunBag:
             self._syncs.append(sync)
         for topic, _, msg_class in extra:
             node.create_action_subscription(msg_class, topic, lambda m, topic=topic: self._on_extra(topic, m), 10)
+        for topic, _, msg_class, _, qos in state:
+            node.create_action_subscription(msg_class, topic, lambda m, topic=topic: self._on_state(topic, m), qos)
         node.create_action_subscription(TFMessage, "/tf", self._on_tf, TF_QOS)
         node.create_action_subscription(TFMessage, "/tf_static", self._on_tf_static, TF_STATIC_QOS)
 
@@ -147,6 +176,19 @@ class RunBag:
         with self._lock:
             if not self.full and self._thinned(topic, t):
                 self._write(topic, msg, t)
+
+    def _on_state(self, topic, msg):
+        if topic == "/rosout":
+            own = getattr(msg, "name", "") == self._own
+            if getattr(msg, "level", 0) < (ROSOUT_OWN_MIN_LEVEL if own else ROSOUT_MIN_LEVEL):
+                return
+        t = self._now()
+        with self._lock:
+            last = self._last_frame.get(("state", topic))
+            if last is not None and t - last < self._state_period_ns[topic]:
+                return
+            self._last_frame[("state", topic)] = t
+            self._write(topic, msg, t)
 
     def _on_tf(self, msg):
         t = self._now()

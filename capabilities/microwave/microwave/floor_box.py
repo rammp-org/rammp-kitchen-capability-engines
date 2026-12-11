@@ -7,10 +7,11 @@ by the line-up's tolerance), a map of the same box in a corner, and the next mov
 only the chair's wheel odometry moves the box on screen: nothing is measured again, so nothing jumps. The person
 presses Open the door (or Open anyway) when parked.
 
-The close (`close_target`, node param `ui_close_line_up`) shows the same box, at the chair's pose in odom when the open
-took the handle (CHAIR_KEY in the door file): the close plans from the door file, which is in arm_mount as the open
-saw it, so it is right only with the chair back where it stood then. Nothing is measured for it; the person presses
-Close the door (or Close anyway).
+The close (`close_target`, node param `ui_close_line_up`) shows the same box at the goal for this hand
+(close_line_up.goal: empty, or holding the container; config/close_placement.json), placed from the door the
+orchestrator's world state puts the microwave at (scene_door, arm_mount) and where the chair stood when it was read
+(CHAIR_KEY). The person presses Close the door (or Close anyway), and the close reads the microwave again from where the
+chair stopped and plans on that.
 
 Where the measurement comes from (try both):
 - scene (`scene_target`), before the arm moves: odom3d's tracked 3D box (/perception/object_detections), which can't
@@ -73,7 +74,7 @@ LOOP_S = 0.05
 PANEL_MIN_S = 1.5
 BEAT_S = 20.0  # ctx.progress while the person drives: the orchestrator cancels a run silent for 120 s
 BUTTON_CLOSE, BUTTON_CLOSE_ANYWAY = "Close the door", "Close anyway"
-CHAIR_KEY = "chair_in_odom"  # the door file's [x, y, yaw]: base_link in odom when the open took the handle
+CHAIR_KEY = "chair_in_odom"  # the door's [x, y, yaw]: base_link in odom when the door was read
 
 
 def _pose(T) -> Pose2D:
@@ -185,10 +186,10 @@ def wrist_target(face_W: Face, T_base_arm, width, tolerance) -> Target:
     return Target(face_W, face_W.frame * ref.frame.inverse(), tolerance)
 
 
-def close_target(door: dict, T_base_arm, width, tolerance) -> Target | None:
-    """For the close, from the door file (`door`): the goal is the chair's pose in odom when the open took the handle
-    (CHAIR_KEY), the door's closed front (arm_mount) moved there for the map. None without that pose or that front
-    (an open from before CHAIR_KEY, or one with no odom)."""
+def close_target(door: dict, T_base_arm, width, tolerance, goal: Pose2D | None = None) -> Target | None:
+    """For the close, from its door (`door`, scene_door's): the goal is the chair's pose in odom when the door was read
+    (CHAIR_KEY), or `goal` (odom; close_line_up.goal, this hand's), the door's closed front (arm_mount) moved there for
+    the map. None without that pose or that front (no odom)."""
     chair = door.get(CHAIR_KEY)
     front = Front.from_det(
         dict(
@@ -200,8 +201,8 @@ def close_target(door: dict, T_base_arm, width, tolerance) -> Target | None:
     )
     if chair is None or front is None:
         return None
-    goal = Pose2D(*map(float, chair))
-    return Target(front.face(T_base_arm, width).moved(goal), goal, tolerance, task="close the door")
+    grasp = Pose2D(*map(float, chair))
+    return Target(front.face(T_base_arm, width).moved(grasp), goal or grasp, tolerance, task="close the door")
 
 
 def wrist_face(cam, detector, odom, T_base_arm, width, log) -> Face | None:
