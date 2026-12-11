@@ -58,7 +58,11 @@ params:
   fridge_grasp_up: 0.035
   fridge_reach_in: 0.30
   fridge_accept_unmodeled_door: false
-publishes: [/microwave_grab/status, /microwave_grab/sam3_overlay]
+publishes:
+  - /microwave_grab/status
+  - /microwave_grab/sam3_overlay
+  # self.base: DriveCommand ENABLE (the joystick drives) while the floor box or the manual pick's back-up shows
+  - /rammp/drive_command
 subscribes:
   - /tf
   - /tf_static
@@ -76,6 +80,8 @@ subscribes:
   - /arm/robot_description
   - /microwave_grab/sam3_overlay
   - /base/odom
+  # self.base.request_mode(): the MIB's state, to see the manual mode take
+  - /rammp/mib/status
   # the run bag (microwave_grab/bag.py): SAM3's scene-camera input, the arm's commands and control state, the
   # driver's motion goals, this engine's status
   - /scene_camera/color/image_raw

@@ -75,7 +75,7 @@ import numpy as np
 import rammp_arm
 from capability_engine import Action, Cancelled, CapabilityEngine, EngineError, run
 from capability_engine.arm import HOLD_LEVEL
-from capability_engine.base import ODOM_TOPIC
+from capability_engine.base import ODOM_TOPIC, BaseError
 from capability_engine.driver_state import ArmError
 from capability_engine.driver_state import Refused as ArmRefused
 from capability_ui import PROMPT_TIMEOUT_S, STOP, STOPPED_MESSAGE, RunUI, cancel_own_run
@@ -680,8 +680,9 @@ class Capability(CapabilityEngine):
         while True:
             ctx.checkpoint()
             run_ctx.phase, run_ctx.dock_press = "", None
-            live_dock = not self.mock and site != "fridge" and self._live_dock()
-            run_ctx.dock_ui = ui if live_dock and getattr(self, "orchestrated", True) else None
+            ui_attached = getattr(self, "orchestrated", True)
+            live_dock = not self.mock and site != "fridge" and self._live_dock(ui_attached)
+            run_ctx.dock_ui = ui if live_dock and ui_attached else None
             run_ctx.run_ui = ui
             try:
                 result = ui.motion(
@@ -1977,9 +1978,11 @@ class Capability(CapabilityEngine):
         finally:
             checker.close()
 
-    def _live_dock(self):
+    def _live_dock(self, ui_attached=False):
+        """Whether the take-out guides the chair into the dock zone: the floor box (ui_line_up) only with a UI to
+        show it on, the text guide whenever dock_line_up_s > 0. Otherwise one fit, refused with the advice outside."""
         c = self.cfg
-        guided = c.get("ui_line_up") or c.get("dock_line_up_s", 0) > 0
+        guided = (ui_attached and c.get("ui_line_up")) or c.get("dock_line_up_s", 0) > 0
         return bool(c.get("cavity_model") and c.get("dock_check") and guided)
 
     def _drive_by_hand(self, log):
@@ -1990,8 +1993,8 @@ class Capability(CapabilityEngine):
         try:
             self.base.request_mode("manual")
             log("the joystick drives the chair (base: manual)")
-        except Exception as error:  # noqa: BLE001 -- the guide still shows; the person may enable the chair
-            log(f"could not hand the chair to the joystick ({error!r}): the guide shows anyway")
+        except BaseError as error:  # the guide still shows; the person may enable the chair (Stop: Cancelled raises)
+            log(f"could not hand the chair to the joystick ({error}): the guide shows anyway")
 
     def _check_dock(self, fit, log, *, refuse=True, persist=True):
         pose = dock_zone.pose_from_fit(fit)
@@ -2206,24 +2209,28 @@ class Capability(CapabilityEngine):
 
         def confirm():
             started = time.monotonic()
+            # without odometry, stillness from the fits: several agreeing fits over a set time (the text guide's)
+            no_odometry = not stillness.available(started)
             try:
                 final = microwave_detection.locate(
                     self,
                     rammp_arm.FRAME,
                     topics,
-                    frames,
+                    max(frames, dock_guide.FIT_ONLY_FRAMES) if no_odometry else frames,
                     c["timeout_s"],
                     c["agree_m"],
                     c["agree_deg"],
                     log,
                     camera=camera,
                     checkpoint=ctx.checkpoint,
+                    min_span_s=dock_guide.FIT_ONLY_SPAN_S if no_odometry else 0.0,
                 )
             except microwave_detection.NotLocated as error:
                 log(f"dock line-up: no fresh fit after Take out ({error}): still lining up")
                 return None, None, None
             now = time.monotonic()
-            still = stillness.still_since(now, started) or not stillness.available(now)
+            # odometry: still since the press; none: the agreeing fits spanning FIT_ONLY_SPAN_S are the stillness
+            still = stillness.still_since(now, started) if stillness.available(now) else no_odometry
             record = self._check_dock(final["fit"], log, refuse=False, persist=False)
             pose = np.round(list(record["pose"].values()), 3).tolist()
             if record["inside"] and still:
@@ -2279,7 +2286,7 @@ class Capability(CapabilityEngine):
         try:
             door = collision_world.read_door(c["door_geometry_file"])
             topics = (c["depth_topic"], c["camera_info_topic"], c["detections_topic"])
-            if check_dock and self._live_dock():
+            if check_dock and self._live_dock(getattr(ctx, "dock_ui", None) is not None):
                 loc, dock = self._line_up_dock(ctx, log, topics)
             else:
                 loc = microwave_detection.locate(
@@ -2301,7 +2308,7 @@ class Capability(CapabilityEngine):
                 loc = {**loc, "fit": microwave_detection.raised(loc["fit"], height_offset)}
             ctx.checkpoint()
             ui = getattr(ctx, "dock_ui", None)
-            if check_dock and self._live_dock() and ui is not None:
+            if check_dock and ui is not None and self._live_dock(True):
                 ui.moving(UI_MOVING["pick_from_microwave"])
             oven = place_motion.Oven(loc["fit"])
             outer = collision_world.fixed_outer_bounds(

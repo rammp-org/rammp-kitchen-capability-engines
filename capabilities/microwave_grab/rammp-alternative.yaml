@@ -233,7 +233,11 @@ params:
   "arm.close_stream_wait_s": 1.0
   "arm.mock_joints": [0.0, 0.26, 3.14, -2.27, 0.0, 0.96, 1.57]
   "arm.mock_urdf": ""
-publishes: [/microwave_grab/status, /microwave_grab/sam3_overlay]
+publishes:
+  - /microwave_grab/status
+  - /microwave_grab/sam3_overlay
+  # self.base: DriveCommand ENABLE (the joystick drives) while the floor box or the manual pick's back-up shows
+  - /rammp/drive_command
 subscribes:
   - /tf
   - /tf_static
@@ -251,6 +255,8 @@ subscribes:
   - /arm/robot_description
   - /microwave_grab/sam3_overlay
   - /base/odom
+  # self.base.request_mode(): the MIB's state, to see the manual mode take
+  - /rammp/mib/status
   # the run bag (microwave_grab/bag.py): SAM3's scene-camera input, the arm's commands and control state, the
   # driver's motion goals, this engine's status
   - /scene_camera/color/image_raw
