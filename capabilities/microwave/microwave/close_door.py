@@ -1,8 +1,7 @@
 """Action `close`: push the microwave door shut, reaching over its top -- no grasp.
 
-Where the door is comes from the caller (`door`, door_frame's fields): the node builds it from the microwave in the
-orchestrator's world state (scene_door: odom3d's box, read right before the close plans), open as far as the push-open
-leaves it (taken, not measured). The motion, all in arm_mount:
+Where the door is comes from the door file the open saved (DOOR_FILE: the hinge, the closed door's face and normal, the
+door's height, how far it is open). The motion, all in arm_mount:
 
 1. Above: one cuRobo joint move (reach: the open door in cuRobo's world) to a point above the open door's outer
    side, the gripper closing on the way (a narrower hand), the hand pointing down (tipped so the wrist leans back
@@ -23,7 +22,7 @@ leaves it (taken, not measured). The motion, all in arm_mount:
 Before anything moves, the whole plan is checked on the arm's own model (/arm/robot_description): the joint move's
 way by local IK from where the arm is (it keeps its shape), the lines by running the stream's own resolved-rate law
 over them (joints kept LIMIT_MARGIN_DEG inside their limits), and the arm kept ARM_CLEAR_M clear of the open door, its
-handle, the microwave body and the wall beside it (boxes from the door; WALL_*) on the way down, and of the body,
+handle, the microwave body and the wall beside it (boxes from the door file; WALL_*) on the way down, and of the body,
 the wall and the door where the hand has it during the sweep and the seat; and the lines (down, sweep, seat, back-off)
 clear of the chair's keep-out (the stream doesn't check it); and the gripper's and its camera's boxes HAND_CLEAR_M clear
 of the open door, the handle, the body and the wall on the way down (the way laid out HAND_PRE_M off the door beyond
@@ -53,6 +52,7 @@ is, never from the view pose.
 
 import contextlib
 import itertools
+import json
 import math
 import multiprocessing
 import re
@@ -74,7 +74,7 @@ from .constants import DOOR_PAST_HANDLE, DOOR_T, HINGE_BEHIND_FACE
 CLOSE_DEFAULTS = {
     "push_force_n": 20.0,  # the push is done once the hand's force rises past this (the door against its frame)
     "push_z": None,  # arm_mount height of the push (m); None: searched (PUSH_ZS_FROM_MID_M)
-    "door_deg": None,  # how far the door is open now (deg); None: the door's door_open_deg (scene_door.OPEN_DEG)
+    "door_deg": None,  # how far the door is open now (deg); None: OPEN_DEG, the push-open's (not the door file's)
     "holding": None,  # the hand holds a container (keep it level); None or false: an empty hand
 }
 
@@ -198,6 +198,8 @@ LEAD_M = 0.02  # the commanded point at most this far ahead of the tool: it boun
 # the way down by 4-5 cm)
 KP, KR, QD_MAX, EMAX = 4.0, 1.5, 0.6, 0.04
 NO_PROGRESS_S = 3.0
+OPEN_DEG = 100.0  # the door's opening the close assumes (the push-open's: 98-101 deg in every open on record), unless
+# the goal's door_deg says otherwise -- not the door file's
 # the push tolerates the door this far off along its normal either way (the box's door read 2.2-4.2 cm off on the arm,
 # 12-11; twin, the 12-10 B door moved 5 cm: in, the sweep drove it into its frame at 153 N (empty) or stalled at 79 N
 # and left it 13 deg open (holding); out, the seat had 3 cm of line left past the real door):
@@ -212,8 +214,20 @@ def _unit(v):
     return v / np.linalg.norm(v)
 
 
+def door_file_age(door, now=None):
+    """How long ago the open saved the door file, said ("" when it doesn't say): the close trusts the door and the
+    chair not to have moved since (12-09: two closes ran on an 11 h old file, both seats 6 cm past its closed face
+    without meeting the door)."""
+    try:
+        age = (time.time() if now is None else now) - time.mktime(time.strptime(door["updated"], "%Y-%m-%d %H:%M:%S"))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return ""
+    ago = f"{age / 3600:.1f} h" if age >= 3600 else f"{age / 60:.0f} min"
+    return f"door file from {door['updated']}, {ago} ago"
+
+
 def door_frame(door, door_deg=None):
-    """The door as the close uses it: hinge H (the pivot, x y), closed normal n (out, toward the arm) and e (along
+    """The door file as the close uses it: hinge H (the pivot, x y), closed normal n (out, toward the arm) and e (along
     the closed door, hinge -> handle), the handle's distance from the hinge u_h, the door's width w, its front face's
     offset from the pivot along the normal `face`, its height z (bottom, top) and how far it is open (deg)."""
     H = np.asarray(door.get("hinge_pivot") or door["hinge"], float)[:2]
@@ -1118,35 +1132,6 @@ def door_found_m(fk, df, q_backed, near):
     return found if abs(found) <= DOOR_FOUND_MAX_M else 0.0
 
 
-# the wrist camera's look before the empty close plans (scene_door.front_face) is taken from the driver's home, where
-# the arm stood when it saw the microwave's front square on (12-10 and 12-11, every close from home)
-PEER_JOINTS_DEG = (27.0, -114.9, 178.8, -125.2, 3.5, -67.6, 73.3)
-PEER_NEAR_DEG = 5.0  # already this close to it (every joint): not moved
-
-
-def to_peer(ai, df):
-    """The empty hand, before the wrist camera's look: to the driver's HOME_PRESET (PEER_JOINTS_DEG) with the open
-    door, its handle, the body and the wall in cuRobo's world, unless the arm is already within PEER_NEAR_DEG of it.
-    Returns whether the arm is there; False (nothing moved) when cuRobo found no way. A goal the driver rejected or
-    aborted raises ArmGoalFailed."""
-    from .open_door import HOME_PRESET  # (pybullet behind it: imported here)
-
-    q = np.degrees(np.asarray(ai.joint_states().position, float)[:7])
-    off = (q - np.asarray(PEER_JOINTS_DEG) + 180.0) % 360.0 - 180.0
-    if float(np.max(np.abs(off))) <= PEER_NEAR_DEG:
-        return True
-    label = f"close: to '{HOME_PRESET}' to look at the microwave"
-    named = [(name, c, h, y) for name, (c, h, y) in zip(OBSTACLE_NAMES, boxes(df, df["deg"]), strict=True)]
-    with dc.door_in_curobo(ai, named, label) as inside:
-        there = bool(inside and ai.go_to_preset(HOME_PRESET))
-    if not there and inside:
-        goal_failed(ai, label)
-    if not there:
-        why = getattr(ai, "last_error", "") if inside else "the door is not in cuRobo's world"
-        say(f"{label}: did not get there ({why}) -- the wrist camera looks from where the arm is")
-    return there
-
-
 class ArmGoalFailed(Exception):
     """An arm goal the driver rejected or aborted (an e-stop, control lost, a halt...): the action ends failed,
     nothing asked again (REVIEW_RULES C5). A plan cuRobo couldn't find is not one: nothing was sent."""
@@ -1216,8 +1201,7 @@ def run(
     False when a motion stopped short (the arm holds). Raises Refused when it can't plan (nothing moved). `holding` (a
     setting; None: an empty hand, holding_now()): the hand holds a container and the close keeps it level
     (module docstring); it is planned from where the arm is, whatever `plan_from` says. `view`: the UI's planning view
-    (close_view; None: none), shown the door and every candidate the search checks, until the arm moves. `door`: where
-    the door is (door_frame's fields, arm_mount; scene_door.door_from_box); None: refused.
+    (close_view; None: none), shown the door file's door and every candidate the search checks, until the arm moves.
     """
     global RETURNED_HOME
     RETURNED_HOME = None
@@ -1230,16 +1214,16 @@ def run(
         log.frame("close_start")
         if not s["push_force_n"] > 0.0:
             raise Refused(f"need push_force_n > 0, not {s['push_force_n']}")
-        if door is None:
-            raise Refused("no door to close (the microwave isn't in the world state) -- refusing.")
-        if door.get("door_open_deg") is None and s["door_deg"] is None:
-            raise Refused("the door has no door_open_deg -- refusing.")
+        if door is None:  # the node passes the door file moved with the chair (close_line_up.after_drive)
+            if not dc.DOOR_FILE.exists():
+                raise Refused(f"need {dc.DOOR_FILE} (the open writes it) -- refusing.")
+            door = json.loads(dc.DOOR_FILE.read_text())
         try:
-            df = door_frame(door, s["door_deg"])
+            df = door_frame(door, OPEN_DEG if s["door_deg"] is None else s["door_deg"])
         except (KeyError, TypeError, ValueError) as e:
-            raise Refused(f"the door is incomplete ({e!r}) -- refusing.") from e
+            raise Refused(f"door file incomplete ({e!r}) -- refusing.") from e
         if df["deg"] < 30.0:
-            raise Refused(f"the door is open only {df['deg']:.0f} deg -- nothing to push from.")
+            raise Refused(f"the door file says the door is open only {df['deg']:.0f} deg -- nothing to push from.")
         holding = s["holding"]
         if holding is None:
             holding, why = holding_now(None, None, ai.get_state())
@@ -1248,10 +1232,10 @@ def run(
         if holding:  # planned from where the arm is: the way from the view pose would turn the container on its side
             plan_from = None
         start = np.asarray(ai.joint_states().position if plan_from is None else plan_from, float)
-        say(f"close: planning the push (door open {df['deg']:.0f} deg)")
+        say(f"close: planning the push from the door file (door open {df['deg']:.0f} deg)")
         tried = None
         if view is not None:
-            view.on_look(None, "world state", 1, view_door(df), None)
+            view.on_look(None, "door file", 1, view_door(df), None)
 
             def tried(points, ok, why):
                 view.leg(points, ok)
@@ -1264,8 +1248,9 @@ def run(
             if holding
             else f"hand tilted {p['tilt']:.0f} deg (toward {p['toward']:.0f})"
         )
+        age = door_file_age(door)
         say(
-            f"close: door open {df['deg']:.0f} deg, hinge {np.round(df['H'], 3)},"
+            f"close: {age + '; ' if age else ''}door open {df['deg']:.0f} deg, hinge {np.round(df['H'], 3)},"
             f" handle {100 * df['u_h']:.0f} cm out;"
             f" push {100 * p['u']:.0f} cm from the hinge at z {p['z']:.3f}, {hand};"
             f" above {np.round(p['above'], 3)} -> down to"
@@ -1320,6 +1305,8 @@ def run(
                 off = " -- backed off the door" if b.done else f" -- the back-off stopped too ({b.why})"
             say(f"close: the {name} stopped ({first.why}){off}; the arm holds where it is.")
             return False
+        if dc.DOOR_FILE.exists():
+            dc.save_door_geometry(door_open_deg=0.0)  # the door file: shut
         if not seat.done:
             say(f"close: the seat ended under {s['push_force_n']:g} N ({seat.why}) after a full sweep -- the door is "
                 "shut")  # fmt: skip
@@ -1356,9 +1343,9 @@ def run(
         raise
     finally:
         if door is not None and door.get("closed_handle") and door.get("closed_normal"):
-            # where the chair stood: the door as the world state's microwave put it
+            # where the chair stood: the door file's, as the open that wrote it detected it (the close doesn't look)
             placement.record(
-                log, "close", door["closed_handle"], door["closed_normal"], door.get("source", ""), ok,
+                log, "close", door["closed_handle"], door["closed_normal"], f"door file ({door.get('updated')})", ok,
                 error, door_open_deg=door.get("door_open_deg"),
             )  # fmt: skip
         log.event("close", ok=ok, returned_home=RETURNED_HOME)

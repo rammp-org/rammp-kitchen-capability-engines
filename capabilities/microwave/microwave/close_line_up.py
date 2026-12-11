@@ -3,13 +3,17 @@
 Where the chair stands decides whether the close plans, and the good places differ with the hand: an empty hand reaches
 over the open door from the open's view pose; a hand carrying the container microwave_grab took out keeps it level,
 which needs the microwave nearer and further right (config/close_placement.json: a target and its tolerance for each,
-from the close's own planner run over a grid of placements, data/mw_close_level/feasible_1210).
+from the close's own planner run over a grid of placements, data/mw_close_level/feasible_1210). The open's grasp spot
+(the door file's chair_in_odom) can be outside the empty hand's region: the open's own target is only 2.5-5 cm inside
+its edge, and the open accepts a chair 8 cm across from that.
 
-So the goal is this hand's target, put in odom through the door (scene_door: the microwave in the orchestrator's world
-state, arm_mount) and where the chair stands as it is read (its CHAIR_KEY). Once the person presses Close the door (or
-Close anyway), the close reads the microwave from the world state again and plans on where it is then: nothing is
-carried over from the open. A close that still finds no plan from where the chair stands (`plan_refused`) says the box
-comes again.
+So the goal is this hand's target, put in odom through the door file and the chair's pose at the grasp (`goal`). When
+the person presses Close the door (or Close anyway), the door file is moved by how far the chair drove since the grasp
+(`after_drive`), and the close plans on that as before.
+
+Odometry can't see small drives: with the chair still it wanders by degrees (`STILL_YAW_DEG`), which moved through the
+door file would put the handle centimetres off. So a drive within that noise leaves the door file as the open wrote it
+(`drove`). A close that still finds no plan from where the chair stands (`plan_refused`) says the box comes again.
 
 Nothing here moves the arm or the chair. Needs ramms_ui_tools (floor_box, line_up) only for `tolerance` and `goal`.
 """
@@ -23,9 +27,15 @@ from pathlib import Path
 import numpy as np
 
 CLOSE_PLACEMENT = "close_placement.json"  # the package's config: the close's targets, empty and holding
-POINT_KEYS = ("closed_handle", "closed_grasp_pos", "hinge", "hinge_pivot", "detected_edge", "door_mid")  # the door's
+POINT_KEYS = ("closed_handle", "closed_grasp_pos", "hinge", "hinge_pivot", "detected_edge", "door_mid")  # door file
 VECTOR_KEYS = ("closed_normal",)
-CHAIR_KEY = "chair_in_odom"  # floor_box.CHAIR_KEY: base_link in odom when the door was read
+CHAIR_KEY = "chair_in_odom"  # floor_box.CHAIR_KEY: base_link in odom when the open took the handle
+# odometry's own wander with the chair still (the 12-09 and 12-10 opens' bags: 13 k pairs of samples >= 20 s apart while
+# still): the arm base's heading 1.9 deg median, 4.7 deg in 9 of 10 (in one 4-minute stretch 8.8 deg, the scene camera's
+# image still to a pixel); its position 1.4 / 3.7 cm. Moved through the door file, the handle 3.4 cm median, 7 cm in 1
+# of 10. A drive within both of these is that noise, not the chair (`drove`)
+STILL_YAW_DEG = 5.0
+STILL_MOVE_M = 0.04
 NO_PLAN = "no plan passes every gate"  # close_door's refusal when no push plans from where the chair stands
 
 
@@ -76,7 +86,7 @@ def arm_in_microwave(chair) -> np.ndarray:
 
 
 def to_target(door, chair) -> np.ndarray:
-    """The level 4x4 taking the door's arm-frame points (the chair where it stood when it was read) to where they
+    """The level 4x4 taking arm-frame points of the door file (the chair where it stood for the open) to where they
     are with the chair at `chair` (a placement): the door's front there."""
     M_now = microwave_in_arm(door["closed_handle"], door["closed_normal"])
     M_goal = np.linalg.inv(arm_in_microwave(chair))
@@ -84,7 +94,7 @@ def to_target(door, chair) -> np.ndarray:
 
 
 def moved_door(door, M) -> dict:
-    """The door with every point and direction through `M` (4x4, its level part): the chair drove so that
+    """The door file with every point and direction through `M` (4x4, its level part): the chair drove so that
     arm-frame points before go to M @ p after. Heights, the door's opening and the rest are unchanged."""
     M = planar(M)
     out = dict(door)
@@ -108,25 +118,50 @@ def tolerance(placement, holding):
     return Tolerance(float(t["along_m"]), float(t["across_m"]), float(t["yaw_deg"]), float(t.get("exit", 1.5)))
 
 
-def _arm_in_odom(door, T_base_arm) -> np.ndarray:
-    """arm_mount in odom (level 4x4) when the door was read, from its chair_in_odom (base_link in odom)."""
+def _grasp(door, T_base_arm) -> np.ndarray:
+    """arm_mount in odom (level 4x4) when the open took the handle, from the door file's chair_in_odom (base_link in
+    odom)."""
     x, y, yaw = map(float, door[CHAIR_KEY])
     return _T(x, y, yaw) @ planar(T_base_arm)
 
 
 def goal(door, holding, T_base_arm, placement=None):
     """base_link's goal in odom for the close with this hand (a ramms_ui_tools Pose2D): where this hand's placement
-    puts the arm base, the microwave where the door has it with the chair where it stood when it was read."""
+    puts the arm base, the microwave where the door file has it with the chair at the grasp."""
     from ramms_ui_tools.parking import Pose2D
 
     placement = placement or close_placement()
     M = to_target(door, placement[mode(holding)]["chair_in_microwave"])
-    return Pose2D.from_matrix(_arm_in_odom(door, T_base_arm) @ np.linalg.inv(M) @ np.linalg.inv(planar(T_base_arm)))
+    return Pose2D.from_matrix(_grasp(door, T_base_arm) @ np.linalg.inv(M) @ np.linalg.inv(planar(T_base_arm)))
+
+
+def drive(door, chair_now, T_base_arm) -> np.ndarray:
+    """The level 4x4 taking the door file's arm-frame points (the chair at the grasp) to where they are with the chair
+    at `chair_now` (base_link in odom, 4x4): the chair's drive since the grasp, seen from the arm."""
+    return np.linalg.inv(planar(chair_now) @ planar(T_base_arm)) @ _grasp(door, T_base_arm)
+
+
+def after_drive(door, chair_now, T_base_arm) -> tuple[dict, np.ndarray]:
+    """The door file with the chair at `chair_now`: its points moved by `drive`, its chair_in_odom the pose now (so a
+    second close from here doesn't move it again). And the drive."""
+    M = drive(door, chair_now, T_base_arm)
+    out = moved_door(door, M)
+    T = planar(chair_now)
+    out[CHAIR_KEY] = [round(float(T[0, 3]), 5), round(float(T[1, 3]), 5), round(math.atan2(T[1, 0], T[0, 0]), 6)]
+    return out, M
+
+
+def drove(M) -> bool:
+    """Whether `drive`'s M is the chair's drive, not odometry's wander: the arm base moved more than STILL_MOVE_M or
+    turned more than STILL_YAW_DEG."""
+    M = np.asarray(M, float)
+    turn = abs(math.degrees(math.atan2(M[1, 0], M[0, 0])))
+    return bool(np.hypot(M[0, 3], M[1, 3]) > STILL_MOVE_M or turn > STILL_YAW_DEG)
 
 
 def plan_refused(message) -> bool:
     """Whether a close's refusal is that it found no plan from where the chair stands (so the floor box can help; not
-    a door too small to push on, which no drive changes)."""
+    a door file too small to push on, which no drive changes)."""
     return NO_PLAN in str(message) and "door too small" not in str(message)
 
 

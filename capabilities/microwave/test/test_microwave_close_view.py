@@ -19,9 +19,9 @@ DET = {
     "normal": np.array([0.2, 1.0, 0.0]),
     "hinge": np.array([0.68, 0.08, 0.33]),
 }
-PLANNING = "close: planning the push (door open 100 deg)"
+PLANNING = "close: planning the push from the door file (door open 100 deg)"
 CHOSEN = (
-    "close: door open 100 deg, hinge [0.678 0.081], handle 33 cm out;"
+    "close: door file from 2026-12-10 05:01:55, 10.9 h ago; door open 100 deg, hinge [0.678 0.081], handle 33 cm out;"
     " push 21 cm from the hinge at z 0.402, hand tilted 30 deg (toward 0); above [0.492 0.232 0.57 ] -> down to"
     " [0.492 0.232 0.402] -> sweep to [ 0.581 -0.128  0.402] -> seat to [ 0.701 -0.132  0.402]"
 )
@@ -109,7 +109,7 @@ def test_the_card_says_the_close_s_steps():
 def test_the_close_says_the_lines_the_view_follows():
     """close_door.run says the stage lines the script waits for, and its plan line matches `chosen`."""
     src = (ROOT / "capabilities/microwave/microwave/close_door.py").read_text()
-    assert 'say(f"close: planning the push (door open' in src
+    assert 'say(f"close: planning the push from the door file' in src
     assert 'say("close: reaching above the door")' in src
     assert 'view.say(f"close: option declined: {why}")' in src
     script = cv.script()
