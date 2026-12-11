@@ -912,13 +912,9 @@ class Capability(CapabilityEngine):
             "no_answer", f"no {button['label']} within {PROMPT_TIMEOUT_S:.0f} s. {left}", recoverable=True
         )
 
-    # The touchscreen's buttons on a microwave tap: Manual Grab only. The autonomous Grab (pick_from_microwave,
-    # take_out) stays a declared UI action -- callable directly (make action) and by its tests -- but isn't offered.
-    ui_offered = ("manual_pick_from_microwave",)
-
     def availability(self, instance_id, world_state):
-        """Offer Manual Grab on a microwave tap (ui_offered); Grab (pick_from_microwave), place, take_out: direct."""
-        return [a for a in super().availability(instance_id, world_state) if a.action_id in self.ui_offered]
+        """Offer Pick From Microwave and its manual version on a microwave tap (place, take_out: direct only)."""
+        return [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
 
     def _execute_behavior(self, action_id, params, ctx):
         # only a JSON true executes: a hand-written "false" (a string) must stay a dry run

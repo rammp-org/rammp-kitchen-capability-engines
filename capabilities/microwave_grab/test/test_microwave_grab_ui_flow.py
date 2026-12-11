@@ -449,12 +449,12 @@ def test_mock_says_nothing_moved(scope):
 @pytest.mark.parametrize(
     "tapped, offered",
     [
-        ("microwave", {"manual_pick_from_microwave"}),  # Grab (pick_from_microwave) is not offered
+        ("microwave", {"pick_from_microwave", "manual_pick_from_microwave"}),
         ("food_container", set()),  # the grab is offered on the microwave, not on the tupperware
         ("food container", set()),
         ("fridge", set()),  # no fridge grab on the UI
         ("table", set()),
-        (None, {"manual_pick_from_microwave"}),  # class unknown: every offered UI action
+        (None, {"pick_from_microwave", "manual_pick_from_microwave"}),  # class unknown: every UI action
     ],
 )
 def test_availability_offers_only_the_ui_actions_on_their_class(scope, tapped, offered):
