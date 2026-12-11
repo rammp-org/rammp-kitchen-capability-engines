@@ -239,7 +239,8 @@ def _door_now_alone():
     cls.bases, cls.body = [], [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in keep]
     scope = {"__name__": "microwave.node", "json": json, "time": time, "np": np, "scene_door": sd}
     scope.update(ODOM_WAIT_S=0.2, DEPTH_WAIT_S=0.2)
-    exec(compile(ast.Module(body=[cls], type_ignores=[]), str(node), "exec"), scope)
+    checker = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_checker"]  # (its wait loops')
+    exec(compile(ast.Module(body=[*checker, cls], type_ignores=[]), str(node), "exec"), scope)
     return scope["Capability"]
 
 
@@ -260,7 +261,7 @@ def test_the_node_puts_the_world_states_box_on_the_side_wall(depth):
     engine.cfg = {"scene_camera_frame": "scene_camera_color_optical_frame"}
     engine.instance_id = "mw"
     engine._world_now = lambda ctx: world
-    engine._scene_points = lambda tf, scope: _points("12-10 05:00") if depth else None
+    engine._scene_points = lambda tf, scope, ctx=None: _points("12-10 05:00") if depth else None
     door = engine._door_now(SimpleNamespace(), lambda target, source: np.eye(4), scope=None)
     if depth:
         assert "on the right side wall" in door["source"]
