@@ -689,9 +689,26 @@ class Capability(CapabilityEngine):
         door["source"] += f"; {how}"
         return door
 
-    def _scene_points(self, tf, scope, ctx=None):
-        """Up to DEPTH_FRAMES of the scene camera's depth as points in arm_mount (scene_door.cloud), taken within
-        DEPTH_WAIT_S on `scope`; None when none came (or no camera_info, or no TF to their frame)."""
+    def _wrist_front(self, ctx, door):
+        """`door` set as deep as the wrist camera sees the microwave's front frame (scene_door.front_face), on a
+        scope of its own closed again before the plan; `door` as it was when the camera gives nothing."""
+        scope = self._floor_box_scope()
+        try:
+            tf = self._tf_fn(scope.create_tf_buffer())
+            points = self._scene_points(
+                tf, scope, ctx, topics=(self.cfg["camera_info_topic"], self.cfg["depth_topic"])
+            )  # fmt: skip
+        finally:
+            scope.close()
+        out, how = scene_door.front_face(door, points)
+        out["source"] = f"{door.get('source', '')}; {how}"
+        self._say(f"close: {how}")
+        return out
+
+    def _scene_points(self, tf, scope, ctx=None, topics=None):
+        """Up to DEPTH_FRAMES of the scene camera's depth (`topics`: (camera_info, depth) of another camera, the
+        wrist's) as points in arm_mount (scene_door.cloud), taken within DEPTH_WAIT_S on `scope`; None when none came
+        (or no camera_info, or no TF to their frame)."""
         from rclpy.qos import qos_profile_sensor_data
         from sensor_msgs.msg import CameraInfo, Image
 
@@ -710,8 +727,9 @@ class Capability(CapabilityEngine):
                 if len(got["frames"]) < DEPTH_FRAMES:
                     got["frames"].append((msg.header.frame_id, image.copy()))
 
-        scope.create_subscription(CameraInfo, self.cfg["scene_camera_info_topic"], on_info, qos_profile_sensor_data)
-        scope.create_subscription(Image, self.cfg["scene_depth_topic"], on_depth, qos_profile_sensor_data)
+        info_topic, depth_topic = topics or (self.cfg["scene_camera_info_topic"], self.cfg["scene_depth_topic"])
+        scope.create_subscription(CameraInfo, info_topic, on_info, qos_profile_sensor_data)
+        scope.create_subscription(Image, depth_topic, on_depth, qos_profile_sensor_data)
         t0, check = time.monotonic(), _checker(ctx)
         while time.monotonic() - t0 < DEPTH_WAIT_S:
             check()
@@ -995,6 +1013,12 @@ class Capability(CapabilityEngine):
                 # where the door is: the microwave in the orchestrator's world state, read now, before anything
                 # moves (the mock's own microwave without one)
                 door = self._close_door_now(ctx)
+                if not self.mock:
+                    # how deep the closed door is, from the microwave's front frame in the wrist camera's depth: the
+                    # empty hand looks from the driver's home (close_door.to_peer), holding from where it is
+                    if execute and not settings["holding"]:
+                        close_door.to_peer(self.arm, close_door.door_frame(door))
+                    door = self._wrist_front(ctx, door)
                 at_view = bool(params.get("from_view_pose", False)) and not settings["holding"]
                 stop = open_door.close_view_step(self.arm, execute) if at_view else ""
                 if stop:  # a dry run away from the view pose: nothing planned or commanded

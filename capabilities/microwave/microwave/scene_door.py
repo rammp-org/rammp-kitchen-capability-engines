@@ -25,6 +25,15 @@ the front and how far out it is (WALL_*): leave-one-out over the opens, 0.8 cm, 
 box's 1.5 cm, 0.9 cm and 2.8 deg. When the wall isn't found, or puts the door far from the box (WALL_AGREE), the box's
 door is used. The close's plan doesn't widen its clearances for either: it plans on this door as it did on the door
 file's.
+
+Then, right before the close plans, the wrist camera's look (`front_face`; the empty hand from the driver's home,
+close_door.PEER_JOINTS_DEG): the microwave's front frame round the cavity's opening, the face the door shuts against,
+a vertical plane square to the door inside its span (not the control panel right of the handle). It sets how deep
+the closed door is (along its normal), which decides where the sweep ends and the seat meets the door: 12-11 on the
+arm (three closes, no side wall in the scene camera's view) the box's door sat 2.2-4.2 cm in front of where the hand
+met the door; the frame plane sat 5.1-6.0 cm behind it, a spread of 0.9 cm against the box's 2.0 cm. Its heading
+and its place along the front stay the box's (or the wall's). The push itself tolerates the door 5 cm off along its
+normal either way (close_door.SEAT_EXTRA_M, SEAT_HOLD_S, SWEEP_WATCH_M).
 """
 
 from __future__ import annotations
@@ -45,6 +54,16 @@ BOX_HANDLE_Z_M = 0.003
 DOOR_PIVOT_M = (-0.332, -0.043)  # along e, along n
 DOOR_Z_M = (-0.077, 0.122)
 DOOR_FACE_M = 0.011  # the closed door's front face in front of the pivot (door_frame's `face`; door_mid's)
+# the wrist camera's look (front_face): the plane of the microwave's front frame round the cavity, WRIST_BEHIND_FACE_M
+# behind the closed door's front face as door_frame has it (door_mid): 12-11, three closes from home, the frame plane
+# 5.1, 5.4 and 6.0 cm behind where the hand's side (close_door.HAND_HALF_M out from the tool) met the door
+WRIST_BEHIND_FACE_M = 0.005
+WRIST_SPAN_M = (-0.30, -0.04)  # looked for along the door from its handle (toward the hinge: negative), the door's span
+# ... this far behind the box door's front face (in front: negative): the box's door 5 cm off either way ...
+WRIST_DEPTH_M = (-0.10, 0.15)
+WRIST_TURN_DEG = 20.0  # ... square to its normal within this ...
+WRIST_MIN_POINTS = 300  # ... with this many points on it (the three closes: 1100-1500)
+WRIST_TOL_M = 0.006
 OPEN_DEG = 100.0  # the push-open's opening (98-101 deg in every open on record), taken, not measured
 FRESH_S = 3.0  # a world-state pose last seen longer ago than this is not used (the arm in front of the microwave ...)
 SAMPLES = 5  # fresh poses (distinct last_seen) taken for one door, their median ...
@@ -231,6 +250,46 @@ def refine(door, P, source=""):
         source=source or door.get("source", ""),
     )
     return out, f"on the right side wall ({count} points; {moved * 100:.1f} cm, {turned:.1f} deg from the box)"
+
+
+def moved(door: dict, by) -> dict:
+    """`door` moved by `by` (level, m): its handle, hinge, pivot and face, nothing else."""
+    out = dict(door)
+    for k in ("closed_handle", "hinge", "hinge_pivot", "door_mid"):
+        if door.get(k) is not None:
+            v = [float(x) for x in door[k]]
+            v[0], v[1] = v[0] + float(by[0]), v[1] + float(by[1])
+            out[k] = v
+    return out
+
+
+def front_face(door, P):
+    """`door` set as deep as the microwave's front frame in the wrist camera's points P (arm_mount) has it: (the
+    door, words). The door unchanged when no plane is found (or no points)."""
+    if P is None or len(P) == 0:
+        return door, "no wrist camera depth: the door as it was"
+    h0, n0 = np.asarray(door["closed_handle"][:2], float), _level(door["closed_normal"])
+    e0 = np.array([-n0[1], n0[0]])  # hinge -> handle
+    face = np.asarray(door["door_mid"][:2], float)
+    lo, hi = door["door_z"]
+    P = np.asarray(P, float)
+    s, d = (P[:, :2] - h0) @ e0, (face - P[:, :2]) @ n0
+    P = P[
+        (s > WRIST_SPAN_M[0]) & (s < WRIST_SPAN_M[1]) & (d > WRIST_DEPTH_M[0]) & (d < WRIST_DEPTH_M[1])
+        & (P[:, 2] > lo - 0.02) & (P[:, 2] < hi + 0.05)
+    ]  # fmt: skip
+    best = None
+    for p in vertical_planes(P, n=6, tol=WRIST_TOL_M):
+        if abs(float(p["n"] @ n0)) < math.cos(math.radians(WRIST_TURN_DEG)) or p["cnt"] < WRIST_MIN_POINTS:
+            continue
+        if best is None or p["cnt"] > best["cnt"]:
+            best = p
+    if best is None:
+        return door, "no front frame in the wrist camera's depth: the door as it was"
+    deeper = float((face - np.asarray(best["c"][:2], float)) @ n0) - WRIST_BEHIND_FACE_M
+    out = moved(door, -deeper * n0)
+    words = f"the front frame in the wrist camera's depth ({best['cnt']} points): {100 * deeper:+.1f} cm deeper"
+    return out, words
 
 
 def _door_mid(pivot, h, n, hz) -> list:

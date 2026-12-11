@@ -198,6 +198,18 @@ LEAD_M = 0.02  # the commanded point at most this far ahead of the tool: it boun
 # the way down by 4-5 cm)
 KP, KR, QD_MAX, EMAX = 4.0, 1.5, 0.6, 0.04
 NO_PROGRESS_S = 3.0
+# the push tolerates the door this far off along its normal either way (the box's door read 2.2-4.2 cm off on the arm,
+# 12-11; twin, the 12-10 B door moved 5 cm: in, the sweep drove it into its frame at 153 N (empty) or stalled at 79 N
+# and left it 13 deg open (holding); out, the seat had 3 cm of line left past the real door):
+SEAT_EXTRA_M = 0.05  # the seat streams this far past its planned end (the planned and checked one: EXT_M) ...
+SEAT_HOLD_S = 0.5  # ... and is done once the force has stayed past push_force_n this long, its command held where it
+# was while it does (the force doesn't grow on): a latch's resistance can pass it for a moment with the door still
+# moving (12-11, 1.8-2.8 cm more under 7-20 N after the first touch), and then the hand goes on
+SEAT_MAX_N = 30.0  # ... and its command eases back while the force is past this (a stiff contact doesn't build on)
+SWEEP_WATCH_M = 0.06  # the empty hand's sweep ends, done, on push_force_n within this far out of its end (the door met
+# its frame early: the real door closer to the arm than the model); further out its force is the door's swing. Not
+# holding: there the container can jam on the door with it open (twin, the door 5 cm closer: 21.5 N at 29 deg), and a
+# sweep that stalls fails the close as before
 
 
 def _unit(v):
@@ -871,18 +883,35 @@ def _pass_tries(on_try):
 class Line:
     """Tool along a straight line, one tick at a time (tick()), orientation held; no I/O (stream_lines or a test feeds
     it). It ramps up at HAND_ACCEL to its speed and back down to stop at its end. Ends (self.why, self.done) on:
-    - force past `force_done` (default: none, the force isn't watched) for 3 ticks: done when `seat` (the door
-      against its frame), else not;
+    - force past `force_done` (default: none, the force isn't watched) for 3 ticks and `hold_s`: done when `seat`
+      (the door against its frame) or `watch`ed (only that close to the goal: the sweep meeting the shut door early),
+      else not;
     - the line's end: done, except on a seat (it never met the door);
     - no progress, a tracking error: not done.
     The force is measured from `f0`: the line's first sample, or (carry_f0) the one the line before it started with --
     the seat starts with the hand already on the door. `offset`: the goal is this far from where the line starts."""
 
     def __init__(
-        self, fk, goal, quat, force_done=math.inf, v=None, seat=False, offset=None, carry_f0=False, always=False
+        self,
+        fk,
+        goal,
+        quat,
+        force_done=math.inf,
+        v=None,
+        seat=False,
+        offset=None,
+        carry_f0=False,
+        always=False,
+        hold_s=0.0,
+        watch=None,
     ):
         self.fk, self.goal, self.quat = fk, None if goal is None else np.asarray(goal, float), R.from_quat(quat)
         self.force_done, self.seat = force_done, seat
+        self.hold_s = hold_s  # done once the force has stayed past force_done this long, the command held meanwhile
+        # (outward normal (3,), m): the force watched only within m out of the goal along it, and done when past
+        # force_done there (the sweep: the door met its frame before the line's end)
+        self.watch = None if watch is None else (np.asarray(watch[0], float), float(watch[1]))
+        self.t_touch = None
         self.v_max = (V_SEAT if seat else V_LINE) if v is None else v
         self.offset, self.carry_f0 = offset, carry_f0
         self.always = always  # stream_lines runs it after the line before it however that ended (the back-off)
@@ -908,9 +937,14 @@ class Line:
         self.peak = max(self.peak, fmag)
         s = float((pos - self.start) @ self.u)
         self.prog = self.prog or (now, s)
-        self.touch = self.touch + 1 if fmag > self.force_done else 0
-        if self.touch >= 3:
-            self.why, self.done = f"contact {fmag:.1f} N", self.seat
+        watched = self.watch is None or float((pos - self.goal) @ self.watch[0]) <= self.watch[1]
+        self.touch = self.touch + 1 if watched and fmag > self.force_done else 0
+        self.t_touch = (self.t_touch or now) if self.touch else None
+        if self.touch >= 3 and now - self.t_touch >= self.hold_s:
+            met = "" if self.watch is None else "met the shut door early: "
+            self.why, self.done = f"{met}contact {fmag:.1f} N", self.seat or self.watch is not None
+        elif self.touch:
+            pass  # pressed past the force: held there (hold_s) before it counts, the line's end and progress aside
         elif s >= self.L - 0.003:
             self.why, self.done = ("line end, no contact", False) if self.seat else ("line end", True)
         elif s > self.prog[1] + 0.005:
@@ -921,13 +955,17 @@ class Line:
             return np.zeros(7)
         brake = math.sqrt(2.0 * HAND_ACCEL * max(0.0, self.L - self.s_cmd))  # stop at the end, not past it
         self.v = min(self.v_max, self.v + HAND_ACCEL * DT, max(brake, 0.005))
-        self.s_cmd = min(self.s_cmd + self.v * DT, s + LEAD_M, self.L)
+        held = bool(self.touch and self.hold_s > 0)  # pressed past the force: held there, not pushed on ...
+        if held and fmag > SEAT_MAX_N:  # ... and eased back past SEAT_MAX_N
+            self.s_cmd = max(s, self.s_cmd - self.v_max * DT)
+        elif not held:
+            self.s_cmd = min(self.s_cmd + self.v * DT, s + LEAD_M, self.L)
         target = self.start + self.u * self.s_cmd
         err = target - pos
         if np.linalg.norm(err) > EMAX + LEAD_M:
             self.why = f"tracking error {100 * np.linalg.norm(err):.1f} cm"
             return np.zeros(7)
-        lin = np.clip(self.v * self.u + KP * err, -0.25, 0.25)
+        lin = np.clip((0.0 if held else self.v) * self.u + KP * err, -0.25, 0.25)
         ang = np.clip(KR * (self.quat * R.from_quat(quat).inv()).as_rotvec(), -0.3, 0.3)
         J = self.fk.jacobian(q)
         qd = J.T @ np.linalg.solve(J @ J.T + 1e-4 * np.eye(6), np.r_[lin, ang])
@@ -1095,6 +1133,35 @@ def door_found_m(fk, df, q_backed, near):
     return found if abs(found) <= DOOR_FOUND_MAX_M else 0.0
 
 
+# the wrist camera's look before the empty close plans (scene_door.front_face) is taken from the driver's home, where
+# the arm stood when it saw the microwave's front square on (12-10 and 12-11, every close from home)
+PEER_JOINTS_DEG = (27.0, -114.9, 178.8, -125.2, 3.5, -67.6, 73.3)
+PEER_NEAR_DEG = 5.0  # already this close to it (every joint): not moved
+
+
+def to_peer(ai, df):
+    """The empty hand, before the wrist camera's look: to the driver's HOME_PRESET (PEER_JOINTS_DEG) with the open
+    door, its handle, the body and the wall in cuRobo's world, unless the arm is already within PEER_NEAR_DEG of it.
+    Returns whether the arm is there; False (nothing moved) when cuRobo found no way. A goal the driver rejected or
+    aborted raises ArmGoalFailed."""
+    from .open_door import HOME_PRESET  # (pybullet behind it: imported here)
+
+    q = np.degrees(np.asarray(ai.joint_states().position, float)[:7])
+    off = (q - np.asarray(PEER_JOINTS_DEG) + 180.0) % 360.0 - 180.0
+    if float(np.max(np.abs(off))) <= PEER_NEAR_DEG:
+        return True
+    label = f"close: to '{HOME_PRESET}' to look at the microwave"
+    named = [(name, c, h, y) for name, (c, h, y) in zip(OBSTACLE_NAMES, boxes(df, df["deg"]), strict=True)]
+    with dc.door_in_curobo(ai, named, label) as inside:
+        there = bool(inside and ai.go_to_preset(HOME_PRESET))
+    if not there and inside:
+        goal_failed(ai, label)
+    if not there:
+        why = getattr(ai, "last_error", "") if inside else "the door is not in cuRobo's world"
+        say(f"{label}: did not get there ({why}) -- the wrist camera looks from where the arm is")
+    return there
+
+
 class ArmGoalFailed(Exception):
     """An arm goal the driver rejected or aborted (an e-stop, control lost, a halt...): the action ends failed,
     nothing asked again (REVIEW_RULES C5). A plan cuRobo couldn't find is not one: nothing was sent."""
@@ -1239,9 +1306,25 @@ def run(
         q = p["quat"]
         legs = {
             "down": Line(fk, p["pre"], q),
-            "sweep": Line(fk, p["near"], q, v=HOLD_V_SWEEP if holding else V_SWEEP),
+            "sweep": Line(
+                fk,
+                p["near"],
+                q,
+                s["push_force_n"],
+                v=HOLD_V_SWEEP if holding else V_SWEEP,
+                watch=None if holding else (np.asarray(p["back_dir"], float), SWEEP_WATCH_M),
+            ),
+            # streamed SEAT_EXTRA_M past its planned end: the real door deeper than the model still meets the hand
+            # with LEAD_M to push on (the arm there is where a right model's plan, checked, would have it)
             "seat": Line(
-                fk, p["end"], q, s["push_force_n"], v=HOLD_V_SEAT if holding else None, seat=True, carry_f0=True
+                fk,
+                np.asarray(p["end"], float) - np.asarray(p["back_dir"], float) * SEAT_EXTRA_M,
+                q,
+                s["push_force_n"],
+                v=HOLD_V_SEAT if holding else None,
+                seat=True,
+                carry_f0=True,
+                hold_s=SEAT_HOLD_S,
             ),
             # off the door: its peak force logged from the seat's (the hand still pressed on it)
             # ... and off the door whatever the seat ended with (stream_lines: `always`), inside pushing()'s limits

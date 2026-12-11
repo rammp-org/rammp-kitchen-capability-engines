@@ -186,6 +186,61 @@ def test_a_line_without_force_done_runs_through_any_force(fk):
     assert line.done and line.why == "line end" and line.peak == pytest.approx(50.0)
 
 
+def _latch(fk, at=0.02, gives=0.03, frame=0.045, n=25.0, ticks=10):
+    """A door with a latch: n N from `at` m out for its first `ticks` (then it gives, nothing until `gives`), and n N
+    again from `frame` (the door against its frame)."""
+    x0, pressed = fk.pose(VIEW)[0][0], [0]
+
+    def force(pos):
+        x = pos[0] - x0
+        if x > frame:
+            return (0.0, 0.0, n)
+        if at < x < gives and pressed[0] < ticks:
+            pressed[0] += 1
+            return (0.0, 0.0, n)
+        return (0.0, 0.0, 0.0)
+
+    return force
+
+
+def test_a_seat_holds_its_force_before_it_counts_and_goes_on_through_a_latch(fk):
+    """12-11 on the arm: the seat met 20 N 1.8-2.8 cm before the door stopped moving (a latch's resistance), stopped,
+    and left it unlatched. With hold_s it counts only once the force has stayed past push_force that long."""
+    arm = FakeArm(fk, _latch(fk))
+    line = _seat(fk, arm, hold_s=cd.SEAT_HOLD_S)
+    assert line.done and line.why.startswith("contact")
+    assert fk.pose(arm.q)[0][0] - fk.pose(VIEW)[0][0] > 0.045  # through the latch, on to the frame
+    held = [t for t, *_, f, _x, _y, _z, _tx, _ty, _tz in line.trace if f > 10.0]
+    assert held and line.trace[-1][0] - min(t for t in held if t > line.trace[-1][0] - 1.0) >= cd.SEAT_HOLD_S - 0.05
+
+
+def test_without_a_hold_the_seat_stops_at_the_latch(fk):
+    arm = FakeArm(fk, _latch(fk))
+    line = _seat(fk, arm)
+    assert line.done and fk.pose(arm.q)[0][0] - fk.pose(VIEW)[0][0] < 0.035  # what 12-11 did
+
+
+def test_a_held_seat_does_not_push_on_into_a_stiff_door(fk):
+    """While it holds, its command isn't pushed on and eases back past SEAT_MAX_N: a stiff contact (here 50 N/cm, the
+    twin's) doesn't build up to the 40-75 N it did with the command still advancing."""
+    x0 = fk.pose(VIEW)[0][0]
+    arm = FakeArm(fk, lambda pos: (0.0, 0.0, max(0.0, 5000.0 * (pos[0] - x0 - 0.02))))
+    line = _seat(fk, arm, hold_s=cd.SEAT_HOLD_S)
+    assert line.done and line.peak < cd.SEAT_MAX_N + 10.0
+
+
+@pytest.mark.parametrize(("force_from", "force_to", "early"), [(0.005, 0.03, False), (0.045, 1.0, True)])
+def test_the_empty_hands_sweep_ends_on_its_force_only_near_its_end(fk, force_from, force_to, early):
+    """`watch`: the sweep's force counts only within SWEEP_WATCH_M of its end -- the door met its frame early (the real
+    door nearer the arm than the model); further out it's the door's swing, and the sweep runs on."""
+    quat, x0 = fk.pose(VIEW)[1], fk.pose(VIEW)[0][0]
+    arm = FakeArm(fk, lambda pos: (0.0, 0.0, 25.0 if force_from < pos[0] - x0 < force_to else 0.0))
+    line = cd.Line(fk, None, quat, 20.0, offset=(0.08, 0.0, 0.0), watch=(np.array([-1.0, 0.0, 0.0]), 0.03))
+    cd.stream_lines(arm, [line], clock=arm)
+    assert line.done
+    assert line.why.startswith("met the shut door early") if early else line.why == "line end"
+
+
 def test_seat_that_never_meets_the_door_is_not_done(fk):
     line = _seat(fk, FakeArm(fk))
     assert not line.done and line.why == "line end, no contact"
@@ -405,6 +460,70 @@ def test_the_close_ends_at_home_with_the_shut_door_in_curobos_world(fk):
         ["door_model_door", "door_model_handle", "door_model_body", "door_model_wall"],
     )
     assert calls[-1] == ("world", [])  # the door out of cuRobo's world again
+
+
+def test_the_empty_hand_goes_to_the_look_pose_with_the_open_door_in_curobos_world(fk):
+    calls = []
+    arm = SimpleNamespace(
+        joint_states=lambda: SimpleNamespace(position=np.radians(VIEW)),
+        set_obstacles=lambda boxes, **kw: calls.append(("world", [b["name"] for b in boxes])) or (True, ""),
+        go_to_preset=lambda name, *a, **kw: calls.append(("preset", name)) or True,
+    )
+    assert cd.to_peer(arm, cd.door_frame(DOOR))
+    assert calls[1] == ("preset", "home") and calls[0][0] == "world" and len(calls[0][1]) == 4
+    assert calls[-1] == ("world", [])
+
+
+def test_no_move_to_the_look_pose_from_there(fk):
+    arm = SimpleNamespace(
+        joint_states=lambda: SimpleNamespace(position=np.radians(np.add(cd.PEER_JOINTS_DEG, 2.0))),
+        go_to_preset=lambda *a, **kw: pytest.fail("moved"),
+    )
+    assert cd.to_peer(arm, cd.door_frame(DOOR))
+
+
+@pytest.mark.parametrize(("why", "raises"), [("ended PLANNING_FAILED no path", False), ("goal REJECTED", True)])
+def test_a_look_pose_cuRobo_cannot_reach_looks_from_where_the_arm_is_a_rejected_goal_fails(fk, why, raises):
+    arm = SimpleNamespace(
+        joint_states=lambda: SimpleNamespace(position=np.radians(VIEW)),
+        set_obstacles=lambda boxes, **kw: (True, ""),
+        go_to_preset=lambda *a, **kw: False,
+        last_error=f"RammpArm: go_to_preset home {why}",
+    )
+    if raises:
+        with pytest.raises(cd.ArmGoalFailed, match="look at the microwave"):
+            cd.to_peer(arm, cd.door_frame(DOOR))
+    else:
+        assert not cd.to_peer(arm, cd.door_frame(DOOR))
+
+
+@pytest.mark.parametrize("holding", [False, True])
+def test_the_close_extends_its_seat_and_watches_only_the_empty_hands_sweep(fk, tmp_path, monkeypatch, holding):
+    monkeypatch.setattr(cd.dc, "RUNS_DIR", tmp_path / "runs")
+    arm = FakeArm(fk)
+    arm.get_state = lambda: {"position": arm.q, "ee_pos": np.r_[fk.pose(arm.q)], "gripper_pos": 1.0}
+    monkeypatch.setattr(cd, "reach", lambda *a, **kw: True)
+    monkeypatch.setattr(cd, "return_home", lambda ai, df, found_m=0.0: True)
+    got = []
+
+    def stream(ai, lines):
+        got.extend(lines)
+        for line in lines:
+            line.done, line.why = True, "line end"
+        return lines
+
+    monkeypatch.setattr(cd, "stream_lines", stream)
+    try:
+        cd.run(arm, fk, True, door=DOOR, holding=holding)
+    except cd.Refused:
+        pytest.skip("this door doesn't plan for this hand from VIEW")
+    _down, sweep, seat, _back = got
+    assert (sweep.watch is None) == holding
+    assert seat.hold_s == cd.SEAT_HOLD_S and seat.seat and sweep.goal is not None and seat.goal is not None
+    # the seat aims SEAT_EXTRA_M further in than the planned end, which is SEAT_FROM_M + EXT_M past the sweep's end
+    assert np.linalg.norm(seat.goal[:2] - sweep.goal[:2]) == pytest.approx(
+        cd.SEAT_FROM_M + cd.EXT_M + cd.SEAT_EXTRA_M, abs=0.03
+    )
 
 
 def test_a_refused_return_home_says_so_and_holds(fk):

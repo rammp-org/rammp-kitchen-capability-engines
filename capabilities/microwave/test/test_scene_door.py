@@ -270,3 +270,54 @@ def test_the_node_puts_the_world_states_box_on_the_side_wall(depth):
         assert "no scene camera depth" in door["source"]
         assert door["closed_handle"] == pytest.approx(sd.door_from_box(c, R)["closed_handle"], abs=1e-3)
     assert "the world state's microwave (mw" in door["source"]
+
+
+WRIST = np.load(Path(__file__).parent / "fixtures" / "wrist_front_1211.npz")  # the three 12-11 closes, from home
+
+
+def _planned_door(k):
+    """The door 12-11 close k planned on (rebuilt from its logged plan: near, end, the hinge pivot), and how much
+    deeper than it the hand met the door (m)."""
+    plan = WRIST[f"plan_{k}"]
+    near, end, piv, truth = plan[:3], plan[3:6], plan[6:8], float(plan[8])
+    u = (end - near)[:2] / np.linalg.norm((end - near)[:2])
+    n, hz = -u, 0.322
+    e = np.array([-n[1], n[0]])
+    face_pt = near[:2] + 0.09 * u
+    h = piv + 0.332 * e + 0.043 * n
+    mid = (piv + h) / 2
+    mid = mid + float((face_pt - mid) @ n) * n
+    door = {
+        "closed_handle": [*h, hz],
+        "closed_normal": [*n, 0.0],
+        "hinge": [*piv, hz],
+        "hinge_pivot": [*piv, hz],
+        "door_mid": [*mid, hz + 0.02],
+        "door_z": [hz - 0.077, hz + 0.122],
+        "door_open_deg": 100.0,
+        "source": "test",
+    }
+    return door, n, e, truth
+
+
+@pytest.mark.parametrize("k", [0, 1, 2])
+@pytest.mark.parametrize(
+    ("out", "side"), [(0.0, 0.0), (0.05, 0.0), (-0.05, 0.0), (0.0, 0.03), (0.0, -0.03), (0.05, -0.03)]
+)
+def test_the_wrist_camera_puts_the_door_where_the_hand_met_it_from_5_cm_off(k, out, side):
+    """12-11 on the arm: the world state's door was 2.2-4.2 cm short of where the hand met the door, and the seat
+    stopped before the latch. The wrist camera's look (from home) at the front frame round the cavity puts it within
+    about half a cm, from the door as planned and from that door 5 cm out or in, or 3 cm to either side."""
+    door, n, e, truth = _planned_door(k)
+    P = WRIST[f"points_mm_{k}"].astype(float) / 1000.0
+    found, words = sd.front_face(sd.moved(door, out * n + side * e), P)
+    deeper = float((np.asarray(door["door_mid"][:2]) - np.asarray(found["door_mid"][:2])) @ n)
+    assert deeper == pytest.approx(truth, abs=0.007), words
+
+
+def test_no_wrist_depth_leaves_the_door_as_it_was():
+    door, *_ = _planned_door(0)
+    assert sd.front_face(door, None)[0] is door
+    assert sd.front_face(door, np.zeros((0, 3)))[0] is door
+    far = np.random.default_rng(0).uniform(-1.0, -0.5, (500, 3))  # nothing near the microwave's front
+    assert sd.front_face(door, far)[0] is door
