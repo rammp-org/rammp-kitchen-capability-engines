@@ -113,8 +113,9 @@ hooks in `node.py` and `shelf_view._grab`.
 - **The old free teleop** (`streaming.py`, removed in 3f58e8d): `ee_twist` at 50 Hz from the
   stick, with a radial dead zone and a 0.2 s stream timeout. It had no line and no base.
 - **The base:** `self.base` (`capability_engine/base.py`) drives through `send_twist`, but only
-  for an engine that declares `"base"`, and it sends an all-zero token. Shelf view already holds
-  the base in SHARED through `base_shared.SharedBase` (with `/base/acquire_control`'s token). In
+  for an engine that declares `"base"`, and it sends an all-zero token. Shelf view declares it, and
+  `base_shared.SharedBase` puts the MIB in SHARED with `self.base.request_mode` (capabilities never
+  call `/base/acquire_control`). In
   SHARED the MIB drives on twists only and the joystick commands nothing (RAMMP-mib-fw
   `mib_system.cpp`), which is what the approach needs. AUTONOMOUS would end at the first stick
   touch. The orchestrator's `MOVE_BASE` has only a mock engine. `dock_guide` (#146) only reads
@@ -471,11 +472,11 @@ centred.
 ### Open decisions
 
 1. **How the chair is driven.**
-   - Options: through SharedBase's token on `/base/setpoint/twist` (built: the base is already
-     this node's in SHARED), or through `self.base` with `"base"` in `required_resources`
-     (REVIEW_RULES A2).
-   - The second changes what the orchestrator grants for every shelf-view run and sends an
-     all-zero token. Its effect on the hand-back is unverified.
+   - Decided (12-10): through `self.base` with `"base"` in `required_resources` (REVIEW_RULES
+     A2), since capabilities must not call `/base/acquire_control`. The first build used its
+     token on `/base/setpoint/twist`.
+   - `self.base` sends an all-zero token. Whether the MIB drives on it in SHARED is unverified on
+     the chair, and so is the hand-back through `request_mode("manual")`.
 1. **The panel's first button.** "Grab" now starts the approach, and Grab again (when ready)
    grabs. Should the first one be called "Approach"?
 1. **The intermediate's speed.** It runs by itself at 0.10 m/s, not held on the stick. Exit stops

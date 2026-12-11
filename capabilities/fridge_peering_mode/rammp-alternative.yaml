@@ -73,8 +73,6 @@ params:
   allow_execute: false
   base_shared: true
   base_shared_required: true
-  base_owner_id: "fridge_peering_mode"
-  base_enter_timeout_s: 3.0
   base_status_timeout_s: 1.5
   base_hand_back_timeout_s: 5.0
   base_profile: 0

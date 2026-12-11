@@ -5,7 +5,8 @@
              a final notice can block the run's own loop longer than that period.
   RosIo      the joystick (XYTwist on joystick_topic, best effort; a sample older than
              joystick_timeout_s is none), the panel (capability_ui RunUI: Grab, Exit, Stop), the
-             base (SharedBase). One thread reads the UI's events for the whole run: Stop cancels
+             base (SharedBase, on the engine's self.base). One thread reads the UI's events for
+             the whole run: Stop cancels
              the run at once (the engine's own cancel: a move in flight stops), Grab and Exit go
              to the session. ~/ui_button (std_msgs/String "grab", "exit" or "stop") does the same
              for a run without the UI (standalone, the twin).

@@ -75,17 +75,16 @@ FRONT_SOURCES = ("sam3_checked", "odom3d_unsafe")
 # fragment's params:). /ee_state's frame and the goals' frame are arm.frame, not one of these.
 PARAMS = {
     "allow_execute": False,
-    # the wheelchair base (base_shared.py): with base_shared, the run puts it in SHARED first --
-    # the joystick is then this node's and the chair stays still. Not SHARED within
-    # base_enter_timeout_s (s): base_shared_required refuses the run, else it runs, warned. Losing
-    # it mid-run (e-stop, another node's grant, MibStatus older than base_status_timeout_s) ends
-    # the run with the arm holding. Exit hands driving back (release, then ENABLE once the stick
-    # is centred) within base_hand_back_timeout_s, else leaves the base IDLE. base_profile: the
-    # DriveCommand's profile (0 = LOW; nothing here drives the base)
+    # the wheelchair base (base_shared.py), through the engine's self.base ("base" is in
+    # required_resources; never /base/acquire_control): with base_shared, the run puts it in SHARED
+    # first -- the joystick is then this node's and the chair stays still. Not SHARED (self.base
+    # waits 3 s per DriveCommand): base_shared_required refuses the run, else it runs, warned.
+    # Losing it mid-run (a joystick touch, e-stop, MibStatus older than base_status_timeout_s)
+    # ends the run with the arm holding. Exit hands driving back (ENABLE once the stick is
+    # centred) within base_hand_back_timeout_s, else the engine leaves the base IDLE.
+    # base_profile: the DriveCommand's profile (0 = LOW, 1 = NORMAL, 2 = HIGH)
     "base_shared": True,
     "base_shared_required": True,
-    "base_owner_id": "fridge_peering_mode",
-    "base_enter_timeout_s": 3.0,
     "base_status_timeout_s": 1.5,
     "base_hand_back_timeout_s": 5.0,
     "base_profile": 0,
@@ -532,7 +531,6 @@ def _problems(cfg) -> list[str]:
         "front_tf_hz",
         "front_max_age_s",
         "front_hold_wait_s",
-        "base_enter_timeout_s",
         "base_status_timeout_s",
         "base_hand_back_timeout_s",
         "item_merge_m",
@@ -693,7 +691,7 @@ def _error_code(exc: ArmError) -> str:
 class Capability(UiGoalRetry, CapabilityEngine):
     display_name = "Look inside the fridge"
     perception_classes = ["fridge"]
-    required_resources = ["arm"]
+    required_resources = ["arm", "base"]  # base: self.base puts the MIB in SHARED
     actions = [
         # the UI's one button: fixed params (a UI tap sends none), the fridge stays selected
         # after it (the drinking task's grab follows a Grab)
@@ -777,7 +775,7 @@ class Capability(UiGoalRetry, CapabilityEngine):
         if self.fpm_base is None:
             return
         ctx.progress(LOOK, 0.0, "putting the base in SHARED")
-        ok, why = self.fpm_base.enter(ctx, float(self.fpm_cfg["base_enter_timeout_s"]))
+        ok, why = self.fpm_base.enter(ctx)
         if ok:
             self._fpm_base_held = True
         elif self.fpm_cfg["base_shared_required"]:
@@ -854,6 +852,7 @@ class Capability(UiGoalRetry, CapabilityEngine):
         finally:
             self.fpm_front.hold_for_run(None)
             if self._fpm_base_held:  # not handed back: a grab, a stop, a failure -> IDLE
+                # (the engine's end_action() stops the base and DISABLEs it)
                 self._fpm_base_held = False
                 self.fpm_base.exit()
 

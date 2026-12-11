@@ -34,9 +34,9 @@ the shared sim. The allocation and the line are approach.py's (pure).
                    wrapped): 10 cm from the user, never cuRobo's own IK, home by a checked plan.
                    No Cartesian stream: what the guard checked is what the arm runs (the grab's
                    own push and raise aside: #142's, checked as predicted).
-    BaseLink       /base/odom and the chair's TwistSetpoint (/base/setpoint/twist) for this action
-                   only, the twist carrying the token base_shared.SharedBase holds (the MIB drives
-                   on the token holder's twists in SHARED; the joystick drives nothing there).
+    BaseLink       /base/odom for this action only, and the chair's twist through the engine's
+                   self.base.send_twist (the MIB drives on twists in SHARED; the joystick drives
+                   nothing there). No token: self.base sends none, as for the arm.
 """
 
 from __future__ import annotations
@@ -87,7 +87,6 @@ AIM_MAX_DEG = 10.0  # the aim is a small local turn only: an item further off is
 AIM_MAX_JOINT_DEG = 12.0  # ... turning no joint further than this
 AIM_JOINT_SPEED_RAD_S = 0.3  # the aim's fastest joint, on average
 AIM_MIN_S = 0.6
-TWIST_TOPIC = "/base/setpoint/twist"
 GRAB, EXIT = "grab", "exit"
 EXIT_BACK = "exit_back"  # back out by itself, then choosing again
 
@@ -480,23 +479,19 @@ def stopped(why: str) -> EngineError:
 
 
 class BaseLink:
-    """The chair for one action: its odometry and its twist, with SharedBase's token. Make it inside
-    execute(); every entity is the action's."""
+    """The chair for one action: its odometry, and its twist through the engine's self.base
+    (SharedBase has it in SHARED). Make it inside execute(); every entity is the action's."""
 
     def __init__(self, engine, shared, odom_topic: str):
         from nav_msgs.msg import Odometry
-        from rammp_base_interfaces.msg import TwistSetpoint
         from rclpy.qos import qos_profile_sensor_data
 
-        from capability_engine.arm import SETPOINT_QOS
-
-        self._shared = shared
-        self._Twist = TwistSetpoint
+        self._engine, self._shared = engine, shared
         self._odom = None  # (x, y, yaw, monotonic received)
+        self._refused = ""  # the last send_twist refusal logged
         engine.create_action_subscription(
             Odometry, odom_topic, self._on_odom, qos_profile_sensor_data
         )
-        self._pub = engine.create_action_publisher(TwistSetpoint, TWIST_TOPIC, SETPOINT_QOS)
         self.sent = False
 
     def _on_odom(self, msg) -> None:  # on the executor: never blocks
@@ -523,20 +518,26 @@ class BaseLink:
         return getattr(self._shared, "active_profile", None)
 
     def drive(self, vx: float, wz: float = 0.0) -> None:
-        m = self._Twist()
-        m.twist.linear.x = float(vx)
-        m.twist.angular.z = float(wz)
-        token = getattr(self._shared, "token", None)
-        if token is not None:
-            m.token = list(token)
-        self._pub.publish(m)
+        """One twist through self.base.send_twist. A refusal (the MIB left SHARED, its status
+        stale) is logged and nothing is sent: the run's base check (SharedBase.check) stops it.
+        Raises the engine's Cancelled once the action is cancelled."""
+        from capability_engine.base import BaseError
+
+        try:
+            self._engine.base.send_twist(float(vx), float(wz))
+        except BaseError as exc:
+            if str(exc) != self._refused:
+                self._refused = str(exc)
+                self._engine.get_logger().warning(f"base: twist not sent: {exc}")
+            return
         self.sent = True
 
     def stop(self) -> None:
-        """Zero twists, STOP_REPEATS times (best effort topic). Never raises."""
+        """Zero twists, STOP_REPEATS times (best effort topic), even once cancelled. Never
+        raises."""
         for k in range(STOP_REPEATS):
             try:
-                self.drive(0.0)
+                self._engine.base.stop()
             except Exception:  # noqa: BLE001 -- the way out must not fail
                 return
             if k:

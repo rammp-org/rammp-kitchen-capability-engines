@@ -10,8 +10,8 @@ Shelf view of an open fridge (`docs/shelf_view.md` is the spec; terms as in the 
 `GLOSSARY.md`). One action, **Look Inside Fridge** (`look_inside_fridge`), offered on a selected
 fridge:
 
-1. **Base.** The wheelchair base goes to `SHARED` (`base_shared`): the joystick stops driving the
-   chair and is this node's.
+1. **Base.** The wheelchair base goes to `SHARED` (`base_shared`, through the engine's `self.base`;
+   `"base"` is in `required_resources`): the joystick stops driving the chair and is this node's.
 1. **Fridge front.** odom3d's fridge box gives the fridge's front plane (`fridge_front_frame`). Up to
    `front_hold_frames` estimates are averaged and that front is **held** for the whole run: the
    scan, the row views, the item filter and cuRobo's fridge boxes all use it.
@@ -83,7 +83,6 @@ The wrist feed goes to the UI bridge's overlay topic through `ctx.publish_overla
 | ------------------------------------------------ | ---------------------------------------------- | ------------------ | ----------------------------------------------------------------------------------------------------- |
 | `/tf`, `/tf_static`                              | `tf2_msgs/TFMessage`                           | yes                | The arm, the wrist camera (`camera_frame`) and the scene camera frames                                |
 | `/rammp/mib/status`                              | `rammp_base_interfaces/MibStatus`              | with `base_shared` | The base's state (best effort)                                                                        |
-| `/base/control_status`                           | `rammp_common_interfaces/ControlStatus`        | with `base_shared` | Whether the base is still this node's (generation, owner)                                             |
 | `/rammp/joystick/xy_twist`                       | `rammp_peripheral_interfaces/XYTwist`          | yes                | The HMI joystick (`joystick_topic`, best effort, 30 Hz while `SHARED`): `x` (right) and `y` (up) only |
 | `/perception/object_detections`                  | `rammp_perception_interfaces/ObjectDetections` | yes                | odom3d's tracked objects with 3D boxes (`front_detections_topic`): the fridge front                   |
 | `/wrist_camera/color/image_raw`                  | `sensor_msgs/Image`                            | yes                | The wrist feed (`wrist_color_topic`), and SAM 3's image                                               |
@@ -92,9 +91,10 @@ The wrist feed goes to the UI bridge's overlay topic through `ctx.publish_overla
 | `/fridge_peering_mode/ui_button`                 | `std_msgs/String`                              | no                 | `grab`, `exit` or `stop`: the panel's buttons without the UI                                          |
 
 It calls SAM 3's `rammp_perception_interfaces/srv/Detect` (`sam3_service`) on `wrist_color_topic`,
-cuRobo through `self.arm` (plan, update_scene), the driver's `go_to_preset` and trajectory action,
-and with `base_shared` `/base/acquire_control` and `/base/release_control`
-(`rammp_common_interfaces/srv/AcquireControl`, `ReleaseControl`).
+cuRobo through `self.arm` (plan, update_scene), and the driver's `go_to_preset` and trajectory
+action. With `base_shared`, the base's mode (SHARED, then ENABLE on the hand-back) and the
+approach's chair twists go through the engine's `self.base` (`request_mode`, `send_twist`): no
+`/base/acquire_control` or `/base/release_control`.
 
 ## Orchestrator interface
 

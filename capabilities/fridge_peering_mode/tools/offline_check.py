@@ -25,7 +25,9 @@ bugs show up before the MuJoCo twin. rclpy, tf2_ros, the messages and capability
            only seen by it).
   odom3d   the fridge's 3D box in the scene camera's optical frame and its 2D box, 10 Hz, a
            little noise.
-  MIB      acquire / release, MibStatus every 500 ms, DriveCommand SHARED / DISABLE / ENABLE.
+  MIB      MibStatus every 500 ms, DriveCommand SHARED / DISABLE / ENABLE.
+  base     the engine's self.base: request_mode, send_twist (all-zero token), stop, and its
+           end_action (zero twists, DISABLE while still in the SHARED it asked for) after execute.
   ctx      progress, checkpoint (cancel flag), panels (a notice's Done is tapped at once), UI
            events, the overlay feed. A pilot thread publishes the joystick at 30 Hz.
 
@@ -446,7 +448,7 @@ class CapabilityEngine:
 
     def __init__(self, engine_id):
         self.engine_id, self.mock, self._w = engine_id, False, W
-        self.arm = W.arm
+        self.arm, self.base = W.arm, W.base
         W.engine = self
 
     def declare_parameter(self, name, default):
@@ -504,6 +506,13 @@ mod(
 )
 mod("capability_engine.driver_state", Refused=Refused)
 mod("capability_engine.arm", SETPOINT_QOS=None)
+
+
+class BaseError(Exception):
+    pass
+
+
+mod("capability_engine.base", BaseError=BaseError)
 
 
 def fake_clear_of_body(joint_path, sim, margin_m, boxes=None):
@@ -1316,16 +1325,6 @@ class FakeMib:
         elif cmd.request == DriveCommand.REQUEST_ENABLE and self.state == self.IDLE:
             self.state = self.ENABLED
 
-    def acquire(self, req):
-        self._rec("acquire")
-        return AcquireControl.Response(accepted=True, token=[1, 2, 3, 4], generation=1, message="")
-
-    def release(self, req):
-        self._rec("release")
-        if self.state == self.SHARED:
-            self.state = self.IDLE
-        return ReleaseControl.Response(released=True, message="")
-
     def lose(self):
         self._rec("lost (to IDLE)")
         self.state = self.IDLE
@@ -1339,6 +1338,56 @@ class FakeMib:
 
     def enables(self):
         return [e for e in self.log if e[1] == "ENABLE"]
+
+
+class FakeBase:
+    """The engine's self.base (capability_engine/base.py) on the fake MIB and chair."""
+
+    MODES = {
+        "shared": (DriveCommand.REQUEST_SHARED, FakeMib.SHARED),
+        "manual": (DriveCommand.REQUEST_ENABLE, FakeMib.ENABLED),
+    }
+
+    def __init__(self, world):
+        self.w, self.mode, self.sent = world, None, False
+
+    def request_mode(self, mode, profile=None):
+        from capability_engine.base import BaseError
+
+        self.w.ctx.checkpoint()
+        request, target = self.MODES[mode]
+        mib = self.w.mib
+        if mib.state == FakeMib.SHARED and target != FakeMib.SHARED:
+            mib.drive(DriveCommand(request=DriveCommand.REQUEST_DISABLE))
+        if mib.state != target:
+            mib.drive(DriveCommand(request=request))
+        if mib.state != target:
+            raise BaseError(f"the MIB did not enter {mode}")
+        self.mode = target
+
+    def send_twist(self, linear_x, angular_z, linear_y=0.0):
+        from capability_engine.base import BaseError
+
+        self.w.ctx.checkpoint()
+        if self.mode is not None and self.w.mib.state != self.mode:
+            raise BaseError("the MIB left SHARED")
+        self._publish(linear_x, angular_z)
+
+    def stop(self):
+        self._publish(0.0, 0.0)
+
+    def _publish(self, vx, wz):
+        m = TwistSetpoint()
+        m.twist.linear.x, m.twist.angular.z = float(vx), float(wz)
+        self.w.chair.command(m)
+        self.sent = True
+
+    def end_action(self):
+        if self.sent:
+            self._publish(0.0, 0.0)
+        if self.mode == FakeMib.SHARED and self.w.mib.state == FakeMib.SHARED:
+            self.w.mib.drive(DriveCommand(request=DriveCommand.REQUEST_DISABLE))
+        self.mode, self.sent = None, False
 
 
 class Pilot:
@@ -1445,6 +1494,7 @@ class World:
         self.lives = []  # pan_live: (the still's boxes, the live view) per frame drawn live
         self.arm = FakeArm(self, [scan_near_rule, *unreachable])
         self.tf, self.pilot, self.mib = FakeTF(self), Pilot(self), FakeMib(self)
+        self.base = FakeBase(self)
         self.chair, self.streams = FakeChair(self), []
         self.camera, self.sam = Camera(self), FakeSam(self, sam_empty)
         self.scene, self.sam_door_found = SceneCam(self, face_frame), door_found
@@ -1470,8 +1520,6 @@ class World:
     def client(self, srv_type, name):
         h = {
             P["sam3_service"]: self.sam.detect,
-            "/base/acquire_control": self.mib.acquire,
-            "/base/release_control": self.mib.release,
         }[name]
         return FakeClient(srv_type, name, h)
 
@@ -1651,6 +1699,8 @@ def session(world, script, timeout=25.0):
             got["out"] = cap.execute(node.LOOK, {}, world.ctx)
         except BaseException as e:
             got["exc"] = e
+        finally:
+            world.base.end_action()  # the engine's, after every action
 
     th = threading.Thread(target=run, name="execute", daemon=True)
     th.start()
@@ -1869,7 +1919,7 @@ def c2(mode, live=True):
     )
     check(
         f"{L}: base released to IDLE, no ENABLE",
-        w.mib.whats()[:3] == ["acquire", "SHARED", "release"]
+        w.mib.whats()[:2] == ["SHARED", "DISABLE"]
         and not w.mib.enables()
         and w.mib.state == FakeMib.IDLE,
         " > ".join(w.mib.whats()),
@@ -2037,7 +2087,7 @@ def c5():
     check(
         f"{L}: no home move, base released to IDLE, no ENABLE",
         not w.arm.presets()
-        and "release" in w.mib.whats()
+        and "DISABLE" in w.mib.whats()
         and not w.mib.enables()
         and w.mib.state == FakeMib.IDLE,
         " > ".join(w.mib.whats()),
