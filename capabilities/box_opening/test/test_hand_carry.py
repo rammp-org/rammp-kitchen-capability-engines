@@ -6,6 +6,7 @@ import math
 import time
 
 import numpy as np
+import pytest
 
 from box_opening import node, ui_text
 from box_opening.tasks import hand_carry as hc
@@ -33,13 +34,11 @@ def test_the_stick_is_shaped_and_a_stale_one_moves_nothing():
     assert joy.stick() is None
 
 
-def test_the_target_stays_in_its_box_and_off_the_arms_axis():
-    start = (0.6, -0.1)
-    t = hc.clamp_target([2.0, 1.0, 0.3], start)
-    assert math.isclose(t[0], start[0] + hc.HAND_BOX_M) and math.isclose(t[1], start[1] + hc.HAND_BOX_M)
-    assert t[2] == 0.3  # its height is not the box's to change
-    near = hc.clamp_target([0.05, 0.0, 0.3], (0.2, 0.0))
-    assert math.isclose(math.hypot(near[0], near[1]), hc.HAND_MIN_REACH_M)
+def test_the_target_goes_wherever_the_person_drives_it():
+    # the owner, 12-10: the person moves the arm anywhere -- no box round the lift's top, no floor near the arm's axis
+    assert hc.clamp_target([2.0, 1.0, 0.3], (0.6, -0.1)) == pytest.approx([2.0, 1.0, 0.3])
+    assert hc.clamp_target([0.05, 0.0, 0.3], (0.2, 0.0)) == pytest.approx([0.05, 0.0, 0.3])
+    assert hc.HAND_RAISE_M == 0.0  # and nothing raises the lid over the lift's top
 
 
 def test_the_servo_is_capped_and_holds_the_attitude():
@@ -235,3 +234,39 @@ def test_limit_room_is_the_least_over_the_joints_with_limits():
     q = [-1.83, -0.42, -1.67, -0.41, 0.65, -2.09, 1.31]  # snorlax 12-10 11:04, arm_joint_6 on its limit
     assert abs(hc.limit_room(q, lims)) < 1e-9
     assert hc.limit_room(q, [(None, None)] * 7) is None
+
+
+class _Child:
+    """A carry process that ends only at the signal `ends_at` ('terminate', 'kill' or None: of itself)."""
+
+    def __init__(self, ends_at):
+        self.ends_at, self.alive, self.calls = ends_at, ends_at is not None, []
+
+    def join(self, timeout=None):
+        self.calls.append("join")
+
+    def is_alive(self):
+        return self.alive
+
+    def terminate(self):
+        self.calls.append("terminate")
+        self.alive = self.alive and self.ends_at != "terminate"
+
+    def kill(self):
+        self.calls.append("kill")
+        self.alive = False
+
+
+@pytest.mark.parametrize(
+    "ends_at, calls",
+    [
+        (None, ["join"]),
+        ("terminate", ["join", "terminate", "join"]),
+        ("kill", ["join", "terminate", "join", "kill", "join"]),
+    ],
+)
+def test_the_carrys_process_is_gone_before_the_run_goes_on_even_one_that_ignores_terminate(ends_at, calls):
+    child = _Child(ends_at)
+    hc._end_child(child)
+    assert child.calls == calls
+    assert not child.is_alive()

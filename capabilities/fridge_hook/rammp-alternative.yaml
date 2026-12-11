@@ -153,11 +153,21 @@ params:
   # the door.
   ui_line_up: true
   ui_line_up_style: ghost_top
-  # ... lined up within these of where the 2026-12-09 20:08 open stood (line_up.REF); provisional
+  # ... lined up wherever the hook plan library hooked the handle round where the 2026-12-09 20:08 open stood
+  # (line_up.REF; line_up_region.py), the guide steering there. false: within these of that spot
+  line_up_region: true
   line_up_along_m: 0.05
   line_up_across_m: 0.08
   line_up_yaw_deg: 6.0
   line_up_timeout_s: 300.0
+  # The UI's Close Fridge Door first shows the scene camera with a box on the floor where the close plans (one place
+  # empty-handed, another holding the container), until the person presses Close the door (or Close anyway).
+  ui_close_line_up: true
+  # ... parked within [along m, across m, yaw deg] of that place (close_line_up.TARGETS), empty-handed and holding:
+  # every bench position inside these planned
+  close_line_up_tolerance_empty: [0.10, 0.12, 8.0]
+  close_line_up_tolerance_holding: [0.08, 0.10, 8.0]
+  close_line_up_timeout_s: 300.0
   open_step_through: false
   data_dir: /fridge_data
   # The arm's forward lean in its mount (deg): 0 (dojo) or 30 (flatbot, gen_1_5).

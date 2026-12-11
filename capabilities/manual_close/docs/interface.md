@@ -22,7 +22,16 @@ x 0.75, y -0.15, z 0.33 m in `arm_mount`), `fridge_manual_close` to
 `fridge_joints` (the same pose by default).
 
 Nothing is seen or measured: the user confirms the path is clear and decides
-when the door is shut. cuRobo knows the chair and its user only, not the
+when the door is shut.
+
+**Contact stop.** The driver watches the external torque on every joint, also
+while the arm holds still, and its default profile
+(`[16, 16, 12, 12, 4, 4, 4]` N.m) trips on a door push: the arm floats and
+refuses every goal until `/clear_faults`. So from the arm's arrival until the
+action ends, through the push and the move home, the engine raises the
+thresholds to `contact_thresholds` (`/set_contact_thresholds`, the shared
+`door_common.contact` helper) and puts the driver's default back however the
+action ends. The move out runs on the default. cuRobo knows the chair and its user only, not the
 appliance or its door. The base is not claimed: the user drives it with the
 joystick throughout.
 
@@ -85,14 +94,15 @@ ROS parameters, declared with defaults under `params:` in the real fragment. A
 deployment sets one per robot with an `overrides:` entry in its profile; sheppy
 passes them as a params file.
 
-| Name                  | Default                  | Meaning                                                                                                                                                       |
-| --------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `use_orchestrator`    | `true`                   | `false` runs standalone: no registration, drive it by CLI                                                                                                     |
-| `mock`                | `false`                  | `true` skips hardware (the mock alternative sets it)                                                                                                          |
-| `microwave_joints`    | #209's `drive_in_joints` | `microwave_manual_close`'s pose (rad, J1..J7). Per robot and microwave                                                                                        |
-| `fridge_joints`       | the same pose            | `fridge_manual_close`'s pose (rad, J1..J7). Per robot and fridge                                                                                              |
-| `speed_scale`         | `0.3`                    | cuRobo's speed_scale out to the pose and home (0.01..1)                                                                                                       |
-| `ui_bridge_node_name` | `"ui_bridge_node"`       | Node name of the `rammp_ui_bridge` instance `ctx.update_user_panel()`/`ctx.poll_ui_event()`/`ctx.publish_overlay_image()`/`ctx.set_overlay_visible()` talk to |
+| Name                  | Default                     | Meaning                                                                                                                                                                                               |
+| --------------------- | --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `use_orchestrator`    | `true`                      | `false` runs standalone: no registration, drive it by CLI                                                                                                                                             |
+| `mock`                | `false`                     | `true` skips hardware (the mock alternative sets it)                                                                                                                                                  |
+| `microwave_joints`    | #209's `drive_in_joints`    | `microwave_manual_close`'s pose (rad, J1..J7). Per robot and microwave                                                                                                                                |
+| `fridge_joints`       | the same pose               | `fridge_manual_close`'s pose (rad, J1..J7). Per robot and fridge                                                                                                                                      |
+| `speed_scale`         | `0.3`                       | cuRobo's speed_scale out to the pose and home (0.01..1)                                                                                                                                               |
+| `contact_thresholds`  | `[30, 30, 22, 22, 9, 9, 9]` | The arm driver's contact stop (N.m, joints 1..7) from the arm's arrival until the action ends, then the driver's default again. The deployed `contact_thresholds_ceiling`: a value over it is refused |
+| `ui_bridge_node_name` | `"ui_bridge_node"`          | Node name of the `rammp_ui_bridge` instance `ctx.update_user_panel()`/`ctx.poll_ui_event()`/`ctx.publish_overlay_image()`/`ctx.set_overlay_visible()` talk to                                         |
 
 `self.arm` reads these `arm.*` parameters once at startup and refuses changes
 afterwards. They are set per robot like any other; `arm.mock_urdf` names the

@@ -15,5 +15,10 @@ setup(
     install_requires=["setuptools"],
     zip_safe=True,
     description="Grab the food container on RAMMP's arm driver (CapabilityEngine + self.arm).",
-    entry_points={"console_scripts": [f"{package_name}_node = {package_name}.node:main"]},
+    entry_points={
+        "console_scripts": [
+            f"{package_name}_node = {package_name}.node:main",
+            f"build_brim_engine = {package_name}.brim_engine:main",
+        ]
+    },
 )

@@ -348,6 +348,35 @@ def warm_brim_model(model_path, engine_dir, log, warn=None):
     return dict(how, warm_s=warm_s, per_image_ms=per_image_ms)
 
 
+def start_brim_model(model_path, engine_dir, log):
+    """The node's start: warm the brim model, and when this robot has no engine for it yet, build one into
+    engine_dir (about 6 minutes on an AGX Orin) and switch to it. Take-outs meanwhile, and after a failed build,
+    run the weights on torch."""
+    from pathlib import Path
+
+    from microwave_grab import brim_engine
+
+    warm_brim_model(model_path, engine_dir, log)
+    weights = Path(model_path) if model_path else brim_engine.packaged_weights()
+    if not engine_dir:
+        return
+    try:
+        engine = brim_engine.engine_path(engine_dir, weights)
+    except ImportError:  # no TensorRT in this image: the load said so
+        return
+    if engine.is_file():
+        return
+    try:
+        brim_engine.build(weights, engine_dir, log)
+        warm_brim_model(model_path, engine_dir, log)  # the load takes the engine now it is there
+    except Exception as e:  # noqa: BLE001 -- no GPU, a full disk, ...: the weights on torch keep working
+        log(f"brim YOLO: building the engine failed, staying on torch: {e}")
+        engine.unlink(missing_ok=True)  # one that was built and does not run must not be the next take-out's
+        return
+    brim_engine.forget(weights)  # the weights on torch are not needed again
+    log(f"brim YOLO: switched to {engine.name}")
+
+
 class WristCamera:
     """The wrist camera inside a running action of `engine`: buffered colour and depth, camera_info, TF, and the
     selected detector. Subscriptions and the SAM3 client end with the action."""

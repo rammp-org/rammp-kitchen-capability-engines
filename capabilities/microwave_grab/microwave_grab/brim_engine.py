@@ -6,7 +6,8 @@ the perception nodes do (rammp-perception, rammp_yoloe/engine.py). The file name
 input size and the TensorRT and Ultralytics versions: new weights or a new image never load a stale engine, they
 run on torch until the engine is rebuilt.
 
-Build it ahead of a run, in the capability's container:
+The node builds it itself the first time it starts on a robot with brim_yolo (rim_detection.start_brim_model);
+to build it ahead, in the capability's container:
     ros2 run microwave_grab build_brim_engine
 """
 
@@ -16,6 +17,8 @@ import shutil
 import tempfile
 import threading
 from pathlib import Path
+
+import numpy as np
 
 IMGSZ = 640  # the engine's input (square: Ultralytics letterboxes the wrist image, upright or on its side, into it)
 ENGINE_DIR = "/config/microwave_grab/engines"
@@ -51,6 +54,8 @@ def build(weights, engine_dir, log=print):
         link.symlink_to(Path(weights).resolve())
         log(f"building {out.name}: takes a few minutes")
         exported = YOLO(str(link), task="segment").export(format="engine", imgsz=IMGSZ, half=True, device=0)
+        # run once before it is published: a take-out finds the engine by its name, so the file there must run
+        YOLO(exported, task="segment").predict(np.zeros((480, 640, 3), np.uint8), retina_masks=True, verbose=False)
         os.replace(exported, out)  # in one step: a node never loads a half-written engine
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -111,7 +116,7 @@ def load(weights, engine_dir, log=print, warn=None):
                 if engine.is_file():
                     path = engine
                 else:
-                    log(f"brim YOLO: no engine {engine}, running the weights on torch (build_brim_engine builds it)")
+                    log(f"brim YOLO: no engine {engine} yet, running the weights on torch")
         if path not in _MODELS:
             how = runs_on(path)
             model = YOLO(str(path), task="segment")  # an engine file does not say what its task is
@@ -126,6 +131,12 @@ def load(weights, engine_dir, log=print, warn=None):
                     "`gpus: all`)."
                 )
         return _MODELS[path][0]
+
+
+def forget(path):
+    """Drop the loaded model of file `path` (the weights, once the engine built from them is the one that runs)."""
+    with LOCK:
+        _MODELS.pop(Path(path), None)
 
 
 def packaged_weights():

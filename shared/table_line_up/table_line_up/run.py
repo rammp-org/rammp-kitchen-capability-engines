@@ -49,6 +49,7 @@ def run(
     spot_arm=None,
     timeout_s=300.0,
     tolerance=G.TOLERANCE,
+    zone=None,
     style="floor_box",
     scope=None,
 ):
@@ -59,7 +60,11 @@ def run(
     caller closes as soon as this returns (none of them runs while the grab or place plans); None: the action's own.
     `ctx`: the action's plain context (its progress beat must not put up a panel of its own).
     Returns (lined up when pressed, the spot in arm_mount now or None). Raises Cancelled on Stop, TimeoutError,
-    EngineError (recoverable, nothing moved) without the TF or odometry it needs."""
+    EngineError (recoverable, nothing moved) without the TF or odometry it needs.
+    `zone`: None, or a callable (the table's top z in arm_mount) -> (x0, x1, y0, y1) in arm_mount or None: a
+    rectangle drawn in place of the target (style ghost_top), the chair lined up once the item is inside it (box
+    opening: where the arm can open the box from; the person chooses where in it).
+    The camera's pose is read again every loop: a camera on the arm (the wrist's) may still be moving."""
     from capability_engine import EngineError
 
     if style not in STYLES:
@@ -148,11 +153,41 @@ def run(
     feed.start()
     ui.show_overlay()
     said, said_at, beat, last_obj, looks, found = None, 0.0, t0, None, 0, 0
+    rect = [None, None]  # the table's top z (arm_mount) the zone was asked at, and its rectangle
+
+    def lined_up(view):
+        if zone is None:
+            return view.parking.state == PARKED
+        if g.top_z is None:
+            return False
+        T_arm_base = np.linalg.inv(T_base_arm)
+        zt = float(G.apply(T_arm_base, [0.0, 0.0, float(g.top_z)])[0][2])
+        if rect[0] is None or abs(zt - rect[0]) > 0.01:
+            rect[0], rect[1] = zt, zone(zt)
+            if rect[1] is not None:
+                x0, x1, y0, y1 = rect[1]
+                corners = G.apply(T_base_arm, [[x0, y0, zt], [x1, y0, zt], [x1, y1, zt], [x0, y1, zt]])
+                with lock:
+                    g.zone_base = corners
+        fixed, P, r = g.fixed, odom(), rect[1]
+        ok = False
+        if r is not None and fixed is not None and fixed[1] is not None and P is not None:
+            ib = P.inverse().points([fixed[1]])[0]
+            item = G.apply(T_arm_base, [float(ib[0]), float(ib[1]), float(g.top_z)])[0]
+            ok = bool(r[0] <= item[0] <= r[1] and r[2] <= item[1] <= r[3])
+        with lock:
+            g.reach_ok = ok
+        return ok
+
     try:
         while True:
             now = time.monotonic()
             if now - t0 > timeout_s:
                 raise TimeoutError(f"line-up: not lined up in {timeout_s:.0f} s")
+            T_cam = tf("base_link", cam_frame)
+            if T_cam is not None:
+                with lock:
+                    g.T_base_cam = T_cam
             if now - beat >= BEAT_S:
                 # not pausable: this loop never takes a pause; on the plain context, so no panel of its own
                 ctx.progress("line_up", 0.0, "lining up the chair", pausable=False)
@@ -206,12 +241,18 @@ def run(
                 if style == "floor_box"
                 else G.sentence(view.parking, task)
             )
+            lined = lined_up(view)
+            if zone is not None and g.fixed is not None:
+                key = (key, lined)
+                if lined:
+                    text = f"{task.item.capitalize()} is inside the green area. Press {task.button} to open it here."
+                else:
+                    text = f"Drive until {task.item} is inside the green area: anywhere in it, the arm can open it."
             if key != said and time.monotonic() - said_at >= PANEL_MIN_S:
-                label = task.button if view.parking.state == PARKED else task.anyway
-                ui.send(
-                    text,
-                    [{"button_id": "go", "label": label}, {"button_id": "stop", "label": "Stop"}],
-                )
+                # a task with no "anyway" (box opening) offers its button only once the chair is lined up
+                label = task.button if lined else task.anyway
+                go = [{"button_id": "go", "label": label}] if label else []
+                ui.send(text, [*go, {"button_id": "stop", "label": "Stop"}])
                 said, said_at = key, time.monotonic()
                 off = view.parking.offset
                 where = (
@@ -224,7 +265,12 @@ def run(
                 )
                 log(f"line-up ({task.name}): {view.parking.state} {where}({found}/{looks} looks found the table)")
             if ui._wait({"go"}, LOOP_S) == "go":  # Stop raises (the UI's own cancel)
-                lined = view.parking.state == PARKED
+                lined = lined_up(view)
+                if not lined and not task.anyway:
+                    # a task with no "anyway" (box opening) offers its button only once lined up: a press now is
+                    # one sent before the chair moved out (the panel re-sends it), never a go
+                    log(f"line-up ({task.name}): {task.button} pressed, not lined up: ignored, the guide goes on")
+                    continue
                 log(f"line-up ({task.name}): {label} pressed, {'lined up' if lined else 'NOT lined up'}")
                 spot_now = None
                 if spot_odom is not None:

@@ -30,11 +30,9 @@ params:
   # The slow impedance lowering starts this far (m) above where a container's bottom would meet the table: drinks
   # reach further below the hand. The map's plans are made for this one too.
   lower_from: 0.12
-  # Contact is ignored until the descent has gone this far down (m): a drink taller than a container meets the table
-  # sooner.
-  contact_ignore_m: 0.05
-  # Contact more than this (m) above where a container's bottom would meet the table is not the table: held, not let go.
-  early_stop: 0.06
+  # The hand's speed (m/s) to above the spot, and down to the table (half of it for the last 3 cm).
+  mug_carry_speed: 0.14
+  mug_lower_speed: 0.04
   # The driver's "stiff" profile. At place_container's (half this) the wrist sagged 5-6 deg as the arm went compliant.
   impedance_kq: [160.0, 160.0, 160.0, 160.0, 60.0, 60.0, 60.0]
   impedance_zeta: 0.7

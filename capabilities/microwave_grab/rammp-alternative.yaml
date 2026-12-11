@@ -44,7 +44,7 @@ params:
   # no container on the wrist view on 12-10 and its whole-container mask gives no brim height
   container_detector: brim_yolo
   brim_model_path: ""  # empty: packaged weights
-  brim_engine_dir: /config/microwave_grab/engines  # TensorRT engine built once per robot; empty: torch
+  brim_engine_dir: /config/microwave_grab/engines  # TensorRT engine, built by the node once per robot; empty: torch
   cavity_height_offset_m: -0.021  # lower the fitted oven by 21 mm
   take_clear_min: 0.005  # 5 mm for local insertion, lift and withdrawal checks
   door_geometry_file: /microwave_data/door.json

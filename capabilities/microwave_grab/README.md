@@ -439,14 +439,16 @@ All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 
 `brim_yolo` runs a TensorRT FP16 engine of the brim weights when one is in `brim_engine_dir`, and the weights
 on torch when there is none (the log says which). An engine is specific to the machine's GPU and the TensorRT
-version, so it is not in the image: build it once per robot, with the node's container running and
-`brim_engine_dir` on a mounted directory (the default is under `state_dir`):
+version, so it is not in the image: the node builds it the first time it starts on a robot with `brim_yolo`
+and `brim_engine_dir` on a mounted directory (the default is under `state_dir`), running the weights on torch
+until it is ready. To build it ahead, with the node's container running:
 
 ```bash
 docker exec <container> bash -c 'source /module_ws/install/setup.bash && ros2 run microwave_grab build_brim_engine'
 ```
 
-It takes about 6 minutes on an AGX Orin and loads the GPU while it runs, so do it ahead of a session, not during
+Either way it takes about 6 minutes on an AGX Orin and loads the GPU while it runs: let it finish ahead of a
+session, not during
 one. The file name carries the weights' hash and the TensorRT and Ultralytics versions: after new weights or a
 new image the node runs on torch again until the engine is rebuilt. The container needs the NVIDIA runtime for
 either path; without it the weights run on the CPU (seconds per frame on the robot).

@@ -98,6 +98,7 @@ from capability_engine.arm_messages import (  # re-exports: the arm's dataclasse
     _joint_states,
     _joint_trajectory,
     _plan,
+    _seed_trajectory,
     _setpoint,
     _speed_scale,
     _stream_status,
@@ -1601,24 +1602,58 @@ class ArmInterface:
 
     # -- the planner (cuRobo: plans only, nothing moves) -----------------------------------------
 
-    def plan_to_pose(self, pos, quat, start_joints, hold=HOLD_NONE, *, deadline=None) -> Plan:
+    def plan_to_pose(
+        self,
+        pos,
+        quat,
+        start_joints,
+        hold=HOLD_NONE,
+        *,
+        preferred_joints=None,
+        seed_traj=None,
+        deadline=None,
+    ) -> Plan:
         """cuRobo's plan for the tool frame to (pos, quat xyzw) in arm_mount, from `start_joints`
         (rad, arm_joint_1..7, as the driver reports them: raw_joints()). `hold` (HOLD_*): how much
-        of the tool's orientation the path keeps. A failed plan is Plan(success=False, message)."""
+        of the tool's orientation the path keeps. `preferred_joints`: optional goal IK branch
+        nudge. `seed_traj`: optional (M, 7) joint path (or Plan / JointTrajectory) to warm-start
+        all trajopt seed slots and enforce conservative homotopy conservation. A failed plan is
+        Plan(success=False, message)."""
         g = PlanToPose.Goal()
         p, o = g.target.position, g.target.orientation
         p.x, p.y, p.z = map(float, pos[:3])
         o.x, o.y, o.z, o.w = map(float, quat)
         g.start_joints = [float(x) for x in start_joints]
         g.hold = hold
+        if preferred_joints is not None and hasattr(g, "preferred_joints"):
+            g.preferred_joints = [float(x) for x in preferred_joints]
+        if seed_traj is not None:
+            if hasattr(g, "seed_traj"):
+                g.seed_traj = _seed_trajectory(seed_traj)
+            elif not getattr(self, "_warned_no_seed_traj", False):
+                self._warned_no_seed_traj = True
+                self._node.get_logger().warning(
+                    "arm: seed_traj passed to plan_to_pose but installed rammp_curobo_interfaces "
+                    "lacks seed_traj; planning unseeded"
+                )
         return self._plan_goal("plan_to_pose", g, deadline=deadline)
 
-    def plan_to_joints(self, q_goal, start_joints, *, deadline=None) -> Plan:
+    def plan_to_joints(self, q_goal, start_joints, *, seed_traj=None, deadline=None) -> Plan:
         """cuRobo's plan to joints `q_goal` from `start_joints` (rad, arm_joint_1..7), as
-        plan_to_pose."""
+        plan_to_pose. Optional `seed_traj` warm-starts trajopt and enforces conservative homotopy
+        conservation."""
         g = PlanToJoints.Goal()
         g.target_joints = [float(x) for x in q_goal]
         g.start_joints = [float(x) for x in start_joints]
+        if seed_traj is not None:
+            if hasattr(g, "seed_traj"):
+                g.seed_traj = _seed_trajectory(seed_traj)
+            elif not getattr(self, "_warned_no_seed_traj", False):
+                self._warned_no_seed_traj = True
+                self._node.get_logger().warning(
+                    "arm: seed_traj passed to plan_to_joints but installed rammp_curobo_interfaces "
+                    "lacks seed_traj; planning unseeded"
+                )
         return self._plan_goal("plan_to_joints", g, deadline=deadline)
 
     def blend(

@@ -12,9 +12,10 @@ from types import SimpleNamespace
 import numpy as np
 import pybullet as p
 import rammp_arm
+from capability_engine import sim
 from scipy.spatial.transform import Rotation
 
-from . import level_path, plan
+from . import level_path, plan, touch
 from .plan import Refused, wrap
 
 HAND = "as the hand holds the mug"
@@ -298,3 +299,51 @@ def mug_plan(
         back=back,
         s_back=s_back,
     )
+
+
+BLEND_S = 1.0  # how long the carry's corners are rounded over
+PACES = (1.0, 0.8, 0.6, 0.45, 0.3)  # the rounding and the speed, shares of the full: a tighter corner, taken as gently
+OVER_SPOT_M = 0.01  # under the carry's height the hand is this near the line down
+
+
+def chained(model, chair, place, up, table_z, speed, tool_speed):
+    """The plan `place` (mug_plan's) with its carry and approach as one motion that rounds their corners: the hand
+    at `tool_speed` (m/s), no joint past JOINT_SPEED x `speed`. Every sample is checked as the carry's are, and the hand
+    is only under the carry's height right over the spot. Refused, with the reason, if no pace passes."""
+    legs = [place.carry[1]] + ([place.appr[1]] if place.appr is not None else [])
+    path = [np.asarray(legs[0][0], dtype=float)]
+    for q in rammp_arm._unwrap_from(path[0], np.vstack(legs)):
+        if np.max(np.abs(q - path[-1])) > 1e-5:
+            path.append(q)
+    tools = np.array([model.fk(q)[:3, 3] for q in path])
+    joints = np.max(np.abs(np.diff(path, axis=0)), axis=1) / (rammp_arm.JOINT_SPEED * speed)
+    seconds = np.maximum(np.linalg.norm(np.diff(tools, axis=0), axis=1) / tool_speed, joints)
+    low = min(float(model.fk(q)[2, 3]) for q in legs[0])
+    first = None
+    for pace in PACES:
+        t, q, qd = touch.run(path, seconds / pace, BLEND_S * pace)
+        try:
+            some = [*range(0, len(t) - 1, 2), len(t) - 1]  # at most 6 mm apart
+            s = level_path.check_samples(
+                model, chair, (t[some], q[some], qd[some]), up, table_z, "carry", speed, min_bottom=None
+            )
+            at = np.array([model.fk(x)[:3, 3] for x in q[some]])
+            off = np.linalg.norm(at[:, :2] - tools[-1, :2], axis=1)[at[:, 2] < low - 1e-3]
+            if off.size and off.max() > OVER_SPOT_M:
+                raise Refused(
+                    f"carry: {off.max() * 100:.1f} cm from the spot under the carry's height -- nothing moved"
+                )
+        except Refused as e:
+            first = first or e
+            continue
+        return SimpleNamespace(**{**vars(place), "carry": (t, q, qd), "s_carry": s, "approach": [], "appr": None})
+    raise first
+
+
+def hand_below(model, q):
+    """How far (m) the lowest part of the hand (the wrist's last link and all past it) is under the tool frame at q."""
+    c, body = model.rb.physics_client_id, model.rb.robot_id
+    model.fk(q)
+    tool_z = p.getLinkState(body, model.rb.end_effector_id, physicsClientId=c)[4][2]
+    links = range(sim.ARM[-1], p.getNumJoints(body, physicsClientId=c))
+    return tool_z - min(p.getAABB(body, link, physicsClientId=c)[0][2] for link in links)
