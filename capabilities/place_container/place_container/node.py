@@ -56,7 +56,7 @@ from capability_ui import RunUI, cancel_own_run
 from rammp_arm import _unwrap_from
 from scipy.spatial.transform import Rotation
 
-from . import forked, level_path, lower, place_map, plan, spots, table_view, ui
+from . import forked, level_path, lower, manual_place, place_map, plan, spots, table_view, ui
 from .scene import NoTableMask, Sam3, SceneCamera
 
 # The arm moved 8 in (0.2032 m) forward on the flatbot's chair (rammp-deployments #156, merged
@@ -81,7 +81,34 @@ START_JOINT_SPEED = 0.25  # speed_scale of those last joints
 
 # ROS parameter -> default: the flatbot's values (2026-10-26, unless noted).
 LINE_UP_STYLES = ("floor_box", "ghost_top")  # table_line_up.run.STYLES (checked at start-up: no ramms_ui_tools needed)
+# Manual Place on Table's panels (_manual_place)
+MANUAL_TITLE = "Place on table"
+MANUAL_CLEAR = {"button_id": "clear", "label": "Path is clear"}
+MANUAL_ASK_CLEAR = "The arm will reach out in front of the chair with the tupperware. Is the path clear?"
+MANUAL_PLACE_NOW = {"button_id": "place", "label": "Place"}
+MANUAL_ASK_DRIVE = (
+    "Drive the tupperware over the spot on the table and stop. Then tap Place: the arm lowers it until it touches, "
+    "and lets go."
+)
+MANUAL_OUT_FRONT = "The arm is out in front of the chair, holding the tupperware."
+MANUAL_MOVING_READY = "The arm is reaching out in front with the tupperware. Keep clear, and don't drive."
+MANUAL_MOVING_DOWN = "Lowering the tupperware until it touches, then letting go. Don't drive."
+MANUAL_DONE = "Tupperware placed on the table. Drive straight back, slowly."
+MANUAL_DONE_HOME = "Tupperware placed on the table. The arm is home."
+MANUAL_ASK_S = 600.0  # a question waits at most this long
+
 PARAMS = {
+    # Manual Place on Table (manual_place.py, microwave_place's drive-in place for a table): the held container out in
+    # front of the chair at manual_ready_joints (rad; default: microwave_place's drive_in_joints on gen_1_5, the tool
+    # at x 0.75, y -0.15, z 0.33 m in arm_mount: the container's bottom ~5-8 cm over a 0.17-0.20 m table), the
+    # driver drives it over the spot, then straight down at manual_lower_speed (m/s), at most manual_lower_m, until it
+    # stands, let go, and the arm home once the driver has reversed manual_retract_m (0: no auto-retract)
+    "manual_ready_joints": [0.31241, 0.06458, -2.87107, -2.19911, 0.47124, 1.35438, -0.50265],
+    "manual_ready_speed_scale": 0.3,
+    "manual_lower_m": 0.15,
+    "manual_lower_speed": 0.015,
+    "manual_retract_m": 0.25,
+    "manual_retract_timeout_s": 120.0,
     "allow_execute": False,
     # The UI's run first shows a line-up guide on the camera overlay (shared/table_line_up): the person drives the chair
     # until the tapped spot sits where the place has worked, guided by the scene camera, then presses Place (or Place
@@ -546,6 +573,11 @@ class Capability(CapabilityEngine):
         Action("mark", "Save the fingertip position as the spot", params_schema={"type": "object"}),
         Action("retreat", "Back the hand straight out", params_schema=EXECUTE),
         Action("reset", "Back to the start position", params_schema=RESET),
+        # the UI's manual place (manual_place.py): "Path is clear?", table_get_ready, "drive it over the spot",
+        # table_set_down
+        Action("manual_place_on_table", "Manual Place on Table"),
+        Action("table_get_ready", "Hold the container out in front, over the table's height", params_schema=EXECUTE),
+        Action("table_set_down", "From there, straight down until it stands, then let go", params_schema=EXECUTE),
     ]
 
     def __init__(self, **node_kwargs):
@@ -576,6 +608,8 @@ class Capability(CapabilityEngine):
                 return self._place_here(params, ctx)
             finally:
                 self._map_view = None  # the map picker's last view, and the pictures in it
+        if action_id == "manual_place_on_table":
+            return self._manual_place(ctx)
         ctx = _PanelContext(ctx, action_id, panel=self.orchestrated)
         first = {"place": "plan", "reset": "reset", "retreat": "retreat"}
         first = first.get(action_id, action_id)
@@ -1524,6 +1558,17 @@ class Capability(CapabilityEngine):
                     ctx.progress("home", 0.0)
                     result = {**result, **self._home(log)}
                 return result
+            if action_id == "table_get_ready":
+                return {**manual_place.get_ready(self.arm, model, self.cfg, execute, ctx, log), "note": note}
+            if action_id == "table_set_down":
+                retract_m = self.cfg.get("manual_retract_m", 0.0)
+                odom = self._odom_watcher() if execute and float(retract_m or 0.0) > 0.0 else None
+                ui_run = getattr(ctx, "ui_run", None)
+                say = ui_run.moving if ui_run is not None else None
+                return {
+                    **manual_place.set_down(self.arm, model, self.cfg, execute, ctx, log, odom=odom, say=say),
+                    "note": note,
+                }
             if action_id == "place":
                 return {**self._place(model, params, execute, ctx, log), "note": note}
             if action_id == "retreat":
@@ -1540,7 +1585,83 @@ class Capability(CapabilityEngine):
         """The UI is offered only place_here (one tap, no params). place / mark / retreat / reset stay
         callable directly: from the UI, with no params, they would only dry-run (microwave's UI actions
         do the same, feature/14-microwave-close)."""
-        return [a for a in super().availability(instance_id, world_state) if a.action_id == "place_here"]
+        offered = ("place_here", "manual_place_on_table")
+        return [a for a in super().availability(instance_id, world_state) if a.action_id in offered]
+
+    # -- Manual Place on Table (manual_place.py) -----------------------------------------------------
+
+    def _manual_place(self, ctx):
+        """The UI's manual place: "Path is clear?", table_get_ready (the container out in front), "drive it over the
+        spot, then tap Place", table_set_down (down until it stands, let go, home once the driver backs out). Each
+        question has Stop; with no touchscreen it refuses before anything moves."""
+        pctx = _PanelContext(ctx, "manual_place_on_table", panel=self.orchestrated)
+        title = MANUAL_TITLE
+        run_ui = RunUI(pctx, title, cancel=lambda: cancel_own_run(self), logger=self.get_logger())
+        pctx.ui_run = run_ui
+        if not self.mock and not self.cfg["allow_execute"]:
+            run_ui.refuse(ui.REFUSED_OFF_UI)
+            raise EngineError("refused", ui.REFUSED_OFF, recoverable=True)
+        self._manual_ask(run_ui, pctx, MANUAL_ASK_CLEAR, MANUAL_CLEAR, "Nothing moved.")
+        self._manual_step(run_ui, pctx, "table_get_ready", MANUAL_MOVING_READY)
+        try:
+            self._manual_ask(run_ui, pctx, MANUAL_ASK_DRIVE, MANUAL_PLACE_NOW, MANUAL_OUT_FRONT)
+        except Cancelled:
+            if run_ui.user_stopped:
+                run_ui.notice(f"Stopped. {MANUAL_OUT_FRONT}", title=f"{title}: stopped", style="warning")
+            raise
+        result = self._manual_step(run_ui, pctx, "table_set_down", MANUAL_MOVING_DOWN)
+        run_ui.done(MANUAL_DONE_HOME if result.get("retracted") else MANUAL_DONE, mock=bool(result.get("mock")))
+        return result
+
+    def _manual_step(self, run_ui, pctx, action_id, moving):
+        """One manual step under the Stop panel; a refusal (nothing moved) or a failure shown with Done."""
+        try:
+            return run_ui.motion(moving, lambda: self._act(action_id, {"execute": True}, pctx))
+        except EngineError as e:
+            if run_ui.user_stopped or pctx.cancelled():
+                raise
+            run_ui.error(ui.failure_message("place", str(e)))
+            raise
+        except Cancelled:
+            raise
+        except Exception:
+            if not run_ui.user_stopped:
+                run_ui.error(ui.bug_message("place"))
+            raise
+
+    def _manual_ask(self, run_ui, pctx, message, button, left):
+        """`message` with `button` and Stop until `button` is tapped; no UI or no tap in MANUAL_ASK_S fails it."""
+        from capability_ui import STOP
+
+        if not run_ui.send(message, [button, STOP]):
+            raise EngineError("no_ui", f"Manual Place on Table needs the touchscreen. {left}", recoverable=True)
+        start = time.monotonic()
+        while time.monotonic() - start < MANUAL_ASK_S:
+            pctx.progress("wait", 0.0, f"waiting for {button['label']} on the UI")
+            if run_ui._wait({button["button_id"]}, 20.0) == button["button_id"]:
+                return
+        run_ui.error(f"No {button['label']} tap in {MANUAL_ASK_S / 60:.0f} minutes. {left}")
+        raise EngineError("no_answer", f"no {button['label']} within {MANUAL_ASK_S:.0f} s. {left}", recoverable=True)
+
+    def _odom_watcher(self):
+        """Read-only action subscription on /base/odom: () -> (x, y, yaw, received monotonic s) or None."""
+        from capability_engine.base import ODOM_TOPIC
+        from nav_msgs.msg import Odometry
+        from rclpy.qos import qos_profile_sensor_data
+
+        latest = [None]
+
+        def on_odom(msg):
+            p, o = msg.pose.pose.position, msg.pose.pose.orientation
+            vals = (float(p.x), float(p.y), float(o.x), float(o.y), float(o.z), float(o.w))
+            if not np.isfinite(vals).all():
+                return
+            x, y, ox, oy, oz, ow = vals
+            yaw = float(np.arctan2(2.0 * (ow * oz + ox * oy), 1.0 - 2.0 * (oy * oy + oz * oz)))
+            latest[0] = (x, y, yaw, time.monotonic())
+
+        self.create_action_subscription(Odometry, ODOM_TOPIC, on_odom, qos_profile_sensor_data)
+        return lambda: latest[0]
 
     # -- actions -------------------------------------------------------------------------------
 

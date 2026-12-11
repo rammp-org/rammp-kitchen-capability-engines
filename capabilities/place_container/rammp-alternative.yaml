@@ -28,6 +28,16 @@ container:
 # TUI; a profile can override only keys listed here. Hosts, ports and file
 # paths go here too, never hard-coded in the node.
 params:
+  # Manual Place on Table (manual_place.py): the held container out in front at manual_ready_joints (rad:
+  # microwave_place's drive_in_joints on gen_1_5, the tool at x 0.75, y -0.15, z 0.33 m), the driver drives it over the spot, then
+  # straight down at manual_lower_speed (m/s), at most manual_lower_m (m), until it stands; the arm home once the
+  # driver has reversed manual_retract_m (m; 0: no auto-retract), waited at most manual_retract_timeout_s (s)
+  manual_ready_joints: [0.31241, 0.06458, -2.87107, -2.19911, 0.47124, 1.35438, -0.50265]
+  manual_ready_speed_scale: 0.3
+  manual_lower_m: 0.15
+  manual_lower_speed: 0.015
+  manual_retract_m: 0.25
+  manual_retract_timeout_s: 120.0
   # The arm moves only with this true AND `execute` in the goal; otherwise every goal is a dry run.
   # true only for attended runs, someone on the e-stop.
   allow_execute: false
@@ -286,3 +296,5 @@ subscribes:
   - /perception/table_clear
   # the line-up guide (ui_line_up): odom3d's tracked objects, for the table's box and the container
   - /perception/object_detections
+  # Manual Place on Table's auto-retract (manual_retract_m): the chair's odometry, read only, during that action
+  - /base/odom
