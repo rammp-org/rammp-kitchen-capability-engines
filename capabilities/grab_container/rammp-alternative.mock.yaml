@@ -29,3 +29,5 @@ subscribes:
   - /scene_camera/depth/image_rect_raw
   - /perception/object_detections_raw
   - /perception/table_clear
+  # the line-up guide (ui_line_up): odom3d's tracked objects, for the table's box and the container
+  - /perception/object_detections
