@@ -50,8 +50,9 @@ CARRY_START_MARGIN = 0.12
 # Seeded cavity planning (reused from fridge_peering_mode): pre-validate in-cavity local legs from local pre-grasp IK
 # before calling cuRobo, then warm-start cuRobo's trajopt with a continuous joint seed and preferred_joints.
 SEED_STEPS = 16
-SEED_IK_RESTARTS = 2
-SEED_IK_STAY = 0.05
+SEED_IK_RESTARTS = 3
+SEED_IK_STAY = 0.0  # stay > 0 pulls a 90-deg wrist roll off pos; Model.ik already picks min joint travel
+CEILING_LIFT_SHIFT_M = 0.006  # m: extra downward shift (within fingertip slack) if lift grazes microwave_top
 MIN_WRIST_DEG = 10.0  # deg: Kinova Gen3 wrist singularity guard (|J6| near 0 swings J5/J7 on straight lines)
 DEFAULT_BRIM_RADIUS_M = 0.0838  # m: BasicRAMMPContainerHolder.STL brim outer radius (BRIM_DIAMETER / 2)
 
@@ -131,6 +132,8 @@ def rotated_brim_candidate(model, q0, cand, dyaw_deg, grasp_depth, pitch_deg=0.0
         heading=heading,
     )
     rotated["yaw_offset_deg"] = dyaw
+    if "ceiling_z_slack_m" in cand:
+        rotated["ceiling_z_slack_m"] = cand["ceiling_z_slack_m"]
     return rotated
 
 
@@ -606,23 +609,43 @@ def plan_cavity_take_out(
                 try:
                     legs = plan_take_out(arm, model, q0, candidate, cfg, **({} if apart is None else {"local": apart}))
                 except pm.Refused as error:
-                    failure = f"{tag}: {error}"
-                    log(failure)
-                    failures.append(failure)
-                    if chair is None and str(error).startswith("Move the chair "):
-                        chair = str(error).split(":")[0]
-                else:
-                    j6_deg = min_wrist_angle_deg(legs.get("line"), legs.get("lift"), legs.get("out"))
-                    if min_wrist_deg <= 0.0 or j6_deg >= min_wrist_deg:
-                        note = f" (min |J6| {j6_deg:.1f} deg)" if min_wrist_deg > 0.0 else ""
-                        log(f"cavity take-out: {tag}{note}")
-                        return candidate, legs
-                    log(
-                        f"{tag}: near wrist singularity (min |J6| {j6_deg:.1f} deg < {min_wrist_deg:g} deg); "
-                        "checking other candidates"
-                    )
-                    if best_singular is None or j6_deg > best_singular[0]:
-                        best_singular = (j6_deg, candidate, legs, tag)
+                    ceiling_slack = float(candidate.get("ceiling_z_slack_m", 0.0))
+                    if ceiling_slack > 1e-4 and "microwave_top" in str(error):
+                        dz = min(ceiling_slack, CEILING_LIFT_SHIFT_M)
+                        lowered = {
+                            **candidate,
+                            "target": np.asarray(candidate["target"], dtype=float) - np.array([0.0, 0.0, dz]),
+                            "pre": np.asarray(candidate["pre"], dtype=float) - np.array([0.0, 0.0, dz]),
+                            "ceiling_shift_m": -dz,
+                        }
+                        try:
+                            legs = plan_take_out(
+                                arm, model, q0, lowered, cfg, **({} if apart is None else {"local": apart})
+                            )
+                        except pm.Refused as lowered_error:
+                            error = lowered_error
+                        else:
+                            log(f"{tag}: lowered tool {dz * 1000:.1f} mm within fingertip slack to clear microwave_top")
+                            candidate = lowered
+                            error = None
+                    if error is not None:
+                        failure = f"{tag}: {error}"
+                        log(failure)
+                        failures.append(failure)
+                        if chair is None and str(error).startswith("Move the chair "):
+                            chair = str(error).split(":")[0]
+                        continue
+                j6_deg = min_wrist_angle_deg(legs.get("line"), legs.get("lift"), legs.get("out"))
+                if min_wrist_deg <= 0.0 or j6_deg >= min_wrist_deg:
+                    note = f" (min |J6| {j6_deg:.1f} deg)" if min_wrist_deg > 0.0 else ""
+                    log(f"cavity take-out: {tag}{note}")
+                    return candidate, legs
+                log(
+                    f"{tag}: near wrist singularity (min |J6| {j6_deg:.1f} deg < {min_wrist_deg:g} deg); "
+                    "checking other candidates"
+                )
+                if best_singular is None or j6_deg > best_singular[0]:
+                    best_singular = (j6_deg, candidate, legs, tag)
     if best_singular is not None:
         j6_deg, candidate, legs, tag = best_singular
         log(f"cavity take-out: {tag} (best available min |J6| {j6_deg:.1f} deg)")

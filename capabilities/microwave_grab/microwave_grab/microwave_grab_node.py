@@ -173,9 +173,9 @@ PARAMS = {
     # ... pre-validate in-cavity local legs from local pre-grasp IK before calling cuRobo, then warm-start cuRobo with
     # a continuous joint seed (seed_traj) and preferred_joints (reused from fridge_peering_mode)
     "cavity_seed_approach": True,
-    # ... circular-brim approach yaw offsets (deg) around the oven axis; 0 is tried first, others only if 0 fails or
-    # passes near the wrist singularity (|J6| < cavity_min_wrist_deg)
-    "cavity_yaw_offsets_deg": [0.0, -10.0, 10.0, -15.0, 15.0],
+    # ... circular-brim approach yaw offsets (deg) around the oven axis; 0 is tried first, then +yaw (away from the
+    # left-hinged open door) before -yaw, only if 0 fails or passes near the wrist singularity
+    "cavity_yaw_offsets_deg": [0.0, 10.0, 15.0, -10.0, -15.0],
     # ... minimum |J6| (deg) preferred along insertion/lift/withdrawal to avoid wrist-singularity whips
     "cavity_min_wrist_deg": take_out.MIN_WRIST_DEG,
     # the per-run bag (runs/); off for demos: no recording on the robot's disk
@@ -2748,6 +2748,9 @@ class Capability(CapabilityEngine):
             "lift_pitch_deg": lift_pitch,
             "grip_measured": grip_measured,
         }
+        # Remaining downward fingertip slack (keeping the brim >= 1 cm inside the fingertips and tool_z >= lo + 0.5 mm)
+        # so plan_cavity_take_out can nudge the tool down slightly if the nose-up lift grazes microwave_top.
+        cand = {**cand, "ceiling_z_slack_m": max(0.0, min(z - (lo + 0.0005), slack + shift))}
         return cand, c, info
 
     def _oven_obstacles(self, ctx, log):

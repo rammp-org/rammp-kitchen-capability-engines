@@ -478,3 +478,45 @@ def test_brim_front_edge_dropout_rejected_even_when_whole_ring_height_agrees():
     assert any(k.startswith("brim front points disagree") for k in res["rejected"])
     assert res["point"][0] == pytest.approx(0.60, abs=1e-3)
     assert res["attempts"] == 5
+
+
+def test_pregrasp_ik_uses_zero_stay_and_recovers_microwave_top_with_ceiling_slack(motion, monkeypatch):
+    take, pm = motion
+    assert take.SEED_IK_STAY == 0.0
+    stays = []
+
+    class _TrackModel(_FakeModel):
+        def ik(self, pos, quat, seed, restarts=10, stay=0.0):
+            stays.append(stay)
+            return super().ik(pos, quat, seed, restarts=restarts, stay=stay)
+
+    q_pre = np.array([0.2, -0.3, 0.4, -1.1, 0.2, -0.7, 0.3])
+    model = _TrackModel(q_pre)
+    arm = _SeededArm()
+    monkeypatch.setattr(take, "local_cavity_legs", lambda m, q, c, cfg, a: dict(line=[q], lift=[q], out=[q]))
+    cand = dict(pre=np.array([0.6, 0.0, 0.3]), quat=np.array([0.0, 0.0, 0.0, 1.0]))
+    cfg = dict(
+        straight_insertion=True, seed_cavity_approach=True, take_approach_speed_scale=0.6, take_exit_speed_scale=0.6
+    )
+    take.plan_take_out(arm, model, np.zeros(7), cand, cfg)
+    assert stays == [0.0]
+
+    # When lift grazes microwave_top, plan_cavity_take_out retries lowered within ceiling_z_slack_m
+    tried_z = []
+
+    def plan_top_sensitive(arm, model, q0, c, cfg):
+        z = float(c["target"][2])
+        tried_z.append(z)
+        if z > 0.309:
+            raise pm.Refused("lift: arm_robotiq_85_left_finger_link vs microwave_top clearance 4.90 mm below 5.00 mm")
+        q = np.array([[0.0, 0.0, 0.0, -1.2, 0.0, -0.5, 0.0]])
+        return dict(line=q, lift=q, out=q)
+
+    monkeypatch.setattr(take, "plan_take_out", plan_top_sensitive)
+    base = dict(target=np.array([0.85, -0.10, 0.313]), heading=np.array([1.0, 0.0, 0.0]), ceiling_z_slack_m=0.0062)
+    selected, _ = take.plan_cavity_take_out(
+        Mock(), Mock(), np.zeros(7), base, dict(reach_in=0.25, impedance_in=0.0), 0.24, Mock(), Mock()
+    )
+    assert tried_z == pytest.approx([0.313, 0.307], abs=1e-4)
+    assert selected["ceiling_shift_m"] == pytest.approx(-0.006)
+    assert selected["target"][2] == pytest.approx(0.307)
