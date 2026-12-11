@@ -175,7 +175,7 @@ def test_a_plan_that_works_is_drawn_along_its_tool_path_and_its_answer_goes_back
     assert kind == gv.CHOSEN and points is leg["points"]
 
 
-def test_a_refused_plan_is_drawn_start_to_goal_and_fades_out():
+def test_a_refused_plan_is_not_drawn_when_refused_kept_is_zero():
     clock = _Clock()
     arm = _Arm()
     arm.answers.append(_Plan(False, message="no plan"))
@@ -183,11 +183,7 @@ def test_a_refused_plan_is_drawn_start_to_goal_and_fades_out():
     view.watch_arm(arm, _fk)
     goal = np.r_[0.2, 0.05, 0.0, np.zeros(4)]
     assert not arm.plan_to_joints(goal, np.zeros(7)).success
-    (leg,) = view._legs
-    assert not leg["ok"]
-    np.testing.assert_allclose(leg["points"], [[1.0, 0.0, 0.0], [1.2, 0.05, 0.0]])
-    assert [k for _, k, _ in view.state()["paths"]] == [gv.REFUSED]
-    clock.t += gv.REFUSED_FADE_S + 0.1
+    assert view._legs == []
     assert "paths" not in view.state()
 
 
@@ -251,7 +247,7 @@ def test_paths_are_drawn_under_the_grasp_and_titled_while_planning():
     assert gv.title_for(state, "plan") == (gv.PLANNING, gv.HINTS_PATHS)
     drawn = gv.layers({**_state(), **state}, _camera_looking_along_x(), K, 1, (640, 400))
     lines = [x for x in drawn if isinstance(x, gv.PathLine)]
-    assert [x.kind for x in lines] == [gv.REFUSED, gv.CHOSEN]
+    assert [x.kind for x in lines] == [gv.CHOSEN]
     assert all(x.z < 24.0 for x in lines)  # under the outline and the gripper
 
 

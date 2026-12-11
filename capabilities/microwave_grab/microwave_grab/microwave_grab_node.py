@@ -367,14 +367,14 @@ UI_ACTIONS = {
     "manual_pick_from_microwave": ("pick_close", "Manual Pick From Microwave", {"execute": True}, MICROWAVE_CLASSES),
 }
 UI_TITLE = {
-    "pick_from_microwave": "Pick From Microwave",
-    "manual_pick_from_microwave": "Manual Pick From Microwave",
+    "pick_from_microwave": "Microwave",
+    "manual_pick_from_microwave": "Manual Pick",
 }
 UI_MOVING = {
-    "pick_from_microwave": "Grabbing the tupperware: the arm is moving.",
-    "pick_ready": "The arm is reaching out in front of the chair, the gripper open.",
-    "manual_pick_from_microwave": "Closing on the tupperware and lifting it.",
-    "pick_stow": "Stowing the tupperware for the table: the arm is moving.",
+    "pick_from_microwave": "Moving arm…",
+    "pick_ready": "Moving arm…",
+    "manual_pick_from_microwave": "Grabbing…",
+    "pick_stow": "Stowing…",
 }
 UI_DONE = {
     "pick_from_microwave": "Holding the tupperware.",

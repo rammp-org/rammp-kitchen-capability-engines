@@ -25,27 +25,40 @@ import time
 from dataclasses import dataclass, replace
 
 import numpy as np
-from ramms_ui_tools.lineup import box_sentence, box_zone, floorbox_overlay
-from ramms_ui_tools.parking import NO_POSE, PARKED, Face, ParkBox, Parking, ParkModel, Pose2D, Tolerance
+from ramms_ui_tools.lineup import box_zone, floorbox_overlay
+from ramms_ui_tools.parking import FAR, NO_POSE, PARKED, SETTLING, Face, ParkBox, Parking, ParkModel, Pose2D, Tolerance
 from ramms_ui_tools.placement import Slack, grown_box
 
 from . import dock_zone
 from .back_up import _T, FACE_DEPTH_M, FACE_WIDTH_M, FOOTPRINT, _pose
 
 APPLIANCE = "microwave"
-BUTTON = "Take out"
-ANYWAY = "Take out anyway"  # the same button while not parked (the other guides' "Open anyway", "Grab anyway")
+BUTTON = "Grab"
+ANYWAY = "Grab anyway"  # the same button while not parked
 BUTTON_ID = "dock_take_out"  # not dock_guide.CONFIRM: _PhaseCtx swallows that one for the text guide
-WORDS = Tolerance(along=0.03, across=0.05, yaw_deg=4.0)  # the words' "close enough" round the target (not the zone)
-EXIT = (0.01, 0.01, 1.0)  # once inside, the zone grows this much (m, m, deg) before the chair counts as out again
+WORDS = Tolerance(along=0.05, across=0.06, yaw_deg=6.0)  # calm directional words round target (not the zone)
+EXIT = (0.025, 0.025, 2.5)  # once inside, hysteresis so Hall-sensor odom creep doesn't bounce out of PARKED
 FEED_HZ = 10.0
 LOOP_S = 0.05
 PANEL_MIN_S = 1.5
 BEAT_S = 20.0  # ctx.progress while the person drives: the orchestrator cancels a run silent for 120 s
-CHECKING = "Checking where the chair is. Keep it still."
+CHECKING = "Checking…"
 FRESH_M = 0.015  # a prefetched fit stands for the chair's spot while it has moved less than this since the fit...
 FRESH_DEG = 2.0  # ...and turned less than this (odometry's heading wanders about 2 deg with the chair still)
 PREFETCH_IDLE_S = 0.3  # between the prefetch's looks at odometry
+
+
+def short_sentence(parking: Parking | None) -> tuple[str, tuple]:
+    """Concise 1-3 word touchscreen panel prompt for the floor-box line-up."""
+    if parking is None or parking.state == NO_POSE:
+        return "Finding microwave…", (NO_POSE,)
+    if parking.state == PARKED:
+        return "Ready", (PARKED,)
+    if parking.state == SETTLING:
+        return "Hold still", (SETTLING,)
+    if parking.state == FAR:
+        return "Drive into box", (FAR,)
+    return "Pull into box", (parking.state,)
 
 
 def target_pose(bounds, target=None, warn=None):
@@ -130,7 +143,7 @@ class DockSpot:
         self.goal = _pose(T_odom_goal_arm @ np.linalg.inv(self.T_base_arm))  # base_link
         self.box = ParkBox(self.goal, grown_box(FOOTPRINT, zone_slack(self.bounds, self.target)))
         self.region = ZoneRegion(self)
-        self.model = ParkModel(None, face, FOOTPRINT, region=self.region, task="take out", settle_s=0.6)
+        self.model = ParkModel(None, face, FOOTPRINT, region=self.region, task="take out", settle_s=0.35)
 
     def opening_pose(self, chair: Pose2D):
         """The opening's (depth_m, lateral_m, yaw_deg) in arm_mount with the chair (base_link) at `chair` in odom."""
@@ -286,7 +299,10 @@ def run(engine, ctx, ui, tf, odom, spot: DockSpot, cfg, color_topic, timeout_s: 
             T_W_cam = tf("odom", src.header.frame_id, stamp)
             if T_W_cam is not None:
                 zone = box_zone(box, np.linalg.inv(T_W_cam), state["K"])
-        return floorbox_overlay(p, zone, appliance=APPLIANCE, button=BUTTON, message=message)
+        ov = floorbox_overlay(p, zone, appliance=APPLIANCE, button=BUTTON, message=message)
+        if not message and p is not None and p.state == PARKED:
+            ov = replace(ov, hints=())
+        return ov
 
     def panel(text, parked):
         go = {"button_id": BUTTON_ID, "label": BUTTON if parked else ANYWAY}
@@ -309,7 +325,7 @@ def run(engine, ctx, ui, tf, odom, spot: DockSpot, cfg, color_topic, timeout_s: 
             p = spot.update(chair)
             with lock:
                 state["parking"] = p
-            text, key = box_sentence(p, APPLIANCE, BUTTON, ANYWAY)
+            text, key = short_sentence(p)
             if key != said and now - said_at >= PANEL_MIN_S:
                 shown = panel(text, p.state == PARKED)
                 if not shown and said is None:  # no UI session: nobody to drive by the box, refuse now

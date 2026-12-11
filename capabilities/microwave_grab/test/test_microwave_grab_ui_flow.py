@@ -301,7 +301,7 @@ def test_refusal_before_motion_offers_the_action_again(scope, ui_id, error):
     retry = next(p for p in ctx.sent if any(b["button_id"] == "retry" for b in p["buttons"]))
     shown = unwrap(retry["message"])
     assert shown.startswith(UI_TEXT.reason(str(error), "any" if ui_id == "pick_from_microwave" else "microwave")[0])
-    assert "The arm is holding still." in shown and shown.endswith(f"Press {scope['UI_RETRY'][ui_id]} to try again.")
+    assert shown.endswith(f"Press {scope['UI_RETRY'][ui_id]} to try again.")
     assert "curobo" not in shown.lower() and "planning_failed" not in shown.lower()
     assert retry["buttons"] == [
         {"button_id": "retry", "label": scope["UI_RETRY"][ui_id]},
@@ -330,12 +330,12 @@ def test_stop_on_the_retry_question_ends_without_moving_again(scope):
         (
             "pick_from_microwave",
             "STOPPED in the oven: the gripper only closed to 0.400 -- not lifting",
-            "The gripper closed less than expected (0.400): it may not have the container, so it didn't lift.",
+            "Missed rim — arm stopped.",
         ),
         (
             "pick_from_microwave",
             "STOPPED during the take-out: pre-grasp is 2.0 cm / 1.0 deg off target -- not inserting",
-            "The arm couldn't line up in front of the container (2.0 cm / 1.0 degrees off).",
+            "Could not align with container.",
         ),
     ],
 )
@@ -380,7 +380,7 @@ def test_the_grab_names_no_place(scope):
     with pytest.raises(EngineError):
         node._ui_run("pick_from_microwave", ctx)
     shown = unwrap(ctx.sent[-1]["message"])
-    assert shown.startswith("The hand ended 4.0 cm from the grasp point, so the gripper didn't close.")
+    assert shown.startswith("Missed grasp point — stopped.")
     for place in ("oven", "microwave", "fridge", " any"):
         assert place not in shown
 
@@ -418,8 +418,8 @@ def test_grab_runs_the_normal_take_out_without_the_fridge_gate(scope):
     node._ui_run("pick_from_microwave", ctx)
     (called_action, called_params, _), _ = node.execute.call_args
     assert (called_action, called_params) == ("take_out", {"execute": True})
-    assert titles(ctx) == ["Pick From Microwave", "Pick From Microwave"]
-    assert ctx.sent[0]["message"] == "Grabbing the tupperware: the arm is moving."
+    assert titles(ctx) == ["Microwave", "Microwave"]
+    assert ctx.sent[0]["message"] == "Moving arm…"
 
 
 def test_no_ui_session_returns_the_recoverable_error_without_waiting(scope):

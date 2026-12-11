@@ -45,8 +45,8 @@ DARK = (0x30, 0x37, 0x48)
 PATH_RGB = (0x60, 0x80, 0xCC)  # style.ACCENT_HOVER (ROLE_PROGRESS): a plan that worked, the one being checked
 REFUSED_RGB = (0xB7, 0xC0, 0xD6)  # style.TEXT_SECONDARY: a refused plan
 FK_SAMPLES = 24  # tool points drawn of each plan that worked (door_common's ui_view.FK_SAMPLES)
-PATHS_KEPT = 4  # the plans that worked drawn: the newest solid, the ones before it thinner
-REFUSED_KEPT = 6  # refused plans remembered (each drawn only while it fades)
+PATHS_KEPT = 1  # draw only the newest chosen path (no stacked stale paths cluttering the view)
+REFUSED_KEPT = 0  # hide grey refused-path spaghetti on the touchscreen
 REFUSED_FADE_S = 2.0  # a refused plan fades out over this
 EARLIER_ALPHA = 0.7  # the plans that worked before the newest
 PATH_NEAR_M = 0.12  # a path is cut where it comes nearer the camera than this (door_common's ui_layers.NEAR_M)
@@ -54,14 +54,21 @@ MARCH_PX_S = 60.0  # the dashes of the plan being checked march this fast (px at
 DASH_PX, GAP_PX = 20.0, 14.0
 CHOSEN, EARLIER, REFUSED, TRYING = "chosen", "earlier", "refused", "trying"
 
-FINDING = "Finding the tupperware"
-PLANNING = "Tupperware found"
-PLANNED = "Planned grasp"
-CLOSING = "Closing on the rim"
-HOLDING = "Holding the tupperware"
-HINTS_PLANNED = ("Cyan: the gripper at the grasp", "Pink: where it reaches in")
-HINTS_PATHS = ("Blue: a path the planner found", "Grey: one it refused")  # planning, once a plan is drawn
+FINDING = "Finding rim…"
+PLANNING = "Planning…"
+PLANNED = "Reaching"
+CLOSING = "Grabbing"
+HOLDING = "Lifting"
+HINTS_PLANNED = ()  # no 2-line color legend clutter
+HINTS_PATHS = ()
 DRAWN_UNTIL = ("lift", "retract", "return", "done")  # progress phases from which only the title shows
+STEPS = ("Find", "Plan", "Reach", "Grab", "Lift")
+STEP_DONE_RGB = (62, 92, 140)
+STEP_ACTIVE_RGB = (96, 128, 204)
+STEP_READY_RGB = (76, 194, 120)
+STEP_IDLE_RGB = (56, 64, 84)
+STEP_MUTED_RGB = (140, 150, 176)
+WHITE = (255, 255, 255)
 
 # The 2F-85 in the tool frame (x: the line between the fingers, z: the approach; arm_robotiq_85_base_link 0.120 m
 # behind the tool point, gen_1_5_arm.urdf), as fridge_peering_mode's grab view draws it: (name, x, y, z ranges). The
@@ -238,9 +245,10 @@ def paths_for(legs, trying, now):
     """What to draw of the plans watched: ((points N x 3, kind, age s), ...) bottom first. `legs`: dict(points, ok, t)
     oldest first; `trying`: (points, t) of the plan being checked, or None. The last PATHS_KEPT that worked (the
     newest CHOSEN, the others EARLIER), the refused ones younger than REFUSED_FADE_S, then the one being checked."""
-    good = [g for g in legs if g["ok"]][-PATHS_KEPT:]
+    good = [g for g in legs if g["ok"]][-PATHS_KEPT:] if PATHS_KEPT > 0 else []
     out = [(g["points"], EARLIER, now - g["t"]) for g in good[:-1]]
-    out += [(g["points"], REFUSED, now - g["t"]) for g in legs if not g["ok"] and now - g["t"] < REFUSED_FADE_S]
+    if REFUSED_KEPT > 0:
+        out += [(g["points"], REFUSED, now - g["t"]) for g in legs if not g["ok"] and now - g["t"] < REFUSED_FADE_S]
     if good:
         out.append((good[-1]["points"], CHOSEN, now - good[-1]["t"]))
     if trying is not None:
@@ -336,6 +344,50 @@ class PathLine:
             cv2.addWeighted(dst, float(a), roi, 1.0 - float(a), 0.0, dst=roi)
 
 
+@dataclass(frozen=True)
+class StepBar:
+    """Compact 5-step progress strip (Find · Plan · Reach · Grab · Lift) at the bottom of the wrist feed."""
+
+    active: int
+    z: float = 30.0
+
+    def draw(self, canvas, layout) -> None:
+        pad = canvas.px(12)
+        h = canvas.px(28)
+        y1 = canvas.h - canvas.px(10)
+        y0 = y1 - h
+        n = len(STEPS)
+        gap = canvas.px(6)
+        w = max(canvas.px(44), (canvas.w - 2 * pad - (n - 1) * gap) // n)
+        fs = canvas.px(14)
+        for i, label in enumerate(STEPS):
+            x0 = pad + i * (w + gap)
+            x1 = x0 + w
+            if i < self.active:
+                bg, fg = STEP_DONE_RGB, WHITE
+            elif i == self.active:
+                bg = STEP_READY_RGB if self.active >= 2 else STEP_ACTIVE_RGB
+                fg = DARK if self.active >= 2 else WHITE
+            else:
+                bg, fg = STEP_IDLE_RGB, STEP_MUTED_RGB
+            canvas.round_rect(x0, y0, x1, y1, h // 2, bg)
+            tw, th = canvas.text_size(label, fs)
+            canvas.text(label, x0 + (w - tw) // 2, y0 + (h - th) // 2, fs, fg)
+
+
+def step_index(title):
+    """Map current title to STEPS index (0..4)."""
+    if title == FINDING:
+        return 0
+    if title == PLANNING:
+        return 1
+    if title == PLANNED:
+        return 2
+    if title == CLOSING:
+        return 3
+    return 4
+
+
 def layers(state, T_mount_cam, K, turns, size):
     """The layers for one frame: the plans' paths, the container's outline, the gripper at the grasp and the line in,
     from `state` (paths: paths_for's; outline: N x 3 brim points; grasp: dict(T, gap, pre, target)), projected with
@@ -357,7 +409,7 @@ def layers(state, T_mount_cam, K, turns, size):
         uv, front = px(outline)
         poly = hull(uv[front])
         if poly is not None:
-            out.append(Polygons((poly,), OUTLINE_RGB, OUTLINE_EDGE_RGB, 0.25, "Tupperware"))
+            out.append(Polygons((poly,), OUTLINE_RGB, OUTLINE_EDGE_RGB, 0.22))
     grasp = state.get("grasp")
     if grasp is not None:
         polys = []
@@ -534,8 +586,8 @@ class GraspView:
         leg = dict(points=np.asarray(points, dtype=float).reshape(-1, 3), ok=ok, t=self._clock())
         with self._lock:
             legs = self._legs + [leg]
-            good = [g for g in legs if g["ok"]][-PATHS_KEPT:]
-            bad = [g for g in legs if not g["ok"]][-REFUSED_KEPT:]
+            good = [g for g in legs if g["ok"]][-PATHS_KEPT:] if PATHS_KEPT > 0 else []
+            bad = [g for g in legs if not g["ok"]][-REFUSED_KEPT:] if REFUSED_KEPT > 0 else []
             self._legs = [g for g in legs if any(g is x for x in good + bad)]
 
     def _oops(self, where, error):
@@ -593,4 +645,5 @@ class GraspView:
                 drawn = layers(state, frame[0], self._camera.K(), frame[1], frame[2])
             except Exception:  # noqa: BLE001 -- no camera_info yet: the picture without the drawing
                 drawn = ()
+        drawn = (*drawn, StepBar(step_index(title)))
         return Overlay(title=title, hints=hints, layers=drawn)
