@@ -162,6 +162,8 @@ PARAMS = {
     "cavity_margin": 0.005,
     # ... the measured brim (or, not measured, the detected container point) at most this far (m) from the model's
     "cavity_brim_tol": 0.04,
+    # the wrist camera's glass (round the container) may move the cavity model this far from the scene camera's fit
+    "cavity_glass_tol": 0.05,
     # the scene camera's calibration error in height: the fitted oven is moved up by this (m) before anything is
     # built on it (both collision models, the grasp height). gen_1_5, 2026-12-07: the fit put the oven about 2 cm
     # high (the gripper closed over the brim; the wrist camera read the brim 1.9 cm under the model's)
@@ -953,13 +955,22 @@ class Capability(CapabilityEngine):
                     with self._grab_collision_world(
                         ctx, log, bool(params.get("use_saved_scene", False)), check_dock=True
                     ) as scene:
-                        checker = place_motion.Checker(
-                            model, scene["metadata"]["obstacles"], within=place_motion.CHECK_WITHIN
-                        )
+                        held = {
+                            "checker": place_motion.Checker(
+                                model, scene["metadata"]["obstacles"], within=place_motion.CHECK_WITHIN
+                            )
+                        }
+
+                        def rebuild_checker(boxes):
+                            old, held["checker"] = held["checker"], None
+                            old.close()
+                            held["checker"] = place_motion.Checker(model, boxes, within=place_motion.CHECK_WITHIN)
+
+                        scene["rebuild_checker"] = rebuild_checker
                         try:
 
                             def report_clearance(record):
-                                detail = checker.closest_points(record["joints"], record["gripper_closed"])
+                                detail = held["checker"].closest_points(record["joints"], record["gripper_closed"])
                                 record = {
                                     **record,
                                     "closest_points": detail,
@@ -982,12 +993,12 @@ class Capability(CapabilityEngine):
                             # the finger states every in-cavity path is checked with (the cavity model sets the
                             # reach in's opening and the closed hand)
                             scene.setdefault("fingers", (False, True))
-                            bound = checker.motion_bound()
+                            bound = held["checker"].motion_bound()  # the model's: the same after a rebuild
 
                             def check_path(phase, qs, report=report_clearance, checkpoint=ctx.checkpoint):
                                 # report, checkpoint: take_out's forked search collects the records and has no ctx
                                 collision_world.check_local_path(
-                                    checker,
+                                    held["checker"],
                                     qs,
                                     place_motion.dense,
                                     place_motion.LINE_STEP_DEG,
@@ -1015,7 +1026,8 @@ class Capability(CapabilityEngine):
                                 "note": note,
                             }
                         finally:
-                            checker.close()
+                            if held["checker"] is not None:
+                                held["checker"].close()
                 return {
                     **self._take_out(
                         model,
@@ -1581,6 +1593,7 @@ class Capability(CapabilityEngine):
             raise place_motion.Refused("height_offset_m must be finite")
         cavity_info = None
         if cavity:
+            self._anchor_to_glass(scene, rim, log)
             cand, c, cavity_info = self._cavity_grasp(model, q0, rim, scene, c, log)
         else:
             log(f"grasp height: {c['grasp_up']:.3f} m + {height_offset_m:.3f} m offset")
@@ -2255,44 +2268,59 @@ class Capability(CapabilityEngine):
         log(f"dock line-up: the floor box, steering the opening to {list(spot.target)} in {bounds}")
         self._drive_by_hand(log)
 
+        def fit_now(n):
+            return microwave_detection.locate(
+                self,
+                rammp_arm.FRAME,
+                topics,
+                n,
+                c["timeout_s"],
+                c["agree_m"],
+                c["agree_deg"],
+                log,
+                camera=camera,
+                checkpoint=ctx.checkpoint,
+            )
+
+        # fits taken while the box is up (one frame each, when the chair stops somewhere new): a press then goes on
+        # at once with the one taken where the chair is
+        prefetch = dock_line_up.Prefetch(lambda: fit_now(1), odom, log)
+
         def confirm(anyway=False):
-            started = time.monotonic()
-            # without odometry, stillness from the fits: several agreeing fits over a set time (the text guide's)
-            no_odometry = not stillness.available(started)
-            try:
-                final = microwave_detection.locate(
-                    self,
-                    rammp_arm.FRAME,
-                    topics,
-                    max(frames, dock_guide.FIT_ONLY_FRAMES) if no_odometry else frames,
-                    c["timeout_s"],
-                    c["agree_m"],
-                    c["agree_deg"],
-                    log,
-                    camera=camera,
-                    checkpoint=ctx.checkpoint,
-                    min_span_s=dock_guide.FIT_ONLY_SPAN_S if no_odometry else 0.0,
-                )
-            except microwave_detection.NotLocated as error:
-                log(f"dock line-up: no fresh fit after Take out ({error}): still lining up")
-                return None, None, None
-            now = time.monotonic()
-            # odometry: still since the press; none: the agreeing fits spanning FIT_ONLY_SPAN_S are the stillness
-            still = stillness.still_since(now, started) if stillness.available(now) else no_odometry
+            """The press's fit: the prefetched one if the chair hasn't moved since it, else one frame now (about 3 s;
+            three without odometry). Goes on if it is inside the zone (or anyway); the stillness is odometry's: the
+            chair still across the fit."""
+            prefetch.pause()
+            chair = odom()
+            final, source = prefetch.fresh(chair), "prefetched"
+            if final is None:
+                source = "fresh"
+                try:
+                    final = fit_now(1 if chair is not None else frames)
+                except microwave_detection.NotLocated as error:
+                    log(f"dock line-up: no fit after Take out ({error}): still lining up")
+                    prefetch.resume()
+                    return None, None, None
+                after = odom()
+                if chair is not None and (after is None or dock_line_up.moved(chair, after)):
+                    log("dock line-up: the chair moved during the check after Take out: still lining up")
+                    prefetch.resume()
+                    return None, final["fit"], tf("odom", rammp_arm.FRAME, final.get("scene", {}).get("stamp"))
             record = self._check_dock(final["fit"], log, refuse=False, persist=False)
             pose = np.round(list(record["pose"].values()), 3).tolist()
-            if anyway:  # the person's call: the take-out's own planning and clearance checks decide from here
-                record["anyway"] = True
-                log(f"dock line-up: taking out anyway, the opening at {pose} (inside the zone {record['inside']})")
+            if anyway or record["inside"]:
+                record["anyway"] = bool(anyway)
+                log(
+                    f"dock line-up: {'taking out anyway' if anyway else 'confirmed'}, the opening at {pose} "
+                    f"(inside the zone {record['inside']}; {source} fit, {prefetch.fits} prefetched)"
+                )
                 self._save("last_dock.json", record)
                 return (final, record), None, None
-            if record["inside"] and still:
-                log(f"dock line-up: confirmed, the opening at {pose}")
-                self._save("last_dock.json", record)
-                return (final, record), None, None
-            log(f"dock line-up: after Take out the opening is at {pose} (inside {record['inside']}, still {still})")
+            log(f"dock line-up: after Take out the opening is at {pose}: outside the zone ({source} fit)")
+            prefetch.resume()
             return None, final["fit"], tf("odom", rammp_arm.FRAME, final.get("scene", {}).get("stamp"))
 
+        prefetch.start()
         try:
             return dock_line_up.run(
                 self,
@@ -2312,6 +2340,8 @@ class Capability(CapabilityEngine):
             return None
         except TimeoutError as error:
             raise EngineError("refused", f"{error}. Nothing moved.", recoverable=True) from None
+        finally:
+            prefetch.stop()
 
     @contextmanager
     def _grab_collision_world(self, ctx, log, use_saved_scene=False, *, check_dock=False):
@@ -2433,8 +2463,64 @@ class Capability(CapabilityEngine):
         with collision_world.loaded_obstacles(self.arm, boxes, log) as message:
             scene = dict(message=message, metadata=metadata, dock=dock)
             if cavity:
-                scene["cavity"] = dict(oven=oven, outer=outer, door_box=door_box, **planner)
+                scene["cavity"] = dict(oven=oven, outer=outer, door_box=door_box, fit=loc["fit"], door=door, **planner)
             yield scene
+
+    def _anchor_to_glass(self, scene, rim, log):
+        """Put the cavity model's glass where the wrist camera measured it round the container (rim's glass_z, from the
+        view pose): the scene camera's fit sets the height only until then. It supersedes cavity_height_offset_m (on
+        12-11 the fit was within 0.5 cm of the wrist's glass, so the robot's -2.1 cm put the model 2 cm low and the
+        brim check refused). The fit's place and heading stay; the true-size boxes and the door go to cuRobo again
+        and the clearance check is rebuilt with them. Not measured: the fit stays (logged). More than
+        cavity_glass_tol off the fit: refused (the two cameras disagree)."""
+        cav, c = scene["cavity"], self.cfg
+        glass = rim.get("glass_z")
+        model_glass = float(cav["oven"].floor_z)
+        if glass is None or not np.isfinite(glass):
+            why = (rim.get("glass_z_info") or {}).get("why", "no measurement")
+            log(f"cavity model: the scene camera's height kept (glass {model_glass:.4f} m): {why}")
+            return
+        dz = float(glass) - model_glass
+        record = dict(glass_z=round(float(glass), 4), fit_glass_z=round(model_glass, 4), moved_m=round(dz, 4))
+        self._run_save("glass", record)
+        if abs(dz) > float(c["cavity_glass_tol"]):
+            raise place_motion.Refused(
+                f"the wrist camera puts the microwave's glass {dz * 100:+.1f} cm off the scene camera's fit (more "
+                f"than {c['cavity_glass_tol'] * 100:.0f} cm): a wrong microwave fit -- not reaching in"
+            )
+        fit = microwave_detection.raised(cav["fit"], dz)
+        oven = place_motion.Oven(fit)
+        boxes = collision_world.cavity_boxes(
+            oven,
+            microwave_detection.OPENING,
+            microwave_detection.DEPTH,
+            microwave_detection.RECESS,
+            microwave_detection.FLOOR,
+            cav["outer"],
+            c["microwave_wall_m"],
+        )
+        door_box = collision_world.door_box(
+            oven,
+            cav["door"],
+            c["door_open_angle_deg"],
+            c["door_alignment_m"],
+            c["door_alignment_deg"],
+            microwave_detection.OPENING,
+            cav["outer"],
+            microwave_detection.RECESS,
+        )
+        boxes.append(door_box)
+        scene["message"] = collision_world.install_obstacles(self.arm, collision_world.planner_boxes(boxes))
+        cav.update(fit=fit, oven=oven, door_box=door_box)
+        scene["metadata"] = {**scene["metadata"], "opening_corners": fit["opening_corners"], "obstacles": boxes}
+        scene["metadata"]["glass_source"] = "wrist camera round the container"
+        if "rebuild_checker" in scene:
+            scene["rebuild_checker"](boxes)
+        self._save("last_microwave_scene.json", scene["metadata"])
+        log(
+            f"cavity model: moved {dz * 100:+.1f} cm to the glass the wrist camera measured ({float(glass):.4f} m; "
+            f"the scene camera's fit {model_glass:.4f} m)"
+        )
 
     def _cavity_world(self, scene, comp_down, comp_up, log):
         """Make cuRobo's boxes the cavity with its floor lowered by comp_down and ceiling raised by comp_up, pre-shrunk
@@ -2529,6 +2615,31 @@ class Capability(CapabilityEngine):
         lo, hi = collision_world.tool_band(glass_z, ceiling_z, extent, c["cavity_margin"])
         z = float(cand["target"][2])
         gap = collision_world.finger_gap(model, q_g, knuckle)
+        # the brim just outside the band: the tool to the band's edge when the brim still sits 1 cm inside the
+        # fingertips there (a tall container's brim near the ceiling: 12-11's tool was 0.3 mm under the band's top)
+        slack = gap / 2 - collision_world.BRIM_THICKNESS / 2 - 0.01
+        shift = (hi - 0.0005 - z) if z > hi else (lo + 0.0005 - z) if z < lo else 0.0
+        if shift and abs(shift) <= slack:
+            log(
+                f"cavity grasp: the tool {shift * 100:+.1f} cm off the brim, to fit the band (fingertip slack "
+                f"{slack * 100:.1f} cm)"
+            )
+            cand = take_out.grasp_pose(
+                model,
+                q0,
+                np.r_[point[:2], brim_z + shift],
+                c["reach_in"],
+                c["cavity_grasp_depth"],
+                0.0,
+                c["cavity_pitch_deg"],
+                heading,
+            )
+            q_g = model.ik(cand["target"], cand["quat"], q0)
+            if q_g is None:
+                raise place_motion.Refused("no arm configuration reaches the grasp pose -- not reaching in")
+            z = float(cand["target"][2])
+        else:
+            shift = 0.0
         info = dict(
             glass_z=round(glass_z, 4),
             ceiling_z=round(ceiling_z, 4),
@@ -2545,6 +2656,7 @@ class Capability(CapabilityEngine):
             spheres_down_up_m=[round(extent[2], 4), round(extent[3], 4)],
             tool_band_m=[round(lo, 4), round(hi, 4)],
             tool_z=round(z, 4),
+            tool_minus_brim_m=round(z - brim_z, 4),
         )
         log(f"cavity grasp: {json.dumps(info)}")
         self._run_save("cavity_grasp", info)

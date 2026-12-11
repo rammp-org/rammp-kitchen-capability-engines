@@ -495,19 +495,21 @@ def _cavity_grasp_call(monkeypatch, oven, rim, **cfg_extra):
     model = SimpleNamespace(ik=Mock(return_value=np.zeros(7)))
     monkeypatch.setattr(world, "hand_extent", lambda *_: (0.04, 0.04, 0.04, 0.04))
     monkeypatch.setattr(world, "finger_gap", lambda *_: 0.045)
-    cfg = dict(
-        cavity_brim_height_m=0.059,
-        cavity_lift_pitch_deg=-14.0,
-        cavity_brim_tol=0.04,
-        cavity_heading="oven",
-        cavity_pitch_deg=16.0,
-        cavity_grasp_depth=-0.015,
-        cavity_grip_open=0.5,
-        cavity_margin=0.005,
-        cavity_lift=0.024,
-        reach_in=0.30,
+    cfg = {
+        **dict(
+            cavity_brim_height_m=0.059,
+            cavity_lift_pitch_deg=-14.0,
+            cavity_brim_tol=0.04,
+            cavity_heading="oven",
+            cavity_pitch_deg=16.0,
+            cavity_grasp_depth=-0.015,
+            cavity_grip_open=0.5,
+            cavity_margin=0.005,
+            cavity_lift=0.024,
+            reach_in=0.30,
+        ),
         **cfg_extra,
-    )
+    }
     log = Mock()
     grasp, _, info = names["_cavity_grasp"](
         node, model, np.zeros(7), rim, dict(cavity=dict(oven=oven, spheres=[])), cfg, log
@@ -651,3 +653,99 @@ def test_a_path_check_asks_only_for_links_near_a_box(monkeypatch, closed, angle)
     assert asked == [0.05, 0.05]
     assert joints[10] == pytest.approx(angle) and joints[11] == pytest.approx(-angle)
     assert scope["finger_clearance"](rb, [0.1] * 7, boxes[:1], closed, within=0.05) == (9.0, "")
+
+
+def _anchor(fit, door):
+    """_anchor_to_glass from the node's source with the production collision world and Oven."""
+    tree = ast.parse((PACKAGE / "microwave_grab_node.py").read_text())
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Capability")
+    method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_anchor_to_glass")
+
+    def raised(f, dz):
+        return {
+            **f,
+            "opening_corners": [[x, y, z + dz] for x, y, z in f["opening_corners"]],
+            "point": [f["point"][0], f["point"][1], f["point"][2] + dz],
+            "floor_z": f["floor_z"] + dz,
+        }
+
+    names = dict(
+        np=np,
+        collision_world=world,
+        microwave_detection=SimpleNamespace(OPENING=CAVITY[0], DEPTH=0.30, RECESS=0.02, FLOOR=0.0159, raised=raised),
+        place_motion=SimpleNamespace(Refused=RuntimeError, Oven=scope["Oven"]),
+    )
+    exec(compile(ast.Module(body=[method], type_ignores=[]), "microwave_grab_node.py", "exec"), names)
+    cfg = dict(
+        cavity_glass_tol=0.05,
+        microwave_wall_m=0.012,
+        door_open_angle_deg=90.0,
+        door_alignment_m=0.08,
+        door_alignment_deg=10.0,
+    )
+    node = SimpleNamespace(
+        cfg=cfg, arm=Mock(set_obstacles=Mock(return_value=(True, "set"))), _run_save=Mock(), _save=Mock()
+    )
+    oven = scope["Oven"](fit)
+    outer = world.fixed_outer_bounds(CAVITY[0], 0.10, 0.03, 0.012)
+    scene = dict(
+        metadata=dict(obstacles=[], opening_corners=fit["opening_corners"]),
+        cavity=dict(oven=oven, outer=outer, door_box=None, fit=fit, door=door),
+        rebuild_checker=Mock(),
+    )
+    return names["_anchor_to_glass"], node, scene
+
+
+FIT = dict(
+    insertion_axis=[1, 0, 0],
+    lateral_axis_left=[0, 1, 0],
+    opening_corners=[[0, -0.1524, 0], [0, 0.1524, 0], [0, 0.1524, 0.1905], [0, -0.1524, 0.1905]],
+    point=[0.1524, 0, 0.0159],
+    floor_z=0.0159,
+)
+
+
+def test_the_cavity_moves_to_the_glass_the_wrist_measured(door):
+    """12-11: the scene fit (with the robot's -2.1 cm) put the glass 1.6 cm under the wrist camera's: the model
+    moves to the wrist's glass, cuRobo and the clearance check get the moved boxes."""
+    anchor, node, scene = _anchor(FIT, door)
+    anchor(node, scene, dict(glass_z=0.0159 + 0.016), Mock())
+    assert scene["cavity"]["oven"].floor_z == pytest.approx(0.0319)
+    assert scene["cavity"]["fit"]["opening_corners"][0][2] == pytest.approx(0.016)
+    boxes = scene["metadata"]["obstacles"]
+    assert boxes and boxes[-1] is scene["cavity"]["door_box"]
+    sent = node.arm.set_obstacles.call_args[0][0]
+    assert all(b["name"].startswith("microwave_grab_") for b in sent) and len(sent) == len(boxes)
+    scene["rebuild_checker"].assert_called_once_with(boxes)
+    node._run_save.assert_called_once()
+    assert node._run_save.call_args[0][1]["moved_m"] == pytest.approx(0.016)
+
+
+def test_no_glass_measured_keeps_the_fit(door):
+    anchor, node, scene = _anchor(FIT, door)
+    log = Mock()
+    anchor(node, scene, dict(glass_z=None, glass_z_info=dict(why="too few pixels")), log)
+    assert scene["cavity"]["oven"].floor_z == pytest.approx(0.0159)
+    node.arm.set_obstacles.assert_not_called()
+    assert "too few pixels" in log.call_args[0][0]
+
+
+def test_a_glass_far_from_the_fit_is_refused(door):
+    anchor, node, scene = _anchor(FIT, door)
+    with pytest.raises(RuntimeError, match="off the scene camera's fit"):
+        anchor(node, scene, dict(glass_z=0.0159 + 0.06), Mock())
+    node.arm.set_obstacles.assert_not_called()
+
+
+def test_a_brim_just_over_the_band_grasps_at_the_band_edge(monkeypatch, oven):
+    """A tall container's brim just above where the hand fits: the tool goes to the band's top when the brim still
+    sits 1 cm inside the fingertips there (logged, tool_minus_brim_m)."""
+    ceiling = oven.b0[2] + CAVITY[0][1]
+    _, hi = world.tool_band(oven.floor_z, ceiling, (0.04, 0.04, 0.04, 0.04), 0.005)
+    rim = dict(point=np.array([0.10, 0.0, hi]), brim_z=hi + 0.005)  # the brim 5 mm over the band's top
+    grasp, info, log = _cavity_grasp_call(
+        monkeypatch, oven, rim, cavity_brim_source="measured", cavity_brim_height_m=hi - oven.floor_z
+    )
+    assert grasp["target"][2] == pytest.approx(hi - 0.0005, abs=1e-4)
+    assert info["tool_minus_brim_m"] == pytest.approx(-0.0055, abs=2e-4)
+    assert any("to fit the band" in c[0][0] for c in log.call_args_list)

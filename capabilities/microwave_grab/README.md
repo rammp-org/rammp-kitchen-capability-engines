@@ -60,13 +60,18 @@ ahead and 10 cm right of arm_mount, square (`dock_zone.TARGET`), but parked
 means anywhere in the zone the take-out planned from in the twin
 (`dock_zone.ZONE`: 0.925–1.0 m ahead, 5–25 cm right, ±5°; ParkModel's
 region, as the fridge open's), and the box drawn covers that zone. Parked, the
-panel offers **Take out**: a press takes a fresh 3-frame fit, and the take-out
-goes on if that fit is inside the zone with the chair still; otherwise the box
-is fixed again from the fresh fit and the guide goes on. Not parked, the same
-button reads **Take out anyway**, as the other guides' "Open anyway": a press
-takes the fresh fit and goes on wherever the chair is, and the take-out's own
+panel offers **Take out**. While the box is up, a one-frame scene fit is taken
+in the background each time the chair stops somewhere new
+(`dock_line_up.Prefetch`), so a press goes on at once with the fit taken where
+the chair now is; only if the chair moved since does it take one frame then
+(about 3 s). The take-out goes on if that fit is inside the zone; otherwise the
+box is fixed again from it and the guide goes on. On 12-11 the press waited for
+a 3-frame fit (10 s) and was refused for odometry jitter, twice. Not parked,
+the same button reads **Take out anyway**, as the other guides' "Open anyway":
+a press goes on from the fit wherever the chair is, and the take-out's own
 planning and clearance checks refuse before moving if it can't be done from
-there. It gives up after `line_up_timeout_s` (300 s) with nothing moved.
+there. The check after a press runs under the Stop watcher, so Stop works
+there too (on 12-11 a Stop then was lost). It gives up after `line_up_timeout_s` (300 s) with nothing moved.
 
 **The joystick drives while it shows.** The engine declares the base and asks
 for its manual mode (`self.base.request_mode("manual")`) before the box shows,
@@ -491,7 +496,17 @@ On the 12-06 wrist frames (7 take-outs, 0.73 m away) the brim mask had depth on
 about 85% of its pixels and a frame's height varied by under 1 mm. Without a
 measurement (SAM3, too little depth) or with `cavity_brim_source: model`, the
 tool goes to `cavity_brim_height_m` above the fitted glass, as before. Either
-height must be within `cavity_brim_tol` of that model height. The wrist point
+height must be within `cavity_brim_tol` of that model height. Before that,
+the cavity model is moved to the glass the wrist camera measures round the
+container (`rim_detection.glass_height`: the lowest dense layer of depth within
+one brim width of the brim mask, 3 cm or more under the brim), superseding
+`cavity_height_offset_m`; more than `cavity_glass_tol` (5 cm) from the scene
+fit is refused. On 12-11 the wrist put the glass 1.6 cm above the robot's
+offset fit (0.2344 m against 0.2184 m) and the brim 8.5 cm above the glass, so
+the model's brim was 4.1 cm off and the take-out refused; anchored, the brim is
+2.5 cm off and the grasp is accepted (`data` replay of that run). A brim just
+outside the band where the hand fits puts the tool at the band's edge when the
+brim still sits 1 cm inside the fingertips there (`tool_minus_brim_m`). The wrist point
 provides the horizontal grasp location. The
 `cavity_pitch_deg` parameter sets nose-down insertion pitch. After close,
 `cavity_lift_pitch_deg` sets the relative nose-up turn during the rise. The

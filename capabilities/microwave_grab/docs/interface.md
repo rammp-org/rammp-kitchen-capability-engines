@@ -113,9 +113,10 @@ chair is tracked by TF odom \<- base_link. The goal puts the opening at
 (0.925–1.0 m ahead, 5–25 cm right, ±5°: `ZoneRegion`, ParkModel's region, leaving it only 1 cm / 1° past its
 bounds); the box drawn covers it. The first fit for the box is one frame. Parked (inside, settled 0.6 s), the
 panel offers **Take out** (`button_id` `dock_take_out`) and **Stop**; not parked, the same button reads **Take out
-anyway**. A press takes a fresh scene fit (`frames`, `timeout_s`). After **Take out** it continues only if that
-fit is inside the zone and `/base/odom` shows the chair still, else the box is fixed again from the fresh fit.
-After **Take out anyway** it continues from the fresh fit wherever the chair is (`last_dock.json` records
+anyway**. While the box is up a one-frame scene fit is taken in the background each time the chair stops somewhere
+new (`Prefetch`); a press uses the one taken where the chair is now (moved under 1.5 cm and 2 deg on `/base/odom`), or
+takes one frame then. After **Take out** it continues if that fit is inside the zone, else the box is fixed again
+from it. The check runs under the Stop watcher. After **Take out anyway** it continues from the fit wherever the chair is (`last_dock.json` records
 `"anyway": true`); the take-out's planning and clearance checks still refuse before any motion. Progress is reported every 20 s (`dock`). `line_up_timeout_s` (300 s)
 ends it with a recoverable refusal. Before the box shows, the engine asks the
 base for its manual mode (`request_mode("manual")`: DriveCommand ENABLE, the
@@ -215,6 +216,7 @@ Served under `/microwave_grab/`, types from `rammp_orchestrator_interfaces`:
 | `take_impedance_kq`, `take_impedance_zeta`                 | `[400]*7`, `0.7`                              | take_out: that joint impedance (torque limits: `impedance_torque_limit`)                                                                                                           |
 | `cavity_brim_source`, `cavity_brim_offset_m`               | `measured`, `0.0`                             | Fitted-cavity grasp height: the brim's measured height (`brim_yolo`) plus this offset (m); `model`, or no measurement: `cavity_brim_height_m`                                      |
 | `cavity_brim_height_m`                                     | `0.059`                                       | The model's brim above the turntable glass (m): the grasp height when not measured, and the check on a measured one (`cavity_brim_tol`)                                            |
+| `cavity_glass_tol`                                         | `0.05`                                        | How far (m) the wrist camera's glass may move the cavity model from the scene fit, over `cavity_height_offset_m`                                                                   |
 | `grasp_view`                                               | `true`                                        | A UI press's take-out shows the wrist camera with the container's outline and the planned grasp                                                                                    |
 | `cavity_pitch_deg`                                         | `20.0`                                        | Fitted-cavity insertion pitch, positive nose-down (deg).                                                                                                                           |
 | `cavity_lift`                                              | `0.024`                                       | Nominal fitted-cavity rise after close (m). The measured-start lift limits rise above the grasp target.                                                                            |
