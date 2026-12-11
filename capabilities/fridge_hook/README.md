@@ -32,11 +32,14 @@ door, as that look saw it, in its world; the back-off and the move home are
 planned without it. On its button, a close that doesn't end on the shut door
 is shown as a failure. The push ends on the shut door when the hand meets it
 (contact), when its line runs out past the seat, or when a force stop or a
-stall comes within 15 cm of the seat (`base_close.seated`, the result's
-`seated`). Once the door is shut, a back-off or a move home that stops short
-doesn't fail the close: the arm stays where it stopped, and the done notice
-says so. On December 10 a close shut the door and the touchscreen said it
-hadn't.
+stall comes with the hand's furthest point within 3 cm of the seat
+(`base_close.seated`, the result's `seated` and `seat_gap_m`). Once the door is
+shut, a back-off or a move home that stops short (an e-stop, lost control, an
+aborted move) fails the goal with `arm_not_home`, not recoverable, so nothing
+goes on as if the arm were home; the touchscreen's notice says the door shut
+and the arm needs checking. Each press opens the scene camera's image and
+camera-info subscriptions once (`scene_taps.py`), for every try's floor box and
+planning view.
 
 What the hand holds picks how the door is closed. The gripper's reading at the
 start of the close decides: closed past `CLOSE_HOLDING_GRIPPER` (0.2) means the
