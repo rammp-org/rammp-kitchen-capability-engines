@@ -312,6 +312,10 @@ def test_a_brim_yolo_streak_measures_the_brim_height_and_keeps_its_outline():
     assert result["brim_z"] == pytest.approx(0.602)
     assert result["brim_z_info"]["spread_m"] == pytest.approx(0.002)
     assert result["outline"].shape[1] == 3
+    # every agreeing frame's mask, depth and pose, for the run's record
+    assert len(result["frames"]) == 3
+    assert result["frames"][0]["mask"].dtype == bool and result["frames"][0]["pose"].shape == (4, 4)
+    assert result["frames"][1]["depth_m"][30, 5] == pytest.approx(0.604)
 
 
 def test_brim_heights_that_disagree_start_the_streak_again():

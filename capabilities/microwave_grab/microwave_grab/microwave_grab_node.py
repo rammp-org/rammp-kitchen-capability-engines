@@ -1536,7 +1536,7 @@ class Capability(CapabilityEngine):
             log,
             ctx.checkpoint,
         )
-        self._run_save("container", rim)
+        self._run_save("container", {**rim, "K": wrist.K() if hasattr(wrist, "K") else None})
         if view is not None:
             view.set_container(rim)
         height_offset_m = float(height_offset_m)
@@ -1575,8 +1575,11 @@ class Capability(CapabilityEngine):
             if inside_dock and not str(error).startswith("Move the chair "):
                 raise place_motion.Refused(f"The chair is in the zone; the planner refused: {error}") from error
             raise
-        if view is not None:  # the fingertips' opening as the hand reaches in (open: the 2F-85's 85 mm)
-            view.set_grasp(cand, cavity_info["fingertip_gap_m"] if cavity_info else 0.085)
+        gap = cavity_info["fingertip_gap_m"] if cavity_info else 0.085  # as the hand reaches in (open: 85 mm)
+        # what the grasp view draws, for the run's record (re-drawn offline on the bag's wrist frames)
+        self._run_save("grasp", dict(target=cand["target"], quat=cand["quat"], pre=cand["pre"], fingertip_gap_m=gap))
+        if view is not None:
+            view.set_grasp(cand, gap)
         if cavity and execute:
 
             def save_back_out(line=None, aperture=None, **grasp):

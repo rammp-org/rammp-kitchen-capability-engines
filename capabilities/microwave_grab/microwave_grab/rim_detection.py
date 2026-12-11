@@ -466,7 +466,7 @@ def detect_container(camera, whole_prompt, threshold, frames, mask_iou_min, time
         # the container point on every frame of the streak (each with TF at its own stamp), averaged: the nearest depths
         # come in 2-3 cm steps at ~0.5 m, so one frame's is that coarse
         points, infos, why = [], [], None
-        heights, height_why = [], None
+        heights, height_why, kept = [], None, []
         for s_ in streak:
             try:
                 T = s_["pose"] if "pose" in s_ else camera._pose(s_["depth_msg"])
@@ -479,6 +479,10 @@ def detect_container(camera, whole_prompt, threshold, frames, mask_iou_min, time
                 break
             points.append(p_)
             infos.append(info_)
+            msg = s_.get("depth_msg")
+            kept.append(
+                dict(mask=s_["container"], depth_m=s_["depth_m"], pose=T, stamp_ns=None if msg is None else _stamp(msg))
+            )
             if getattr(camera, "detector", "sam3") == "brim_yolo" and height_why is None:
                 h_, hinfo_ = brim_height(s_["depth_m"], s_["container"], camera.K(), T)
                 if h_ is None:
@@ -508,7 +512,9 @@ def detect_container(camera, whole_prompt, threshold, frames, mask_iou_min, time
             f"depths {info['depths_m']} m; per frame {info['frame_points']} -> mean {np.round(point, 3).tolist()} "
             f"(frames within {spread * 100:.1f} cm of it)"
         )
-        result = dict(point=point, info=info, iou_min=iou_min, attempts=attempts, rejected=rejected)
+        # frames: each agreeing frame's mask, depth (m) and camera pose (arm_mount), for the run's record (the
+        # container file's .npz): the height and the point can be recomputed from them offline
+        result = dict(point=point, info=info, iou_min=iou_min, attempts=attempts, rejected=rejected, frames=kept)
         result.update(brim_measurement(heights, height_why, getattr(camera, "detector", "sam3"), log))
         return result
     raise NotDetected(

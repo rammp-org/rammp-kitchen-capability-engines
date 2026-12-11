@@ -528,9 +528,13 @@ keeps it across container restarts. A successful result includes `bag_path` and
 `files/` holds, for a take-out: `cavity_locate` (the scene camera's cavity fit and the
 frame it used: depth in metres, SAM3's mask, K, camera pose), `last_microwave_scene`
 (the true-size boxes sent to the planner), `container` (the wrist
-detection: point, per-frame points and depths, mask IoU, rejections), `cavity_grasp`
-(the grasp-height record also logged as "cavity grasp: ..."), `last_cavity_obstacles`
-(the compensated cavity that replaces them in the planner), then the plan and
+detection: point, per-frame points and depths, mask IoU, rejections, the measured brim
+height and its outline, and every agreeing frame's mask, depth in metres and camera pose
+with the wrist K, so the height can be recomputed offline), `cavity_grasp` (the
+grasp-height record also logged as "cavity grasp: ...", with `brim_source`),
+`last_cavity_obstacles` (the compensated cavity that replaces them in the planner),
+`grasp` (the grasp pose, pre-grasp and fingertip opening the UI's grasp view draws, to
+re-draw it on the bag's wrist frames), then the plan and
 clearance records as `_save` writes them. A refusal keeps everything saved up to it.
 
 | Parameter      | Default | Meaning                                                                  |
