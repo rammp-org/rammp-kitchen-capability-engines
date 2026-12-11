@@ -244,15 +244,74 @@ def test_paths_are_drawn_under_the_grasp_and_titled_while_planning():
     arm = _Arm()
     arm.answers += [_Plan(True, _line()), _Plan(False)]
     view.watch_arm(arm, _fk)
+    view.set_container(dict(outline=_state()["outline"]))
     arm.plan_to_pose([1.2, 0, 0], [0, 0, 0, 1], np.zeros(7))
     arm.plan_to_pose([1.4, 0.2, 0], [0, 0, 0, 1], np.zeros(7))
-    view.set_container(dict(outline=_state()["outline"]))
     state = view.state()
     assert gv.title_for(state, "plan") == (gv.PLANNING, gv.HINTS_PATHS)
     drawn = gv.layers({**_state(), **state}, _camera_looking_along_x(), K, 1, (640, 400))
     lines = [x for x in drawn if isinstance(x, gv.PathLine)]
     assert [x.kind for x in lines] == [gv.REFUSED, gv.CHOSEN]
     assert all(x.z < 24.0 for x in lines)  # under the outline and the gripper
+
+
+def test_a_stand_off_our_checks_refuse_fades_grey_and_only_the_route_stays_blue():
+    """12-11: five stand-offs planned in 7 s, each approach found by cuRobo and then refused by the lift's clearance
+    check; all stayed blue as if they were routes. Now each fades out and only the stand-off chosen stays."""
+    clock = _Clock()
+    arm = _Arm()
+    view, _ = _view(clock)
+    view.watch_arm(arm, _fk)
+    arm.answers.append(_Plan(True, _line()))
+    arm.plan_to_joints(np.zeros(7), np.zeros(7))  # the move to the view pose: made before the container is found
+    view.set_container(dict(outline=_state()["outline"]))
+    for reach in (0.30, 0.25):
+        arm.answers.append(_Plan(True, _line()))
+        arm.plan_to_pose([1.2, 0, 0], [0, 0, 0, 1], np.zeros(7))
+        assert [k for _, k, _ in view.state()["paths"]][-1] == gv.CHOSEN
+        clock.t += 0.4
+        view.refused(f"{reach * 100:g} cm stand-off: lift: clearance 4.9 mm below 5.0 mm")
+        assert gv.CHOSEN not in [k for _, k, _ in view.state()["paths"]]
+    arm.answers.append(_Plan(True, _line()))
+    arm.plan_to_pose([1.2, 0, 0], [0, 0, 0, 1], np.zeros(7))  # the 20 cm one: its checks pass
+    kinds = [k for _, k, _ in view.state()["paths"]]
+    assert kinds == [gv.REFUSED, gv.REFUSED, gv.CHOSEN]
+    clock.t += gv.REFUSED_FADE_S
+    assert [k for _, k, _ in view.state()["paths"]] == [gv.CHOSEN]
+
+
+def test_the_record_says_what_was_drawn_kept_or_refused():
+    clock = _Clock()
+    walls = iter(float(t) for t in range(1000, 1100))
+    view = gv.GraspView(None, None, None, lambda: "plan", print, clock=clock, wall=lambda: next(walls))
+    arm = _Arm()
+    view.watch_arm(arm, _fk)
+    view.set_container(dict(outline=_state()["outline"]))
+    arm.answers += [_Plan(True, _line()), _Plan(False, message="IK_FAIL"), _Plan(True, _line())]
+    arm.plan_to_pose([1.2, 0, 0], [0, 0, 0, 1], np.zeros(7))
+    view.refused("30 cm stand-off: lift clearance")
+    arm.plan_to_pose([1.4, 0.2, 0], [0, 0, 0, 1], np.zeros(7))
+    arm.plan_to_joints(np.r_[0.2, 0.05, 0.0, np.zeros(4)], np.zeros(7))
+    rec = view.record()
+    assert rec["container_s"] == 1000.0 and rec["path_near_m"] == gv.PATH_NEAR_M
+    first, second, third = rec["plans"]
+    assert (first["call"], first["planned"], first["ok"]) == ("plan_to_pose", True, False)
+    assert first["refused"] == "30 cm stand-off: lift clearance" and first["refused_s"] > first["answered_s"]
+    assert first["points"].shape == (gv.FK_SAMPLES, 3) and first["asked_s"] < first["answered_s"]
+    assert (second["planned"], second["refused"]) == (False, None)  # cuRobo's own refusal: drawn start -> goal
+    np.testing.assert_allclose(second["points"], [[1.0, 0.0, 0.0], [1.4, 0.2, 0.0]])
+    assert (third["call"], third["ok"], third["refused"]) == ("plan_to_joints", True, None)
+    assert [p["n"] for p in rec["plans"]] == [0, 1, 2]
+
+
+def test_a_path_from_the_hand_is_drawn_only_beyond_the_near_cut():
+    """At the view pose the tool is 0.117 m in front of the lens, 0.07 m under its axis (12-11's TF), and the
+    approach first leaves along the line of sight: that part is not drawn, the part beyond PATH_NEAR_M is."""
+    T = _camera_looking_along_x()
+    path = np.array([[0.117, 0.0, -0.07], [0.25, 0.0, -0.06], [0.40, 0.0, -0.05], [0.55, 0.05, -0.20]])
+    (run,) = gv.project_path(path, T, K)
+    assert run[0][1] <= 200 + 500 * 0.06 / gv.PATH_NEAR_M + 1  # starts on the cut, not under the picture
+    np.testing.assert_allclose(run[-1], [320 - 500 * 0.05 / 0.55, 200 + 500 * 0.20 / 0.55])
 
 
 def test_a_path_behind_the_camera_is_cut_at_the_near_plane():
@@ -281,6 +340,18 @@ def test_the_paths_draw():
     ov = pickle.loads(pickle.dumps(Overlay(title=gv.PLANNING, hints=gv.HINTS_PATHS, layers=layers)))
     out = render(np.full((400, 640, 3), 128, np.uint8), ov, bgr=False, aspect=1.0, height=720)
     assert (out != 128).any()
+
+
+@pytest.mark.skipif(render is None, reason="ramms_ui_tools not installed")
+def test_a_path_leaving_the_picture_is_not_drawn_on_the_bands():
+    picture = np.full((400, 640, 3), 128, np.uint8)
+    plain = render(picture, Overlay(title=gv.PLANNING, layers=()), bgr=False, aspect=1.0, height=720)
+    path = np.array([[1.0, 0.0, 0.0], [0.5, 0.0, -0.3]])  # from the centre to 100 px under the picture
+    layers = gv.layers(dict(paths=((path, gv.CHOSEN, 0.0),)), _camera_looking_along_x(), K, 0, (640, 400))
+    out = render(picture, Overlay(title=gv.PLANNING, layers=layers), bgr=False, aspect=1.0, height=720)
+    drawn = (out != plain).any(axis=2)
+    inside = (plain == 128).all(axis=2)  # the picture's pixels
+    assert drawn.any() and not (drawn & ~inside).any()
 
 
 def test_the_chain_puts_the_tool_where_its_joints_say():

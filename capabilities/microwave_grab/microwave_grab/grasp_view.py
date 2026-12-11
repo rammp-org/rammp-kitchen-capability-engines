@@ -12,10 +12,12 @@ without its selection and scan line):
     paths     every plan self.arm answers while the view watches it (watch_arm: plan_to_pose / plan_to_joints), as
               the door opens draw theirs (door_common's ui_view and ui_layers): the plan being checked as blue
               dashes marching from its start to its goal, a refused one as grey dashes fading out, the newest plan
-              that worked solid blue (its tool path, FK at FK_SAMPLES of its joints) and the few before it thinner;
-              the last PATHS_KEPT that worked stay up while the hand goes in (the take-out plans all its legs before
-              it moves: they are the route it takes)
-
+              that worked solid blue (its tool path, FK at FK_SAMPLES of its joints) and the few before it thinner.
+              A plan cuRobo found and our own checks then refused (refused(): the take-out's clearance check turning
+              a stand-off down) is refused too: what stays blue is the route the take-out will run (it plans all its
+              legs before it moves), never a stand-off it gave up. The plans made before the container was found
+              (the move to the view pose) are dropped when it is. A path is drawn only beyond PATH_NEAR_M of the
+              lens and inside the picture (every approach starts at the tool, just in front of the lens)
 Every frame is projected with the wrist camera's pose at that frame's stamp (TF; the latest when the stamp's isn't in
 yet), and the picture is turned by quarter turns so the image's up stays the world's up as the hand rolls to pinch the
 brim. From the lift on nothing is drawn but the title: the container is in the hand. Read-only: nothing here changes
@@ -46,9 +48,16 @@ REFUSED_RGB = (0xB7, 0xC0, 0xD6)  # style.TEXT_SECONDARY: a refused plan
 FK_SAMPLES = 24  # tool points drawn of each plan that worked (door_common's ui_view.FK_SAMPLES)
 PATHS_KEPT = 4  # the plans that worked drawn: the newest solid, the ones before it thinner
 REFUSED_KEPT = 6  # refused plans remembered (each drawn only while it fades)
+RECORD_KEPT = 64  # plans kept for the run's record (record()): a take-out answers about 10
 REFUSED_FADE_S = 2.0  # a refused plan fades out over this
 EARLIER_ALPHA = 0.7  # the plans that worked before the newest
-PATH_NEAR_M = 0.12  # a path is cut where it comes nearer the camera than this (door_common's ui_layers.NEAR_M)
+# A path is cut where it comes nearer the camera than this. At the view pose the tool is 12 cm in front of the lens
+# (7 cm below its axis), and every approach leaves it along the line of sight: that part projects as a stroke from
+# under the picture to its centre (the camera axis' vanishing point, on 12-11 the wall above the oven) and back down,
+# which reads as the hand going up over the oven. Beyond 30 cm a cm of tool motion moves at most 13 px on the 640 px
+# picture (f 398 px), and the stand-offs' pre-grasps are 40-60 cm out: what is drawn is the approach coming down to
+# the mouth.
+PATH_NEAR_M = 0.30
 MARCH_PX_S = 60.0  # the dashes of the plan being checked march this fast (px at 720)
 DASH_PX, GAP_PX = 20.0, 14.0
 CHOSEN, EARLIER, REFUSED, TRYING = "chosen", "earlier", "refused", "trying"
@@ -59,7 +68,7 @@ PLANNED = "Planned grasp"
 CLOSING = "Closing on the rim"
 HOLDING = "Holding the tupperware"
 HINTS_PLANNED = ("Cyan: the gripper at the grasp", "Pink: where it reaches in")
-HINTS_PATHS = ("Blue: a path the planner found", "Grey: one it refused")  # planning, once a plan is drawn
+HINTS_PATHS = ("Blue: a path the planner found", "Grey: one refused")  # planning, once a plan is drawn
 DRAWN_UNTIL = ("lift", "retract", "return", "done")  # progress phases from which only the title shows
 
 # The 2F-85 in the tool frame (x: the line between the fingers, z: the approach; arm_robotiq_85_base_link 0.120 m
@@ -303,10 +312,13 @@ class PathLine:
             return
         allp = np.vstack(lines)
         pad = canvas.px(16)
-        x0 = max(0, int(np.floor(allp[:, 0].min())) - pad)
-        y0 = max(0, int(np.floor(allp[:, 1].min())) - pad)
-        x1 = min(canvas.w, int(np.ceil(allp[:, 0].max())) + pad)
-        y1 = min(canvas.h, int(np.ceil(allp[:, 1].max())) + pad)
+        # drawn in the picture only: a path leaving it (under it, toward the hand) is cut at its edge, not drawn on
+        # the bands around it
+        sx0, sy0, sx1, sy1 = getattr(layout, "shown", (0, 0, canvas.w, canvas.h))
+        x0 = max(int(sx0), int(np.floor(allp[:, 0].min())) - pad)
+        y0 = max(int(sy0), int(np.floor(allp[:, 1].min())) - pad)
+        x1 = min(int(sx1), canvas.w, int(np.ceil(allp[:, 0].max())) + pad)
+        y1 = min(int(sy1), canvas.h, int(np.ceil(allp[:, 1].max())) + pad)
         if x1 <= x0 or y1 <= y0:
             return
         roi = canvas.img[y0:y1, x0:x1]
@@ -405,14 +417,21 @@ def plan_ends(args, kwargs, to_pose, fk):
 class GraspView:
     """The take-out's wrist feed with the grasp drawn on it (start() once the wrist camera exists, stop() in a
     finally), and cuRobo's plans once watch_arm(self.arm) is called (undone by stop()). `phase()` gives the take-out's
-    progress phase (_PhaseCtx.phase). Anything that fails here is logged and only the picture is lost."""
+    progress phase (_PhaseCtx.phase). Anything that fails here is logged and only the picture is lost. record() is
+    what it drew, for the run's files (re-drawn offline on the bag's wrist frames)."""
 
-    def __init__(self, engine, ctx, ui, phase, log, clock=time.monotonic):
+    def __init__(self, engine, ctx, ui, phase, log, clock=time.monotonic, wall=time.time):
         self._engine, self._ctx, self._ui, self._phase, self._log = engine, ctx, ui, phase, log
-        self._clock = clock
+        self._clock, self._wall = clock, wall
         self._lock = threading.Lock()
         self._state = {}
-        self._legs = []  # the plans answered: dict(points N x 3 arm_mount, ok, t), oldest first
+        # the plans answered: dict(points N x 3 arm_mount, ok, t, n, ...), oldest first; ok: cuRobo found it and our
+        # own checks have not refused it (refused())
+        self._legs = []
+        self._n = 0  # the next plan's number
+        self._attempt = 0  # the number of the first plan refused() turns down: the stand-off being checked
+        self._record = []  # every plan answered (the same dicts as _legs'), oldest first, for record()
+        self._container_s = None  # wall time the container was found (the plans before it dropped)
         self._trying = None  # (start -> goal points, t) of the plan being checked
         self._unwatch = []  # (object, attribute, its own value before or None): what unwatch_arm restores
         self._oopsed = set()
@@ -497,7 +516,7 @@ class GraspView:
 
     def _watched(self, plan, to_pose, fk):
         def watched(*args, **kwargs):
-            ends = None
+            ends, asked = None, self._wall()
             try:
                 ends = plan_ends(args, kwargs, to_pose, fk)
                 with self._lock:
@@ -510,14 +529,14 @@ class GraspView:
                 with self._lock:
                     self._trying = None
             try:
-                self._note(out, ends, fk)
+                self._note(out, ends, fk, "plan_to_pose" if to_pose else "plan_to_joints", asked)
             except Exception as error:  # noqa: BLE001 -- preserve the planner's answer
                 self._oops("the plan", error)
             return out
 
         return watched
 
-    def _note(self, out, ends, fk):
+    def _note(self, out, ends, fk, call, asked):
         """One planner answer: a plan that worked as its tool path (FK at FK_SAMPLES of its joints), a refused one
         as start -> goal."""
         ok = bool(getattr(out, "success", False))
@@ -529,12 +548,63 @@ class GraspView:
             points = np.asarray(fk(q), dtype=float).reshape(-1, 3)
         if points is None:
             return
-        leg = dict(points=np.asarray(points, dtype=float).reshape(-1, 3), ok=ok, t=self._clock())
+        leg = dict(
+            points=np.asarray(points, dtype=float).reshape(-1, 3),
+            ok=ok,
+            t=self._clock(),
+            call=call,
+            planned=ok,  # cuRobo's answer; `ok` turns False if our checks refuse it
+            ends=None if ends is None else np.asarray(ends, dtype=float).reshape(-1, 3),
+            asked_s=asked,
+            answered_s=self._wall(),
+            refused=None,  # our checks' reason, refused()
+        )
         with self._lock:
-            legs = self._legs + [leg]
-            good = [g for g in legs if g["ok"]][-PATHS_KEPT:]
-            bad = [g for g in legs if not g["ok"]][-REFUSED_KEPT:]
-            self._legs = [g for g in legs if any(g is x for x in good + bad)]
+            leg["n"], self._n = self._n, self._n + 1
+            self._record = (self._record + [leg])[-RECORD_KEPT:]
+            self._keep(self._legs + [leg])
+
+    def _keep(self, legs):
+        """The legs drawn: the last PATHS_KEPT that worked and REFUSED_KEPT refused (under the lock)."""
+        good = [g for g in legs if g["ok"]][-PATHS_KEPT:]
+        bad = [g for g in legs if not g["ok"]][-REFUSED_KEPT:]
+        self._legs = [g for g in legs if any(g is x for x in good + bad)]
+
+    def refused(self, reason=""):
+        """Our own checks turned down what was planned since the last call (the take-out's stand-off: cuRobo found the
+        approach, then the clearance check refused its line in or lift): those plans fade out grey like the planner's
+        refusals instead of staying blue as the route. Never raises."""
+        try:
+            now, wall = self._clock(), self._wall()
+            with self._lock:
+                for g in self._legs + self._record:
+                    if g["n"] >= self._attempt and g["refused"] is None and g["planned"]:
+                        g.update(ok=False, t=now, refused=str(reason), refused_s=wall)
+                self._attempt = self._n
+                self._keep(self._legs)
+        except Exception as error:  # noqa: BLE001 -- the view never stops a take-out
+            self._oops("refused", error)
+
+    def record(self):
+        """What the paths layer drew, for the run's files: each plan answered (oldest first) with its call, the wall
+        times it was asked and answered, cuRobo's answer (planned), the tool points drawn (arm_mount; the start ->
+        goal of one cuRobo refused, also drawn as `ends` while it was checked), and our checks' refusal (reason and
+        time) if any; the wall time the container was found (the plans before it were dropped); the drawing's
+        constants. With the bag's wrist frames and TF, layers() re-draws any frame offline. Never raises."""
+        try:
+            with self._lock:
+                plans = [{k: v for k, v in g.items() if k != "t"} for g in self._record]
+                container = self._container_s
+        except Exception as error:  # noqa: BLE001 -- saved in a finally: never hides the take-out's own error
+            return dict(error=repr(error))
+        return dict(
+            plans=plans,
+            container_s=container,
+            path_near_m=PATH_NEAR_M,
+            fk_samples=FK_SAMPLES,
+            paths_kept=PATHS_KEPT,
+            refused_fade_s=REFUSED_FADE_S,
+        )
 
     def _oops(self, where, error):
         if where not in self._oopsed:  # once each: a plan is answered many times
@@ -547,9 +617,14 @@ class GraspView:
     # -- the container and the grasp ----------------------------------------------------------------------------------
 
     def set_container(self, rim):
+        """The container found: its outline drawn, and the plans before it (the move to the view pose, already made:
+        not the take-out's) no longer."""
         outline = rim.get("outline")
         with self._lock:
             self._state = {**self._state, "outline": None if outline is None else np.asarray(outline, dtype=float)}
+            self._legs = []
+            self._attempt = self._n
+            self._container_s = self._wall()
 
     def set_grasp(self, cand, gap):
         grasp = dict(
