@@ -73,7 +73,7 @@ params:
   cavity_margin: 0.005  # the hand's hull off the glass and ceiling at the chosen height
   cavity_brim_tol: 0.04  # the measured brim (else the detected point) vs the model's brim height
   cavity_heading: oven  # the line in along the oven's axis ("home": the viewing pose's heading)
-  grasp_view: true  # Grab Tupperware shows the container's outline and the planned grasp on the wrist feed
+  grasp_view: true  # Pick From Microwave shows the container's outline and the planned grasp on the wrist feed
   ui_bridge_node_name: ui_bridge_node
   record_bag: false  # the per-run bag (runs/); off for demos
   bag_frame_hz: 1.0

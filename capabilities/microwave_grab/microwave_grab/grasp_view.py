@@ -1,4 +1,4 @@
-"""Grab Tupperware's wrist camera on the UI: the container's outline and the planned grasp, from the look at the view
+"""Pick From Microwave's wrist camera on the UI: the container's outline and the planned grasp, from the look at the view
 pose until the gripper closes on the brim.
 
 What is drawn (picklable layers, ramms_ui_tools' overlay feed; adapted from fridge_peering_mode's grab view, PR #212,

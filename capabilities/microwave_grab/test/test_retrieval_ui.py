@@ -81,7 +81,7 @@ def bridge():
     node._ui_on_goal_response = Mock()
     node._ui_on_feedback = Mock()
     node._ui_update_client = Mock()
-    return node, run_cls("retrieve", None)
+    return node, run_cls("pick_from_microwave", None)
 
 
 def test_bridge_can_reopen_after_server_temporarily_unavailable(bridge):

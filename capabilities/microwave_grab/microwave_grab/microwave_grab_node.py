@@ -54,7 +54,7 @@ microwave; from the line in on nothing is collision-checked. Any check that fail
              Direct goals only: the UI has no fridge grab.
 
 UI actions (one press each, fixed settings, panels with Stop on the UI bridge: capability_ui.RunUI):
-  retrieve              (microwave tap: microwave) take_out, executing (take_home_joints' view)
+  pick_from_microwave              (microwave tap: microwave) take_out, executing (take_home_joints' view)
 A recoverable refusal before the arm started (no "STOPPED" in front of it) offers the same action again; anything
 after the arm started is shown with Done only. Stop cancels the run (the motion in flight stops) and says what the
 hand was left holding.
@@ -340,26 +340,26 @@ MICROWAVE_CLASSES = ["microwave"]
 # class it is offered. The grab is offered on the microwave and runs take_out from take_home_joints (wherever
 # that viewing pose looks); the fridge site stays a direct take_out goal, not a button.
 UI_ACTIONS = {
-    "retrieve": ("take_out", "Grab Tupperware", {"execute": True}, MICROWAVE_CLASSES),
+    "pick_from_microwave": ("take_out", "Pick from microwave", {"execute": True}, MICROWAVE_CLASSES),
     # the driver lines the open hand up with the brim (manual_pick.py): pick_ready, then pick_close
     "manual_pick_from_microwave": ("pick_close", "Pick up from microwave", {"execute": True}, MICROWAVE_CLASSES),
 }
 UI_TITLE = {
-    "retrieve": "Grab tupperware",
+    "pick_from_microwave": "Pick from microwave",
     "manual_pick_from_microwave": "Pick up from microwave",
 }
 UI_MOVING = {
-    "retrieve": "Grabbing the tupperware: the arm is moving.",
+    "pick_from_microwave": "Grabbing the tupperware: the arm is moving.",
     "pick_ready": "The arm is reaching out in front of the chair, the gripper open.",
     "manual_pick_from_microwave": "Closing on the tupperware and lifting it.",
     "pick_stow": "Stowing the tupperware for the table: the arm is moving.",
 }
 UI_DONE = {
-    "retrieve": "Holding the tupperware.",
+    "pick_from_microwave": "Holding the tupperware.",
     "manual_pick_from_microwave": "Holding the tupperware, stowed for the table.",
 }
 UI_NOT_STOWED = "Holding the tupperware where it is: no way to stow it was found."
-UI_RETRY = {"retrieve": "Grab Tupperware", "manual_pick_from_microwave": "Try Again"}
+UI_RETRY = {"pick_from_microwave": "Try Again", "manual_pick_from_microwave": "Try Again"}
 # the manual pick's two questions: the path out in front, then the line-up
 CLEAR = {"button_id": "clear", "label": "Path is clear"}
 UI_ASK_CLEAR = "The arm will reach out in front of the chair with the gripper open. Is the path clear?"
@@ -503,7 +503,7 @@ def _json_default(o):
 
 class Capability(CapabilityEngine):
     display_name = "Grab from microwave"
-    # A microwave tap offers retrieve; placement has no UI action in this engine.
+    # A microwave tap offers pick_from_microwave; placement has no UI action in this engine.
     perception_classes = list(MICROWAVE_CLASSES)
     required_resources = ["arm", "gripper"]
     actions = [
@@ -879,7 +879,7 @@ class Capability(CapabilityEngine):
         )
 
     def availability(self, instance_id, world_state):
-        """Offer retrieve on a microwave tap. `place` / `take_out` remain direct actions only."""
+        """Offer pick_from_microwave on a microwave tap. `place` / `take_out` remain direct actions only."""
         return [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
 
     def _execute_behavior(self, action_id, params, ctx):
@@ -2190,7 +2190,7 @@ class Capability(CapabilityEngine):
             ctx.checkpoint()
             ui = getattr(ctx, "dock_ui", None)
             if check_dock and self._live_dock() and ui is not None:
-                ui.moving(UI_MOVING["retrieve"])
+                ui.moving(UI_MOVING["pick_from_microwave"])
             oven = place_motion.Oven(loc["fit"])
             outer = collision_world.fixed_outer_bounds(
                 microwave_detection.OPENING,

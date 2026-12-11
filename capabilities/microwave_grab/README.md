@@ -8,7 +8,7 @@ Python package.
 
 The ROS package, node and engine id are `microwave_grab`. Its topics use
 `/microwave_grab/` and its default state directory is `/config/microwave_grab`.
-The UI action `retrieve` (Grab Tupperware) executes `take_out`; direct `take_out`
+The UI action `pick_from_microwave` (Pick From Microwave) executes `take_out`; direct `take_out`
 goals support dry runs. The placement action remains available only through direct goals, with no placement UI button.
 
 ```bash
@@ -16,7 +16,7 @@ colcon build --packages-up-to microwave_grab
 ros2 launch microwave_grab microwave_grab.launch.py use_orchestrator:=false mock:=true
 make build CAP=microwave_grab
 make smoke CAP=microwave_grab
-make action CAP=microwave_grab ACTION=retrieve
+make action CAP=microwave_grab ACTION=pick_from_microwave
 make action CAP=microwave_grab ACTION=take_out PARAMS='{"execute": false}'
 ```
 
@@ -282,7 +282,7 @@ view of the container and enough locally consistent depth samples inside its mas
 The UI is offered one action, running the whole grab with fixed params (details in
 [docs/interface.md](docs/interface.md), "Orchestrator interface"):
 
-- `retrieve`, **Grab Tupperware** (on a tap of the microwave, class `microwave`):
+- `pick_from_microwave`, **Pick From Microwave** (on a tap of the microwave, class `microwave`):
   `take_out` from `take_home_joints`, executing.
 
 A microwave or fridge tap offers nothing from this capability. `take_out` with `"site": "fridge"` (the fridge's viewing pose,
@@ -304,7 +304,7 @@ interface package is pinned in the Dockerfile; native builds need
 returned as the recoverable error it is.
 
 ```bash
-make action CAP=microwave_grab ACTION=retrieve
+make action CAP=microwave_grab ACTION=pick_from_microwave
 ```
 
 For the four-terminal Unreal panel demo, keep the UI bridge and orchestrator
@@ -315,7 +315,7 @@ replace the counter launch with:
 ros2 launch microwave_grab microwave_grab.launch.py mock:=true state_dir:="$HOME/.microwave_grab"
 ```
 
-Select **microwave_1 → Grab Tupperware** in Unreal. Mock mode
+Select **microwave_1 → Pick From Microwave** in Unreal. Mock mode
 shows completion without planning or moving the arm; it does not simulate HOME
 planning failure. Real retrieval requires the arm driver, cuRobo, wrist camera,
 TF and SAM3 stack in addition to these four demo terminals.
@@ -439,7 +439,7 @@ The overlay displays exactly the filtered samples used by the estimator.
 
 ## The grasp on the UI
 
-A Grab Tupperware press shows the wrist camera on the UI's overlay from the look
+A Pick From Microwave press shows the wrist camera on the UI's overlay from the look
 at the view pose until the take-out ends (`grasp_view.py`, `grasp_view: true`).
 It draws the container's outline (the measured brim points, `brim_yolo` only),
 then the planned grasp: the 2F-85 at the grasp pose with its fingertips at the
@@ -513,7 +513,7 @@ the recorded pre-close joints to predict the unloaded pose.
 ## Per-run recording
 
 `record_bag` defaults to `false` (both fragments too: no recording on the robot's disk in a demo). With `true`, for place, take-out, dry runs and mock runs, each
-accepted action (each press of the UI's Grab Tupperware too) creates
+accepted action (each press of the UI's Pick From Microwave too) creates
 `state_dir/runs/<action>_<UTC timestamp>_<unique id>/`. The existing `state_dir` volume
 keeps it across container restarts. A successful result includes `bag_path` and
 `recording_errors`; failed runs log their bag path before behavior begins.
