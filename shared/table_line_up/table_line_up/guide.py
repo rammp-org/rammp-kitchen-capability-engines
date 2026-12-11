@@ -340,7 +340,8 @@ def sentence(parking, task: Task) -> tuple[str, tuple]:
         TURN_RIGHT: "turn right",
     }.get(getattr(first, "kind", None), "line up")
     return (
-        f"Line the chair up with the table: {move}, following the arrows under the camera. Or press {task.anyway}.",
+        f"Line the chair up with the table: {move}, following the arrows under the camera."
+        + (f" Or press {task.anyway}." if task.anyway else ""),
         ("move", move),
     )
 
@@ -389,6 +390,51 @@ class Outline:
                     _dashed(roi, pts, colour, thick, canvas.px(22), closed)
                 else:
                     cv2.polylines(roi, [np.round(pts).astype(np.int32)], closed, colour, thick, cv2.LINE_AA)
+
+
+@dataclass(frozen=True)
+class Area:
+    """A filled polygon in source pixels on the camera image: a colour token, see-through, with a solid edge."""
+
+    pts: tuple
+    rgb: tuple
+    alpha: float = 0.3
+    width: int = 4
+    z: float = Z_LAYER
+
+    def draw(self, canvas, layout) -> None:
+        x0, y0, x1, y1 = layout.area
+        roi = canvas.img[y0:y1, x0:x1]
+        poly = np.round([np.asarray(layout.to_frame(p)) - (x0, y0) for p in self.pts]).astype(np.int32)
+        over = roi.copy()
+        cv2.fillPoly(over, [poly], canvas.c(self.rgb), cv2.LINE_AA)
+        roi[:] = cv2.addWeighted(over, self.alpha, roi, 1.0 - self.alpha, 0.0)
+        cv2.polylines(roi, [poly], True, canvas.c(self.rgb), canvas.px(self.width), cv2.LINE_AA)
+
+
+def clip_beyond(poly, a, b, away_from=(0.0, 0.0)):
+    """`poly` (x, y[, z] rows) cut by the line through a and b (x, y), the side `away_from` is not on kept
+    (Sutherland-Hodgman): the zone on the table's side of its front edge, the chair at base_link's origin."""
+    pts = np.asarray(poly, float)
+    ax, ay, bx, by = float(a[0]), float(a[1]), float(b[0]), float(b[1])
+
+    def side(p):
+        return (bx - ax) * (p[1] - ay) - (by - ay) * (p[0] - ax)
+
+    s0 = side(away_from)
+    if abs(s0) < 1e-9:
+        return pts
+    keep = [side(p) * s0 < 0 for p in pts]
+    out = []
+    for i in range(len(pts)):
+        p, q = pts[i], pts[(i + 1) % len(pts)]
+        kp, kq = keep[i], keep[(i + 1) % len(pts)]
+        if kp:
+            out.append(p)
+        if kp != kq:
+            sp, sq = side(p), side(q)
+            out.append(p + (q - p) * (sp / (sp - sq)))
+    return np.asarray(out, float)
 
 
 @dataclass(frozen=True)
@@ -506,14 +552,17 @@ class View:
     live_px: tuple | None
     card: TopCard | None
     crop: tuple | None
+    lined: bool | None = None  # a zone's (Guide.zone_base): the item inside it; None: the parking's own
 
 
 def overlay(view: View, task: Task, panel_side: str = "right") -> Overlay:
     """The frame for `view`: the ghost on the image, the card, the words."""
     p = view.parking
-    lined = p.state == PARKED
+    lined = p.state == PARKED if view.lined is None else view.lined
     layers = [OwnerChip(CHAIR, "", title=task.title)]
-    if view.target_px:
+    if view.target_px and view.lined is not None:
+        layers += [Area(line, style.SUCCESS) for line, _closed in view.target_px]  # a zone: the area to be in
+    elif view.target_px:
         lines, closed = zip(*view.target_px, strict=True)
         layers.append(Outline(lines, style.ACCENT_YELLOW, dashed=not lined, closed=closed))
     if view.live_px:
@@ -525,7 +574,9 @@ def overlay(view: View, task: Task, panel_side: str = "right") -> Overlay:
     if p.state == NO_POSE:
         message = "Looking for the table"
     elif lined:
-        layers += [StatusPill("Lined up"), PressBand(task.button, panel_side)]
+        layers += [StatusPill("Lined up" if view.lined is None else "In reach"), PressBand(task.button, panel_side)]
+    elif view.lined is not None:
+        hints = ("Drive until it is inside the green area",)
     elif p.state == SETTLING:
         hints = ("Hold still",)
     else:
@@ -577,6 +628,9 @@ class Guide:
             None,
         )  # looks toward the next fix, in W (odom): (x, y, yaw) / (x, y)
         self.fixed = None  # (face (x, y, yaw), item (x, y) or None): the fix in W, moved by odometry alone
+        # a zone in place of the target (box opening: where the arm can open the box from): its corners in
+        # base_link at the table's top (chair-fixed), drawn in the target's place, and whether the item is in it
+        self.zone_base, self.reach_ok = None, None
         self.wants_looks = True
         self._still = None  # (pose, since, looked again): the chair's pose since it last moved
         self.last = None  # (Look, monotonic time)
@@ -729,6 +783,9 @@ class Guide:
             item_t = self.sweet_base  # the place: the spot is where the arm reaches best
         edge_t, ring_t = self._edge_and_ring(face_t, item_t, z)
         target_px = self._px(edge_t, ring_t)
+        zone = self.zone_base is not None
+        if zone:
+            target_px = ()  # the zone alone, no exact spot: drawn below, cut at the table's front edge as it is now
         live_px = card_live = card_item = None
         if pose is not None:
             inv = pose.inverse()
@@ -737,10 +794,14 @@ class Guide:
             edge_n, ring_n = self._edge_and_ring(face_n, item_n, z)
             live_px = self._px(edge_n, ring_n) or None
             card_live, card_item = tuple(map(tuple, edge_n[:, :2])), item_n
+            if zone:
+                on_table = clip_beyond(self.zone_base, edge_n[0], edge_n[1])
+                if len(on_table) >= 3:
+                    target_px = self._px(None, on_table)
         far = max(float(edge_t[:, 0].max()), 0.9)  # the card frames the chair (x ~ 0) to just past the table's edge
         card = TopCard(
-            tuple(map(tuple, edge_t[:, :2])),
-            item_t,
+            card_live if zone and card_live is not None else tuple(map(tuple, edge_t[:, :2])),
+            None if zone else item_t,
             card_live,
             card_item,
             tuple(self.T_base_arm[:2, 3]),
@@ -748,4 +809,4 @@ class Guide:
             mid=(far / 2.0 + 0.1, 0.0),
             span_m=far + 0.6,
         )
-        return View(parking, target_px, live_px, card, None)
+        return View(parking, target_px, live_px, card, None, lined=self.reach_ok if zone else None)

@@ -6,6 +6,7 @@ import math
 import time
 
 import numpy as np
+import pytest
 
 from box_opening import node, ui_text
 from box_opening.tasks import hand_carry as hc
@@ -33,13 +34,11 @@ def test_the_stick_is_shaped_and_a_stale_one_moves_nothing():
     assert joy.stick() is None
 
 
-def test_the_target_stays_in_its_box_and_off_the_arms_axis():
-    start = (0.6, -0.1)
-    t = hc.clamp_target([2.0, 1.0, 0.3], start)
-    assert math.isclose(t[0], start[0] + hc.HAND_BOX_M) and math.isclose(t[1], start[1] + hc.HAND_BOX_M)
-    assert t[2] == 0.3  # its height is not the box's to change
-    near = hc.clamp_target([0.05, 0.0, 0.3], (0.2, 0.0))
-    assert math.isclose(math.hypot(near[0], near[1]), hc.HAND_MIN_REACH_M)
+def test_the_target_goes_wherever_the_person_drives_it():
+    # the owner, 12-10: the person moves the arm anywhere -- no box round the lift's top, no floor near the arm's axis
+    assert hc.clamp_target([2.0, 1.0, 0.3], (0.6, -0.1)) == pytest.approx([2.0, 1.0, 0.3])
+    assert hc.clamp_target([0.05, 0.0, 0.3], (0.2, 0.0)) == pytest.approx([0.05, 0.0, 0.3])
+    assert hc.HAND_RAISE_M == 0.0  # and nothing raises the lid over the lift's top
 
 
 def test_the_servo_is_capped_and_holds_the_attitude():
