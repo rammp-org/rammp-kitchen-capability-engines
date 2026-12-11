@@ -442,7 +442,7 @@ def test_the_open_does_not_back_off_while_the_gripper_is_still_closed(fridge):
 
 
 def test_jaws_that_open_late_are_waited_for_and_the_open_backs_off(fridge):
-    # 12-10 22:30: the stream judged the fingers still before they moved (the door's load on the
+    # 12-10 22:37: the stream judged the fingers still before they moved (the door's load on the
     # bar); they opened on the latched command after the open had refused, the hand at the handle
     arm, planner, _ = fridge
     grip = arm.gripper
