@@ -175,7 +175,7 @@ def test_the_close_plans_on_the_door_from_the_box_at_this_hands_target(name, hol
 
 
 # the scene camera's depth (one frame, 3 s after the push; arm_mount, mm) around the same three microwaves
-DEPTH = Path(__file__).parent / "data" / "scene_depth_microwave.npz"
+DEPTH = Path(__file__).parent / "fixtures" / "scene_depth_microwave.npz"  # (data/ is gitignored)
 
 
 def _points(name):

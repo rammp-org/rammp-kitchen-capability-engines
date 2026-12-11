@@ -185,6 +185,12 @@ PARAMS = {
 }
 
 
+def _checker(ctx):
+    """ctx.checkpoint for a wait loop (blocks while paused, raises Cancelled once cancelled), or nothing without an
+    action's ctx."""
+    return getattr(ctx, "checkpoint", None) or (lambda: None)
+
+
 def home_joints(path):
     """The driver's `home` preset (rad) from the robot's arm presets file `path` (ROS params format, presets.home), or
     None where the file isn't there or doesn't give seven angles."""
@@ -635,18 +641,12 @@ class Capability(CapabilityEngine):
             ui.hide_overlay()
             scope.close()  # the scene camera and TF off before the open or close plans
 
-    @staticmethod
-    def _checker(ctx):
-        """ctx.checkpoint for a wait loop (blocks while paused, raises Cancelled once cancelled), or nothing without
-        an action's ctx."""
-        return getattr(ctx, "checkpoint", None) or (lambda: None)
-
     def _world_now(self, ctx):
         """The orchestrator's world state now (its get_world_state), as a dict; None when it doesn't answer within
         WORLD_WAIT_S (standalone: the activate's snapshot). Stop is heard while it waits (ctx.checkpoint)."""
         if not self.orchestrated:
             return self.world_state_snapshot or None
-        check = self._checker(ctx)
+        check = _checker(ctx)
         client, t0 = self._world_client, time.monotonic()
         while not client.service_is_ready():
             check()
@@ -678,7 +678,7 @@ class Capability(CapabilityEngine):
         if to_arm is None:
             raise scene_door.NoMicrowave(f"no TF arm_mount <- {frame} within {ODOM_WAIT_S:g} s")
         c, R, words = scene_door.collect(
-            lambda: self._world_now(ctx), to_arm, self.instance_id, checkpoint=self._checker(ctx)
+            lambda: self._world_now(ctx), to_arm, self.instance_id, checkpoint=_checker(ctx)
         )
         door = scene_door.door_from_box(c, R, source=f"the world state's microwave ({words})")
         points = self._scene_points(tf, scope, ctx)
@@ -712,7 +712,7 @@ class Capability(CapabilityEngine):
 
         scope.create_subscription(CameraInfo, self.cfg["scene_camera_info_topic"], on_info, qos_profile_sensor_data)
         scope.create_subscription(Image, self.cfg["scene_depth_topic"], on_depth, qos_profile_sensor_data)
-        t0, check = time.monotonic(), self._checker(ctx)
+        t0, check = time.monotonic(), _checker(ctx)
         while time.monotonic() - t0 < DEPTH_WAIT_S:
             check()
             with lock:
@@ -770,7 +770,7 @@ class Capability(CapabilityEngine):
     def _tf_within(tf, target, source, wait_s, ctx=None):
         """tf(target, source) (line_up.tf_fns'), waited on for up to `wait_s`: a TF buffer made moments ago has
         nothing in it yet. None when there is still none. Stop is heard while it waits (ctx.checkpoint)."""
-        T, t0, check = tf(target, source), time.monotonic(), Capability._checker(ctx)
+        T, t0, check = tf(target, source), time.monotonic(), _checker(ctx)
         while T is None and time.monotonic() - t0 < wait_s:
             check()
             time.sleep(0.05)
