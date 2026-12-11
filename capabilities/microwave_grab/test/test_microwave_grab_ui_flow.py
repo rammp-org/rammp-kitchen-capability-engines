@@ -1,4 +1,4 @@
-"""Offline tests of microwave_grab's one-press UI action (retrieve) on capability_ui.RunUI:
+"""Offline tests of microwave_grab's one-press UI action (pick_from_microwave) on capability_ui.RunUI:
 the node's own methods, loaded with `ast` (no ROS, no hardware), against a fake ctx that behaves as the engine's (one
 held UI event, cancel sets a flag checkpoint() raises on, update_user_panel False without a UI)."""
 
@@ -69,6 +69,8 @@ METHODS = {
     "_live_dock",
     "availability",
     "_take_out",
+    "_take_out_run",
+    "_grasp_view",
     "_manual_pick_ui",
     "_ui_step",
     "_ask",
@@ -237,7 +239,7 @@ def titles(ctx):
 # -- every UI action ----------------------------------------------------------------------------------------------
 
 RUNS = {
-    "retrieve": ("take_out", {"execute": True}, "Holding the tupperware."),
+    "pick_from_microwave": ("take_out", {"execute": True}, "Holding the tupperware."),
 }
 
 
@@ -260,9 +262,9 @@ def test_one_press_runs_the_action_executing_then_done(scope, ui_id):
 @pytest.mark.parametrize(
     "ui_id, phase, holds",
     [
-        ("retrieve", "lift", "holding the tupperware where it stood"),
-        ("retrieve", "reach", "nothing is held"),
-        ("retrieve", "retract", "part way back from where it stood"),
+        ("pick_from_microwave", "lift", "holding the tupperware where it stood"),
+        ("pick_from_microwave", "reach", "nothing is held"),
+        ("pick_from_microwave", "retract", "part way back from where it stood"),
     ],
 )
 def test_stop_during_motion_cancels_and_says_what_the_hand_holds(scope, ui_id, phase, holds):
@@ -284,10 +286,10 @@ def test_stop_during_motion_cancels_and_says_what_the_hand_holds(scope, ui_id, p
 @pytest.mark.parametrize(
     "ui_id, error",
     [
-        ("retrieve", EngineError("home_failed", "take-out home failed: PLANNING_FAILED", True)),
-        ("retrieve", EngineError("refused", "no container found in 60 s", True)),
-        ("retrieve", EngineError("refused", "Move the chair back, about 10 cm", True)),
-        ("retrieve", EngineError("refused", "take-out approach: cuRobo refused: no plan", True)),
+        ("pick_from_microwave", EngineError("home_failed", "take-out home failed: PLANNING_FAILED", True)),
+        ("pick_from_microwave", EngineError("refused", "no container found in 60 s", True)),
+        ("pick_from_microwave", EngineError("refused", "Move the chair back, about 10 cm", True)),
+        ("pick_from_microwave", EngineError("refused", "take-out approach: cuRobo refused: no plan", True)),
     ],
 )
 def test_refusal_before_motion_offers_the_action_again(scope, ui_id, error):
@@ -298,8 +300,8 @@ def test_refusal_before_motion_offers_the_action_again(scope, ui_id, error):
     assert node.execute.call_count == 2
     retry = next(p for p in ctx.sent if any(b["button_id"] == "retry" for b in p["buttons"]))
     shown = unwrap(retry["message"])
-    assert shown.startswith(UI_TEXT.reason(str(error), "any" if ui_id == "retrieve" else "microwave")[0])
-    assert "The arm is holding still." in shown and shown.endswith(f"Press {scope['UI_RETRY'][ui_id]} to try again.")
+    assert shown.startswith(UI_TEXT.reason(str(error), "any" if ui_id == "pick_from_microwave" else "microwave")[0])
+    assert shown.endswith(f"Press {scope['UI_RETRY'][ui_id]} to try again.")
     assert "curobo" not in shown.lower() and "planning_failed" not in shown.lower()
     assert retry["buttons"] == [
         {"button_id": "retry", "label": scope["UI_RETRY"][ui_id]},
@@ -313,7 +315,7 @@ def test_stop_on_the_retry_question_ends_without_moving_again(scope):
     node = make(scope, ctx)
     node.execute.side_effect = EngineError("refused", "no plan", True)
     with pytest.raises(Cancelled):
-        node._ui_run("retrieve", ctx)
+        node._ui_run("pick_from_microwave", ctx)
     assert node.execute.call_count == 1
 
 
@@ -321,19 +323,19 @@ def test_stop_on_the_retry_question_ends_without_moving_again(scope):
     "ui_id, message, says",
     [
         (
-            "retrieve",
+            "pick_from_microwave",
             "STOPPED, nothing moved: the arm is e-stopped (x)",
             "The emergency stop is pressed, so the arm can't move.",
         ),
         (
-            "retrieve",
+            "pick_from_microwave",
             "STOPPED in the oven: the gripper only closed to 0.400 -- not lifting",
-            "The gripper closed less than expected (0.400): it may not have the container, so it didn't lift.",
+            "Missed rim — arm stopped.",
         ),
         (
-            "retrieve",
+            "pick_from_microwave",
             "STOPPED during the take-out: pre-grasp is 2.0 cm / 1.0 deg off target -- not inserting",
-            "The arm couldn't line up in front of the container (2.0 cm / 1.0 degrees off).",
+            "Could not align with container.",
         ),
     ],
 )
@@ -357,7 +359,7 @@ def test_unrecoverable_or_unexpected_errors_are_reported_without_retry(scope):
     node = make(scope, ctx)
     node.execute.side_effect = RuntimeError("the arm is e-stopped")
     with pytest.raises(RuntimeError):
-        node._ui_run("retrieve", ctx)
+        node._ui_run("pick_from_microwave", ctx)
     assert node.execute.call_count == 1
     assert "emergency stop is pressed" in unwrap(ctx.sent[-1]["message"])
     assert "Release the emergency stop" in unwrap(ctx.sent[-1]["message"])
@@ -376,9 +378,9 @@ def test_the_grab_names_no_place(scope):
     node = make(scope, ctx)
     node.execute.side_effect = EngineError("refused", "STOPPED in the oven, gripper open: 4.0 cm off the grasp", True)
     with pytest.raises(EngineError):
-        node._ui_run("retrieve", ctx)
+        node._ui_run("pick_from_microwave", ctx)
     shown = unwrap(ctx.sent[-1]["message"])
-    assert shown.startswith("The hand ended 4.0 cm from the grasp point, so the gripper didn't close.")
+    assert shown.startswith("Missed grasp point — stopped.")
     for place in ("oven", "microwave", "fridge", " any"):
         assert place not in shown
 
@@ -393,7 +395,7 @@ def test_orchestrator_cancel_takes_the_ui_back_without_notices(scope):
 
     node.execute.side_effect = cancelled_mid_motion
     with pytest.raises(EngineError):
-        node._ui_run("retrieve", ctx)
+        node._ui_run("pick_from_microwave", ctx)
     assert len(ctx.sent) == 1  # the progress panel only
 
 
@@ -413,11 +415,11 @@ def test_execution_disabled_is_refused_before_anything(scope, ui_id):
 def test_grab_runs_the_normal_take_out_without_the_fridge_gate(scope):
     ctx = FakeCtx()
     node = make(scope, ctx)  # fridge_accept_unmodeled_door false: not the grab's concern (no site)
-    node._ui_run("retrieve", ctx)
+    node._ui_run("pick_from_microwave", ctx)
     (called_action, called_params, _), _ = node.execute.call_args
     assert (called_action, called_params) == ("take_out", {"execute": True})
-    assert titles(ctx) == ["Grab tupperware", "Grab tupperware"]
-    assert ctx.sent[0]["message"] == "Grabbing the tupperware: the arm is moving."
+    assert titles(ctx) == ["Microwave", "Microwave"]
+    assert ctx.sent[0]["message"] == "Moving arm…"
 
 
 def test_no_ui_session_returns_the_recoverable_error_without_waiting(scope):
@@ -426,7 +428,7 @@ def test_no_ui_session_returns_the_recoverable_error_without_waiting(scope):
     node = make(scope, ctx)
     node.execute.side_effect = EngineError("home_failed", "no plan", True)
     with pytest.raises(EngineError) as error:
-        node._ui_run("retrieve", ctx)
+        node._ui_run("pick_from_microwave", ctx)
     assert error.value.recoverable
     assert node.execute.call_count == 1
 
@@ -437,7 +439,7 @@ def test_mock_says_nothing_moved(scope):
     node.mock = True
     node.cfg["allow_execute"] = False  # a mock never moves: not refused
     node.execute.return_value = {"executed": False, "mock": True}
-    node._ui_run("retrieve", ctx)
+    node._ui_run("pick_from_microwave", ctx)
     assert "No arm motion" in ctx.sent[-1]["message"]
 
 
@@ -447,12 +449,12 @@ def test_mock_says_nothing_moved(scope):
 @pytest.mark.parametrize(
     "tapped, offered",
     [
-        ("microwave", {"retrieve", "manual_pick_from_microwave"}),
+        ("microwave", {"pick_from_microwave", "manual_pick_from_microwave"}),
         ("food_container", set()),  # the grab is offered on the microwave, not on the tupperware
         ("food container", set()),
         ("fridge", set()),  # no fridge grab on the UI
         ("table", set()),
-        (None, {"retrieve", "manual_pick_from_microwave"}),  # class unknown: every UI action
+        (None, {"pick_from_microwave", "manual_pick_from_microwave"}),  # class unknown: every UI action
     ],
 )
 def test_availability_offers_only_the_ui_actions_on_their_class(scope, tapped, offered):
@@ -476,15 +478,16 @@ def test_direct_actions_stay_declared_and_the_microwave_activates_the_engine(sco
         "pick_ready",
         "pick_close",
         "pick_stow",
-        "retrieve",
+        "pick_from_microwave",
         "manual_pick_from_microwave",
     }
-    assert set(scope["UI_ACTIONS"]) == {"retrieve", "manual_pick_from_microwave"}
+    assert set(scope["UI_ACTIONS"]) == {"pick_from_microwave", "manual_pick_from_microwave"}
     assert set(cap.perception_classes) == {"microwave"}
     labels = {a.action_id: a.label for a in cap.actions}
-    assert labels["retrieve"] == "Grab Tupperware"
+    assert labels["pick_from_microwave"] == "Pick From Microwave"
+    assert labels["manual_pick_from_microwave"] == "Manual Pick From Microwave"
     assert "Place Tupperware in Microwave" not in labels.values()
-    assert scope["UI_RETRY"]["retrieve"] == "Grab Tupperware"
+    assert scope["UI_RETRY"]["pick_from_microwave"] == "Try Again"
 
 
 # -- the node's motion boundary and the fridge settings ------------------------------------------------------------
@@ -576,7 +579,7 @@ def _no_ui_wrap(monkeypatch):
 
 
 def test_the_ui_grab_names_no_place(scope):
-    """Grab Tupperware is one action wherever the tupperware is: a stop or failure note says where the hand is
+    """Pick From Microwave is one action wherever the tupperware is: a stop or failure note says where the hand is
     relative to the tupperware, never "in the microwave"."""
     for phase in ("reach", "close", "lift", "retract"):
         note = scope["_hand_note"]("take_out", phase, "any")
@@ -597,7 +600,7 @@ def test_dock_confirmation_reaches_the_line_up_and_stop_reaches_run_ui(scope):
     assert wrapped.poll_ui_event()["button_id"] == "stop"
 
 
-# -- Pick up from microwave: the driver lines the open hand up ----------------------------------------------------
+# -- Manual Pick From Microwave: the driver lines the open hand up ----------------------------------------------------
 
 PICK = "manual_pick_from_microwave"
 

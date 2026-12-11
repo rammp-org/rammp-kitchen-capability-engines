@@ -51,6 +51,9 @@ COPY shared/ramms_ui_tools/ src/ramms_ui_tools/
 # Grab runs grab_container's grab_can/detect_ring and microwave_grab's take-out/brim_engine as
 # libraries (shelf_grab.py, strategies/container.py): their packages (including the trained
 # food_container_brim_seg.pt YOLO weights) are built here too.
+# grab_container's own dependency since #237: table_line_up, the table line-up guide (rosdep can't resolve it,
+# it is a package of this repo).
+COPY shared/table_line_up/ src/table_line_up/
 COPY capabilities/grab_container/ src/grab_container/
 COPY capabilities/microwave_grab/ src/microwave_grab/
 # The cup's grab runs the RAMMP drinking task's handle finder and grasp poses as a library (cup_grab.py):

@@ -46,8 +46,8 @@ is preserved.
 | `/wrist_camera/color/camera_info`    | `sensor_msgs/CameraInfo`                       | take_out | Intrinsics                                       |
 
 It also calls `/perception/sam3/detect` (`rammp_perception_interfaces/srv/Detect`, prompts "inside of
-microwave" and "microwave" on `/scene_camera/color/image_raw`; for take_out with `container_detector: sam3`, `container_prompt` on
-`/wrist_camera/color/image_raw`). Through `self.arm` it also uses the arm driver and
+microwave" and "microwave" on `/scene_camera/color/image_raw`). take_out finds the container on
+`/wrist_camera/color/image_raw` with the brim YOLO model, in this process. Through `self.arm` it also uses the arm driver and
 the cuRobo planner (`plan_to_pose` with `HOLD_LEVEL` for place, no hold for take-out approach and `HOLD_FIXED` for exit,
 and `set_obstacles` for task-owned boxes). The planner keeps its robot collision scene.
 Take-out executes the returned approach trajectory with the driver's `execute_joint_trajectory`; insertion/lift keep local IK and insertion impedance.
@@ -56,12 +56,13 @@ The planner deployment supplies the robot collision scene.
 
 ## Orchestrator interface
 
-The UI is offered one action (`availability()` returns only `retrieve`; the orchestrator sends no
-params). It runs the whole grab with fixed params under `capability_ui.RunUI` (`shared/capability_ui`):
+The UI is offered two actions on a microwave tap (`availability()` returns `UI_ACTIONS`; the orchestrator sends no
+params). Pick From Microwave runs the whole grab with fixed params under `capability_ui.RunUI` (`shared/capability_ui`):
 
-| Action id  | Button            | Offered on a tap of        | Runs                           |
-| ---------- | ----------------- | -------------------------- | ------------------------------ |
-| `retrieve` | "Grab Tupperware" | the microwave: `microwave` | `take_out` `{"execute": true}` |
+| Action id                    | Button                       | Offered on a tap of        | Runs                                                                                              |
+| ---------------------------- | ---------------------------- | -------------------------- | ------------------------------------------------------------------------------------------------- |
+| `pick_from_microwave`        | "Pick From Microwave"        | the microwave: `microwave` | `take_out` `{"execute": true}`                                                                    |
+| `manual_pick_from_microwave` | "Manual Pick From Microwave" | the microwave: `microwave` | `pick_close` `{"execute": true}`: the driver lines the open hand up with the brim, then taps Grab |
 
 The capability's `perception_classes` is `["microwave"]`, the scene segmenter's class: the oven is always in the scene
 camera's view, the tupperware inside it is not. Each UI action's own `perception_classes` picks where it is offered:
@@ -80,7 +81,7 @@ Every UI action, in `execute()`:
   hand was left holding (from the run's last progress phase, e.g. "The hand is holding the container in the
   microwave.").
 - A recoverable refusal (`refused`, `home_failed`, `recording`) whose message does **not** start with
-  `STOPPED`: the reason, with the same action again (button `retry`, labelled Grab Tupperware) and Stop. A
+  `STOPPED`: the reason, with the same action again (button `retry`, labelled Try Again) and Stop. A
   tap re-runs it from the start (fresh run bag, detection and plan). These are checks that refused before the
   arm started on the take-out or place proper (HOME may have moved).
 - A refusal starting `STOPPED` (anything once the arm has started on the place or the take-out proper: the
@@ -99,25 +100,45 @@ service. JSON shapes are documented in [UI_JSON_SCHEMA.md](../../../docs/UI_JSON
 ### Microwave take-out docking
 
 With the cavity model enabled, an out-of-zone fit starts live guidance before
-any arm move or planner request. The panel shows one instruction at a time
-while new scene fits arrive. Once inside and steady, it shows “Ready. Take out
-the container?” with **Take out** and **Stop**. A fresh steady fit is required
-after confirmation. Standalone goals use the same checks and proceed
-automatically after the dock is steady. An initial steady fit
-inside the zone proceeds directly. Both executing goals and dry runs check
-the dock. Live line-up uses fresh `/base/odom` velocity readings together
-with camera fit agreement. With no odometry after two seconds, or after a
-stale reading, it falls back to at least three consecutive fits spanning
-six seconds, including the confirmation fit. Motion during confirmation
-prevents the take-out from continuing. The recurring fit budget and
-freshness window adapt to the observed fit period.
+any arm move or planner request. An initial steady fit inside the zone
+proceeds directly. Both executing goals and dry runs check the dock.
+
+Under a UI press (`ui_line_up`, default true) the guidance is the floor box
+(`dock_line_up.py`, ramms_ui_tools.lineup): the scene camera
+(`/scene_camera/color/image_raw`) on the UI's overlay with the chair's goal
+drawn on the floor, a map from above and the moves in words. The opening is
+fixed in odom from the fit (TF odom \<- arm_mount at the fit's stamp) and the
+chair is tracked by TF odom \<- base_link. The goal puts the opening at
+`dock_zone.TARGET` (0.955 m ahead, 10 cm right, square). Lined up is anywhere in `dock_zone.ZONE`
+(0.925–1.0 m ahead, 5–25 cm right, ±5°: `ZoneRegion`, ParkModel's region, leaving it only 1 cm / 1° past its
+bounds); the box drawn covers it. The first fit for the box is one frame. Parked (inside, settled 0.6 s), the
+panel offers **Take out** (`button_id` `dock_take_out`) and **Stop**; not parked, the same button reads **Take out
+anyway**. While the box is up a one-frame scene fit is taken in the background each time the chair stops somewhere
+new (`Prefetch`); a press uses the one taken where the chair is now (moved under 1.5 cm and 2 deg on `/base/odom`), or
+takes one frame then. After **Take out** it continues if that fit is inside the zone, else the box is fixed again
+from it. The check runs under the Stop watcher. After **Take out anyway** it continues from the fit wherever the chair is (`last_dock.json` records
+`"anyway": true`); the take-out's planning and clearance checks still refuse before any motion. Progress is reported every 20 s (`dock`). `line_up_timeout_s` (300 s)
+ends it with a recoverable refusal. Before the box shows, the engine asks the
+base for its manual mode (`request_mode("manual")`: DriveCommand ENABLE, the
+joystick drives; `required_resources` includes `base`); it is left in that mode
+afterwards, as base.py does for manual. A failure to switch is logged and the
+box still shows.
+
+Without the floor box (standalone, `ui_line_up` false, or no odom TF) the text
+guide runs for `dock_line_up_s`: one instruction at a time while new scene fits
+arrive, then “Ready. Take out the container?” with **Take out** and **Stop**,
+and a fresh steady fit after confirmation. Standalone goals proceed
+automatically after the dock is steady. Live line-up uses fresh `/base/odom`
+velocity readings together with camera fit agreement. With no odometry after
+two seconds, or after a stale reading, it falls back to at least three
+consecutive fits spanning six seconds, including the confirmation fit.
 
 For a lateral miss over 15 cm, the deployment guide asks the operator to
 back up 17 cm beyond the far depth bound before turning or moving sideways.
 Stop after each instruction so the guide can use a fresh fit. Set
 `dock_back_up_m` to zero to disable the retreat instruction.
 
-Set `dock_line_up_s` to zero for a recoverable one-shot refusal. A time limit
+Set `dock_line_up_s` to zero for a recoverable one-shot refusal from the text guide. A time limit
 also returns a recoverable refusal with the last guidance. Inside the zone,
 a planner refusal includes the planning cause and gives no chair instruction.
 
@@ -154,11 +175,13 @@ Served under `/microwave_grab/`, types from `rammp_orchestrator_interfaces`:
 | ---------------------------------------------------------- | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `allow_execute`                                            | `false`                                       | `true` lets `execute` goals move the arm (attended runs only)                                                                                                                      |
 | `dock_check`                                               | `true`                                        | Refuse microwave take-out outside the dock zone, including dry runs. Disable to record guidance and continue.                                                                      |
-| `dock_line_up_s`                                           | `20.0`                                        | Time budget in seconds for live docking. Set to zero for a one-shot refusal.                                                                                                       |
+| `ui_line_up`                                               | `true`                                        | Under a UI press, the floor box (dock_line_up.py) outside the zone, with the base in manual mode.                                                                                  |
+| `line_up_timeout_s`                                        | `300.0`                                       | The floor box's time limit (s); then a recoverable refusal, nothing moved.                                                                                                         |
+| `dock_line_up_s`                                           | `20.0`                                        | The text guide's time budget (s), without the floor box. Zero: a one-shot refusal there.                                                                                           |
 | `dock_back_up_m`                                           | `0.17` (fragment)                             | Extra depth beyond the far bound before moving sideways if over 15 cm out. Zero disables.                                                                                          |
-| `dock_depth_m`                                             | deployment fragment                           | Inclusive \[min, max\] for opening centre x in arm_mount (m).                                                                                                                      |
-| `dock_lateral_m`                                           | deployment fragment                           | Inclusive \[min, max\] for opening centre y in arm_mount (m), positive to the left.                                                                                                |
-| `dock_yaw_deg`                                             | deployment fragment                           | Inclusive \[min, max\] for the inward axis heading in arm_mount (deg), positive toward +y.                                                                                         |
+| `dock_depth_m`                                             | ignored (warned if set)                       | The dock zone is built in: `dock_zone.ZONE`, opening centre ahead of arm_mount.                                                                                                    |
+| `dock_lateral_m`                                           | ignored (warned if set)                       | The dock zone is built in: `dock_zone.ZONE`, opening centre left of arm_mount.                                                                                                     |
+| `dock_yaw_deg`                                             | ignored (warned if set)                       | The dock zone is built in: `dock_zone.ZONE`, inward heading in arm_mount.                                                                                                          |
 | `state_dir`                                                | `/config/microwave_grab`                      | Plans and the descent recordings                                                                                                                                                   |
 | `debug_files`                                              | `false`                                       | With true, the diagnostic files: `plans/`, `last_plan.json`, `descents/`, `last_*.json`. Off: only `plans/first_insertion_latest.json` and the diagnostic actions' files           |
 | `frames`                                                   | `3`                                           | Locate: most of this many consecutive detected frames must agree                                                                                                                   |
@@ -182,16 +205,19 @@ Served under `/microwave_grab/`, types from `rammp_orchestrator_interfaces`:
 | `fridge_grasp_up`, `fridge_reach_in`                       | `0.035`, `0.30`                               | take_out site fridge: `grasp_up` and `reach_in` (m); the microwave's values, untuned for the fridge                                                                                |
 | `fridge_accept_unmodeled_door`                             | `false`                                       | Lets an executing fridge take-out run although nothing it plans knows the fridge or its open door (attended runs only)                                                             |
 | `wrist_topics`                                             | the wrist camera's colour, depth, camera_info | take_out: the camera the rim is found on                                                                                                                                           |
-| `container_detector`, `brim_model_path`                    | `sam3`, empty                                 | take_out uses SAM3 or `brim_yolo` (confidence cutoff 0.50). An empty path selects the installed weights.                                                                           |
+| `container_detector`, `brim_model_path`                    | `brim_yolo`, empty                            | Ignored: take_out always uses `brim_yolo` (confidence cutoff 0.50; `sam3` logs a warning). An empty path selects the installed weights.                                            |
 | `brim_engine_dir`                                          | `/config/microwave_grab/engines`              | `brim_yolo` runs the TensorRT engine built from the weights into this directory (README, "Brim detector TensorRT engine"), else the weights on torch; empty: torch                 |
 | `container_prompt`, `sam3_threshold`                       | the container with its blue sleeve; `0.5`     | take_out: SAM3's prompts and score threshold                                                                                                                                       |
-| `rim_frames`, `rim_mask_iou`, `rim_timeout_s`              | `3`, `0.85`, `60.0`                           | take_out: historical parameter names; consecutive masks must overlap this much (IoU), at most this long (s)                                                                        |
+| `rim_frames`, `rim_mask_iou`, `rim_timeout_s`              | `3`, `0.85`, `20.0`                           | take_out: consecutive masks must overlap this much (IoU), at most this long (s); 25 frames in a row with no brim (`RIM_NO_BRIM_FRAMES`) end it sooner                              |
 | `grasp_depth`, `grasp_up`                                  | `0.0`, `0.035`                                | take_out: the tool frame this far along the hand's heading (- = short of it) and above the rim point (m)                                                                           |
 | `reach_in`                                                 | `0.30`                                        | take_out: the pre-grasp pose this far back from the grasp (m)                                                                                                                      |
 | `grip_open`                                                | `0.0`                                         | take_out: the gripper's opening for the reach in (0 = fully open)                                                                                                                  |
 | `impedance_in`, `impedance_speed`                          | `0.10`, `0.08`                                | take_out: the last this far (m) of the line in in joint impedance, at this peak speed (m/s); `impedance_in` 0: one line all the way to the grasp in position control, no impedance |
 | `take_impedance_kq`, `take_impedance_zeta`                 | `[400]*7`, `0.7`                              | take_out: that joint impedance (torque limits: `impedance_torque_limit`)                                                                                                           |
-| `cavity_brim_height_m`                                     | `0.059`                                       | Fitted-cavity grasp target height above the turntable glass (m).                                                                                                                   |
+| `cavity_brim_source`, `cavity_brim_offset_m`               | `measured`, `0.0`                             | Fitted-cavity grasp height: the brim's measured height (`brim_yolo`) plus this offset (m); `model`, or no measurement: `cavity_brim_height_m`                                      |
+| `cavity_brim_height_m`                                     | `0.059`                                       | The model's brim above the turntable glass (m): the grasp height when not measured, and the check on a measured one (`cavity_brim_tol`)                                            |
+| `cavity_glass_tol`                                         | `0.05`                                        | How far (m) the wrist camera's glass may move the cavity model from the scene fit, over `cavity_height_offset_m`                                                                   |
+| `grasp_view`                                               | `true`                                        | A UI press's take-out shows the wrist camera with the container's outline and the planned grasp                                                                                    |
 | `cavity_pitch_deg`                                         | `20.0`                                        | Fitted-cavity insertion pitch, positive nose-down (deg).                                                                                                                           |
 | `cavity_lift`                                              | `0.024`                                       | Nominal fitted-cavity rise after close (m). The measured-start lift limits rise above the grasp target.                                                                            |
 | `cavity_lift_pitch_deg`                                    | `-14.0`                                       | Relative fitted-cavity lift pitch in degrees, negative nose-up.                                                                                                                    |
@@ -268,21 +294,19 @@ The real and mock alternative fragments override the node defaults with the atte
 YOLO detector used in that test; retrieval with SAM3 needs an attended pass. These
 values are setup-specific and need validation on another robot or microwave installation.
 
-| Parameter                                            | Fragment value                | Purpose                                                                               |
-| ---------------------------------------------------- | ----------------------------- | ------------------------------------------------------------------------------------- |
-| `container_detector`                                 | `sam3`                        | Shared SAM3 perception; brim YOLO requires idle-memory measurements before deployment |
-| `dock_depth_m`                                       | `[0.90, 0.95]`                | Opening centre ahead of arm_mount, m (nearer: J4 at its limit for the carry home)     |
-| `dock_lateral_m`                                     | `[-0.30, -0.05]`              | Opening centre right of arm_mount, m                                                  |
-| `dock_yaw_deg`                                       | `[-5.0, 5.0]`                 | Dock yaw limits, deg                                                                  |
-| `dock_line_up_s`                                     | `90.0`                        | Live line-up on the UI, s                                                             |
-| `timeout_s`                                          | `45.0`                        | Cavity-fit timeout, s                                                                 |
-| `cavity_height_offset_m`                             | `-0.021`                      | Lower the fitted microwave by 21 mm                                                   |
-| `cavity_brim_height_m`                               | `0.060`                       | Grasp tool height above modeled glass, m                                              |
-| `cavity_grasp_depth`                                 | `-0.025`                      | Grasp target 25 mm short of detected brim front                                       |
-| `impedance_in`                                       | `0.0`                         | Entire insertion in position control                                                  |
-| `take_approach_speed_scale`, `take_exit_speed_scale` | `0.6`                         | Fractions of planned speed                                                            |
-| `take_home_joints`                                   | Seven angles in the fragments | Fixed tested wrist viewing pose, radians                                              |
-| `take_home_dock_m`                                   | Unset                         | Disable automatic view shifting with cavity-fit jitter                                |
+| Parameter                                            | Fragment value                | Purpose                                                               |
+| ---------------------------------------------------- | ----------------------------- | --------------------------------------------------------------------- |
+| `container_detector`                                 | `brim_yolo`                   | Brim model: also measures the brim's height for the grasp             |
+| `dock_line_up_s`                                     | `90.0`                        | Live line-up on the UI, s                                             |
+| `timeout_s`                                          | `45.0`                        | Cavity-fit timeout, s                                                 |
+| `cavity_height_offset_m`                             | `-0.021`                      | Lower the fitted microwave by 21 mm                                   |
+| `cavity_brim_source`                                 | `measured`                    | Grasp tool at the measured brim height                                |
+| `cavity_brim_height_m`                               | `0.060`                       | Model brim above modeled glass, m: the check, and the fallback height |
+| `cavity_grasp_depth`                                 | `-0.025`                      | Grasp target 25 mm short of detected brim front                       |
+| `impedance_in`                                       | `0.0`                         | Entire insertion in position control                                  |
+| `take_approach_speed_scale`, `take_exit_speed_scale` | `0.6`                         | Fractions of planned speed                                            |
+| `take_home_joints`                                   | Seven angles in the fragments | Fixed tested wrist viewing pose, radians                              |
+| `take_home_dock_m`                                   | Unset                         | Disable automatic view shifting with cavity-fit jitter                |
 
 The fixed viewing pose is reached only after the live cavity and door obstacles are
 loaded into the planner. A dry run requires the arm already at that view. The real
@@ -416,7 +440,13 @@ the same boxes. Checks run during initial planning and on measured-state
 replans. A check measures only the links within 5 cm of a box (the same
 smallest distance as the full 0.5 m query wherever anything is nearer, in a
 third of the time), and logs "nothing within 50 mm" for a path that stays
-farther. They check nominal trajectories; they do not guarantee clearance under
+farther. In the take-out a sample is skipped when a bound on how far any point of the arm can have moved since
+the last measured one (each joint's change times the farthest any point it moves can be from its axis) proves it
+at least 1 mm more than the required clearance: a path fails at the same first sample as when every sample is
+measured, and the minimum logged is over the samples measured. The cavity take-out's search plans and checks each
+stand-off's local legs in a forked process of its own (as the microwave's plan searches), off the node's
+callbacks; the parent asks cuRobo and logs the checks' records. They check nominal trajectories; they do not
+guarantee clearance under
 tracking error or impedance deflection. **The held container is not modelled.**
 Direct fridge goals retain their earlier behavior and do not use this scene.
 Mock mode skips geometry acquisition and arm access.

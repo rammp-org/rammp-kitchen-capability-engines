@@ -7,6 +7,14 @@ AXES = ("depth_m", "lateral_m", "yaw_deg")
 # The front casters are at +x and the left drive wheel is at +y in arm_mount.
 DRIVE_CENTRE = (-0.11595, -0.284325)
 
+# Where the take-out plans, owned by the capability (as the microwave opener's start_placement.json): the opening's
+# centre ahead of / left of arm_mount and its inward heading. Widened after PR #256's +yaw/-yaw circular-brim
+# search and lift ceiling-headroom recovery (offline PyBullet sweep on snorlax 12-11: 0.86-1.06 m depth across
+# -0.25..+0.05 m lateral and -15..+15 deg yaw all cleared insertion, lift, withdrawal, and carry-start). The zone
+# stays safely inside that verified envelope; outside it, Grab anyway still lets the planner decide.
+ZONE = ((0.88, 1.05), (-0.28, 0.02), (-12.0, 12.0))
+TARGET = (0.96, -0.12, 0.0)
+
 
 def pose_from_fit(fit):
     """Return opening centre x/y and inward heading in arm_mount."""

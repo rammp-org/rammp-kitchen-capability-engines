@@ -11,8 +11,8 @@ id: microwave_grab_real
 tier: experimental
 kind: docker
 container:
-  # The GPU for the optional brim YOLO detector, through JetPack's NVIDIA runtime, not --gpus (on snorlax
-  # `gpus: all` fails at start: "invoking the NVIDIA Container Runtime Hook directly ... is not supported").
+  # The GPU for the brim YOLO detector, through JetPack's NVIDIA runtime, not --gpus (as the microwave and
+  # grab_container fragments; on snorlax `gpus: all` fails at start). Without it YOLO runs on the CPU.
   runtime: nvidia
   # :dev is mutable and overwritten on every merge to dev. A demo profile needs
   # a release tag or digest; `tier: demo-ready` is rejected without one.
@@ -39,13 +39,10 @@ params:
   # live line-up: the UI guides the chair into the zone for up to this long (s; 0: refuse once with the advice)
   dock_line_up_s: 90.0
   dock_back_up_m: 0.17
-  # Gen 1.5 dock validated on 2026-12-08: mouth 5-30 cm right of the arm in arm_mount. Depth from 0.90 m (was 0.85):
-  # nearer, the withdrawal ends with J4 at its limit and the carry home can't be planned (12-10: 0.864 m, 0.011 rad;
-  # the model gives 0.10 rad at 0.894 m, 0.13 at 0.904)
-  dock_depth_m: [0.90, 0.95]
-  dock_lateral_m: [-0.3, -0.05]
-  dock_yaw_deg: [-5.0, 5.0]
-  container_detector: sam3
+  # The dock zone and the floor box's target are built in (dock_zone.ZONE / TARGET, from the twin sweep).
+  # the brim model: its mask also measures the brim's height for the grasp (cavity_brim_source); SAM3 (sam3) saw
+  # no container on the wrist view on 12-10 and its whole-container mask gives no brim height
+  container_detector: brim_yolo
   brim_model_path: ""  # empty: packaged weights
   brim_engine_dir: /config/microwave_grab/engines  # TensorRT engine, built by the node once per robot; empty: torch
   cavity_height_offset_m: -0.021  # lower the fitted oven by 21 mm
@@ -63,14 +60,20 @@ params:
   # /config/robot mount above)
   cavity_model: true
   cavity_pitch_deg: 16.0  # the hand nose-down for the reach in
-  cavity_brim_height_m: 0.060  # tool height over the fitted glass at the grasp
+  cavity_brim_source: measured  # the tool at the brim's height the wrist camera measures ("model": the line below)
+  cavity_brim_offset_m: 0.0  # the tool this far above the measured brim
+  cavity_brim_height_m: 0.060  # the model's brim over the fitted glass: the check, and the height when not measured
   cavity_grip_open: 0.5  # the gripper closed this far before the reach in (fingertips ~43 mm apart)
   cavity_grasp_depth: -0.025  # tool 25 mm short of the detected brim front
   cavity_lift: 0.024  # nominal vertical rise after closing
   cavity_lift_pitch_deg: -22.0  # the nose-up turn during the rise
   cavity_margin: 0.005  # the hand's hull off the glass and ceiling at the chosen height
-  cavity_brim_tol: 0.04  # detected container point vs the model's brim height
+  cavity_brim_tol: 0.04  # the measured brim (else the detected point) vs the model's brim height
   cavity_heading: oven  # the line in along the oven's axis ("home": the viewing pose's heading)
+  cavity_seed_approach: true  # pre-validate in-cavity local legs before cuRobo and warm-start with seed_traj / preferred_joints
+  cavity_yaw_offsets_deg: [0.0, 10.0, 15.0, -10.0, -15.0]  # circular-brim approach yaws; 0, then away from left door
+  cavity_min_wrist_deg: 10.0  # prefer routes with |J6| >= 10 deg to avoid wrist-singularity whips
+  grasp_view: true  # Pick From Microwave shows the container's outline and the planned grasp on the wrist feed
   ui_bridge_node_name: ui_bridge_node
   record_bag: false  # the per-run bag (runs/); off for demos
   bag_frame_hz: 1.0
@@ -158,7 +161,7 @@ params:
   # Consecutive agreeing masks from the selected detector.
   rim_frames: 3
   rim_mask_iou: 0.85
-  rim_timeout_s: 60.0
+  rim_timeout_s: 20.0  # 3 frames take < 2 s on the GPU; brim_yolo also ends after 25 frames without a brim
   # the grasp: the tool frame this far (m) past the detected container point along the hand's heading (- = short of it) ...
   grasp_depth: 0.0
   # ... and this far (m) above it
@@ -228,7 +231,11 @@ params:
   "arm.close_stream_wait_s": 1.0
   "arm.mock_joints": [0.0, 0.26, 3.14, -2.27, 0.0, 0.96, 1.57]
   "arm.mock_urdf": ""
-publishes: [/microwave_grab/status, /microwave_grab/sam3_overlay]
+publishes:
+  - /microwave_grab/status
+  - /microwave_grab/sam3_overlay
+  # self.base: DriveCommand ENABLE (the joystick drives) while the floor box or the manual pick's back-up shows
+  - /rammp/drive_command
 subscribes:
   - /tf
   - /tf_static
@@ -246,6 +253,8 @@ subscribes:
   - /arm/robot_description
   - /microwave_grab/sam3_overlay
   - /base/odom
+  # self.base.request_mode(): the MIB's state, to see the manual mode take
+  - /rammp/mib/status
   # the run bag (microwave_grab/bag.py): SAM3's scene-camera input, the arm's commands and control state, the
   # driver's motion goals, this engine's status
   - /scene_camera/color/image_raw
