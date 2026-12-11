@@ -185,6 +185,12 @@ PARAMS = {
 }
 
 
+def _checker(ctx):
+    """ctx.checkpoint for a wait loop (blocks while paused, raises Cancelled once cancelled), or nothing without an
+    action's ctx."""
+    return getattr(ctx, "checkpoint", None) or (lambda: None)
+
+
 def home_joints(path):
     """The driver's `home` preset (rad) from the robot's arm presets file `path` (ROS params format, presets.home), or
     None where the file isn't there or doesn't give seven angles."""
@@ -321,7 +327,7 @@ class Capability(CapabilityEngine):
                     # by default (12-08, the user: skip it): the close plans from where the open left the arm, home
                     "from_view_pose": {"type": "boolean", "default": False},
                     **{k: _schema(v) for k, v in close_door.CLOSE_DEFAULTS.items()},
-                    # holding a container: true / false, or unset (close_door.holding_now decides)
+                    # holding a container: only true gives the holding close; unset or false, an empty hand
                     "holding": {"type": ["boolean", "null"], "default": None},
                 },
             },
@@ -584,7 +590,7 @@ class Capability(CapabilityEngine):
                 # a TF buffer made just now: waited on (gen_1_5's numbers on another chair would put the door
                 # centimetres off)
                 tf = line_up.tf_fns(tf_buffer)[0]
-                T_base_arm = self._tf_within(tf, "base_link", "arm_mount", ODOM_WAIT_S)
+                T_base_arm = self._tf_within(tf, "base_link", "arm_mount", ODOM_WAIT_S, ctx)
                 if T_base_arm is None:
                     log(
                         f"close floor box: no TF base_link <- arm_mount within {ODOM_WAIT_S:g} s -- the close goes on"
@@ -596,7 +602,7 @@ class Capability(CapabilityEngine):
                 except scene_door.NoMicrowave as error:
                     log(f"close floor box: {error} -- the close goes on without it")
                     return
-                chair = self._tf_within(tf, "odom", "base_link", ODOM_WAIT_S)
+                chair = self._tf_within(tf, "odom", "base_link", ODOM_WAIT_S, ctx)
                 if chair is None:
                     log(f"close floor box: no odometry within {ODOM_WAIT_S:g} s -- the close goes on without it")
                     return
@@ -637,16 +643,23 @@ class Capability(CapabilityEngine):
 
     def _world_now(self, ctx):
         """The orchestrator's world state now (its get_world_state), as a dict; None when it doesn't answer within
-        WORLD_WAIT_S (standalone: the activate's snapshot)."""
+        WORLD_WAIT_S (standalone: the activate's snapshot). Stop is heard while it waits (ctx.checkpoint)."""
         if not self.orchestrated:
             return self.world_state_snapshot or None
+        check = _checker(ctx)
         client, t0 = self._world_client, time.monotonic()
         while not client.service_is_ready():
+            check()
             if time.monotonic() - t0 > WORLD_WAIT_S:
                 return None
             time.sleep(0.05)
         future, t0 = client.call_async(GetWorldState.Request()), time.monotonic()
         while not future.done():
+            try:
+                check()
+            except BaseException:
+                future.cancel()
+                raise
             if time.monotonic() - t0 > WORLD_WAIT_S:
                 future.cancel()
                 return None
@@ -661,12 +674,14 @@ class Capability(CapabilityEngine):
         scene camera's pose moved to arm_mount by `tf` (line_up.tf_fns'), then put on the microwave's side wall in
         the scene camera's depth (scene_door.refine; `scope` subscribes to it). Raises scene_door.NoMicrowave."""
         frame = self.cfg["scene_camera_frame"]
-        to_arm = self._tf_within(tf, "arm_mount", frame, ODOM_WAIT_S)
+        to_arm = self._tf_within(tf, "arm_mount", frame, ODOM_WAIT_S, ctx)
         if to_arm is None:
             raise scene_door.NoMicrowave(f"no TF arm_mount <- {frame} within {ODOM_WAIT_S:g} s")
-        c, R, words = scene_door.collect(lambda: self._world_now(ctx), to_arm, self.instance_id)
+        c, R, words = scene_door.collect(
+            lambda: self._world_now(ctx), to_arm, self.instance_id, checkpoint=_checker(ctx)
+        )
         door = scene_door.door_from_box(c, R, source=f"the world state's microwave ({words})")
-        points = self._scene_points(tf, scope)
+        points = self._scene_points(tf, scope, ctx)
         if points is None:
             how = f"no scene camera depth within {DEPTH_WAIT_S:g} s: the box's door"
         else:
@@ -674,7 +689,7 @@ class Capability(CapabilityEngine):
         door["source"] += f"; {how}"
         return door
 
-    def _scene_points(self, tf, scope):
+    def _scene_points(self, tf, scope, ctx=None):
         """Up to DEPTH_FRAMES of the scene camera's depth as points in arm_mount (scene_door.cloud), taken within
         DEPTH_WAIT_S on `scope`; None when none came (or no camera_info, or no TF to their frame)."""
         from rclpy.qos import qos_profile_sensor_data
@@ -697,8 +712,9 @@ class Capability(CapabilityEngine):
 
         scope.create_subscription(CameraInfo, self.cfg["scene_camera_info_topic"], on_info, qos_profile_sensor_data)
         scope.create_subscription(Image, self.cfg["scene_depth_topic"], on_depth, qos_profile_sensor_data)
-        t0 = time.monotonic()
+        t0, check = time.monotonic(), _checker(ctx)
         while time.monotonic() - t0 < DEPTH_WAIT_S:
+            check()
             with lock:
                 if got["K"] is not None and len(got["frames"]) >= DEPTH_FRAMES:
                     break
@@ -751,11 +767,12 @@ class Capability(CapabilityEngine):
         return tf
 
     @staticmethod
-    def _tf_within(tf, target, source, wait_s):
+    def _tf_within(tf, target, source, wait_s, ctx=None):
         """tf(target, source) (line_up.tf_fns'), waited on for up to `wait_s`: a TF buffer made moments ago has
-        nothing in it yet. None when there is still none."""
-        T, t0 = tf(target, source), time.monotonic()
+        nothing in it yet. None when there is still none. Stop is heard while it waits (ctx.checkpoint)."""
+        T, t0, check = tf(target, source), time.monotonic(), _checker(ctx)
         while T is None and time.monotonic() - t0 < wait_s:
+            check()
             time.sleep(0.05)
             T = tf(target, source)
         return T
@@ -995,6 +1012,7 @@ class Capability(CapabilityEngine):
                         pushing=lambda: self._contact.during(self.cfg["close_contact_thresholds"]),
                         view=getattr(self, "_view", None),  # the UI's planning view (close_view), if one is up
                         door=door,
+                        checkpoint=ctx.checkpoint,  # Stop heard while the plan search runs
                         # planned from the view pose either way (from home the way above the door runs into joint
                         # limits), reached from where the arm is
                         plan_from=None if at_view or open_door.VIEW_JOINTS_DEG is None else open_door.view_joints(),
@@ -1005,6 +1023,8 @@ class Capability(CapabilityEngine):
             raise EngineError(
                 "refused", f"{e} -- the arm holds where it is{held if holding else ''}", recoverable=True
             ) from e
+        except close_door.ArmGoalFailed as e:  # rejected or aborted by the driver: failed, not offered again (C5)
+            raise EngineError("arm_goal_failed", f"{e} -- the arm holds where it is", recoverable=False) from e
         except Cancelled:
             if holding:  # a cancelled action can't move the arm: someone has to let go of the handle
                 self.get_logger().error(f"{action_id} cancelled{held}; release it with open_door --release")

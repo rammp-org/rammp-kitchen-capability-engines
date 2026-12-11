@@ -264,35 +264,39 @@ def test_run_goes_home_only_after_a_finished_push_open(
 
 
 class RefusingArm(HomeArm):
-    """go_to_preset's goal refused outright (the driver's "no joint state measured yet", 12-10 22:53) `refusals`
-    times, then reached."""
+    """go_to_preset's goal rejected or aborted by the driver (`why`, its last_error)."""
 
-    def __init__(self, refusals):
+    def __init__(self, why):
         super().__init__()
-        self.refusals = refusals
+        self.why = why
 
     def go_to_preset(self, name):
         self.sent.append(name)
-        if self.refusals:
-            self.refusals -= 1
-            self.last_error = f"RammpArm: go_to_preset {name}: goal REJECTED -- nothing moved"
-            return False
-        self.last_error = ""
-        return True
+        self.last_error = self.why
+        return False
 
 
-@pytest.mark.parametrize("refusals", [1, 2, 3])
-def test_a_home_goal_the_driver_refused_is_asked_again(door_file, monkeypatch, refusals):
-    monkeypatch.setattr(od.time, "sleep", lambda s: None)
-    arm = RefusingArm(refusals)
-    reached = refusals <= od.HOME_RETRIES
-    assert od.return_home(arm) is reached
-    assert arm.sent.count(od.HOME_PRESET) == min(refusals, od.HOME_RETRIES) + 1
-    assert arm.sent[-1] == []  # the door's boxes cleared after the last try
+@pytest.mark.parametrize(
+    "why",
+    [
+        "RammpArm: go_to_preset home: goal REJECTED -- nothing moved",
+        "  RammpArm: go_to_preset home ended HALTED estop",
+        "RammpArm: go_to_preset home: e-stopped -- nothing sent.",
+    ],
+)
+def test_a_home_goal_the_driver_rejected_or_aborted_fails_the_open_not_asked_again(door_file, why):
+    """REVIEW_RULES C5: a rejected or aborted arm goal ends the action failed, no automatic retry (it can mean an
+    e-stop or lost control)."""
+    from microwave import close_door
+
+    arm = RefusingArm(why)
+    with pytest.raises(close_door.ArmGoalFailed, match="the door is open"):
+        od.return_home(arm)
+    assert arm.sent.count(od.HOME_PRESET) == 1
+    assert arm.sent[-1] == []  # the door's boxes cleared
 
 
-def test_a_home_plan_that_failed_is_not_asked_again(door_file, monkeypatch):
-    monkeypatch.setattr(od.time, "sleep", lambda s: None)
+def test_a_home_plan_that_failed_is_not_asked_again(door_file):
     arm = HomeArm(reached=False)  # PLANNING_FAILED: cuRobo found no way, asking again would find none either
     assert od.return_home(arm) is False
     assert arm.sent.count(od.HOME_PRESET) == 1

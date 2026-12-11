@@ -183,7 +183,8 @@ def _node(monkeypatch, holding, door=lambda: dict(SEEN), base_arm=lambda: T_BASE
         "EngineError": EngineError,
         "Cancelled": type("Cancelled", (Exception,), {}),
     }
-    exec(compile(ast.Module(body=[cls], type_ignores=[]), str(node), "exec"), scope)
+    checker = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_checker"]  # (its wait loops')
+    exec(compile(ast.Module(body=[*checker, cls], type_ignores=[]), str(node), "exec"), scope)
     closed = []
     chair = Pose2D(*chair_at)
 

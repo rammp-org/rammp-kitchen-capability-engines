@@ -75,7 +75,7 @@ CLOSE_DEFAULTS = {
     "push_force_n": 20.0,  # the push is done once the hand's force rises past this (the door against its frame)
     "push_z": None,  # arm_mount height of the push (m); None: searched (PUSH_ZS_FROM_MID_M)
     "door_deg": None,  # how far the door is open now (deg); None: the door's door_open_deg (scene_door.OPEN_DEG)
-    "holding": None,  # the hand holds a container (keep it level); None: holding_now() decides
+    "holding": None,  # the hand holds a container (keep it level); None or false: an empty hand
 }
 
 # -- the plan ---------------------------------------------------------------------------------------------------------
@@ -179,9 +179,8 @@ HOLD_V_SWEEP = 0.05  # ... swept this fast (V_SWEEP with an empty hand): food in
 HOLD_V_SEAT = 0.02
 HOLD_APPROACH_KNOTS = 12  # the way above the door through this many knots, run exactly (run_level) ...
 HOLD_TILT_TOL_DEG = 2.0  # ... and the joints' straight line between two knots tips the hand at most this much
-HOLD_GRIPPER_CLOSED = 0.2  # holding_now: the fingers read more closed than this ...
-# ... and their line within this of vertical: microwave_grab's level carry. A carry on the arm read 10.0 deg (12-08
-# 9 pm, gripper 0.974); the open's view pose and the close's push read 86-89
+# holding, the carry the arm starts from must have the fingers' line within this of vertical (microwave_grab's level
+# carry read 10.0 deg on the arm, 12-08 9 pm; the open's view pose and the close's push read 86-89)
 HOLD_CARRY_TILT_DEG = 25.0
 
 # -- the stream (as the fridge's close_base) --------------------------------------------------------------------------
@@ -343,26 +342,15 @@ def container_leads(df, quat):
 
 
 def holding_now(setting, world_state, state):
-    """Whether the close holds a container: (bool, why). `setting` (the goal's `holding`) when it is given; else
-    holding when the orchestrator's world state names what the gripper holds (`gripper.holding`, what grab_container
-    and box_opening write); else the hand as microwave_grab's level carry leaves it: the fingers closed (past
-    HOLD_GRIPPER_CLOSED) with their line within HOLD_CARRY_TILT_DEG of vertical. The world state's None doesn't say
-    the hand is empty: it is the orchestrator's default (`gripper: {"holding": None}`) and microwave_grab doesn't
-    write it, so the hand is checked. The gripper's reading alone can't tell: an empty closed hand read 0.961 and one
-    holding a 16.5 cm container 0.970 (12-08, fridge_hook); the open and the close both end with the fingers' line
-    level, and only the carry leaves it upright. An empty hand taken for holding fails short: in the twin (12-08
-    door, the real carry's pose, empty) the finger pads swept the door to 30 deg at up to 10 N, the seat ended
-    without contact, and the arm held."""
-    if setting is not None:
-        return bool(setting), f"the goal says {'holding' if setting else 'empty'}"
-    held = ((world_state or {}).get("gripper") or {}).get("holding")
-    if held:
-        return True, f"the world state says the gripper holds {held!r}"
-    closed = float(state["gripper_pos"])
-    x = R.from_quat(np.asarray(state["ee_pos"][3:7], float)).as_matrix()[:, 0]
-    off = float(np.degrees(np.arccos(min(1.0, abs(float(x[2]))))))
-    held = closed > HOLD_GRIPPER_CLOSED and off <= HOLD_CARRY_TILT_DEG
-    return held, f"gripper {closed:.3f}, the fingers' line {off:.0f} deg off vertical"
+    """Whether the close holds a container: (bool, why). Only the goal's `holding: true` gives the holding close;
+    unset or false, the close pushes with an empty hand (12-11, the user: the empty push is the default, whatever the
+    orchestrator's world state or the gripper reads). `world_state` and `state` are kept in the signature for the
+    callers and ignored."""
+    if setting:
+        return True, "the goal says holding"
+    if setting is None:
+        return False, "the default; the goal's holding: true for a container"
+    return False, "the goal says empty"
 
 
 def boxes(df, deg, body=True, door=True):
@@ -838,13 +826,14 @@ def _plan_sending(fk, df, q0, push_z, holding):
     return plan(fk, df, q0, push_z, holding, on_try=_send_try)
 
 
-def plan_apart(fk, df, q0, push_z=None, holding=False, on_try=None):
+def plan_apart(fk, df, q0, push_z=None, holding=False, on_try=None, checkpoint=None):
     """plan() in a forked process of its own (as the open's plan search): in the node the search shares the
     interpreter with the callbacks of the arm's state. On snorlax (12-08) it ran 0.55 s alone, 0.89 s beside the
     arm's state and 1.36 s beside a wrist camera too; forked, 0.66 s beside either. The sim its chair checks use is
     built first, here (_ready_to_fork). `on_try(points, ok, why)`: called here, on this thread, with each candidate
     the search checks, as it checks them (sent from its process through a queue). Returns and raises what plan()
-    does; Refused too when the process gives no answer."""
+    does; Refused too when the process gives no answer. `checkpoint()`: between polls (the action's ctx.checkpoint:
+    Stop heard while it searches, the process ended with the pool; a pause doesn't count against the budget)."""
     global _TRIES
     _ready_to_fork(q0)
     ctx = multiprocessing.get_context("fork")
@@ -856,6 +845,10 @@ def plan_apart(fk, df, q0, push_z=None, holding=False, on_try=None):
             while not job.ready() and time.monotonic() < deadline:
                 job.wait(TRY_POLL_S)
                 _pass_tries(on_try)
+                if checkpoint is not None:
+                    t = time.monotonic()
+                    checkpoint()
+                    deadline += time.monotonic() - t
             if not job.ready():
                 raise Refused("the plan search stopped answering (its process lost?) -- nothing moved.")
             _pass_tries(on_try)
@@ -885,11 +878,14 @@ class Line:
     The force is measured from `f0`: the line's first sample, or (carry_f0) the one the line before it started with --
     the seat starts with the hand already on the door. `offset`: the goal is this far from where the line starts."""
 
-    def __init__(self, fk, goal, quat, force_done=math.inf, v=None, seat=False, offset=None, carry_f0=False):
+    def __init__(
+        self, fk, goal, quat, force_done=math.inf, v=None, seat=False, offset=None, carry_f0=False, always=False
+    ):
         self.fk, self.goal, self.quat = fk, None if goal is None else np.asarray(goal, float), R.from_quat(quat)
         self.force_done, self.seat = force_done, seat
         self.v_max = (V_SEAT if seat else V_LINE) if v is None else v
         self.offset, self.carry_f0 = offset, carry_f0
+        self.always = always  # stream_lines runs it after the line before it however that ended (the back-off)
         self.s_cmd = self.v = 0.0
         self.f0, self.touch, self.why, self.done = None, 0, None, False
         self.prog, self.peak = None, 0.0
@@ -940,16 +936,34 @@ class Line:
         return qd
 
 
+STALE_WHY = "stale or invalid arm state"
+
+
+def shut(sweep, seat, ran):
+    """Whether the streamed lines shut the door: the seat at its force (done), or -- the sweep run to its end, the
+    door within SEAT_FROM_M of its frame -- the seat having pushed on past that however else it ended (its line's
+    end under the force, no progress against the shut door, a tracking error pressed on it). Not on a stale arm
+    state: nothing known of where the hand went. 12-11 on the arm: seats like that were reported failed closes."""
+    if seat.done:
+        return True
+    return sweep.done and seat in ran and seat.why not in (None, STALE_WHY)
+
+
 def stream_lines(arm, lines, clock=time):
     """Run `lines` one after another on ONE joint_velocity_impedance stream, a tick every DT, each anchored where the
     tool is when it starts. Stops at the first line that ends not done: its last command is zeros, and leaving the
-    stream holds the arm. A stale or non-finite arm state stops it the same way. Returns the lines run."""
-    ran = []
+    stream holds the arm -- except that a line marked `always` (the back-off) right after it still runs first, then
+    the stream ends: a seat that ran to its line's end or stopped making progress has the hand pressed on the door,
+    and leaving the stream there hands it back to the driver's default contact limits (J6 4 N.m) still pressed in,
+    which trips them. A stale or non-finite arm state stops it at once, nothing more run. Returns the lines run."""
+    ran, stopped = [], False
     with arm.stream("joint_velocity_impedance", gains=GAINS, timeout_s=0.2) as stream:
         for _ in range(round(SETTLE_S / DT)):  # the impedance takes the arm's weight: then anchor
             stream.send(np.zeros(7))
             clock.sleep(DT)
         for line in lines:
+            if stopped and not line.always:
+                break
             ran.append(line)
             if line.carry_f0 and len(ran) > 1:
                 line.f0 = ran[-2].f0
@@ -961,16 +975,18 @@ def stream_lines(arm, lines, clock=time):
                 if max(float(js.age_s), float(ee.age_s)) > 0.2 or not (
                     np.isfinite(q).all() and np.isfinite(force).all()
                 ):
-                    line.why = "stale or invalid arm state"
+                    line.why = STALE_WHY
                     break
                 if first:
                     line.anchor(line.fk.pose(q)[0])
                     first = False
                 stream.send(line.tick(now, q, force))
                 clock.sleep(max(0.0, DT - (clock.monotonic() - now)))
-            if not line.done:
+            if not line.done or stopped:
                 stream.send(np.zeros(7))
-                break
+                if stopped or line.why == STALE_WHY:
+                    break
+                stopped = True
     return ran
 
 
@@ -1079,17 +1095,32 @@ def door_found_m(fk, df, q_backed, near):
     return found if abs(found) <= DOOR_FOUND_MAX_M else 0.0
 
 
+class ArmGoalFailed(Exception):
+    """An arm goal the driver rejected or aborted (an e-stop, control lost, a halt...): the action ends failed,
+    nothing asked again (REVIEW_RULES C5). A plan cuRobo couldn't find is not one: nothing was sent."""
+
+
+def goal_failed(ai, what):
+    """After an arm call that returned False: ArmGoalFailed(`what`: why) unless `ai`'s last failure is a plan cuRobo
+    couldn't find (PLANNING_FAILED: nothing moved, the arm is as it was)."""
+    why = (getattr(ai, "last_error", "") or "").strip()
+    if "PLANNING_FAILED" not in why:
+        raise ArmGoalFailed(f"{what}: {why or 'the arm goal failed'}")
+
+
 def return_home(ai, df, found_m=0.0):
     """After the back-off: to the driver's HOME_PRESET (go_to_preset), the shut door, its handle, the body and the
     wall in cuRobo's world (the driver runs the plan unseen; without them the arm stays). Returns whether it got
-    there.
+    there: False when cuRobo found no way (the door is shut, the arm holds). A goal the driver rejected or aborted
+    raises ArmGoalFailed (goal_failed): not asked again.
 
     The back-off ends BACK_OFF_M out from where the seat met the real door, not the model: with the model a few cm in
     front of the real door, the arm's start is in the padded model (cuRobo, 22 twin back-offs: from 3 cm, the empty
-    hand) and cuRobo refuses to plan. Then the model goes `found_m` out along the door's normal, where the seat found
-    the door (door_found_m), and it is planned again; only deeper (found_m < 0), never toward the arm. Not at first:
-    the seat presses ~2 cm into the door (twin), so the found door reads a little deep."""
-    from .open_door import HOME_PRESET, HOME_RETRIES, HOME_RETRY_WAIT_S  # (pybullet behind it: imported here)
+    hand) and cuRobo refuses to plan (PLANNING_FAILED, INVALID_START_STATE: nothing sent). Then the model goes
+    `found_m` out along the door's normal, where the seat found the door (door_found_m), and it is planned again;
+    only deeper (found_m < 0), never toward the arm. Not at first: the seat presses ~2 cm into the door (twin), so
+    the found door reads a little deep."""
+    from .open_door import HOME_PRESET  # (pybullet behind it: imported here)
 
     label = f"close: to '{HOME_PRESET}'"
 
@@ -1097,22 +1128,15 @@ def return_home(ai, df, found_m=0.0):
         out = np.r_[df["n"], 0.0] * out_m
         named = [(name, c + out, h, y) for name, (c, h, y) in zip(OBSTACLE_NAMES, boxes(df, 0.0), strict=True)]
         with dc.door_in_curobo(ai, named, label) as inside:
-            home = bool(inside and ai.go_to_preset(HOME_PRESET))
-            # the driver may refuse a goal outright right after a move ("no joint state measured yet", 12-10 22:53
-            # after the open's back-off): a refused goal moved nothing, so ask again (open_door.return_home's)
-            for _ in range(HOME_RETRIES if inside else 0):
-                if home or "goal REJECTED" not in (getattr(ai, "last_error", "") or ""):
-                    break
-                say(f"{label}: the driver refused the goal; asking again in {HOME_RETRY_WAIT_S:g} s")
-                time.sleep(HOME_RETRY_WAIT_S)
-                home = bool(ai.go_to_preset(HOME_PRESET))
-        return home, inside
+            return bool(inside and ai.go_to_preset(HOME_PRESET)), inside
 
     home, inside = go(0.0)
     if not home and inside and found_m < 0 and "INVALID_START_STATE" in (getattr(ai, "last_error", "") or ""):
-        say(f"{label}: the arm starts in the modelled door -- again with the door where the seat found it, "
+        say(f"{label}: the arm starts in the modelled door -- planned again with the door where the seat found it, "
             f"{-100 * found_m:.1f} cm deeper")  # fmt: skip
         home, inside = go(float(found_m))
+    if not home and inside:
+        goal_failed(ai, f"{label} (the door is shut)")
     if not home:
         why = getattr(ai, "last_error", "") if inside else "the door is not in cuRobo's world"
         say(f"{label}: did not get there ({why}) -- the door is shut, the arm holds")
@@ -1130,6 +1154,7 @@ def run(
     plan_from=None,
     view=None,
     door=None,
+    checkpoint=None,
     **settings,
 ):
     """The close as the node runs it (CLOSE_DEFAULTS' settings), logged to RUNS_DIR/<time>_close (RunLog). `speed`
@@ -1137,7 +1162,7 @@ def run(
     the arm is); the reach goes there from where the arm is (reach). `pushing()`: a context entered for the streamed
     lines, the close's contact with the door. Returns True when the door was pushed shut (or the dry run planned),
     False when a motion stopped short (the arm holds). Raises Refused when it can't plan (nothing moved). `holding` (a
-    setting; None: holding_now() from the arm's state): the hand holds a container and the close keeps it level
+    setting; None: an empty hand, holding_now()): the hand holds a container and the close keeps it level
     (module docstring); it is planned from where the arm is, whatever `plan_from` says. `view`: the UI's planning view
     (close_view; None: none), shown the door and every candidate the search checks, until the arm moves. `door`: where
     the door is (door_frame's fields, arm_mount; scene_door.door_from_box); None: refused.
@@ -1181,7 +1206,7 @@ def run(
                 if not ok:
                     view.say(f"close: option declined: {why}")  # the view's alone: the log has the search's summary
 
-        p = plan_apart(fk, df, start, s["push_z"], holding, on_try=tried)
+        p = plan_apart(fk, df, start, s["push_z"], holding, on_try=tried, checkpoint=checkpoint)
         hand = (
             f"the hand level as it holds the container, heading {p['toward']:.0f} deg"
             if holding
@@ -1219,19 +1244,28 @@ def run(
                 fk, p["end"], q, s["push_force_n"], v=HOLD_V_SEAT if holding else None, seat=True, carry_f0=True
             ),
             # off the door: its peak force logged from the seat's (the hand still pressed on it)
-            "back-off": Line(fk, None, q, offset=p["back_dir"] * BACK_OFF_M, carry_f0=True),
+            # ... and off the door whatever the seat ended with (stream_lines: `always`), inside pushing()'s limits
+            "back-off": Line(fk, None, q, offset=p["back_dir"] * BACK_OFF_M, carry_f0=True, always=True),
         }
         with pushing():
             ran = stream_lines(ai, list(legs.values()))
         for name, line in zip(legs, ran, strict=False):
             say(f"close: {name} ended: {line.why} (peak force {line.peak:.1f} N)")
             log.event(name, why=line.why, peak_n=line.peak, trace=[[float(v) for v in t] for t in line.trace[::10]])
-        last = ran[-1]
+        last, seat = ran[-1], legs["seat"]
+        if not shut(legs["sweep"], seat, ran):
+            name, first = next((n, ln) for n, ln in zip(legs, ran, strict=False) if not ln.done)
+            off = ""
+            if legs["back-off"] in ran and name != "back-off":
+                b = legs["back-off"]
+                off = " -- backed off the door" if b.done else f" -- the back-off stopped too ({b.why})"
+            say(f"close: the {name} stopped ({first.why}){off}; the arm holds where it is.")
+            return False
+        if not seat.done:
+            say(f"close: the seat ended under {s['push_force_n']:g} N ({seat.why}) after a full sweep -- the door is "
+                "shut")  # fmt: skip
         if not last.done:
             name = list(legs)[len(ran) - 1]
-            if not legs["seat"].done:
-                say(f"close: the {name} stopped ({last.why}); the arm holds where it is.")
-                return False
             # the door is shut: the close did its job; only the way back didn't happen
             say(f"close: the {name} stopped ({last.why}) -- the door is shut; the arm holds where it is.")
             RETURNED_HOME = False

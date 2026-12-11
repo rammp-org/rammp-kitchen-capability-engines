@@ -287,14 +287,15 @@ def median_box(samples) -> tuple[np.ndarray, np.ndarray]:
     return c, yaw_matrix(math.degrees(yaw))
 
 
-def collect(get_world, to_arm, instance_id="", now=time.time, sleep=time.sleep, log=print):
+def collect(get_world, to_arm, instance_id="", now=time.time, sleep=time.sleep, log=print, checkpoint=lambda: None):
     """The microwave's box in arm_mount from the world state, fresh: up to SAMPLES poses with distinct last_seen within
     SAMPLE_WINDOW_S (`get_world()` -> snapshot dict, or None when the orchestrator doesn't answer), each moved by
     `to_arm` (4x4: arm_mount <- the scene camera's optical frame), their median. Returns (c, R, words). Raises
-    NoMicrowave."""
+    NoMicrowave. `checkpoint()`: each round (the action's ctx.checkpoint: Stop heard while it samples)."""
     samples, seen, t0, why = [], set(), now(), "no answer from the orchestrator's get_world_state"
     key = instance_id
     while len(samples) < SAMPLES and now() - t0 < SAMPLE_WINDOW_S:
+        checkpoint()
         world = get_world()
         if world is not None:
             try:

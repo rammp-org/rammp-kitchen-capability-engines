@@ -203,6 +203,40 @@ def test_lines_run_on_one_stream_and_stop_at_the_first_failure(fk):
     assert np.linalg.norm(b.start - a.goal) < 0.005  # a stopped at its end, not past it: b starts there
 
 
+@pytest.mark.parametrize("force", [0.0, 5.0])  # never meets the door / pressed on it under the seat's threshold
+def test_the_back_off_runs_after_a_seat_that_was_not_done(fk, force):
+    """12-11 on the arm: a seat that ran to its line's end (or stopped making progress) left the stream with the hand
+    pressed on the door; leaving the stream restored the driver's default contact limits (J6 4 N.m) and tripped them.
+    The back-off (`always`) runs first, on the same stream, then the stream ends."""
+    quat = fk.pose(VIEW)[1]
+    arm = FakeArm(fk, _push(fk, 0.02, force))
+    seat = cd.Line(fk, None, quat, 10.0, seat=True, offset=(0.06, 0.0, 0.0))
+    back = cd.Line(fk, None, quat, offset=(-cd.BACK_OFF_M, 0.0, 0.0), carry_f0=True, always=True)
+    after = cd.Line(fk, None, quat, offset=(0.0, 0.0, 0.02))
+    ran = cd.stream_lines(arm, [seat, back, after], clock=arm)
+    assert ran == [seat, back] and not seat.done and seat.why == "line end, no contact"
+    assert back.done and np.linalg.norm(fk.pose(arm.q)[0] - back.goal) < 0.005
+    assert np.allclose(arm.sent[-1], 0.0)
+
+
+def test_the_back_off_does_not_run_on_a_stale_arm_state(fk):
+    quat = fk.pose(VIEW)[1]
+    arm = FakeArm(fk, lambda pos: (float("nan"), 0.0, 0.0))
+    seat = cd.Line(fk, None, quat, 10.0, seat=True, offset=(0.06, 0.0, 0.0))
+    back = cd.Line(fk, None, quat, offset=(-cd.BACK_OFF_M, 0.0, 0.0), carry_f0=True, always=True)
+    assert cd.stream_lines(arm, [seat, back], clock=arm) == [seat] and seat.why == cd.STALE_WHY
+
+
+def test_only_the_back_off_follows_a_line_that_stopped(fk):
+    """A sweep that stopped: the seat isn't run, nor the back-off (it follows the seat only)."""
+    quat = fk.pose(VIEW)[1]
+    arm = FakeArm(fk, _push(fk, 0.02, 30.0))
+    sweep = cd.Line(fk, None, quat, 8.0, offset=(0.06, 0.0, 0.0))
+    seat = cd.Line(fk, None, quat, 10.0, seat=True, offset=(0.06, 0.0, 0.0))
+    back = cd.Line(fk, None, quat, offset=(-cd.BACK_OFF_M, 0.0, 0.0), carry_f0=True, always=True)
+    assert cd.stream_lines(arm, [sweep, seat, back], clock=arm) == [sweep] and not sweep.done
+
+
 def test_a_non_finite_force_stops_the_stream(fk):
     arm = FakeArm(fk, lambda pos: (float("nan"), 0.0, 0.0))
     line = _seat(fk, arm)
@@ -375,24 +409,26 @@ def test_the_close_ends_at_home_with_the_shut_door_in_curobos_world(fk):
 
 def test_a_refused_return_home_says_so_and_holds(fk):
     arm = SimpleNamespace(
-        set_obstacles=lambda boxes, **kw: (True, ""), go_to_preset=lambda *a, **kw: False, last_error="no plan"
+        set_obstacles=lambda boxes, **kw: (True, ""),
+        go_to_preset=lambda *a, **kw: False,
+        last_error="RammpArm: go_to_preset home ended PLANNING_FAILED no path",
     )
     assert not cd.return_home(arm, cd.door_frame(DOOR))
 
 
-def test_a_home_goal_the_driver_refused_is_asked_again(fk, monkeypatch):
-    """12-10 22:53 (the open's): the driver refused go_to_preset outright right after a move; the close asks again."""
-    monkeypatch.setattr(cd.time, "sleep", lambda s: None)
-    answers = [False, True]
-    arm = SimpleNamespace(set_obstacles=lambda boxes, **kw: (True, ""), last_error="")
-
-    def go(name, *a, **kw):
-        ok = answers.pop(0)
-        arm.last_error = "" if ok else f"RammpArm: go_to_preset {name}: goal REJECTED -- nothing moved"
-        return ok
-
-    arm.go_to_preset = go
-    assert cd.return_home(arm, cd.door_frame(DOOR)) and not answers
+@pytest.mark.parametrize(
+    "why",
+    ["RammpArm: go_to_preset home: goal REJECTED -- nothing moved", "RammpArm: go_to_preset home ended PREEMPTED"],
+)
+def test_a_home_goal_the_driver_rejected_or_aborted_fails_the_close_not_asked_again(why):
+    """REVIEW_RULES C5: a rejected or aborted arm goal ends the action failed, no automatic retry (it can mean an
+    e-stop or lost control); a way cuRobo couldn't find (PLANNING_FAILED) is only "not home"."""
+    sent = []
+    arm = SimpleNamespace(set_obstacles=lambda boxes, **kw: (True, ""), last_error=why)
+    arm.go_to_preset = lambda name, *a, **kw: sent.append(name) or False
+    with pytest.raises(cd.ArmGoalFailed, match="the door is shut"):
+        cd.return_home(arm, cd.door_frame(DOOR), -0.03)
+    assert sent == ["home"]
 
 
 @pytest.mark.parametrize(("off", "found"), [(-0.03, -0.03), (0.0, 0.0), (0.025, 0.025), (0.09, 0.0)])
@@ -441,21 +477,24 @@ def test_a_start_in_the_modelled_door_is_planned_again_with_the_door_where_the_s
             assert a["dims"] == b["dims"] and a["rpy_deg"] == b["rpy_deg"]
 
 
-def _shut_then(fk, tmp_path, monkeypatch, done=("down", "sweep", "seat", "back-off"), home=True):
-    """cd.run with the streamed lines ending done where named (`done`), the way home answering `home`: what it
-    returns, and RETURNED_HOME."""
+def _shut_then(fk, tmp_path, monkeypatch, done=("down", "sweep", "seat", "back-off"), home=True, why="stopped"):
+    """cd.run with the streamed lines ending done where named (`done`), the others with `why`, the way home answering
+    `home`: what it returns, and RETURNED_HOME."""
     monkeypatch.setattr(cd.dc, "RUNS_DIR", tmp_path / "runs")
     arm = FakeArm(fk)
     arm.get_state = lambda: {"position": arm.q, "ee_pos": np.r_[fk.pose(arm.q)], "gripper_pos": 1.0}
     monkeypatch.setattr(cd, "reach", lambda *a, **kw: True)
     monkeypatch.setattr(cd, "return_home", lambda ai, df, found_m=0.0: home)
 
-    def stream(ai, lines):
+    def stream(ai, lines):  # as stream_lines: after a line that stopped, only an `always` one (the back-off)
         names = ["down", "sweep", "seat", "back-off"]
-        for name, line in zip(names, lines, strict=True):
-            line.done, line.why = name in done, "line end" if name in done else "stopped"
+        for k, (name, line) in enumerate(zip(names, lines, strict=True)):
+            line.done, line.why = name in done, "line end" if name in done else why
             if not line.done:
-                return lines[: names.index(name) + 1]
+                nxt = lines[k + 1] if k + 1 < len(lines) and lines[k + 1].always else None
+                if nxt is not None:
+                    nxt.done, nxt.why = names[k + 1] in done, "line end"
+                return lines[: k + 2] if nxt is not None else lines[: k + 1]
         return lines
 
     monkeypatch.setattr(cd, "stream_lines", stream)
@@ -495,8 +534,20 @@ def test_a_back_off_that_stopped_after_the_seat_is_a_done_close_not_home(fk, tmp
     assert _shut_then(fk, tmp_path, monkeypatch, done=("down", "sweep", "seat")) == (True, False)
 
 
-def test_a_close_that_never_seated_the_door_stopped_short(fk, tmp_path, monkeypatch):
-    assert _shut_then(fk, tmp_path, monkeypatch, done=("down", "sweep")) == (False, None)
+def test_a_close_whose_sweep_stopped_stopped_short(fk, tmp_path, monkeypatch):
+    assert _shut_then(fk, tmp_path, monkeypatch, done=("down",)) == (False, None)
+
+
+@pytest.mark.parametrize("why", ["line end, no contact", "no progress at 3.1 cm", "tracking error 4.2 cm"])
+def test_a_seat_under_its_force_after_a_full_sweep_is_a_done_close(fk, tmp_path, monkeypatch, capsys, why):
+    """12-11 on the arm: the door shut (the sweep had it within SEAT_FROM_M of its frame, the seat pushed on), but a
+    seat that ended under its force was reported a failed close. It backs off and goes home as any done close."""
+    assert _shut_then(fk, tmp_path, monkeypatch, done=("down", "sweep", "back-off"), why=why) == (True, True)
+    assert f"({why}) after a full sweep -- the door is shut" in capsys.readouterr().out
+
+
+def test_a_seat_on_a_stale_arm_state_stops_short(fk, tmp_path, monkeypatch):
+    assert _shut_then(fk, tmp_path, monkeypatch, done=("down", "sweep"), why=cd.STALE_WHY) == (False, None)
 
 
 @pytest.mark.parametrize(
@@ -624,20 +675,17 @@ def test_empty_hand_plans_lines_clear_of_the_chair(fk, monkeypatch):
     assert (p["u"], p["z"], p["tilt"], p["toward"]) != (blind["u"], blind["z"], blind["tilt"], blind["toward"])
 
 
-def test_holding_now_reads_the_goal_then_the_world_state_then_the_hand(fk):
+def test_holding_now_is_an_empty_hand_unless_the_goal_says_holding(fk):
     carry = {"ee_pos": np.r_[fk.pose(CARRY)], "gripper_pos": 0.97}
     view = {"ee_pos": np.r_[fk.pose(VIEW)], "gripper_pos": 0.97}
-    assert cd.holding_now(False, {}, carry)[0] is False
     assert cd.holding_now(True, {}, view)[0] is True
-    assert cd.holding_now(None, {"gripper": {"holding": "container_1"}}, view)[0] is True
-    # the orchestrator's default world state (microwave_grab doesn't write gripper.holding): the hand decides
-    unset = {"gripper": {"holding": None}}
-    assert cd.holding_now(None, unset, carry)[0] is True  # closed, the fingers' line up: the grab's carry
-    assert cd.holding_now(None, {}, carry)[0] is True
+    assert cd.holding_now(False, {"gripper": {"holding": "container_1"}}, carry)[0] is False
+    # unset: an empty hand, whatever the world state names or the gripper reads (12-11)
+    assert cd.holding_now(None, {"gripper": {"holding": "container_1"}}, carry)[0] is False
+    assert cd.holding_now(None, {"gripper": {"holding": None}}, carry)[0] is False
+    assert cd.holding_now(None, {}, carry)[0] is False
     real = {"ee_pos": np.r_[fk.pose(REAL_CARRY)], "gripper_pos": 0.974}
-    assert cd.holding_now(None, unset, real)[0] is True  # as the arm carried it: 10 deg off vertical
-    assert cd.holding_now(None, unset, view)[0] is False  # the fingers' line level: the open's or the close's end
-    assert cd.holding_now(None, unset, {**carry, "gripper_pos": 0.0})[0] is False  # open
+    assert cd.holding_now(None, None, real)[0] is False
 
 
 def test_holding_runs_the_levelled_way_exactly_and_leaves_the_gripper(fk, tmp_path, monkeypatch):
@@ -661,7 +709,7 @@ def test_holding_runs_the_levelled_way_exactly_and_leaves_the_gripper(fk, tmp_pa
 
     arm.execute_joint_trajectory = execute
     # holding: planned from the arm's state, whatever plan_from says
-    assert cd.run(arm, fk, True, mock=True, plan_from=VIEW, door=DOOR_1209)
+    assert cd.run(arm, fk, True, mock=True, plan_from=VIEW, door=DOOR_1209, holding=True)
     assert arm.calls == [("run", None)]
     p = cd.plan(fk, cd.door_frame(DOOR_1209), CARRY, holding=True)
     np.testing.assert_allclose(sent[0][0][1], CARRY, atol=1e-9)
@@ -757,3 +805,22 @@ def test_the_way_down_stays_on_its_line_from_a_near_straight_elbow(fk):
     assert line.done
     assert fastest == pytest.approx(cd.QD_MAX)  # it did need to slow
     assert off < 0.002
+
+
+def test_stop_is_heard_while_the_plan_search_runs(fk):
+    """REVIEW_RULES C1: plan_apart calls the action's checkpoint between polls; a Cancelled from it ends the search
+    (its process with the pool) and propagates."""
+
+    class Cancelled(Exception):
+        pass
+
+    calls = []
+
+    def checkpoint():
+        calls.append(1)
+        if len(calls) >= 2:
+            raise Cancelled()
+
+    with pytest.raises(Cancelled):
+        cd.plan_apart(fk, cd.door_frame(DOOR_1208), VIEW, checkpoint=checkpoint)
+    assert len(calls) == 2

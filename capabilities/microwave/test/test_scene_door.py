@@ -96,6 +96,27 @@ def test_collect_takes_the_median_of_fresh_distinct_poses():
     assert math.degrees(math.atan2(R[1, 0], R[0, 0])) == pytest.approx(-171.0, abs=1e-6)
 
 
+def test_stop_is_heard_while_the_world_state_is_sampled():
+    """REVIEW_RULES C1: collect calls the action's checkpoint each round; a Cancelled from it propagates."""
+
+    class Cancelled(Exception):
+        pass
+
+    clock, calls = _Clock(), []
+
+    def checkpoint():
+        calls.append(1)
+        if len(calls) == 3:
+            raise Cancelled()
+
+    def get():
+        return _world(_microwave("microwave_7", (0.9, -0.07, 0.33), -171.0, clock.t - 0.2))
+
+    with pytest.raises(Cancelled):
+        sd.collect(get, np.eye(4), "microwave_7", now=clock.now, sleep=clock.sleep, checkpoint=checkpoint)
+    assert len(calls) == 3
+
+
 def test_collect_refuses_a_stale_microwave():
     clock = _Clock()
     get = lambda: _world(_microwave("microwave_7", (0.9, -0.07, 0.33), 0.0, clock.t - 30.0))  # noqa: E731
@@ -154,7 +175,7 @@ def test_the_close_plans_on_the_door_from_the_box_at_this_hands_target(name, hol
 
 
 # the scene camera's depth (one frame, 3 s after the push; arm_mount, mm) around the same three microwaves
-DEPTH = Path(__file__).parent / "data" / "scene_depth_microwave.npz"
+DEPTH = Path(__file__).parent / "fixtures" / "scene_depth_microwave.npz"  # (data/ is gitignored)
 
 
 def _points(name):
@@ -218,7 +239,8 @@ def _door_now_alone():
     cls.bases, cls.body = [], [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in keep]
     scope = {"__name__": "microwave.node", "json": json, "time": time, "np": np, "scene_door": sd}
     scope.update(ODOM_WAIT_S=0.2, DEPTH_WAIT_S=0.2)
-    exec(compile(ast.Module(body=[cls], type_ignores=[]), str(node), "exec"), scope)
+    checker = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_checker"]  # (its wait loops')
+    exec(compile(ast.Module(body=[*checker, cls], type_ignores=[]), str(node), "exec"), scope)
     return scope["Capability"]
 
 
@@ -239,7 +261,7 @@ def test_the_node_puts_the_world_states_box_on_the_side_wall(depth):
     engine.cfg = {"scene_camera_frame": "scene_camera_color_optical_frame"}
     engine.instance_id = "mw"
     engine._world_now = lambda ctx: world
-    engine._scene_points = lambda tf, scope: _points("12-10 05:00") if depth else None
+    engine._scene_points = lambda tf, scope, ctx=None: _points("12-10 05:00") if depth else None
     door = engine._door_now(SimpleNamespace(), lambda target, source: np.eye(4), scope=None)
     if depth:
         assert "on the right side wall" in door["source"]

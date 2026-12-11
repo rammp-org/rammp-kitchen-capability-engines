@@ -133,17 +133,15 @@ box's door is used. Open as far as the push-open leaves it (100 deg, taken, not 
 been driven since the open. With no fresh microwave in the world state it refuses before anything moves (the mock uses a
 recorded one). The plan's clearances are the same as before. Its settings:
 
-| Setting        | Default  | Meaning                                                                          |
-| -------------- | -------- | -------------------------------------------------------------------------------- |
-| `push_force_n` | `20.0`   | The seat ends once the hand's force rises past this (the door against its frame) |
-| `push_z`       | searched | Height of the push (m, arm_mount)                                                |
-| `door_deg`     | the file | How far the door is open now (deg)                                               |
-| `holding`      | unset    | The hand holds a container: keep it level (below). Unset: decided at the start   |
+| Setting        | Default  | Meaning                                                                            |
+| -------------- | -------- | ---------------------------------------------------------------------------------- |
+| `push_force_n` | `20.0`   | The seat ends once the hand's force rises past this (the door against its frame)   |
+| `push_z`       | searched | Height of the push (m, arm_mount)                                                  |
+| `door_deg`     | the file | How far the door is open now (deg)                                                 |
+| `holding`      | unset    | `true`: the hand holds a container, keep it level (below). Unset or `false`: empty |
 
-With `holding` unset, the close takes the hand as holding a container when the world state names what the gripper
-holds, else (the world state's `gripper.holding` is null by default, and microwave_grab doesn't set it) when the
-fingers are closed past 0.2 and their line is within 25 deg of vertical (microwave_grab's level carry; the view pose
-and the close's own push read 86-89 deg). Holding, the container is never tipped further
+The close pushes with an empty hand unless the goal says `holding: true`: the orchestrator's world state and
+the gripper's reading don't change that. Holding, the container is never tipped further
 than it was carried: the arm lifts straight up, levelling it on the way, and turns the hand only about the vertical.
 The container pushes the door (it must meet the door before the hand or the wrist camera at every door angle). It
 pushes the shut door 16-19 cm in from the handle, 3 cm or more off it on the seat. The sweep and seat are slower, the gripper is left as it is, and the moves over the door and back run exactly the
