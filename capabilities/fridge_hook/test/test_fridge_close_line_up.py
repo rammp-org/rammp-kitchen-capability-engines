@@ -379,3 +379,22 @@ def test_the_region_file_ships_with_the_package():
 
     setup = (pathlib.Path(C.__file__).resolve().parents[1] / "setup.py").read_text()
     assert C.REGION_FILE.name in setup and C.REGION_FILE.exists()
+
+
+def test_every_try_in_a_press_shares_one_scene_image_subscription():
+    """Reviewer 12-10: each retry subscribed to the scene image again, and action subscriptions last the press."""
+    from fridge_hook.scene_taps import IMAGE, INFO, SceneTaps
+
+    made, got = [], []
+    taps = SceneTaps(
+        lambda kind, topic, cb: made.append((kind, topic, cb)), {IMAGE: "/scene/color", INFO: "/scene/info"}
+    )
+    for attempt in range(3):  # three tries' feeds
+        feed = got.append
+        taps.attach(IMAGE, feed)
+        made[0][2](f"frame {attempt}")
+        taps.detach(IMAGE, feed)
+        made[0][2]("between tries")  # nobody attached: dropped
+    taps.attach(INFO, got.append)
+    assert [(k, t) for k, t, _ in made] == [(IMAGE, "/scene/color"), (INFO, "/scene/info")]
+    assert got == ["frame 0", "frame 1", "frame 2"]

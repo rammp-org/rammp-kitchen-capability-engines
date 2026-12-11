@@ -65,7 +65,37 @@ def script(holding=False):
 
 
 class CloseView(UiView):
-    """The shared view with the close's words on the card and the pill."""
+    """The shared view with the close's words on the card and the pill. `taps`: the press's SceneTaps, for the live
+    feed's image and camera info (one subscription each for every try in the press); None: the view subscribes."""
+
+    def __init__(self, *args, taps=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._taps = taps
+
+    def _start_feed(self):
+        if self._taps is None:
+            return super()._start_feed()
+        if self._feed is not None or self._engine is None or self._get_camera is None:
+            return None
+        from door_common.ui_view import FEED_HZ
+        from ramms_ui_tools import ros as uiros
+
+        cam = self._get_camera()
+        self._camera = (cam.tf_buffer, cam.base_frame)
+        self._taps.attach("info", self._on_info)
+        feed = uiros.overlay_feed(self.ui, hz=FEED_HZ, logger=self._engine.get_logger())
+        self._taps.attach("image", feed.set_source)
+        feed.set_overlay(self._frame)
+        feed.start()
+        self._feed = feed
+        return None
+
+    def _stop_feed(self):
+        feed = self._feed
+        super()._stop_feed()
+        if self._taps is not None and feed is not None:
+            self._taps.detach("image", feed.set_source)
+            self._taps.detach("info", self._on_info)
 
     def overlay(self, T_cam_S=None, K=None, size=None, now=None):
         from ramms_ui_tools.progress import Checklist, WaitPill
@@ -82,6 +112,6 @@ class CloseView(UiView):
         return replace(shown, layers=tuple(close_words(layer) for layer in shown.layers))
 
 
-def view(ui, holding=False, log=None):
-    """close_base's planning view."""
-    return CloseView(ui, script(holding), log=log)
+def view(ui, holding=False, log=None, taps=None):
+    """close_base's planning view (`taps`: the press's SceneTaps, or None)."""
+    return CloseView(ui, script(holding), log=log, taps=taps)

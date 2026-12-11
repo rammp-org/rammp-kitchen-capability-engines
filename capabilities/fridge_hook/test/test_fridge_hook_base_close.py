@@ -601,7 +601,11 @@ def _run(monkeypatch, tmp_path, door, arm, container=False, backed_off=False, vi
     )
     fk = types.SimpleNamespace(pose=lambda q: (pre[:3, 3].copy(), quat))
     camera = types.SimpleNamespace(grab=lambda: {"base_T_cam": np.eye(4), "depth_mm": np.zeros((4, 4))})
-    return bc.run(node, Mock(), fk, camera, True, container=container, view=view, **bc.SETTINGS)
+    _RUN_ARGS[:] = [(node, Mock(), fk, camera, True), dict(container=container, view=view, **bc.SETTINGS)]
+    return bc.run(*_RUN_ARGS[0], **_RUN_ARGS[1])
+
+
+_RUN_ARGS = []  # the last _run's bc.run arguments
 
 
 def test_the_planner_holds_the_door_for_the_reach_round_only(monkeypatch, tmp_path, door):
@@ -791,6 +795,8 @@ def test_holding_each_turn_of_the_hand_is_an_option_of_the_planning_view(monkeyp
         ("contact 9.1 N, then force 31.0 N", 0.0, True),
         ("force 31.0 N", 0.02, True),  # the shut door stopped the hand before contact counted
         ("no progress at 52.0 cm", 0.0, True),
+        ("force 31.0 N", 0.05, False),  # 5 cm short: the door may still be open (twin: shut 5-16 cm short, empty)
+        ("no progress at 40.0 cm", 0.15, False),
         ("force 31.0 N", 0.30, False),  # a knock well before the seat: the door is still open
         ("no progress at 12.0 cm", 0.30, False),
         ("tracking error 6.0 cm", 0.0, False),
@@ -817,6 +823,7 @@ def test_a_seated_close_whose_arm_stops_on_the_way_home_is_still_done(monkeypatc
     arm = _Arm(home=ArmRefused("go_to_preset home ended ABORTED") if home == "arm error" else home)
     report = _run(monkeypatch, tmp_path, door, arm, backed_off=True)
     assert report["seated"] and report["home"].startswith("stopped on the way home")
+    assert report["arm_not_home"].startswith("the arm stopped on the way home")  # the node fails the goal on it
     assert json.loads(json.dumps(report)) == report
 
 
@@ -833,3 +840,25 @@ def test_a_seated_close_whose_back_off_fails_stays_put_and_is_done(monkeypatch, 
     report = _run(monkeypatch, tmp_path, door, arm, why="force 31.0 N", gap=0.0)
     assert report["seated"] and "home" not in arm.events
     assert report["home"].startswith("not taken: the arm stopped backing off")
+    assert report["arm_not_home"].startswith("the arm stopped backing off")
+
+
+def test_the_seat_gap_is_the_hands_furthest_point_not_where_the_back_off_left_it(monkeypatch, tmp_path, door):
+    """The trace ends after the in-stream back-off (BACK_OFF_M off the door): the gap is from the furthest point."""
+    from fridge_hook import motion
+
+    arm = _Arm()
+
+    def push(arm_, base, close, paused):
+        arm.events.append("push")
+        seat = close.L_seat + bc.SEAT_M
+        close.trace += [(0.0, seat - 0.30) + (0.0,) * 20, (0.1, seat - 0.01) + (0.0,) * 20]
+        close.trace.append((0.2, seat - 0.01 - bc.BACK_OFF_M) + (0.0,) * 20)
+        close.backed_off = True
+        return "force 31.0 N"
+
+    _run(monkeypatch, tmp_path, door, arm, backed_off=True)  # the harness, then the push replaced
+    monkeypatch.setattr(bc, "stream_close", push)
+    monkeypatch.setattr(motion, "_start_bag", lambda run_dir: None)
+    report = bc.run(*_RUN_ARGS[0], **_RUN_ARGS[1])
+    assert report["seat_gap_m"] == pytest.approx(0.01) and report["seated"]

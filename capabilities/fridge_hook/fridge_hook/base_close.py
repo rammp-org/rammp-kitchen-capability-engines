@@ -103,11 +103,14 @@ V_BACK = 0.08  # m/s, that back-off
 HOLD_CONTACT_WITHIN_M = 0.15
 HOLD_MAX_S = 8.0  # the hand holds its room position after contact at most this long (the base finishing its ramp)
 # The push's ends on the seated door: the hand met it (contact) or its line ran out past the seat (line end). A force
-# stop, or a stall (no progress), within SEATED_WITHIN_M of the seat is the door shut as well: the hand stopped where
-# the shut door stops it, before contact counted (the 12-10 robot close shut the door and the UI said it hadn't).
+# stop, or a stall (no progress), with the hand's furthest point along the line within SEATED_WITHIN_M of the seat
+# counts as well: the hand got to where the shut door is. Tight on purpose: the empty hand's line goes to the shut
+# door's plane, and the twin's empty closes that shut the door met it ~5-16 cm short of that seat (12-10, their end
+# gaps less the 6 cm back-off), so a wider window would call a door still ~20 deg open shut. A force stop or a
+# stall further out stays a failure, as before.
 SEATED_ENDS = ("contact", "line end")
 SEATED_NEAR = ("force", "no progress")
-SEATED_WITHIN_M = HOLD_CONTACT_WITHIN_M
+SEATED_WITHIN_M = 0.03
 SETTLE_S = 0.5  # zero joint velocities on the impedance before the line is anchored
 
 DT = 0.01  # the loop's period; the controller steps by the time each tick actually took (12-08: 48 Hz), up to DT_MAX
@@ -1032,7 +1035,7 @@ class Close:
 def seated(why, seat_gap_m):
     """Whether the push ended on the shut door: SEATED_ENDS anywhere (contact counts only near the seat with the
     container, Close.contact_within), SEATED_NEAR within SEATED_WITHIN_M of the seat. `seat_gap_m`: how far short of
-    the seat the hand stopped (negative: past it)."""
+    the seat the hand's furthest point along the line was (negative: past it)."""
     why = str(why or "")
     return why.startswith(SEATED_ENDS) or (why.startswith(SEATED_NEAR) and seat_gap_m <= SEATED_WITHIN_M)
 
@@ -1456,7 +1459,8 @@ def run(
             report["base_travel_m"] = close.trace[-1][4]
             report["base_stop"] = close.base_stop
             report["backed_off"] = close.backed_off
-            report["seat_gap_m"] = round(close.L_seat + SEAT_M - close.trace[-1][1], 4)
+            # from the hand's furthest point along the line: the trace ends after the back-off off the door
+            report["seat_gap_m"] = round(close.L_seat + SEAT_M - max(row[1] for row in close.trace), 4)
             report["seated"] = seated(why, report["seat_gap_m"])
             go_home = home and why.startswith(("contact", "force", "line end", "no progress"))
             if go_home and not close.backed_off:  # a push that ended without its own back-off off the door
@@ -1473,6 +1477,7 @@ def run(
                         raise
                     dc.say(f"close_base: the door is shut, but the arm stopped backing off it: {e}")
                     report["home"] = f"not taken: the arm stopped backing off the shut door ({e}); it stays there"
+                    report["arm_not_home"] = f"the arm stopped backing off the shut door: {e}"
                     go_home = False
         if go_home and container:
             report["home"] = "not taken: the container is in the hand (a joint move would tip it); the arm stays"
@@ -1486,10 +1491,11 @@ def run(
             except (dc.Refused, ArmError) as e:
                 if not report["seated"]:
                     raise
-                # the door is shut: the close did its job; the arm stopped where the move home left it (12-10 robot:
-                # the move home ended early and the UI said the fridge wasn't closed)
+                # the door is shut but the arm isn't home: the node fails the goal with arm_not_home (not
+                # recoverable: the orchestrator must not go on as if the arm were home); the UI says the door shut
                 dc.say(f"close_base: the door is shut, but the arm stopped on the way home: {e}")
                 report["home"] = f"stopped on the way home ({e}); the arm stays where it stopped"
+                report["arm_not_home"] = f"the arm stopped on the way home: {e}"
         ctx.progress("close_base", 100.0, why)
         return report
     except Exception as error:

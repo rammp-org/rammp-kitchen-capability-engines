@@ -378,10 +378,12 @@ def run(
     timeout_s: float,
     log,
     target: FridgeAt | None = None,
+    taps=None,
 ):
     """The floor box on the UI until the person presses Close the door (or Close anyway); returns whether the chair
     was parked then. `camera`: the scene RGB-D camera (the node's _scene_camera: grab(), tf_buffer, base_frame,
-    topics). Raises Cancelled on Stop (ui), TimeoutError past `timeout_s`, RuntimeError without odometry."""
+    topics). `taps`: the press's SceneTaps (one image subscription for every try; None: this run subscribes).
+    Raises Cancelled on Stop (ui), TimeoutError past `timeout_s`, RuntimeError without odometry."""
     from ramms_ui_tools import ros as uiros
 
     target = target or TARGETS[bool(holding)]
@@ -400,7 +402,10 @@ def run(
     lock = threading.Lock()
     state = {"parking": None, "K": None}
     feed = uiros.overlay_feed(ctx, hz=FEED_HZ, logger=engine.get_logger())
-    uiros.subscribe_camera(engine, feed, camera.topics[0])
+    if taps is None:
+        uiros.subscribe_camera(engine, feed, camera.topics[0])
+    else:
+        taps.attach("image", feed.set_source)
 
     def frame(_now):
         src = feed.source  # the scene image on screen: the box projected with the camera where it was then
@@ -480,3 +485,5 @@ def run(
                 return parked
     finally:
         feed.stop()
+        if taps is not None:
+            taps.detach("image", feed.set_source)

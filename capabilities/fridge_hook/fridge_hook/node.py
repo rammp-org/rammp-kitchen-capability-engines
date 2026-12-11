@@ -44,6 +44,7 @@ from . import (
     push_open,
     relocalize,
     scene_look,
+    scene_taps,
     start_routine,
     ui_text,
     ui_view,
@@ -387,8 +388,6 @@ UI_MOVING_HOLDING = {
     "close_base": "Closing the fridge door with the container in the hand. The arm and the wheelchair are moving.",
 }
 UI_DONE = {"open": "Fridge door opened.", "close": "Fridge door closed.", "close_base": "Fridge door closed."}
-# close_base's report["home"] when the door shut but the arm stopped before home: the done notice says so
-UI_ARM_STOPPED = ("stopped on the way home", "not taken: the arm stopped")
 UI_NOT_MOVED = {
     "open": "Mock: fridge door opened. No arm motion.",
     "close": "Mock: fridge door closed. No arm motion.",
@@ -854,6 +853,13 @@ class Capability(CapabilityEngine):
                 cameras["scene"] = self._scene_camera(ctx)
             return cameras["scene"]
 
+        def taps():
+            """The scene camera's image and camera-info subscriptions, one each per press: every try's floor box and
+            planning view attach to them (scene_taps.SceneTaps)."""
+            if "taps" not in cameras:
+                cameras["taps"] = scene_taps.SceneTaps.for_engine(self, scene())
+            return cameras["taps"]
+
         def run():
             if start_first and not params.get("chair_moved"):
                 leg[0] = "go_to_start"
@@ -874,8 +880,8 @@ class Capability(CapabilityEngine):
             if action_id == "close_base":
                 # ui_close_line_up: the chair parked where close_base plans (with the container or without) first
                 if self.cfg.get("ui_close_line_up", True) and not self.mock and ui.connected is not False:
-                    self._close_line_up(ctx, ui, holding, scene())
-                return self._ui_close_base(params, ctx, scene)
+                    self._close_line_up(ctx, ui, holding, scene(), taps())
+                return self._ui_close_base(params, ctx, scene, taps)
             return self._execute(action_id, dict(params), ctx)
 
         while True:
@@ -913,8 +919,6 @@ class Capability(CapabilityEngine):
             # mock: nothing moved (go_to_start dry-runs there). On hardware a go_to_start already at the pose doesn't
             # execute, and is done all the same
             done = UI_NOT_MOVED[action_id] if self.mock else UI_DONE[action_id]
-            if action_id == "close_base" and str(result.get("home", "")).startswith(UI_ARM_STOPPED):
-                done = f"{done} {ui_text.ARM_NOT_HOME}"
             ui.notice(done, timeout_s=constants.UI_NOTICE_TIMEOUT_S)
             return result
 
@@ -978,7 +982,7 @@ class Capability(CapabilityEngine):
             ui.hide_overlay()
         ui.moving(UI_MOVING["open"])
 
-    def _close_line_up(self, ctx, ui, holding, camera):
+    def _close_line_up(self, ctx, ui, holding, camera, taps=None):
         """Before close_base: the floor box on the scene camera (close_line_up.run) until Close the door (or Close
         anyway) is pressed, then the close goes on as it would have. Refused (recoverable: the UI offers the close
         again), nothing moved, if no one presses within close_line_up_timeout_s or there is no odometry."""
@@ -995,6 +999,7 @@ class Capability(CapabilityEngine):
                 close_line_up.tolerance_from(cfg, holding),
                 cfg["close_line_up_timeout_s"],
                 self.get_logger().info,
+                taps=taps,
             )
         except (TimeoutError, RuntimeError) as error:  # not parked in time; no odometry: nothing moved
             raise EngineError("refused", f"{error} -- nothing moved.", recoverable=True) from None
@@ -1002,12 +1007,12 @@ class Capability(CapabilityEngine):
             ui.hide_overlay()
         ui.moving(self._ui_moving)
 
-    def _ui_close_base(self, params, ctx, scene=None):
+    def _ui_close_base(self, params, ctx, scene=None, taps=None):
         """close_base on its UI button: as the direct goal, but an executed close that didn't end on the shut door
         (its result's "seated", base_close.seated) is a failure here, where the direct goal reports it in its result.
-        A seated close whose arm stopped on its way home is done: the door is shut (the done notice says where the
-        arm is)."""
-        result = self._close_base(dict(params), ctx, scene=scene)
+        A seated close whose arm stopped short of home fails in _close_base (arm_not_home); its notice says the door
+        shut."""
+        result = self._close_base(dict(params), ctx, scene=scene, taps=taps)
         why = str(result.get("why", ""))
         seated = result.get("seated", why.startswith(CLOSE_BASE_SEATED))
         if result.get("executed") and not seated:
@@ -1075,6 +1080,9 @@ class Capability(CapabilityEngine):
         (ui_text, from the error's own message). It never hides the failure it reports: anything it raises is only
         logged."""
         try:
+            if error is not None and error.error_code == "arm_not_home":  # close_base: the door shut, the arm didn't
+                ui.error(ui_text.ARM_NOT_HOME, title=UI_DONE[action_id], timeout_s=constants.UI_NOTICE_TIMEOUT_S)
+                return
             message = ui_text.failure(
                 action_id,
                 error,
@@ -1441,7 +1449,7 @@ class Capability(CapabilityEngine):
             wrist=lambda detected: bool(detected[0].get(WRIST_LOOK)),
         )
 
-    def _close_base(self, params, ctx, scene=None):
+    def _close_base(self, params, ctx, scene=None, taps=None):
         self._contact.restore()  # asks only if the default did not come back when the last action ended
         settings = {key: params.get(key, default) for key, default in base_close.SETTINGS.items()}
         if not isinstance(params.get("execute", False), bool) or not isinstance(settings["home"], bool):
@@ -1476,7 +1484,8 @@ class Capability(CapabilityEngine):
         # ui_planning_view, on a UI press: the routes close_base checks on the live scene camera until the arm moves
         view = None
         if self.cfg.get("ui_planning_view") and getattr(self, "_ui", None) is not None:
-            view = close_view.view(self._ui, container, log=self.get_logger().warning)
+            # taps: the press's scene subscriptions (a UI press); None: the view subscribes for this goal
+            view = close_view.view(self._ui, container, log=self.get_logger().warning, taps=taps() if taps else None)
             view.begin(self, lambda: camera)
         dc.set_output(view.tee(self.get_logger().info) if view is not None else self.get_logger().info)
         failed = True  # a failure keeps the view's last picture up beside the failure notice; a Stop does not
@@ -1501,6 +1510,15 @@ class Capability(CapabilityEngine):
                 view.end(failed=failed)
         if execute:  # the door's record cleared, as after the arm-only close (UI_DOOR_NEEDS)
             ctx.update_object(self.instance_id, opened=None)
+        if report.get("arm_not_home"):
+            # the door is shut, but the back-off or the move home stopped short (an e-stop, lost control, an aborted
+            # move): the goal fails, so nothing goes on as if the arm were home
+            raise EngineError(
+                "arm_not_home",
+                f"the door is shut, but {report['arm_not_home']} -- the arm is not home; check it before any new goal",
+                recoverable=False,
+                payload={**report, "note": note},
+            )
         return {**report, "note": note}
 
     def _scene_camera(self, ctx):
