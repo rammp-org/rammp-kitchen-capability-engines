@@ -494,6 +494,66 @@ class _PhaseCtx:
         return getattr(self._ctx, name)
 
 
+# `gripper.holding` after a take-out names the container's instance in the world state (Capability._held_name); HELD
+# where it holds none (a direct goal with no selection)
+HELD = "tupperware"
+HELD_CLASSES = ("food_container", "food container")
+# what a successful mock run leaves in the hand (HELD: _HandCtx's `held`; None: nothing), as the real action would
+MOCK_HAND = {"take_out": HELD, "place": None}
+
+
+class _HandCtx:
+    """The action's ctx, also telling the orchestrator's world state what the hand holds as an executed run's phases
+    say it (`gripper.holding`, which grab_container and box_opening refuse on): `held` from the lift (the gripper has
+    closed on the brim) or from hand_closed() (a close no lift follows), nothing from the first phase after "open" or
+    from the back-out (the gripper has let go).
+    Written as it happens, not at the end: the base class takes no world-state write once the action is cancelled.
+    A write the orchestrator does not take is logged (`warn`) and tried again at each later phase.
+    `mock_hand` (MOCK_HAND): the mock's one progress call is named after its action and comes only when it succeeds;
+    it says what that action leaves in the hand.
+    Every other attribute, read or set, is the wrapped ctx's own (the node keeps state on its _PhaseCtx)."""
+
+    def __init__(self, ctx, held, mock_hand=None, warn=None):
+        self._ctx, self._held, self._last = ctx, held, ""
+        self._want = self._said = ...  # ...: nothing to say yet
+        self._mock_hand = mock_hand or {}
+        self._warn = warn or (lambda text: None)
+
+    def __getattr__(self, name):
+        return getattr(self._ctx, name)
+
+    def __setattr__(self, name, value):
+        if name.startswith("_"):
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._ctx, name, value)
+
+    def progress(self, phase, *args, **kwargs):
+        if phase in self._mock_hand:
+            self._want = self._held if self._mock_hand[phase] else None
+        elif phase == "lift":
+            self._want = self._held
+        elif phase == "back-out" or (self._last == "open" and phase != "open"):
+            self._want = None
+        new_phase, self._last = phase != self._last, phase
+        if new_phase:  # (not at every progress call of a phase: a refused write waits on the orchestrator)
+            self._tell()
+        return self._ctx.progress(phase, *args, **kwargs)
+
+    def hand_closed(self):
+        """The gripper has closed on the container (for a close that no lift follows)."""
+        self._want = self._held
+        self._tell()
+
+    def _tell(self):
+        if self._want is ... or self._want == self._said:
+            return
+        if self._ctx.write_world_state(gripper={"holding": self._want}):
+            self._said = self._want
+        else:
+            self._warn(f"the world state did not take gripper.holding = {self._want!r}: trying again at the next phase")
+
+
 def _json_default(o):
     if isinstance(o, np.ndarray | np.generic):
         return o.tolist()
@@ -547,6 +607,37 @@ class Capability(CapabilityEngine):
             + ("the arm WILL move on execute goals" if self.cfg["allow_execute"] else "every goal is a dry run")
         )
 
+    def _hand_ctx(self, params, ctx):
+        """`ctx` for a run that can change what the hand holds (an executed one, or the mock's): it also tells the
+        world state (_HandCtx)."""
+        if not self.orchestrated:
+            return ctx
+        warn = self.get_logger().warning
+        if self.mock:
+            return _HandCtx(ctx, self._held_name(), MOCK_HAND, warn=warn)
+        if bool(params.get("execute", False)) and self.cfg["allow_execute"]:
+            return _HandCtx(ctx, self._held_name(), warn=warn)
+        return ctx
+
+    def _held_name(self):
+        """What `gripper.holding` names after a take-out: an instance id the orchestrator knows, so it can offer the
+        held object's own actions. The tapped object when that is a container; else the container in the world
+        state the engine was activated with (the one seen last, of several); else HELD."""
+        objects = (self.world_state_snapshot or {}).get("objects") or {}
+
+        def is_container(instance_id):
+            return (objects.get(instance_id) or {}).get("perception_class") in HELD_CLASSES
+
+        if is_container(self.instance_id):
+            return self.instance_id
+
+        def seen(instance_id):
+            stamp = objects[instance_id].get("last_seen")
+            return float(stamp) if isinstance(stamp, int | float) and not isinstance(stamp, bool) else 0.0
+
+        containers = sorted((i for i in objects if is_container(i)), key=lambda i: (seen(i), i))
+        return containers[-1] if containers else HELD
+
     def execute(self, action_id, params, ctx):
         # "false" in quotes is a true string: it must not move the arm
         if not isinstance(params, dict) or not isinstance(params.get("execute", False), bool):
@@ -565,6 +656,7 @@ class Capability(CapabilityEngine):
             return {"executed": False, "placed": False, "ui_test_only": True, "message": message}
         if action_id in UI_ACTIONS:
             return self._ui_goal(action_id, ctx)
+        ctx = self._hand_ctx(params, ctx)
         if not self.cfg["record_bag"]:
             return self._execute_behavior(action_id, params, ctx)
         # Lazy imports keep the pure planning helpers usable without ROS bag tools.
