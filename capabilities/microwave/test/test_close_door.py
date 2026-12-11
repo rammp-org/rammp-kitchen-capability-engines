@@ -380,6 +380,83 @@ def test_a_refused_return_home_says_so_and_holds(fk):
     assert not cd.return_home(arm, cd.door_frame(DOOR))
 
 
+def test_a_home_goal_the_driver_refused_is_asked_again(fk, monkeypatch):
+    """12-10 22:53 (the open's): the driver refused go_to_preset outright right after a move; the close asks again."""
+    monkeypatch.setattr(cd.time, "sleep", lambda s: None)
+    answers = [False, True]
+    arm = SimpleNamespace(set_obstacles=lambda boxes, **kw: (True, ""), last_error="")
+
+    def go(name, *a, **kw):
+        ok = answers.pop(0)
+        arm.last_error = "" if ok else f"RammpArm: go_to_preset {name}: goal REJECTED -- nothing moved"
+        return ok
+
+    arm.go_to_preset = go
+    assert cd.return_home(arm, cd.door_frame(DOOR)) and not answers
+
+
+@pytest.mark.parametrize(("off", "found"), [(-0.03, -0.03), (0.0, 0.0), (0.025, 0.025), (0.09, 0.0)])
+def test_where_the_seat_found_the_shut_door(off, found):
+    """The back-off ends BACK_OFF_M out from where the seat met the door; the sweep ended SEAT_FROM_M out from the
+    model's shut face: a door `off` further out shows as that (beyond DOOR_FOUND_MAX_M: not a measurement, 0)."""
+    df = cd.door_frame(DOOR)
+    n = np.r_[df["n"], 0.0]
+    near = np.array([0.6, -0.2, 0.4])
+    tool = SimpleNamespace(pose=lambda q: (np.asarray(q, float), None))  # the joints are the tool's position here
+    backed = near + n * (cd.BACK_OFF_M - cd.SEAT_FROM_M + off) + np.array([0.0, 0.0, 0.01])
+    assert cd.door_found_m(tool, df, backed, near) == pytest.approx(found, abs=1e-9)
+
+
+def test_the_way_home_puts_the_shut_door_where_the_seat_found_it():
+    """12-11: the world state's microwave 3 cm in front of the real one took the empty hand's start (BACK_OFF_M off
+    the real door) into the padded model; cuRobo refused the way home (twin: INVALID_START_STATE_WORLD_COLLISION)."""
+    sent = []
+    arm = SimpleNamespace(
+        set_obstacles=lambda boxes, **kw: sent.append(boxes) or (True, ""), go_to_preset=lambda *a, **kw: True
+    )
+    df = cd.door_frame(DOOR)
+    assert cd.return_home(arm, df) and cd.return_home(arm, df, -0.03)
+    at_model, found = sent[0], sent[2]  # (each followed by the world cleared)
+    for a, b in zip(at_model, found, strict=True):
+        np.testing.assert_allclose(np.subtract(b["position"], a["position"]), np.r_[df["n"], 0.0] * -0.03, atol=1e-4)
+        assert a["dims"] == b["dims"] and a["rpy_deg"] == b["rpy_deg"]
+
+
+def _shut_then(fk, tmp_path, monkeypatch, done=("down", "sweep", "seat", "back-off"), home=True):
+    """cd.run with the streamed lines ending done where named (`done`), the way home answering `home`: what it
+    returns, and RETURNED_HOME."""
+    monkeypatch.setattr(cd.dc, "RUNS_DIR", tmp_path / "runs")
+    arm = FakeArm(fk)
+    arm.get_state = lambda: {"position": arm.q, "ee_pos": np.r_[fk.pose(arm.q)], "gripper_pos": 1.0}
+    monkeypatch.setattr(cd, "reach", lambda *a, **kw: True)
+    monkeypatch.setattr(cd, "return_home", lambda ai, df, found_m=0.0: home)
+
+    def stream(ai, lines):
+        names = ["down", "sweep", "seat", "back-off"]
+        for name, line in zip(names, lines, strict=True):
+            line.done, line.why = name in done, "line end" if name in done else "stopped"
+            if not line.done:
+                return lines[: names.index(name) + 1]
+        return lines
+
+    monkeypatch.setattr(cd, "stream_lines", stream)
+    return cd.run(arm, fk, True, door=DOOR), cd.RETURNED_HOME
+
+
+@pytest.mark.parametrize("home", [True, False])
+def test_a_shut_door_is_a_done_close_home_or_not(fk, tmp_path, monkeypatch, home):
+    """12-11 on the arm: a close whose way home failed was reported failed, though the door was shut."""
+    assert _shut_then(fk, tmp_path, monkeypatch, home=home) == (True, home)
+
+
+def test_a_back_off_that_stopped_after_the_seat_is_a_done_close_not_home(fk, tmp_path, monkeypatch):
+    assert _shut_then(fk, tmp_path, monkeypatch, done=("down", "sweep", "seat")) == (True, False)
+
+
+def test_a_close_that_never_seated_the_door_stopped_short(fk, tmp_path, monkeypatch):
+    assert _shut_then(fk, tmp_path, monkeypatch, done=("down", "sweep")) == (False, None)
+
+
 @pytest.mark.parametrize(
     ("door", "deg", "start"),
     [

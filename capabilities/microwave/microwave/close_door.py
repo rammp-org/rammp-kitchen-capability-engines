@@ -112,8 +112,11 @@ FINGER_BELOW_TOOL_M = 0.03  # the fingertips this far past the tool point
 SEAT_FROM_M = 0.04  # the sweep ends this far out from the closed door's face (the door may meet its frame early)
 EXT_M = 0.08  # the seat goes on this far into the face (the hand meets it within a few cm): it ends on the force
 #   (12-10: at 0.06 a seat met the door 1.6 cm before its line's end and stopped at 6 N; the force builds over ~1 cm)
+RETURNED_HOME = None  # whether the last close got back (home, or holding: over where it started); None: the door
+# wasn't shut, or a dry run
 BACK_OFF_M = 0.12  # after the push, straight out from the closed door this far (12-09: at 0.08 cuRobo took the start
 # of the move home, the tool 11 cm off the face, to be in the padded shut-door box)
+DOOR_FOUND_MAX_M = 0.06  # return_home: the shut door moved to where the seat found it, if within this of the model
 BODY_DEPTH_M = 0.40  # the microwave's body behind the door's face
 BODY_PAST_DOOR_M = 0.12  # ... and past the door's free edge (the control panel)
 BODY_PAST_HINGE_M = 0.03  # ... and past the hinge's pivot, on the hinge's side
@@ -1066,16 +1069,41 @@ def run_level(ai, fk, q0, knots, label, speed):
     return res.error_code == 0
 
 
-def return_home(ai, df):
+def door_found_m(fk, df, q_backed, near):
+    """How far out (along the door's outward normal, toward the arm) the shut door is from where `df` has it, as the
+    seat found it: the sweep ended SEAT_FROM_M out from df's shut face (`near`), the seat went on until the hand met
+    the door, and the back-off then went BACK_OFF_M straight out (back_dir) to `q_backed`. 0 if it comes out more
+    than DOOR_FOUND_MAX_M (not a measurement of the door then)."""
+    found = float(np.dot(fk.pose(q_backed)[0] - np.asarray(near, float), np.r_[df["n"], 0.0])) - BACK_OFF_M
+    found += SEAT_FROM_M
+    return found if abs(found) <= DOOR_FOUND_MAX_M else 0.0
+
+
+def return_home(ai, df, found_m=0.0):
     """After the back-off: to the driver's HOME_PRESET (go_to_preset), the shut door, its handle, the body and the
-    wall in cuRobo's world (the driver runs the plan unseen; without them the arm stays). Returns whether it got
-    there."""
+    wall in cuRobo's world (the driver runs the plan unseen; without them the arm stays), moved `found_m` out along
+    the door's normal: where the seat found the door (door_found_m). The back-off ends BACK_OFF_M from the real door,
+    so a model a few cm in front of it took the arm's start to collide (twin: from 3 cm, the empty hand). Returns
+    whether it got there."""
     from .open_door import HOME_PRESET  # (pybullet behind it: imported where it is used)
 
     label = f"close: to '{HOME_PRESET}'"
-    named = [(name, *box) for name, box in zip(OBSTACLE_NAMES, boxes(df, 0.0), strict=True)]
+    out = np.r_[df["n"], 0.0] * float(found_m)
+    named = [(name, c + out, h, y) for name, (c, h, y) in zip(OBSTACLE_NAMES, boxes(df, 0.0), strict=True)]
+    if found_m:
+        say(f"{label}: the shut door where the seat found it, {100 * found_m:+.1f} cm out from the model")
+    from .open_door import HOME_RETRIES, HOME_RETRY_WAIT_S
+
     with dc.door_in_curobo(ai, named, label) as inside:
         home = bool(inside and ai.go_to_preset(HOME_PRESET))
+        # the driver may refuse a goal outright right after a move ("no joint state measured yet", 12-10 22:53 after
+        # the open's back-off): a refused goal moved nothing, so ask again (open_door.return_home's)
+        for _ in range(HOME_RETRIES if inside else 0):
+            if home or "goal REJECTED" not in (getattr(ai, "last_error", "") or ""):
+                break
+            say(f"{label}: the driver refused the goal; asking again in {HOME_RETRY_WAIT_S:g} s")
+            time.sleep(HOME_RETRY_WAIT_S)
+            home = bool(ai.go_to_preset(HOME_PRESET))
     if not home:
         why = getattr(ai, "last_error", "") if inside else "the door is not in cuRobo's world"
         say(f"{label}: did not get there ({why}) -- the door is shut, the arm holds")
@@ -1105,6 +1133,8 @@ def run(
     (close_view; None: none), shown the door and every candidate the search checks, until the arm moves. `door`: where
     the door is (door_frame's fields, arm_mount; scene_door.door_from_box); None: refused.
     """
+    global RETURNED_HOME
+    RETURNED_HOME = None
     s = {**CLOSE_DEFAULTS, **settings}
     log = dc.RunLog("close", log_args or {"execute": execute, **s}, ai)
     ok, error = False, None
@@ -1188,22 +1218,32 @@ def run(
         last = ran[-1]
         if not last.done:
             name = list(legs)[len(ran) - 1]
-            shut = " -- the door is shut" if legs["seat"].done else ""
-            say(f"close: the {name} stopped ({last.why}){shut}; the arm holds where it is.")
-            return False
+            if not legs["seat"].done:
+                say(f"close: the {name} stopped ({last.why}); the arm holds where it is.")
+                return False
+            # the door is shut: the close did its job; only the way back didn't happen
+            say(f"close: the {name} stopped ({last.why}) -- the door is shut; the arm holds where it is.")
+            RETURNED_HOME = False
+            ok = True
+            return ok
         if holding:  # back over where it started, level: the home preset would turn the container on its side
             here = np.asarray(ai.joint_states().position, float)
             back, why = way_back(fk, df, here, p["over"], p["above"], p["pre"], p["quat"])
             if back is None:
                 say(f"close: {why} -- the door is shut; the arm holds where it is.")
-                return False
-            if not run_level(ai, fk, here, back, "close: back over the carry", speed):
+                RETURNED_HOME = False
+            elif not run_level(ai, fk, here, back, "close: back over the carry", speed):
                 say("close: did not get back over where it started (holding the container level) -- the door is shut.")
-                return False
+                RETURNED_HOME = False
+            else:
+                RETURNED_HOME = True
             ok = True
             return ok
-        if not return_home(ai, df):
-            return False
+        # a door shut is a close done, home or not (12-11 on the arm: a missed way home was reported as a failed close)
+        here = np.asarray(ai.joint_states().position, float)
+        found = door_found_m(fk, df, here, p["near"])
+        log.event("door_found", out_m=found)
+        RETURNED_HOME = return_home(ai, df, found)
         ok = True
         return ok
     except BaseException as e:
@@ -1217,6 +1257,6 @@ def run(
                 log, "close", door["closed_handle"], door["closed_normal"], door.get("source", ""), ok,
                 error, door_open_deg=door.get("door_open_deg"),
             )  # fmt: skip
-        log.event("close", ok=ok)
+        log.event("close", ok=ok, returned_home=RETURNED_HOME)
         log.frame("close_end")
         log.close(ok)

@@ -996,6 +996,7 @@ class Capability(CapabilityEngine):
                         plan_from=None if at_view or open_door.VIEW_JOINTS_DEG is None else open_door.view_joints(),
                         **settings,
                     )
+                    returned_home = close_door.RETURNED_HOME
         except dc.Refused as e:
             raise EngineError(
                 "refused", f"{e} -- the arm holds where it is{held if holding else ''}", recoverable=True
