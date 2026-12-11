@@ -418,7 +418,7 @@ def test_grab_runs_the_normal_take_out_without_the_fridge_gate(scope):
     node._ui_run("pick_from_microwave", ctx)
     (called_action, called_params, _), _ = node.execute.call_args
     assert (called_action, called_params) == ("take_out", {"execute": True})
-    assert titles(ctx) == ["Pick from microwave", "Pick from microwave"]
+    assert titles(ctx) == ["Pick From Microwave", "Pick From Microwave"]
     assert ctx.sent[0]["message"] == "Grabbing the tupperware: the arm is moving."
 
 
@@ -484,7 +484,8 @@ def test_direct_actions_stay_declared_and_the_microwave_activates_the_engine(sco
     assert set(scope["UI_ACTIONS"]) == {"pick_from_microwave", "manual_pick_from_microwave"}
     assert set(cap.perception_classes) == {"microwave"}
     labels = {a.action_id: a.label for a in cap.actions}
-    assert labels["pick_from_microwave"] == "Pick from microwave"
+    assert labels["pick_from_microwave"] == "Pick From Microwave"
+    assert labels["manual_pick_from_microwave"] == "Manual Pick From Microwave"
     assert "Place Tupperware in Microwave" not in labels.values()
     assert scope["UI_RETRY"]["pick_from_microwave"] == "Try Again"
 
@@ -599,7 +600,7 @@ def test_dock_confirmation_reaches_the_line_up_and_stop_reaches_run_ui(scope):
     assert wrapped.poll_ui_event()["button_id"] == "stop"
 
 
-# -- Pick up from microwave: the driver lines the open hand up ----------------------------------------------------
+# -- Manual Pick From Microwave: the driver lines the open hand up ----------------------------------------------------
 
 PICK = "manual_pick_from_microwave"
 

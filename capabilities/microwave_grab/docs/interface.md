@@ -56,12 +56,13 @@ The planner deployment supplies the robot collision scene.
 
 ## Orchestrator interface
 
-The UI is offered one action (`availability()` returns only `pick_from_microwave`; the orchestrator sends no
-params). It runs the whole grab with fixed params under `capability_ui.RunUI` (`shared/capability_ui`):
+The UI is offered two actions on a microwave tap (`availability()` returns `UI_ACTIONS`; the orchestrator sends no
+params). Pick From Microwave runs the whole grab with fixed params under `capability_ui.RunUI` (`shared/capability_ui`):
 
-| Action id             | Button                | Offered on a tap of        | Runs                           |
-| --------------------- | --------------------- | -------------------------- | ------------------------------ |
-| `pick_from_microwave` | "Pick From Microwave" | the microwave: `microwave` | `take_out` `{"execute": true}` |
+| Action id                    | Button                       | Offered on a tap of        | Runs                                                                                              |
+| ---------------------------- | ---------------------------- | -------------------------- | ------------------------------------------------------------------------------------------------- |
+| `pick_from_microwave`        | "Pick From Microwave"        | the microwave: `microwave` | `take_out` `{"execute": true}`                                                                    |
+| `manual_pick_from_microwave` | "Manual Pick From Microwave" | the microwave: `microwave` | `pick_close` `{"execute": true}`: the driver lines the open hand up with the brim, then taps Grab |
 
 The capability's `perception_classes` is `["microwave"]`, the scene segmenter's class: the oven is always in the scene
 camera's view, the tupperware inside it is not. Each UI action's own `perception_classes` picks where it is offered:
