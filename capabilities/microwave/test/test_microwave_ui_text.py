@@ -107,6 +107,13 @@ def test_a_close_the_gates_refused():
     assert "can't find a safe way to push the door shut" in what and "nothing is in front of it" in todo
 
 
+def test_a_seat_that_stopped_under_its_force_says_the_door_may_be_open():
+    said = ["close: the seat stopped (no progress at 9.5 cm) under 20 N, the door may not be shut -- backed off the "
+            "door; the arm holds where it is."]  # fmt: skip
+    what, todo = T.reason("close", "the close stopped short" + HOLDS, said)
+    assert "backed off" in what and "may not be fully shut" in what and "Close Microwave Door again" in todo
+
+
 def test_a_message_no_rule_knows_is_shown_not_hidden():
     what, todo = T.reason("open", "the door is already ~80 deg open" + HOLDS)
     assert what == "The door is already ~80 deg open." and todo is None

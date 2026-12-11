@@ -939,16 +939,6 @@ class Line:
 STALE_WHY = "stale or invalid arm state"
 
 
-def shut(sweep, seat, ran):
-    """Whether the streamed lines shut the door: the seat at its force (done), or -- the sweep run to its end, the
-    door within SEAT_FROM_M of its frame -- the seat having pushed on past that however else it ended (its line's
-    end under the force, no progress against the shut door, a tracking error pressed on it). Not on a stale arm
-    state: nothing known of where the hand went. 12-11 on the arm: seats like that were reported failed closes."""
-    if seat.done:
-        return True
-    return sweep.done and seat in ran and seat.why not in (None, STALE_WHY)
-
-
 def stream_lines(arm, lines, clock=time):
     """Run `lines` one after another on ONE joint_velocity_impedance stream, a tick every DT, each anchored where the
     tool is when it starts. Stops at the first line that ends not done: its last command is zeros, and leaving the
@@ -1253,17 +1243,18 @@ def run(
             say(f"close: {name} ended: {line.why} (peak force {line.peak:.1f} N)")
             log.event(name, why=line.why, peak_n=line.peak, trace=[[float(v) for v in t] for t in line.trace[::10]])
         last, seat = ran[-1], legs["seat"]
-        if not shut(legs["sweep"], seat, ran):
+        # shut only when the seat pressed the door at its force (the door against its frame): a seat that ran to its
+        # line's end or stopped making progress under it may have stalled short of the latch (12-10 run A: pressed at
+        # 5-7 N, the door's face modeled 2.9 cm out) -- it backs off (the stream's back-off) and the close fails
+        if not seat.done:
             name, first = next((n, ln) for n, ln in zip(legs, ran, strict=False) if not ln.done)
             off = ""
             if legs["back-off"] in ran and name != "back-off":
                 b = legs["back-off"]
                 off = " -- backed off the door" if b.done else f" -- the back-off stopped too ({b.why})"
-            say(f"close: the {name} stopped ({first.why}){off}; the arm holds where it is.")
+            under = f" under {s['push_force_n']:g} N, the door may not be shut" if name == "seat" else ""
+            say(f"close: the {name} stopped ({first.why}){under}{off}; the arm holds where it is.")
             return False
-        if not seat.done:
-            say(f"close: the seat ended under {s['push_force_n']:g} N ({seat.why}) after a full sweep -- the door is "
-                "shut")  # fmt: skip
         if not last.done:
             name = list(legs)[len(ran) - 1]
             # the door is shut: the close did its job; only the way back didn't happen

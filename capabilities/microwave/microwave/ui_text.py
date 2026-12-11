@@ -28,6 +28,11 @@ def moving(label, message):
 # what happened, what to do)
 SAID = (
     (
+        r"the seat stopped \(.*\) under \S+ N, the door may not be shut",
+        "The arm pushed the door but didn't feel it press shut, so it backed off. The door may not be fully shut.",
+        "Check the door. If it's still open, press Close Microwave Door again.",
+    ),
+    (
         r"need \S*door\S*|door file has no door_open_deg",
         "There's no record of the microwave door being opened, so the arm doesn't know where the door is.",
         "Open the door with Open Microwave Door first: the close starts from where the open left the door.",

@@ -539,11 +539,12 @@ def test_a_close_whose_sweep_stopped_stopped_short(fk, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("why", ["line end, no contact", "no progress at 3.1 cm", "tracking error 4.2 cm"])
-def test_a_seat_under_its_force_after_a_full_sweep_is_a_done_close(fk, tmp_path, monkeypatch, capsys, why):
-    """12-11 on the arm: the door shut (the sweep had it within SEAT_FROM_M of its frame, the seat pushed on), but a
-    seat that ended under its force was reported a failed close. It backs off and goes home as any done close."""
-    assert _shut_then(fk, tmp_path, monkeypatch, done=("down", "sweep", "back-off"), why=why) == (True, True)
-    assert f"({why}) after a full sweep -- the door is shut" in capsys.readouterr().out
+def test_a_seat_under_its_force_backs_off_and_fails_the_close(fk, tmp_path, monkeypatch, capsys, why):
+    """Only a seat at its force is a shut door: one that ended under it may have stalled short of the latch (12-10
+    run A: pressed at 5-7 N, no progress). It backs off the door (the stream's back-off), then the close fails."""
+    assert _shut_then(fk, tmp_path, monkeypatch, done=("down", "sweep", "back-off"), why=why) == (False, None)
+    out = capsys.readouterr().out
+    assert f"the seat stopped ({why}) under 20 N, the door may not be shut -- backed off the door" in out
 
 
 def test_a_seat_on_a_stale_arm_state_stops_short(fk, tmp_path, monkeypatch):
