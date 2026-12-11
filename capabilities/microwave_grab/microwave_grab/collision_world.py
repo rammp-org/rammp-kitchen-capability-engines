@@ -167,21 +167,51 @@ def fixed_outer_bounds(opening, panel_width, border, left_wall):
     return [-width / 2 - panel_width, width / 2 + left_wall, -border, height + border]
 
 
+BOUND_SLACK_M = 0.001  # m: a sample is skipped only when the motion bound leaves it this much more than required
+
+
 def check_local_path(
-    checker, samples, dense, step_deg, clearance_m, checkpoint, phase, report=None, fingers=(False, True)
+    checker,
+    samples,
+    dense,
+    step_deg,
+    clearance_m,
+    checkpoint,
+    phase,
+    report=None,
+    fingers=(False, True),
+    motion_bound=None,
 ):
     """Reject local IK routes that touch the same shell/door boxes used by cuRobo.
 
     Check the finger states in `fingers` (False fully open, True closed, a number: the knuckle angle in rad; default
     both extremes); the held container itself is not represented.
+
+    `motion_bound` (place_motion.Checker.motion_bound(): per-joint radii, the farthest a clearance is measured):
+    the samples it proves clear are skipped. Since the last sample measured for a finger state, no point of the arm
+    has moved more than the joints' changes @ radii, so a sample is at most that much less clear than the last one
+    measured; it is skipped while that still leaves it BOUND_SLACK_M above clearance_m. Only samples that cannot fail
+    are skipped, so a path fails at the same first sample with the same clearance; the minimum reported is over the
+    samples measured. None: every sample measured.
     """
     if not np.isfinite(clearance_m) or clearance_m < 0:
         raise InvalidGeometry("clear_min must be finite and nonnegative")
     worst = None
+    radii, query_m = (None, None) if motion_bound is None else motion_bound
+    clear = np.full(len(fingers), -np.inf)  # per finger state: the clearance the bound guarantees at this sample
+    previous = None
     for index, q in enumerate(dense(samples, step_deg)):
         checkpoint()
-        for closed in fingers:
+        if radii is not None and previous is not None:
+            step = np.asarray(q, dtype=float) - previous
+            clear -= float(np.abs((step + np.pi) % (2 * np.pi) - np.pi) @ radii)  # the short way, as dense steps
+        previous = np.asarray(q, dtype=float)
+        for state, closed in enumerate(fingers):
+            if clear[state] >= clearance_m + BOUND_SLACK_M:
+                continue  # proven clear by the bound
             distance, pair = checker.clearance(q, closed=closed)
+            if radii is not None:
+                clear[state] = min(float(distance), query_m)  # nothing nearer: at least query_m away
             record = dict(
                 phase=phase,
                 sample=index,

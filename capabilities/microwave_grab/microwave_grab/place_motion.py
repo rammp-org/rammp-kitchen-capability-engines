@@ -141,6 +141,12 @@ class Model:
         self._arm_cols = [self._movable.index(j) for j in sim.ARM]
         base = self.scene.robot_base_pose
         self._R_base_inv = Rotation.from_quat(base.orientation).inv().as_matrix()
+        # sim.tool_pose's base transform, inverted once (the same numbers it computes on every call)
+        self._base_inv = p.invertTransform(base.position, base.orientation)
+        self._arm = list(sim.ARM)
+        # one reset for the seven joints: PyBullet updates the whole body's kinematics after every reset, so seven
+        # single resets cost seven passes (the same joint values, the same poses; ~4x faster per fk on the Orin)
+        self._multi = hasattr(p, "resetJointStatesMultiDof")
 
     def jacobian(self, q):
         """(3x7 linear, 3x7 angular) Jacobian of the tool frame at arm joints q, in arm_mount (PyBullet's)."""
@@ -152,7 +158,7 @@ class Model:
 
         cid, rid = self.rb.physics_client_id, self.rb.robot_id
         T = self.fk(q)  # sets the arm joints
-        qa = [float(p.getJointState(rid, j, physicsClientId=cid)[0]) for j in self._movable]
+        qa = [float(state[0]) for state in p.getJointStates(rid, self._movable, physicsClientId=cid)]
         zero = [0.0] * len(qa)
         lin, ang = p.calculateJacobian(
             rid, self.rb.end_effector_id, [0.0, 0.0, 0.0], qa, zero, zero, physicsClientId=cid
@@ -161,13 +167,26 @@ class Model:
         return T, self._R_base_inv @ lin, self._R_base_inv @ ang
 
     def fk(self, q, link="tool"):
-        pos, quat = sim.tool_pose(self.scene, self.rb, q)
+        pos, quat = self._tool_pose(q)
         T = np.eye(4)
         T[:3, :3] = Rotation.from_quat(quat).as_matrix()
         T[:3, 3] = pos
         offset = {"tool": 0.0, "flange": -TOOL_Z, "tip": self.flange_to_tip - TOOL_Z}[link]
         T[:3, 3] += offset * T[:3, 2]
         return T
+
+    def _tool_pose(self, q):
+        """sim.tool_pose (the arm joints set to q, the tool's pose in the arm's base frame), the joints set in one
+        reset."""
+        import pybullet as p
+
+        if not self._multi:
+            return sim.tool_pose(self.scene, self.rb, q)
+        cid, rid = self.rb.physics_client_id, self.rb.robot_id
+        p.resetJointStatesMultiDof(rid, self._arm, [[float(q[j])] for j in range(len(self._arm))], physicsClientId=cid)
+        ls = p.getLinkState(rid, self.rb.end_effector_id, physicsClientId=cid)
+        pos, orn = p.multiplyTransforms(*self._base_inv, ls[4], ls[5])
+        return np.array(pos), np.array(orn)
 
     def limit_violations(self, q):
         bad = []
@@ -754,16 +773,19 @@ def finger_clearance(rb, q, bodies, closed, within=None):
 
     within = sim.CLEARANCE_QUERY_M if within is None else within
     cid = rb.physics_client_id
-    for j, jj in enumerate(sim.ARM):
-        p.resetJointState(rb.robot_id, jj, float(q[j]), physicsClientId=cid)
+    joints = {jj: float(q[j]) for j, jj in enumerate(sim.ARM)}
     for jj in sim.FINGER_JOINTS:
         if closed is True:
-            angle = sim.FINGER_CLOSE_SIGN[jj] * sim.FINGER_CLOSED_RAD
+            joints[jj] = sim.FINGER_CLOSE_SIGN[jj] * sim.FINGER_CLOSED_RAD
         elif closed is False:
-            angle = sim.FINGERTIP_OPEN_RAD
+            joints[jj] = sim.FINGERTIP_OPEN_RAD
         else:
-            angle = sim.FINGER_CLOSE_SIGN[jj] * float(closed)
-        p.resetJointState(rb.robot_id, jj, angle, physicsClientId=cid)
+            joints[jj] = sim.FINGER_CLOSE_SIGN[jj] * float(closed)
+    if hasattr(p, "resetJointStatesMultiDof"):  # one reset, one kinematics update (Model._tool_pose)
+        p.resetJointStatesMultiDof(rb.robot_id, list(joints), [[v] for v in joints.values()], physicsClientId=cid)
+    else:
+        for jj, value in joints.items():
+            p.resetJointState(rb.robot_id, jj, value, physicsClientId=cid)
     best = (9.0, "")
     for bid, name in bodies:
         for pt in p.getClosestPoints(rb.robot_id, bid, within, physicsClientId=cid):
@@ -791,6 +813,11 @@ class Checker:
         """(smallest distance, "link vs box") at joints q from every arm and gripper link (`closed`: True closed,
         False fully open, a number: the fingers at that angle in rad) to every box."""
         return finger_clearance(self.model.rb, q, self.bodies, closed, self.within)
+
+    def motion_bound(self):
+        """(motion_radii of the model, the farthest clearance() measures: its "nothing nearer" means at least that
+        far): collision_world.check_local_path's motion_bound."""
+        return motion_radii(self.model), sim.CLEARANCE_QUERY_M if self.within is None else self.within
 
     def closest_points(self, q, closed=True):
         """Closest arm/obstacle contact coordinates in arm_mount, for inspection only."""
@@ -963,6 +990,50 @@ def joint_radii(model, q):
             for j in sim.ARM
         ]
     )
+
+
+def motion_radii(model):
+    """Per arm joint (m), whatever the joints: at most how far any point of what that joint moves (the links after
+    it, the gripper at any opening) is from the joint's origin, so from its axis. Each link's frame sits a fixed
+    distance from its parent's (the joint's origin offset), and each link's geometry within its axis-aligned box's
+    farthest corner of its frame: the bound is the largest sum of those offsets down the chain to a link plus that
+    link's reach. A joint move dq (rad, straight in joint space) moves no point of the arm more than
+    |dq| @ motion_radii, a bound that, unlike joint_radii, holds in every posture. Measured once per model."""
+    radii = getattr(model, "_motion_radii", None)
+    if radii is not None:
+        return radii
+    import pybullet as p
+
+    cid, rid = model.rb.physics_client_id, model.rb.robot_id
+    # every joint set where it is, so the links' frames and boxes below are of one posture (any posture: the offsets
+    # and each link's reach about its frame are the same in all)
+    finger_clearance(model.rb, [s[0] for s in p.getJointStates(rid, sim.ARM, physicsClientId=cid)], [], True, 0.0)
+    n = p.getNumJoints(rid, physicsClientId=cid)
+    parent = [p.getJointInfo(rid, j, physicsClientId=cid)[16] for j in range(n)]
+    origin = [
+        np.asarray(p.getLinkState(rid, j, computeForwardKinematics=True, physicsClientId=cid)[4]) for j in range(n)
+    ]
+    base = np.asarray(p.getBasePositionAndOrientation(rid, physicsClientId=cid)[0])
+
+    def reach(j):  # the link's geometry about its own frame's origin: within its box's farthest corner
+        lo, hi = (np.asarray(v) for v in p.getAABB(rid, j, physicsClientId=cid))
+        corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+        return float(np.max(np.linalg.norm(corners - origin[j], axis=1)))
+
+    def offset(j):
+        return float(np.linalg.norm(origin[j] - (base if parent[j] < 0 else origin[parent[j]])))
+
+    radii = np.zeros(len(sim.ARM))
+    for k, jk in enumerate(sim.ARM):
+        for j in range(n):
+            chain, link = 0.0, j
+            while link >= 0 and link != jk:  # down the chain from j toward jk, summing the offsets
+                chain += offset(link)
+                link = parent[link]
+            if link == jk:
+                radii[k] = max(radii[k], chain + reach(j))
+    model._motion_radii = radii
+    return radii
 
 
 def check_tilt(model, legs, R0, tilt_max, stage="check"):

@@ -124,7 +124,7 @@ def scripted(poses, *, panel=False, cancel_at=None, duration=120, speeds=(), per
         ODOM_TOPIC="/base/odom",
         qos_profile_sensor_data=object(),
         time=SimpleNamespace(monotonic=lambda: clock.now),
-        UI_MOVING={"retrieve": "Grabbing the tupperware: the arm is moving."},
+        UI_MOVING={"pick_from_microwave": "Grabbing the tupperware: the arm is moving."},
     )
     node = dock_node(cls, fit_at(*POSE_B))
     node.create_action_subscription = Mock()

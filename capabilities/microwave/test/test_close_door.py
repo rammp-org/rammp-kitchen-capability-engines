@@ -3,9 +3,7 @@
 make test-arm ARGS=capabilities/microwave/test/test_close_door.py
 """
 
-import json
 import os
-import time
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -214,15 +212,13 @@ def test_a_non_finite_force_stops_the_stream(fk):
 
 def test_the_gripper_closes_with_the_reach_above_the_door(fk, tmp_path, monkeypatch):
     """No gripper call of its own while the arm stands still: the reach above the door carries the gripper's target."""
-    monkeypatch.setattr(cd.dc, "DOOR_FILE", tmp_path / "door.json")
     monkeypatch.setattr(cd.dc, "RUNS_DIR", tmp_path / "runs")
-    cd.dc.DOOR_FILE.write_text(json.dumps(DOOR))
     arm = FakeArm(fk)
     arm.calls = []
     arm.get_state = lambda: {"position": arm.q, "ee_pos": np.r_[fk.pose(arm.q)], "gripper_pos": 1.0}
     arm.gripper = lambda *a, **kw: arm.calls.append(("gripper", a, kw)) or True
     arm.go_to_joint_configs = lambda targets, label, **kw: arm.calls.append(("reach", label, kw)) or True
-    assert cd.run(arm, fk, True, mock=True)  # mock: it ends once above the door
+    assert cd.run(arm, fk, True, mock=True, door=DOOR)  # mock: it ends once above the door
     assert arm.calls == [("reach", "close: above the door", {"gripper": _MOVING_GRIP})]
 
 
@@ -230,9 +226,7 @@ def _reach(fk, tmp_path, monkeypatch, answer, q0=None, **run_kw):
     """What cd.run's reach above the door asks of an arm with a planner, for a door open 90 deg: `answer(start,
     goal, plan)` is the planner's Plan to the joints asked (`plan`: the close's own, from VIEW). `q0`: where the arm
     starts (default VIEW). The calls, in order."""
-    monkeypatch.setattr(cd.dc, "DOOR_FILE", tmp_path / "door.json")
     monkeypatch.setattr(cd.dc, "RUNS_DIR", tmp_path / "runs")
-    cd.dc.DOOR_FILE.write_text(json.dumps(DOOR))
     arm = FakeArm(fk)
     arm.calls = []
     plan = cd.plan(fk, cd.door_frame(DOOR), VIEW)
@@ -257,7 +251,7 @@ def _reach(fk, tmp_path, monkeypatch, answer, q0=None, **run_kw):
     arm.execute_joint_trajectory = execute
     if q0 is not None:
         arm.q = np.asarray(q0, float)
-    assert cd.run(arm, fk, True, mock=True, **run_kw)  # mock: it ends once above the door
+    assert cd.run(arm, fk, True, mock=True, door=DOOR, **run_kw)  # mock: it ends once above the door
     return arm.calls, plan
 
 
@@ -334,6 +328,31 @@ def test_the_plan_from_its_own_process_is_the_same_plan(fk):
         np.testing.assert_array_equal(np.asarray(here[k]), np.asarray(apart[k]))
 
 
+@pytest.mark.parametrize(
+    ("door", "start", "holding"),
+    [(DOOR_1210B, VIEW, False), (DOOR_1208, VIEW, False), (DOOR_1209, CARRY_1209, True)],
+)
+def test_the_plan_search_sends_each_candidate_as_it_checks_it(fk, door, start, holding):
+    """plan_apart's on_try (the UI's planning view) gets every candidate the forked search checks, in order: the
+    refused ones with their reason, then the plan, whose path ends above the door, down, the sweep and the seat."""
+    df = cd.door_frame(door)
+    tries = []
+    p = cd.plan_apart(fk, df, start, holding=holding, on_try=lambda pts, ok, why: tries.append((pts, ok, why)))
+    assert tries and tries[-1][1] and all(not ok and why for _, ok, why in tries[:-1])
+    np.testing.assert_array_equal(p["above"], cd.plan(fk, df, start, holding=holding)["above"])  # the same plan
+    path = np.asarray(tries[-1][0])
+    assert path.shape[1] == 3 and len(path) > 4
+    np.testing.assert_allclose(path[-4:], [p["above"], p["pre"], p["near"], p["end"]], atol=1e-9)
+
+
+def test_a_view_that_fails_never_stops_the_search(fk):
+    def broken(*_):
+        raise RuntimeError("UI down")
+
+    df = cd.door_frame(DOOR_1208)
+    np.testing.assert_array_equal(cd.plan_apart(fk, df, VIEW, on_try=broken)["above"], cd.plan(fk, df, VIEW)["above"])
+
+
 def test_a_refusal_comes_back_from_the_plan_process(fk):
     df = cd.door_frame({**DOOR, "door_z": [0.30, 0.34]})
     with pytest.raises(cd.Refused, match="door too small"):
@@ -359,6 +378,125 @@ def test_a_refused_return_home_says_so_and_holds(fk):
         set_obstacles=lambda boxes, **kw: (True, ""), go_to_preset=lambda *a, **kw: False, last_error="no plan"
     )
     assert not cd.return_home(arm, cd.door_frame(DOOR))
+
+
+def test_a_home_goal_the_driver_refused_is_asked_again(fk, monkeypatch):
+    """12-10 22:53 (the open's): the driver refused go_to_preset outright right after a move; the close asks again."""
+    monkeypatch.setattr(cd.time, "sleep", lambda s: None)
+    answers = [False, True]
+    arm = SimpleNamespace(set_obstacles=lambda boxes, **kw: (True, ""), last_error="")
+
+    def go(name, *a, **kw):
+        ok = answers.pop(0)
+        arm.last_error = "" if ok else f"RammpArm: go_to_preset {name}: goal REJECTED -- nothing moved"
+        return ok
+
+    arm.go_to_preset = go
+    assert cd.return_home(arm, cd.door_frame(DOOR)) and not answers
+
+
+@pytest.mark.parametrize(("off", "found"), [(-0.03, -0.03), (0.0, 0.0), (0.025, 0.025), (0.09, 0.0)])
+def test_where_the_seat_found_the_shut_door(off, found):
+    """The back-off ends BACK_OFF_M out from where the seat met the door; the sweep ended SEAT_FROM_M out from the
+    model's shut face: a door `off` further out shows as that (beyond DOOR_FOUND_MAX_M: not a measurement, 0)."""
+    df = cd.door_frame(DOOR)
+    n = np.r_[df["n"], 0.0]
+    near = np.array([0.6, -0.2, 0.4])
+    tool = SimpleNamespace(pose=lambda q: (np.asarray(q, float), None))  # the joints are the tool's position here
+    backed = near + n * (cd.BACK_OFF_M - cd.SEAT_FROM_M + off) + np.array([0.0, 0.0, 0.01])
+    assert cd.door_found_m(tool, df, backed, near) == pytest.approx(found, abs=1e-9)
+
+
+@pytest.mark.parametrize(
+    ("found", "first_error", "plans"),
+    [
+        (-0.03, "PLANNING_FAILED MotionGenStatus.INVALID_START_STATE_WORLD_COLLISION: the start collides", 2),
+        (-0.03, "PLANNING_FAILED MotionGenStatus.IK_FAIL", 1),  # not the start: not asked again
+        (0.02, "PLANNING_FAILED MotionGenStatus.INVALID_START_STATE_WORLD_COLLISION: the start collides", 1),
+        (0.0, "PLANNING_FAILED MotionGenStatus.INVALID_START_STATE_WORLD_COLLISION: the start collides", 1),
+    ],
+)
+def test_a_start_in_the_modelled_door_is_planned_again_with_the_door_where_the_seat_found_it(found, first_error, plans):
+    """The back-off ends BACK_OFF_M off the real door: the world state's microwave 3 cm in front of it took the
+    empty hand's start into the padded model (cuRobo, twin back-offs: INVALID_START_STATE_WORLD_COLLISION). Then the
+    door goes where the seat found it, only deeper, and the way home is planned again."""
+    sent, answers = [], [False, True]
+    arm = SimpleNamespace(set_obstacles=lambda boxes, **kw: sent.append(boxes) or (True, ""), last_error="")
+
+    def go(name, *a, **kw):
+        ok = answers.pop(0)
+        arm.last_error = "" if ok else f"RammpArm: go_to_preset {name} ended {first_error}"
+        return ok
+
+    arm.go_to_preset = go
+    df = cd.door_frame(DOOR)
+    assert cd.return_home(arm, df, found) is (plans == 2)
+    worlds = [b for b in sent if b]  # (each followed by the world cleared)
+    assert len(worlds) == plans
+    if plans == 2:
+        for a, b in zip(*worlds, strict=True):
+            np.testing.assert_allclose(
+                np.subtract(b["position"], a["position"]), np.r_[df["n"], 0.0] * found, atol=1e-4
+            )
+            assert a["dims"] == b["dims"] and a["rpy_deg"] == b["rpy_deg"]
+
+
+def _shut_then(fk, tmp_path, monkeypatch, done=("down", "sweep", "seat", "back-off"), home=True):
+    """cd.run with the streamed lines ending done where named (`done`), the way home answering `home`: what it
+    returns, and RETURNED_HOME."""
+    monkeypatch.setattr(cd.dc, "RUNS_DIR", tmp_path / "runs")
+    arm = FakeArm(fk)
+    arm.get_state = lambda: {"position": arm.q, "ee_pos": np.r_[fk.pose(arm.q)], "gripper_pos": 1.0}
+    monkeypatch.setattr(cd, "reach", lambda *a, **kw: True)
+    monkeypatch.setattr(cd, "return_home", lambda ai, df, found_m=0.0: home)
+
+    def stream(ai, lines):
+        names = ["down", "sweep", "seat", "back-off"]
+        for name, line in zip(names, lines, strict=True):
+            line.done, line.why = name in done, "line end" if name in done else "stopped"
+            if not line.done:
+                return lines[: names.index(name) + 1]
+        return lines
+
+    monkeypatch.setattr(cd, "stream_lines", stream)
+    return cd.run(arm, fk, True, door=DOOR), cd.RETURNED_HOME
+
+
+@pytest.mark.parametrize("done", [("down", "sweep", "seat", "back-off"), ("down",)])
+def test_a_close_records_a_rosbag_when_record_bag_is_on(fk, tmp_path, monkeypatch, done):
+    """record_bag (the node sets recording.BAG): each close records into its run folder, as each open does, and
+    closes it however the close ended."""
+    from microwave import recording
+
+    bags = []
+
+    class Bag:
+        def __init__(self, run_dir):
+            self.run_dir, self.closed = run_dir, False
+            bags.append(self)
+
+        def close(self):
+            self.closed = True
+            return 0
+
+    monkeypatch.setattr(recording, "BAG", Bag)
+    _shut_then(fk, tmp_path, monkeypatch, done=done)
+    assert len(bags) == 1 and bags[0].closed and bags[0].run_dir.parent == tmp_path / "runs"
+    assert bags[0].run_dir.name.endswith("_close")
+
+
+@pytest.mark.parametrize("home", [True, False])
+def test_a_shut_door_is_a_done_close_home_or_not(fk, tmp_path, monkeypatch, home):
+    """12-11 on the arm: a close whose way home failed was reported failed, though the door was shut."""
+    assert _shut_then(fk, tmp_path, monkeypatch, home=home) == (True, home)
+
+
+def test_a_back_off_that_stopped_after_the_seat_is_a_done_close_not_home(fk, tmp_path, monkeypatch):
+    assert _shut_then(fk, tmp_path, monkeypatch, done=("down", "sweep", "seat")) == (True, False)
+
+
+def test_a_close_that_never_seated_the_door_stopped_short(fk, tmp_path, monkeypatch):
+    assert _shut_then(fk, tmp_path, monkeypatch, done=("down", "sweep")) == (False, None)
 
 
 @pytest.mark.parametrize(
@@ -399,14 +537,6 @@ def test_holding_plans_the_container_level(fk, door, deg, start):
     assert back is not None, why
     end = fk.pose(back[-1])[0]
     assert np.linalg.norm(end[:2] - fk.pose(start)[0][:2]) < 0.01 and cd.carry_tilt_deg(fk.pose(back[-1])[1]) < 0.5
-
-
-def test_the_close_says_how_old_its_door_file_is():
-    door = {**DOOR_1209, "updated": "2026-12-09 06:29:50"}
-    at = time.mktime(time.strptime("2026-12-09 17:43:02", "%Y-%m-%d %H:%M:%S"))
-    assert cd.door_file_age(door, at) == "door file from 2026-12-09 06:29:50, 11.2 h ago"
-    assert cd.door_file_age(door, at - 11 * 3600) == "door file from 2026-12-09 06:29:50, 13 min ago"
-    assert cd.door_file_age(DOOR_1209) == ""
 
 
 def test_the_wall_stands_beside_the_microwave_on_its_hinge_side():
@@ -513,9 +643,7 @@ def test_holding_now_reads_the_goal_then_the_world_state_then_the_hand(fk):
 def test_holding_runs_the_levelled_way_exactly_and_leaves_the_gripper(fk, tmp_path, monkeypatch):
     """Holding: the way above the door runs as checked (one timed joint trajectory through its knots), not as
     cuRobo's one move or its own way between knots; the gripper is left as it is."""
-    monkeypatch.setattr(cd.dc, "DOOR_FILE", tmp_path / "door.json")
     monkeypatch.setattr(cd.dc, "RUNS_DIR", tmp_path / "runs")
-    cd.dc.DOOR_FILE.write_text(json.dumps(DOOR_1209))
     arm = FakeArm(fk)
     arm.q, arm.calls = CARRY.copy(), []
     arm.get_state = lambda: {"position": arm.q, "ee_pos": np.r_[fk.pose(arm.q)], "gripper_pos": 0.97}
@@ -532,7 +660,8 @@ def test_holding_runs_the_levelled_way_exactly_and_leaves_the_gripper(fk, tmp_pa
         return SimpleNamespace(error_code=0, error_string="")
 
     arm.execute_joint_trajectory = execute
-    assert cd.run(arm, fk, True, mock=True, plan_from=VIEW)  # holding from the arm's state: planned from here
+    # holding: planned from the arm's state, whatever plan_from says
+    assert cd.run(arm, fk, True, mock=True, plan_from=VIEW, door=DOOR_1209)
     assert arm.calls == [("run", None)]
     p = cd.plan(fk, cd.door_frame(DOOR_1209), CARRY, holding=True)
     np.testing.assert_allclose(sent[0][0][1], CARRY, atol=1e-9)

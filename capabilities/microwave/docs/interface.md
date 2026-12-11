@@ -31,7 +31,7 @@ Every open and close also logs where the chair stood relative to the microwave, 
 (`microwave/placement.py`):
 the arm base's distance out from the door at the handle, how far to the right of the handle
 (seen facing the microwave), its height and its turn from square. The open takes it from its
-detection, the close from the door file. A later step can guide the user back to a placement
+detection, the close from the world state's microwave. A later step can guide the user back to a placement
 that worked.
 
 ## Contact thresholds
@@ -81,9 +81,9 @@ needs `/clear_faults` before the gripper can open.
 | `/perception/object_detections`      | `rammp_perception_interfaces/ObjectDetections` | without boxer | The scene segmenter's (RF-DETR's) 2D `box_class` box on the scene camera (`scene_detections_topic`) |
 | `/tf`, `/tf_static`                  | `tf2_msgs/TFMessage`                           | yes           | Camera pose in `arm.frame` (hand-eye calib)                                                         |
 
-The camera subscriptions (and boxer's `box_topic`, when set) exist only while an `open` runs (the
-`close` plans from the door file and has none, so its run log has no camera frames);
-the engine destroys them when it ends. `self.arm` subscribes to the arm driver's state topics
+The camera subscriptions (and boxer's `box_topic`, when set) exist only while an `open` runs; the `close` subscribes
+to the scene camera's depth and camera_info for one look (up to 3 frames, at most 2 s) right before it plans, on a
+scope it closes before the plan search. The engine destroys them when it ends. `self.arm` subscribes to the arm driver's state topics
 the same way.
 
 ## Orchestrator interface
@@ -120,10 +120,18 @@ on the arm's model before anything moves (`close_door.py`), in a forked process 
 search; the streamed lines are checked there against the chair's keep-out too (the stream doesn't check them), so a
 candidate that grazes the chair or its user gives way to the next. The way down passes the open door with the
 gripper's and its camera's boxes 1.5 cm clear of it (`HAND_CLEAR_M`), laid out 2-3 cm off beyond them (`HAND_PRE_M`);
-the seat goes on 8 cm past the deeper of the door file's face and the hinge pivot's (`EXT_M`, `seat_face`); an empty hand pushes 4.5-6.5 cm under the door's top (`PUSH_ZS_BELOW_TOP_M`: the door files' tops agree, their bottoms don't) with the wrist camera 2 cm or more over it (`CAMERA_ABOVE_TOP_M`; placed from the middle of 12-10's short-measured doors, the camera pushed the door in the twin); on the
+the seat goes on 8 cm past the deeper of the door's face and the hinge pivot's (`EXT_M`, `seat_face`); an empty hand pushes 4.5-6.5 cm under the door's top (`PUSH_ZS_BELOW_TOP_M`: the door files' tops agree, their bottoms don't) with the wrist camera 2 cm or more over it (`CAMERA_ABOVE_TOP_M`; placed from the middle of 12-10's short-measured doors, the camera pushed the door in the twin); on the
 stream, a joint that would pass `QD_MAX` slows every joint by the same factor, so the hand stays on its line (12-10 on
-the arm: clipped joint by joint from a near-straight elbow, it left the way down by 4-5 cm). It needs the door file
-the open saved, and the door not moved since. Its settings:
+the arm: clipped joint by joint from a near-straight elbow, it left the way down by 4-5 cm). Where the door is comes from the orchestrator's world state, read right before the close plans: the tapped microwave's
+`last_pose` (odom3d's box, in the scene camera's frame) through `get_world_state`, the median of up to 5 fresh poses. The
+door is built on it by a fixed calibration (`scene_door.py`, measured on seven opens' boxes with the door open against
+the door each open measured with the wrist camera), then put on the microwave's right side wall: a vertical plane in
+one look with the scene camera's depth, where the box says it is (the scene camera, right of the arm, sees that wall
+square on). Leave-one-out over those opens, RMS: the box alone 1.5 cm along the front, 0.9 cm out, 2.8 deg; on the
+wall 0.8 cm, 0.3 cm, 1.5 deg. Without depth, or a wall that puts the door more than 8 cm or 10 deg from the box, the
+box's door is used. Open as far as the push-open leaves it (100 deg, taken, not measured). No door file: the close works wherever the chair has
+been driven since the open. With no fresh microwave in the world state it refuses before anything moves (the mock uses a
+recorded one). The plan's clearances are the same as before. Its settings:
 
 | Setting        | Default  | Meaning                                                                          |
 | -------------- | -------- | -------------------------------------------------------------------------------- |
@@ -165,7 +173,7 @@ and the action ends at once, without waiting for Done. Every wait is bounded: Do
 most `NOTICE_TIMEOUT_S` (60 s; the result stands either way), a retry question at most `PROMPT_TIMEOUT_S` (600 s; then
 the refusal is returned as it is). An orchestrator cancel shows nothing more, whatever the run raises: the
 orchestrator has taken the UI back. A panel is re-sent only if the bridge dropped it. The UI is offered only the UI
-actions (`availability`); the direct `open` / `close` dry-run/execute API is unchanged.
+actions (`availability`), both always, whatever the world state says about the door; the direct `open` / `close` dry-run/execute API is unchanged.
 
 The engine uses the direct UI bridge API (`ctx.update_user_panel()` / `ctx.poll_ui_event()`; README, "UI (`ctx`)"),
 including the orchestrator-pushed execution token. `ui_bridge_node_name` (default `ui_bridge_node`) selects the bridge. No UI session means no panel; a
@@ -180,35 +188,35 @@ ROS parameters, declared with defaults under `params:` in the real fragment. A
 deployment sets one per robot with an `overrides:` entry in its profile; sheppy
 passes them as a params file.
 
-| Name                      | Default                              | Meaning                                                                                                                                                                     |
-| ------------------------- | ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `use_orchestrator`        | `true`                               | `false` runs standalone: no registration, drive it by CLI                                                                                                                   |
-| `mock`                    | `false`                              | `true` skips hardware (the mock alternative sets it)                                                                                                                        |
-| `allow_execute`           | `false`                              | `true` lets execute goals move the arm. Attended runs only                                                                                                                  |
-| `ui_bridge_node_name`     | `ui_bridge_node`                     | The UI bridge the UI buttons' panels go to (`/<name>/request_user_input`)                                                                                                   |
-| `data_dir`                | `/microwave_data`                    | Door file, grasp record, run logs, detection frames (a host volume)                                                                                                         |
-| `debug_files`             | `false`                              | Write the run logs, detection frames, `console.log`, dry-run `plan.json` and `placements.jsonl`. Off: only `door.json`                                                      |
-| `color_topic`             | `/wrist_camera/color/image_raw`      | Wrist colour image                                                                                                                                                          |
-| `camera_info_topic`       | `/wrist_camera/color/camera_info`    | Wrist camera intrinsics                                                                                                                                                     |
-| `depth_topic`             | `/wrist_camera/depth/image_rect_raw` | Wrist depth, aligned to colour (D405, OAK); the D435i needs `/wrist_camera/aligned_depth_to_color/image_raw`                                                                |
-| `camera_frame`            | `""`                                 | Camera optical frame; `""` = the colour image's frame_id                                                                                                                    |
-| `scene_color_topic`       | `/scene_camera/color/image_raw`      | Scene camera colour: without boxer, the door plane inside the scene segmenter's microwave box places the view pose and the wrist detection's crop                           |
-| `scene_camera_info_topic` | `/scene_camera/color/camera_info`    | Scene camera intrinsics                                                                                                                                                     |
-| `scene_depth_topic`       | `/scene_camera/depth/image_rect_raw` | Scene camera depth, aligned to colour                                                                                                                                       |
-| `scene_detections_topic`  | `/perception/object_detections`      | The scene segmenter's 2D boxes on the scene camera: the door is looked for inside its `box_class` box                                                                       |
-| `box_topic`               | `""`                                 | boxer's 3D boxes (`/perception/object_detections_3d`): view pose + crop to the microwave's box. `""` = the scene camera places the view pose and the crop                   |
-| `box_class`               | `microwave`                          | The `perception_class` of the box to use                                                                                                                                    |
-| `view_dists`              | `[0.30, 0.25, 0.35, 0.40]`           | View pose: camera distances out from the box's front face (m), in order                                                                                                     |
-| `view_heights`            | `[0.15, 0.20, 0.10, 0.25, 0.05]`     | View pose: camera heights above the box's middle (m), in order                                                                                                              |
-| `view_sides`              | `[0.10, 0.15, 0.05, 0.0]`            | View pose: offsets along the face away from the user (+y, m), tried first                                                                                                   |
-| `max_reach_m`             | `0.90`                               | How far out (m, arm base to the tool point, 12 cm past the flange) any goal and the swing may reach; the Gen3 is rated to 902 mm, and past ~0.90 the arm nears full stretch |
-| `grasp_max_reach_m`       | `0.915`                              | How far out (m, arm base to the grasp point) the grasp may be: the farthest point of the open, since the handle swings toward the arm. Raise it together with `max_reach_m` |
-| `plan_workers`            | `8`                                  | Forked processes the open's plan search (grasp tilts, arm configurations, swings) runs in; `1` searches in the node's own process. The plan picked is the same              |
-| `record_bag`              | `false`                              | Record a rosbag into each run's folder (skipped with under 5 GB free)                                                                                                       |
-| `bag_frame_hz`            | `0.5`                                | Camera frames a second in the bag, both cameras (~75 MB a minute)                                                                                                           |
-| `bag_max_mb`              | `300.0`                              | Past this the bag takes no more frames (TF still)                                                                                                                           |
-| `wrist_infra*_topic`      | `""`                                 | The wrist stereo pair (infra1/2 image + info) in the bag; any `""`: not recorded                                                                                            |
-| `*_contact_thresholds`    | `[16, 16, 12, 12, 7, 7, 4]`          | The arm driver's contact thresholds (N·m, joints 1..7) for `open_` and `close_`; `close_` has 8 on joint 6 (see Contact thresholds)                                         |
+| Name                      | Default                              | Meaning                                                                                                                                                                                           |
+| ------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `use_orchestrator`        | `true`                               | `false` runs standalone: no registration, drive it by CLI                                                                                                                                         |
+| `mock`                    | `false`                              | `true` skips hardware (the mock alternative sets it)                                                                                                                                              |
+| `allow_execute`           | `false`                              | `true` lets execute goals move the arm. Attended runs only                                                                                                                                        |
+| `ui_bridge_node_name`     | `ui_bridge_node`                     | The UI bridge the UI buttons' panels go to (`/<name>/request_user_input`)                                                                                                                         |
+| `data_dir`                | `/microwave_data`                    | Door file, grasp record, run logs, detection frames (a host volume)                                                                                                                               |
+| `debug_files`             | `false`                              | Write the run logs, detection frames, `console.log`, dry-run `plan.json` and `placements.jsonl`. Off: only `door.json`                                                                            |
+| `color_topic`             | `/wrist_camera/color/image_raw`      | Wrist colour image                                                                                                                                                                                |
+| `camera_info_topic`       | `/wrist_camera/color/camera_info`    | Wrist camera intrinsics                                                                                                                                                                           |
+| `depth_topic`             | `/wrist_camera/depth/image_rect_raw` | Wrist depth, aligned to colour (D405, OAK); the D435i needs `/wrist_camera/aligned_depth_to_color/image_raw`                                                                                      |
+| `camera_frame`            | `""`                                 | Camera optical frame; `""` = the colour image's frame_id                                                                                                                                          |
+| `scene_color_topic`       | `/scene_camera/color/image_raw`      | Scene camera colour: without boxer, the door plane inside the scene segmenter's microwave box places the view pose and the wrist detection's crop                                                 |
+| `scene_camera_info_topic` | `/scene_camera/color/camera_info`    | Scene camera intrinsics                                                                                                                                                                           |
+| `scene_depth_topic`       | `/scene_camera/depth/image_rect_raw` | Scene camera depth, aligned to colour                                                                                                                                                             |
+| `scene_detections_topic`  | `/perception/object_detections`      | The scene segmenter's 2D boxes on the scene camera: the door is looked for inside its `box_class` box                                                                                             |
+| `box_topic`               | `""`                                 | boxer's 3D boxes (`/perception/object_detections_3d`): view pose + crop to the microwave's box. `""` = the scene camera places the view pose and the crop                                         |
+| `box_class`               | `microwave`                          | The `perception_class` of the box to use                                                                                                                                                          |
+| `view_dists`              | `[0.30, 0.25, 0.35, 0.40]`           | View pose: camera distances out from the box's front face (m), in order                                                                                                                           |
+| `view_heights`            | `[0.15, 0.20, 0.10, 0.25, 0.05]`     | View pose: camera heights above the box's middle (m), in order                                                                                                                                    |
+| `view_sides`              | `[0.10, 0.15, 0.05, 0.0]`            | View pose: offsets along the face away from the user (+y, m), tried first                                                                                                                         |
+| `max_reach_m`             | `0.90`                               | How far out (m, arm base to the tool point, 12 cm past the flange) any goal and the swing may reach; the Gen3 is rated to 902 mm, and past ~0.90 the arm nears full stretch                       |
+| `grasp_max_reach_m`       | `0.915`                              | How far out (m, arm base to the grasp point) the grasp may be: the farthest point of the open, since the handle swings toward the arm. Raise it together with `max_reach_m`                       |
+| `plan_workers`            | `8`                                  | Forked processes the open's plan search (grasp tilts, arm configurations, swings) runs in; `1` searches in the node's own process. The plan picked is the same                                    |
+| `record_bag`              | `false`                              | Record a rosbag into each open's and close's run folder: cameras at `bag_frame_hz`, TF, the arm's state at 10 Hz, `/rosout` (this node from INFO, others from WARN). Skipped with under 5 GB free |
+| `bag_frame_hz`            | `0.5`                                | Camera frames a second in the bag, both cameras (~75 MB a minute)                                                                                                                                 |
+| `bag_max_mb`              | `300.0`                              | Past this the bag takes no more frames (TF still)                                                                                                                                                 |
+| `wrist_infra*_topic`      | `""`                                 | The wrist stereo pair (infra1/2 image + info) in the bag; any `""`: not recorded                                                                                                                  |
+| `*_contact_thresholds`    | `[16, 16, 12, 12, 7, 7, 4]`          | The arm driver's contact thresholds (N·m, joints 1..7) for `open_` and `close_`; `close_` has 8 on joint 6 (see Contact thresholds)                                                               |
 
 Per-rig constants that are not parameters yet, in `microwave/constants.py`: the park pose
 (`PARK_JOINTS`, hand-placed on the Jetson rig 2026-10-07), the grasp corrections (`GRIP_EXT`,

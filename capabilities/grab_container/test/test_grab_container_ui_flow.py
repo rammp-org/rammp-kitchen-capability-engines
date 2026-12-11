@@ -926,7 +926,7 @@ def test_direct_actions_stay_declared_and_the_tupperware_activates_the_engine(sc
     cap = scope["Capability"]
     assert {a.action_id for a in cap.actions} == {"grab", "park", "grab_from_table"}
     assert set(cap.perception_classes) == {"food_container", "food container"}
-    assert {a.action_id: a.label for a in cap.actions}["grab_from_table"] == "Grab from Table"
+    assert {a.action_id: a.label for a in cap.actions}["grab_from_table"] == "Grab Container from Table"
 
 
 # -- the words -----------------------------------------------------------------------------------------------------

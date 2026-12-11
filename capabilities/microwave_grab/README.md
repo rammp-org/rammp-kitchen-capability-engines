@@ -8,7 +8,7 @@ Python package.
 
 The ROS package, node and engine id are `microwave_grab`. Its topics use
 `/microwave_grab/` and its default state directory is `/config/microwave_grab`.
-The UI action `retrieve` (Grab) executes `take_out`; direct `take_out`
+The UI action `pick_from_microwave` (Pick From Microwave) executes `take_out`; direct `take_out`
 goals support dry runs. The placement action remains available only through direct goals, with no placement UI button.
 
 ```bash
@@ -16,7 +16,7 @@ colcon build --packages-up-to microwave_grab
 ros2 launch microwave_grab microwave_grab.launch.py use_orchestrator:=false mock:=true
 make build CAP=microwave_grab
 make smoke CAP=microwave_grab
-make action CAP=microwave_grab ACTION=retrieve
+make action CAP=microwave_grab ACTION=pick_from_microwave
 make action CAP=microwave_grab ACTION=take_out PARAMS='{"execute": false}'
 ```
 
@@ -44,16 +44,48 @@ these fragment parameters still uses the node's own defaults.
 ## Docking for microwave take-out
 
 With the cavity model and dock check enabled, take-out checks the scene-camera
-fit before asking the arm to move or sending obstacles to the planner. If the
-chair starts outside the zone, the panel updates its instruction while you
-drive, for example “Move the chair to the right, about 50 cm.” Once the dock is
-steady it asks “Ready. Take out the container?” Press **Take out** and hold
-still for a fresh fit, or press **Stop** to cancel. A chair already inside the
-zone on the first steady fit proceeds directly. Live line-up reads
-`/base/odom` to confirm the chair has stopped, including during the final fit.
-If odometry is missing or stale, the guide checks at least three consecutive
-camera fits over at least six seconds for motion. Fit deadlines and readiness
-freshness follow the observed detector cadence.
+fit before asking the arm to move or sending obstacles to the planner. A chair
+already inside the zone on the first steady fit proceeds directly.
+
+**On the touchscreen (Pick From Microwave), outside the zone, the floor box
+shows where to park** (`dock_line_up.py`, `ui_line_up`, on by default). It is
+ramms_ui_tools' floor box, as the microwave opener's line-up and the manual
+pick's back-up use: the scene camera with a yellow box on the floor where the
+chair should stand, a map from above, and the moves in words. The opening is
+fixed in odom from a one-frame first fit (the box shows about 3 s after the
+press, not after a 3-frame fit); after that only the chair's odometry moves
+the chair against the box, so the picture follows the driving without waiting
+for SAM3. The words steer the opening to the capability's own target, 0.955 m
+ahead and 10 cm right of arm_mount, square (`dock_zone.TARGET`), but parked
+means anywhere in the zone the take-out planned from in the twin
+(`dock_zone.ZONE`: 0.925–1.0 m ahead, 5–25 cm right, ±5°; ParkModel's
+region, as the fridge open's), and the box drawn covers that zone. Parked, the
+panel offers **Take out**. While the box is up, a one-frame scene fit is taken
+in the background each time the chair stops somewhere new
+(`dock_line_up.Prefetch`), so a press goes on at once with the fit taken where
+the chair now is; only if the chair moved since does it take one frame then
+(about 3 s). The take-out goes on if that fit is inside the zone; otherwise the
+box is fixed again from it and the guide goes on. On 12-11 the press waited for
+a 3-frame fit (10 s) and was refused for odometry jitter, twice. Not parked,
+the same button reads **Take out anyway**, as the other guides' "Open anyway":
+a press goes on from the fit wherever the chair is, and the take-out's own
+planning and clearance checks refuse before moving if it can't be done from
+there. The check after a press runs under the Stop watcher, so Stop works
+there too (on 12-11 a Stop then was lost). It gives up after `line_up_timeout_s` (300 s) with nothing moved.
+
+**The joystick drives while it shows.** The engine declares the base and asks
+for its manual mode (`self.base.request_mode("manual")`) before the box shows,
+also before the manual pick's back-up: the orchestrator puts the base in IDLE
+after every action, so a retry after a refusal would otherwise find the chair
+unable to drive. Nothing in this engine drives the base.
+
+Without the floor box (no UI session, `ui_line_up: false`, or no odom TF), the
+older text guide runs for `dock_line_up_s`: the panel updates its instruction
+while you drive, for example “Move the chair to the right, about 50 cm.”, then
+asks “Ready. Take out the container?” Live line-up reads `/base/odom` to
+confirm the chair has stopped, including during the final fit. If odometry is
+missing or stale, the guide checks at least three consecutive camera fits over
+at least six seconds for motion.
 
 For a lateral miss over 15 cm, the deployment guide asks the operator to
 back up 17 cm beyond the far depth bound before turning or moving sideways.
@@ -61,11 +93,11 @@ Stop after each instruction so the guide can use a fresh fit. Set
 `dock_back_up_m` to zero to disable the retreat instruction.
 
 A standalone goal logs the same instructions and proceeds automatically after
-the dock is inside and steady, followed by a fresh fit. The
-node default line-up budget is 20 seconds; the real fragment gives 90 s. Set `dock_line_up_s` to `0.0` for a
-recoverable one-shot refusal, or set `dock_check` to `false` to record the
-pose and advice and continue. The deployment fragments supply the three bounds.
-Set them as double arrays for a standalone real run.
+the dock is inside and steady, followed by a fresh fit, for `dock_line_up_s`
+(node default 20 s). Set `dock_line_up_s` to `0.0` for a recoverable one-shot
+refusal there, or set `dock_check` to `false` to record the pose and advice and
+continue. The deployment fragments supply the three bounds. Set them as double
+arrays for a standalone real run.
 
 The capability records the pose, signed margins and guidance in the log,
 `last_dock.json` (with `debug_files`) and the run record (with `record_bag`). A planner refusal inside the zone says
@@ -224,11 +256,14 @@ it, the wrist camera looking at the tupperware from about 0.4-0.5 m, the gripper
 scene camera nor a model of the oven: the grasp comes from the detected mask and filtered wrist depth, the line in
 from the hand's own heading.
 
-1. **Detect** (`rim_detection.detect_container`; the filename is historical). The default `sam3`
-   detector queries `container_prompt` and selects the highest-scoring container mask.
-   Set `container_detector: brim_yolo` to use grab_container's fine-tuned YOLO segmentation
-   weights. YOLO runs on upright RGB-D pairs and selects the highest-scoring brim above
-   the 0.50 cutoff. `rim_frames` (3), `rim_mask_iou` (0.85) and `rim_timeout_s` (60 s) apply to both.
+1. **Detect** (`rim_detection.detect_container`; the filename is historical) with grab_container's
+   fine-tuned brim YOLO segmentation, always: `container_detector` is ignored (a deployment's `sam3` logs a
+   warning at start-up). SAM3 found no container on the wrist view on 12-10, and its whole-container mask gives no
+   brim height. YOLO runs on upright RGB-D pairs and selects the highest-scoring brim above
+   the 0.50 cutoff. `rim_frames` (3), `rim_mask_iou` (0.85) and `rim_timeout_s` (20 s) apply; 25 frames in a row
+   without a brim end the look sooner, and a brim height that disagrees drops the oldest frames of the streak, not
+   all of them. YOLO needs the GPU (`runtime: nvidia`): 0.13 s per frame on the Orin's GPU, 3.2 s on its CPU
+   (12-10). The node logs the device and the time per frame when it warms the model at start-up, and warns on the CPU.
    Every container mask must agree with every earlier mask in the consecutive-frame streak.
    Disagreement or a failed detection resets that streak. Within each mask, average the 50
    nearest locally consistent valid depth pixels (finite and strictly between 0.2 and 2 m), transformed into
@@ -282,7 +317,7 @@ view of the container and enough locally consistent depth samples inside its mas
 The UI is offered one action, running the whole grab with fixed params (details in
 [docs/interface.md](docs/interface.md), "Orchestrator interface"):
 
-- `retrieve`, **Grab** (on a tap of the microwave, class `microwave`):
+- `pick_from_microwave`, **Grab** (on a tap of the microwave, class `microwave`):
   `take_out` from `take_home_joints`, executing.
 
 A microwave or fridge tap offers nothing from this capability. `take_out` with `"site": "fridge"` (the fridge's viewing pose,
@@ -304,7 +339,7 @@ interface package is pinned in the Dockerfile; native builds need
 returned as the recoverable error it is.
 
 ```bash
-make action CAP=microwave_grab ACTION=retrieve
+make action CAP=microwave_grab ACTION=pick_from_microwave
 ```
 
 For the four-terminal Unreal panel demo, keep the UI bridge and orchestrator
@@ -315,7 +350,7 @@ replace the counter launch with:
 ros2 launch microwave_grab microwave_grab.launch.py mock:=true state_dir:="$HOME/.microwave_grab"
 ```
 
-Select **microwave_1 → Grab** in Unreal. Mock mode
+Select **microwave_1 → Pick From Microwave** in Unreal. Mock mode
 shows completion without planning or moving the arm; it does not simulate HOME
 planning failure. Real retrieval requires the arm driver, cuRobo, wrist camera,
 TF and SAM3 stack in addition to these four demo terminals.
@@ -360,11 +395,13 @@ All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 | ---------------------------------------------------------- | -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `allow_execute`                                            | false                                        | true lets `execute` goals move the arm (attended runs only)                                                                                                                        |
 | `dock_check`                                               | `true`                                       | Refuse take-out outside the zone. Disable to record guidance and continue.                                                                                                         |
-| `dock_line_up_s`                                           | `20.0`                                       | Time budget in seconds for live docking. Set to zero for a one-shot refusal.                                                                                                       |
+| `ui_line_up`                                               | `true`                                       | Outside the zone, the touchscreen's floor box shows where to park while the joystick drives (base: manual).                                                                        |
+| `line_up_timeout_s`                                        | `300.0`                                      | The floor box gives up after this long (s), nothing moved.                                                                                                                         |
+| `dock_line_up_s`                                           | `20.0`                                       | The text guide's time budget (s), without the floor box. Zero: a one-shot refusal there.                                                                                           |
 | `dock_back_up_m`                                           | `0.17` (fragment)                            | Extra depth beyond the far bound before moving sideways if over 15 cm out. Zero disables.                                                                                          |
-| `dock_depth_m`                                             | deployment fragment                          | Inclusive \[min, max\] for opening centre x in arm_mount (m).                                                                                                                      |
-| `dock_lateral_m`                                           | deployment fragment                          | Inclusive \[min, max\] for opening centre y in arm_mount (m), positive to the left.                                                                                                |
-| `dock_yaw_deg`                                             | deployment fragment                          | Inclusive \[min, max\] for the inward axis heading in arm_mount (deg), positive toward +y.                                                                                         |
+| `dock_depth_m`                                             | ignored (warned if set)                      | The dock zone is built in: `dock_zone.ZONE`, opening centre ahead of arm_mount.                                                                                                    |
+| `dock_lateral_m`                                           | ignored (warned if set)                      | The dock zone is built in: `dock_zone.ZONE`, opening centre left of arm_mount.                                                                                                     |
+| `dock_yaw_deg`                                             | ignored (warned if set)                      | The dock zone is built in: `dock_zone.ZONE`, inward heading in arm_mount.                                                                                                          |
 | `frames`                                                   | 3                                            | locate: most of this many consecutive detected frames must agree                                                                                                                   |
 | `agree_m`, `agree_deg`                                     | 0.01, 2.0                                    | ... within this of their median                                                                                                                                                    |
 | `timeout_s`                                                | 20.0                                         | locate (with the "microwave" frame): give up after this                                                                                                                            |
@@ -385,11 +422,11 @@ All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 | `debug_files`                                              | false                                        | true: the diagnostic files (`plans/`, `last_*.json`, `descents/`); false: only those an action reads back                                                                          |
 | `take_approach_speed_scale`                                | `0.3`                                        | take_out: fraction of cuRobo approach speed, finite and in (0, 1\]                                                                                                                 |
 | `wrist_topics`                                             | the wrist camera's colour, depth, info       | take_out: the camera the rim is found on                                                                                                                                           |
-| `container_detector`, `brim_model_path`                    | `sam3`, empty                                | take-out detector (`sam3` or `brim_yolo`) and optional path to its weights                                                                                                         |
+| `container_detector`, `brim_model_path`                    | `brim_yolo`, empty                           | ignored: the take-out always uses the brim model (it measures the brim's height); optional path to its weights                                                                     |
 | `brim_engine_dir`                                          | `/config/microwave_grab/engines`             | `brim_yolo` runs the TensorRT engine built from the weights into this directory (see below), else the weights on torch; empty: torch                                               |
 | `container_prompt`                                         | food container together with its blue sleeve | take_out: SAM3 prompt                                                                                                                                                              |
 | `sam3_threshold`                                           | 0.5                                          | take_out: SAM3's score threshold                                                                                                                                                   |
-| `rim_frames`, `rim_mask_iou`, `rim_timeout_s`              | 3, 0.85, 60.0                                | take_out: consecutive frames whose masks overlap this much, at most this long                                                                                                      |
+| `rim_frames`, `rim_mask_iou`, `rim_timeout_s`              | 3, 0.85, 20.0                                | take_out: consecutive frames whose masks overlap this much, at most this long; 25 frames in a row without a brim end it sooner                                                     |
 | `grasp_depth`, `grasp_up`                                  | -0.05, 0.035                                 | take_out: the tool frame this far (m) along the heading (- = short of it) and above the rim point                                                                                  |
 | `reach_in`                                                 | 0.25                                         | take_out: the pre-grasp pose this far back (m): the line in's length                                                                                                               |
 | `grip_open`                                                | 0.0                                          | take_out: the gripper's opening for the reach in (0 = fully open)                                                                                                                  |
@@ -439,11 +476,40 @@ Then average the nearest 50 surviving samples per frame, refusing fewer than 50.
 The existing three-frame pairwise mask-IoU agreement and frame-point averaging remain unchanged.
 The overlay displays exactly the filtered samples used by the estimator.
 
+## The grasp on the UI
+
+A Pick From Microwave press shows the wrist camera on the UI's overlay from the look
+at the view pose until the take-out ends (`grasp_view.py`, `grasp_view: true`).
+It draws the container's outline (the measured brim points, `brim_yolo` only),
+then the planned grasp: the 2F-85 at the grasp pose with its fingertips at the
+reach in's opening, a crosshair on the grasp point and an arrow along the line
+in. Each frame is projected with the wrist camera's pose at its stamp and turned
+upright as the hand rolls; from the lift on only the title shows. Read-only:
+nothing it draws changes the detection, the plan or a command.
+
 ## Fitted-cavity grasp and lift
 
-For take-out with the fitted cavity, `cavity_brim_height_m` sets the tool's
-height above the fitted glass. The wrist point provides the horizontal grasp
-location and must agree with that height within `cavity_brim_tol`. The
+For take-out with the fitted cavity, the tool goes to the brim's height the
+wrist camera measures (`cavity_brim_source: measured`, `brim_yolo` only): the
+median arm_mount height of every brim-mask pixel that passes the depth check
+(`rim_detection.brim_height`, as grab_container's ring fit takes it), each frame
+of the agreeing streak within 1 cm of their median, plus `cavity_brim_offset_m`.
+On the 12-06 wrist frames (7 take-outs, 0.73 m away) the brim mask had depth on
+about 85% of its pixels and a frame's height varied by under 1 mm. Without a
+measurement (SAM3, too little depth) or with `cavity_brim_source: model`, the
+tool goes to `cavity_brim_height_m` above the fitted glass, as before. Either
+height must be within `cavity_brim_tol` of that model height. Before that,
+the cavity model is moved to the glass the wrist camera measures round the
+container (`rim_detection.glass_height`: the lowest dense layer of depth within
+one brim width of the brim mask, 3 cm or more under the brim), superseding
+`cavity_height_offset_m`; more than `cavity_glass_tol` (5 cm) from the scene
+fit is refused. On 12-11 the wrist put the glass 1.6 cm above the robot's
+offset fit (0.2344 m against 0.2184 m) and the brim 8.5 cm above the glass, so
+the model's brim was 4.1 cm off and the take-out refused; anchored, the brim is
+2.5 cm off and the grasp is accepted (`data` replay of that run). A brim just
+outside the band where the hand fits puts the tool at the band's edge when the
+brim still sits 1 cm inside the fingertips there (`tool_minus_brim_m`). The wrist point
+provides the horizontal grasp location. The
 `cavity_pitch_deg` parameter sets nose-down insertion pitch. After close,
 `cavity_lift_pitch_deg` sets the relative nose-up turn during the rise. The
 lift is planned again from the measured joints where the reach in stopped,
@@ -496,7 +562,7 @@ the recorded pre-close joints to predict the unloaded pose.
 ## Per-run recording
 
 `record_bag` defaults to `false` (both fragments too: no recording on the robot's disk in a demo). With `true`, for place, take-out, dry runs and mock runs, each
-accepted action (each press of the UI's Grab too) creates
+accepted action (each press of the UI's Pick From Microwave too) creates
 `state_dir/runs/<action>_<UTC timestamp>_<unique id>/`. The existing `state_dir` volume
 keeps it across container restarts. A successful result includes `bag_path` and
 `recording_errors`; failed runs log their bag path before behavior begins.
@@ -511,9 +577,13 @@ keeps it across container restarts. A successful result includes `bag_path` and
 `files/` holds, for a take-out: `cavity_locate` (the scene camera's cavity fit and the
 frame it used: depth in metres, SAM3's mask, K, camera pose), `last_microwave_scene`
 (the true-size boxes sent to the planner), `container` (the wrist
-detection: point, per-frame points and depths, mask IoU, rejections), `cavity_grasp`
-(the grasp-height record also logged as "cavity grasp: ..."), `last_cavity_obstacles`
-(the compensated cavity that replaces them in the planner), then the plan and
+detection: point, per-frame points and depths, mask IoU, rejections, the measured brim
+height and its outline, and every agreeing frame's mask, depth in metres and camera pose
+with the wrist K, so the height can be recomputed offline), `cavity_grasp` (the
+grasp-height record also logged as "cavity grasp: ...", with `brim_source`),
+`last_cavity_obstacles` (the compensated cavity that replaces them in the planner),
+`grasp` (the grasp pose, pre-grasp and fingertip opening the UI's grasp view draws, to
+re-draw it on the bag's wrist frames), then the plan and
 clearance records as `_save` writes them. A refusal keeps everything saved up to it.
 
 | Parameter      | Default | Meaning                                                                  |
