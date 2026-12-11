@@ -28,17 +28,17 @@ def _places(where):
             "opening": f"{the}'s opening",
             "out": f"back out of {the}",
             "ahead": f"Move the wheelchair so {the} is straight ahead and within reach.",
-            "seen": f"Make sure the container is in {the}, near the front, and in view of the wrist camera.",
+            "seen": f"Make sure the container is in {the}, near the front, and in view of the arm camera.",
             "nearer": f"Move the container nearer the front middle of {the}, or the wheelchair closer.",
         }
     return {
         "in": "",
-        "front": "in front of the tupperware",
-        "opening": "the tupperware",
-        "out": "back from the tupperware",
-        "ahead": "Move the wheelchair so the tupperware is within reach.",
-        "seen": "Make sure the tupperware is in view of the wrist camera.",
-        "nearer": "Move the tupperware or the wheelchair closer.",
+        "front": "in front of the container",
+        "opening": "the container",
+        "out": "back",
+        "ahead": "Move the wheelchair so the container is within reach.",
+        "seen": "Make sure the container is in view of the arm camera.",
+        "nearer": "Move the container or the wheelchair closer.",
     }
 
 
@@ -59,27 +59,45 @@ def reason(raw, where="microwave"):
         (
             r"from the microwave ready pose: run",
             lambda m: (
-                "The arm isn't reaching out for the microwave.",
-                "Run Manual Place in Microwave again.",
+                "The arm isn't in position for the microwave, so it didn't move.",
+                "Start Place in Microwave again.",
             ),
         ),
         (
             r"on the way home, the container placed",
-            lambda m: ("The tupperware is placed, but the arm couldn't go home.", "Move the arm clear by hand."),
+            lambda m: (
+                "The container is down, but the arm couldn't get home.",
+                "Ask the operator to move the arm.",
+            ),
         ),
         (
             r"without it standing on anything",
             lambda m: (
-                "The container didn't touch the bottom of the microwave, so the hand didn't let go.",
-                "Check that it's inside the microwave.",
+                "The arm didn't feel anything under the container, so it didn't let go.",
+                "Check that it is inside the microwave, then start Place in Microwave again.",
             ),
         ),
         (
             r"microwave ready pose",
             lambda m: (
-                "The arm didn't get to where the microwave is reached from.",
-                "Try Manual Place in Microwave again.",
+                "The arm couldn't get into position for the microwave.",
+                "Start Place in Microwave again.",
             ),
+        ),
+        (
+            r"can't go straight down",
+            lambda m: ("The arm can't lower the container from here.", "Start Place in Microwave again."),
+        ),
+        (
+            r"force [\d.]+ N off its start",
+            lambda m: (
+                "The arm felt something in its way and stopped.",
+                "Check what the container is touching.",
+            ),
+        ),
+        (
+            r"force is not a number",
+            lambda m: ("The arm can't feel what it is touching, so it stopped.", "Ask the operator for help."),
         ),
         # before anything moved: setup, perception, planning
         (
@@ -129,13 +147,13 @@ def reason(raw, where="microwave"):
         (
             r"the container not seen in (\d+) agreeing frames within ([\d.]+) s \((\d+) tries",
             lambda m: (
-                f"The wrist camera couldn't find the container{at['in']} ({m[3]} tries in {m[2]} s).",
+                f"The arm camera couldn't find the container{at['in']} ({m[3]} tries in {m[2]} s).",
                 at["seen"],
             ),
         ),
         (
             r"no wrist camera_info|wrist depth \S+ px",
-            lambda m: ("The wrist camera isn't sending usable images.", "Check that the wrist camera is running."),
+            lambda m: ("The arm camera isn't sending images.", "Ask the operator to check it."),
         ),
         (
             r"scene depth encoding|SAM3's mask is \S+ px",
@@ -180,8 +198,7 @@ def reason(raw, where="microwave"):
             ),
         ),
         (
-            r"the line in ends ([\d.]+) cm / ([\d.]+) deg off the grasp|the arm can't go straight (\d+) cm of (\d+)|"
-            r"can't go straight down",
+            r"the line in ends ([\d.]+) cm / ([\d.]+) deg off the grasp|the arm can't go straight (\d+) cm of (\d+)",
             lambda m: (
                 "The arm can't reach straight in to the container from here.",
                 at["nearer"],
@@ -241,7 +258,10 @@ def reason(raw, where="microwave"):
         ),
         (
             r"the gripper only opened to ([\d.]+)",
-            lambda m: (f"The gripper only opened part way ({m[1]}), so the hand didn't back out.", None),
+            lambda m: (
+                "The gripper opened only partway, so the arm stayed where it is.",
+                "Ask the operator for help.",
+            ),
         ),
         (
             r"the gripper only closed to ([\d.]+)",
@@ -302,10 +322,7 @@ def unexpected(error, hand=""):
 
 
 def disabled(title):
-    return (
-        f"{title} is turned off: this robot's microwave_place capability was started with arm motion off. An "
-        "operator has to restart it with arm motion on, for a supervised run."
-    )
+    return f"{title} is turned off on this robot. Ask the operator to turn it on."
 
 
 def fridge_unmodeled(title):

@@ -294,7 +294,7 @@ def tapped(view, event, snap=TAP_SNAP_M):
         u, v = (float(x) for x in event["tap_point"])
         w_img, h_img = (float(x) for x in event["image_size"])
     except (KeyError, TypeError, ValueError):
-        return None, "the tap came without a point on the picture"
+        return None, "that tap didn't register"
     stream = event.get("stream_id", OVERLAY_STREAM)
     if stream == OVERLAY_STREAM:  # the picture's virtual camera (fuse step 5): f, centred, square pixels
         w, h = view.size
@@ -305,7 +305,7 @@ def tapped(view, event, snap=TAP_SNAP_M):
         u, v = u * w / w_img, v * h / h_img
         ray, eye = T[:3, :3] @ np.array([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], 1.0]), T[:3, 3]
     else:
-        return None, f"a tap on {stream!r}, which the picker doesn't read: tap the table's picture"
+        return None, "the robot can't use a tap on that picture"
     a, b, c = view.plane  # z = a x + b y + c: where eye + s ray meets it
     denom = ray[2] - a * ray[0] - b * ray[1]
     if abs(denom) < 1e-9:
@@ -321,7 +321,7 @@ def tapped(view, event, snap=TAP_SNAP_M):
         if d[k] <= 0.08:
             ox, oy = ok_spots[k]  # unrounded, as the offered spot
             return dict(x=ox, y=oy, z=float(spots.plane_z(view.plane, ox, oy))), ""
-        return None, "the arm can only put it down at the green spot (checked from where it is now): tap that"
+        return None, "the arm can only reach the green spot"
     ij = np.floor((np.array([x, y]) - view.lo) / view.cell).astype(int)
     inside = (ij >= 0).all() and ij[0] < view.free.shape[0] and ij[1] < view.free.shape[1]
     r = int(np.ceil(snap / view.cell))
@@ -341,7 +341,7 @@ def tapped(view, event, snap=TAP_SNAP_M):
         k = max(1, int(np.ceil(0.03 / view.cell)))  # on something standing on the table, or right beside it
         near = view.obstacles[max(ij[0] - k, 0) : ij[0] + k + 1, max(ij[1] - k, 0) : ij[1] + k + 1]
         if view.table[ij[0], ij[1]] or near.any():
-            return None, "the container doesn't fit there (green is where it fits)"
+            return None, "the container doesn't fit there"
     return None, "that tap isn't on the table"
 
 

@@ -263,35 +263,39 @@ CONTAINER_CLASSES = ["food_container", "food container"]
 # class it is offered. The grab is offered on the tupperware itself and runs take_out from take_home_joints (wherever
 # that viewing pose looks); the fridge site stays a direct take_out goal, not a button.
 UI_ACTIONS = {
-    "retrieve": ("take_out", "Grab Tupperware", {"execute": True}, CONTAINER_CLASSES),
+    "retrieve": ("take_out", "Grab Container from Microwave", {"execute": True}, CONTAINER_CLASSES),
     # get_ready first, then this (_ui_run)
-    "manual_place_in_microwave": ("set_down", "Manual Place in Microwave", {"execute": True}, ["microwave"]),
+    "manual_place_in_microwave": ("set_down", "Place in Microwave", {"execute": True}, ["microwave"]),
 }
 UI_TITLE = {
-    "retrieve": "Grab tupperware",
+    "retrieve": "Grab container from microwave",
     "manual_place_in_microwave": "Place in microwave",
 }
+UI_FAILED_TITLE = {
+    "retrieve": "Couldn't grab the container",
+    "manual_place_in_microwave": "Couldn't place the container",
+}
 UI_MOVING = {
-    "retrieve": "Grabbing the tupperware: the arm is moving.",
-    "get_ready": "The arm is reaching out in front with the tupperware. Keep clear, and don't drive.",
-    "manual_place_in_microwave": "Lowering the tupperware until it touches, then letting go. Don't drive.",
+    "retrieve": "Grabbing the container. The arm is moving.",
+    "get_ready": "The arm is reaching out with the container. Keep clear and don't drive.",
+    "manual_place_in_microwave": "Lowering the container, then letting go. Don't drive.",
 }
 UI_TEST_MOVING = "Touchscreen route test running. No robot motion will be commanded."
 UI_DONE = {
-    "retrieve": "Holding the tupperware.",
-    "manual_place_in_microwave": "Tupperware placed in the microwave. Drive straight back, slowly.",
+    "retrieve": "Done. Check that the gripper is holding the container.",
+    "manual_place_in_microwave": (
+        "The container is down. The arm may still be inside the microwave, so drive straight back, slowly."
+    ),
 }
-UI_DONE_RETRACTED = "Tupperware placed in the microwave. The arm is home."
+UI_DONE_RETRACTED = "Done. The container is down and the arm is home."
 UI_TEST_DONE = "Touchscreen test passed: request reached microwave_place. No placement was performed."
-UI_RETRY = {"retrieve": "Grab Tupperware", "manual_place_in_microwave": "Try Again"}
+UI_RETRY = {"retrieve": "Grab Container", "manual_place_in_microwave": "Try Again"}
 # the manual place's two questions: the path out in front, then the drive in
 CLEAR = {"button_id": "clear", "label": "Path is clear"}
-UI_ASK_CLEAR = "The arm will reach out in front of the chair with the tupperware. Is the path clear?"
+UI_ASK_CLEAR = "The arm will reach out in front of you with the container. Is the path clear?"
 PLACE_NOW = {"button_id": "place", "label": "Place"}
-UI_ASK_DRIVE_IN = (
-    "Drive the tupperware into the microwave and stop. Then tap Place: the arm lowers it until it touches, and lets go."
-)
-UI_OUT_FRONT = "The arm is out in front of the chair, holding the tupperware."
+UI_ASK_DRIVE_IN = "Drive the container into the microwave and stop. Then press Place. The arm will lower it and let go."
+UI_OUT_FRONT = "The arm is out in front of you, holding the container."
 BEAT_S = 20.0  # ctx.progress while waiting on the user: the orchestrator cancels a run silent for 120 s
 # error codes a UI action offers again (when not "STOPPED ..."): checks that refused before the arm started
 UI_RETRYABLE = ("refused", "home_failed", "recording")
@@ -426,12 +430,12 @@ def _hand_note(action_id, phase, site="microwave"):
     where = "fridge" if site == "fridge" else "microwave"
     if action_id == "take_out" and site == "any":  # the UI's one grab: wherever the tupperware is
         notes = {
-            "reach": "The open hand is at the tupperware; nothing is held.",
-            "close": "The gripper was closing on the tupperware: it may be holding it.",
-            "lift": "The hand is holding the tupperware where it stood.",
-            "retract": "The hand is holding the tupperware, part way back from where it stood.",
+            "reach": "The gripper is open at the container. It isn't holding anything.",
+            "close": "The gripper was closing. It may be holding the container.",
+            "lift": "The gripper is holding the container.",
+            "retract": "The gripper is holding the container, part way back.",
         }
-        return notes.get(phase, "Nothing has been grasped.")
+        return notes.get(phase, "Nothing was picked up.")
     if action_id == "take_out":
         notes = {
             "reach": f"The open hand is in the {where}; nothing is held.",
@@ -439,17 +443,17 @@ def _hand_note(action_id, phase, site="microwave"):
             "lift": f"The hand is holding the container in the {where}.",
             "retract": f"The hand is holding the container, part way out of the {where}.",
         }
-        return notes.get(phase, "Nothing has been grasped.")
+        return notes.get(phase, "Nothing was picked up.")
     notes = {
         "approach": "The hand is holding the container, at or in the microwave's opening.",
-        "lower": "The hand is holding the container in the microwave.",
-        "open": "The container is on the turntable; the gripper may be open, still in the microwave.",
-        "back_out": "The container is in the microwave; the open hand is waiting for you to back out.",
-        "retract": "The container is in the microwave; the empty arm stopped on the way home.",
+        "lower": "The gripper is still holding the container.",
+        "open": "The gripper was opening in the microwave. It may still be holding the container.",
+        "back_out": "The container is down and the gripper is open. Drive straight back, slowly.",
+        "retract": "The container is down. The empty arm stopped on its way home.",
         "tilt": "The gripper is open in the microwave; the container is on the turntable.",
         "back-out": "The container is in the microwave; the open hand is part way out.",
     }
-    return notes.get(phase, "The hand is still holding the container.")
+    return notes.get(phase, "The gripper is still holding the container.")
 
 
 @contextmanager
@@ -655,7 +659,7 @@ class Capability(CapabilityEngine):
     def _ui_step(self, ui, ctx, ui_id, action_id, params, site, moving):
         """`action_id` under ui's Stop panel, offering it again after a recoverable refusal before the arm started (not
         set_down: off the ready pose, its settings or no line down, it would refuse the same again)."""
-        title = UI_TITLE[ui_id]
+        failed = UI_FAILED_TITLE[ui_id]
 
         def run(run_ctx):
             result = self.execute(action_id, dict(params), run_ctx)
@@ -678,21 +682,22 @@ class Capability(CapabilityEngine):
                 message = _site_words(str(error), site)
                 hand = _hand_note(action_id, run_ctx.phase, site)
                 if error.error_code == "arm_error":
-                    ui.error(ui_text.unexpected(error.__cause__, hand))
+                    ui.error(ui_text.unexpected(error.__cause__, hand), title=failed)
                     raise
                 retryable = error.recoverable and error.error_code in UI_RETRYABLE and action_id != "set_down"
                 if retryable and not message.startswith("STOPPED"):
                     ctx.progress("waiting", 0.0, "Waiting for your answer", pausable=False)
                     ask, label = ui_text.retry(str(error), site), UI_RETRY[ui_id]
-                    if ui.retry(ask, label, title=f"{title}: not done", timeout_s=RETRY_WAIT_S):
+                    if ui.retry(ask, label, title=failed, timeout_s=RETRY_WAIT_S):
                         continue
                     raise  # no UI session, no answer in time
-                ui.error(ui_text.failure(str(error), site, hand))
+                ui.error(ui_text.failure(str(error), site, hand), title=failed)
                 raise
             except Exception as error:  # Cancelled, a bug
                 self.get_logger().error(f"{ui_id}: {error!r}")
                 if not (ui.user_stopped or ctx.cancelled()):
-                    ui.error(ui_text.unexpected(error, _hand_note(action_id, run_ctx.phase, site)))
+                    hand = _hand_note(action_id, run_ctx.phase, site)
+                    ui.error(ui_text.unexpected(error, hand), title=failed)
                 raise
 
     def _ask(self, ui, ctx, message, button, left):
@@ -705,7 +710,7 @@ class Capability(CapabilityEngine):
             ctx.progress("wait", 0.0, f"waiting for {button['label']} on the UI", pausable=False)
             if ui._wait({button["button_id"]}, BEAT_S) == button["button_id"]:
                 return
-        ui.error(f"No {button['label']} tap in {PROMPT_TIMEOUT_S / 60:.0f} minutes. {left}")
+        ui.error(f"Nobody pressed {button['label']} for {PROMPT_TIMEOUT_S / 60:.0f} minutes, so the task ended. {left}")
         raise EngineError(
             "no_answer", f"no {button['label']} within {PROMPT_TIMEOUT_S:.0f} s. {left}", recoverable=True
         )

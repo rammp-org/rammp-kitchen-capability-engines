@@ -68,10 +68,10 @@ The planner deployment supplies the robot collision scene.
 The UI is offered two one-press actions (`availability()` returns only these; the orchestrator sends no
 params). Each runs a whole action with fixed params under `capability_ui.RunUI` (`shared/capability_ui`):
 
-| Action id                   | Button                      | Offered on a tap of                                 | Runs                                                   |
-| --------------------------- | --------------------------- | --------------------------------------------------- | ------------------------------------------------------ |
-| `retrieve`                  | "Grab Tupperware"           | the tupperware: `food_container` / `food container` | `take_out` `{"execute": true}`                         |
-| `manual_place_in_microwave` | "Manual Place in Microwave" | `microwave`                                         | `get_ready`, then `set_down`, each `{"execute": true}` |
+| Action id                   | Button                          | Offered on a tap of                                 | Runs                                                   |
+| --------------------------- | ------------------------------- | --------------------------------------------------- | ------------------------------------------------------ |
+| `retrieve`                  | "Grab Container from Microwave" | the tupperware: `food_container` / `food container` | `take_out` `{"execute": true}`                         |
+| `manual_place_in_microwave` | "Place in Microwave"            | `microwave`                                         | `get_ready`, then `set_down`, each `{"execute": true}` |
 
 The manual place asks "Path is clear?" before `get_ready`, then waits for the user to drive the container into the
 microwave and tap **Place** before `set_down`. Each question has Stop (a Stop on the second says the arm is out in front,
@@ -101,7 +101,7 @@ Every UI action, in `execute()`:
   hand was left holding (from the run's last progress phase, e.g. "The hand is holding the container in the
   microwave.").
 - A recoverable refusal (`refused`, `home_failed`, `recording`): the reason, with the same action again (button
-  `retry`, labelled Grab Tupperware / Try Again; in the manual place only `get_ready` is offered again: `set_down` would refuse the same again, so it is shown with Done) and Stop, for at most 90 s (the orchestrator cancels an action
+  `retry`, labelled Grab Container / Try Again; in the manual place only `get_ready` is offered again: `set_down` would refuse the same again, so it is shown with Done) and Stop, for at most 90 s (the orchestrator cancels an action
   that reports no progress for 120 s). A
   tap re-runs it from the start (fresh run bag, detection and plan). These are checks that refused before the
   arm started on the take-out or place proper (HOME may have moved).

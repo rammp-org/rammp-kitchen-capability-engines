@@ -15,17 +15,17 @@ from capability_ui import clean, failure_text, sentence, wrap  # wrap: lines Unr
 from capability_ui import explain as plain_explain
 
 OK = "ok"  # the error panel's button
-PLACE_HERE = "Place Tupperware on Table"  # the one-tap action's label on the UI's action list
+PLACE_HERE = "Place Container on Table"  # the one-tap action's label on the UI's action list
 
 # place_here's spot picker: its buttons (RunUI adds Stop)
 PLACE = {"button_id": "place", "label": "Place here"}
 MARKED = {"button_id": "marked", "label": "Use marked spot"}
 LOOK = {"button_id": "look", "label": "Look again"}
 PICK = "Tap where to put the container, then press Place here."
-TAP_FIRST = "Tap a spot on the table first. "
-MOVING = "Placing the container: the arm is moving. Press Stop to stop it."
-PLACED = "The container is on the table and the arm is home."
-NOT_HOME = "The container is on the table. The arm couldn't find a way home, so it is back at its start."
+TAP_FIRST = "You haven't picked a spot yet. "
+MOVING = "Getting ready to place the container. The arm will move soon. Press Stop to stop it."
+PLACED = "Done. The container is down and the arm is home."
+NOT_HOME = "The container is down. The arm couldn't get home, so it stopped at its starting position."
 
 
 def placed_message(not_back=None, not_home=None):
@@ -34,8 +34,8 @@ def placed_message(not_back=None, not_home=None):
     if not not_back:
         return NOT_HOME if not_home else PLACED
     return (
-        f"The container is on the table, but the arm stayed by it. {reason(not_back)[0]} "
-        "Move it away from the container before the next step."
+        f"The container is down, but the arm is still next to it. {reason(not_back)[0]} "
+        "Ask the operator to move the arm before the next step."
     )
 
 
@@ -44,10 +44,7 @@ REFUSED_OFF = (
     "allow_execute:=true, with someone at the e-stop."
 )
 # the same refusal on the panel, for the person in the chair (REFUSED_OFF stays the action's error, for the log)
-REFUSED_OFF_UI = (
-    "Placing is switched off on this robot, so nothing moved. Ask the operator to turn on arm motion for placing, "
-    "with someone at the emergency stop."
-)
+REFUSED_OFF_UI = "Placing is turned off on this robot. Ask the operator to turn it on."
 
 TITLES = {
     "place_here": "Placing the container",
@@ -67,29 +64,35 @@ FAILED_TITLES = {
 # action is then (%). The carry's own legs (adjust, lift, transit, ...) are reported under their
 # names when they run as separate moves.
 # place_here's picture picker, while it looks at the table
-LOOKING = "Looking at the table with the scene camera to find a free spot for the container."
-LOOKING_HARDER = (
-    "This is taking longer than usual: the robot can't make out the table well, so it is looking more carefully "
-    "(a few seconds more)."
-)
+LOOKING = "Looking for a free spot on the table."
+LOOKING_HARDER = "Still looking. This can take a few more seconds."
 PHASES = {
     "plan": ("Checking the plan", 5),
-    "to_start": ("Moving to the starting position first", 8),
+    "to_start": ("Moving the arm into position first", 8),
     "carry": ("Carrying the container over to the spot", 15),
-    "adjust": ("Squaring the hand", 10),
+    "adjust": ("Straightening the container", 10),
     "lift": ("Lifting the container", 12),
     "transit": ("Carrying the container over to the spot", 20),
     "transit-reconfigure": ("Carrying the container over to the spot", 20),
     "lower": ("Lowering it onto the table", 45),
     "open": ("Letting go", 70),
-    "retreat": ("Backing the hand away", 85),
-    "return": ("Backing the hand away and going back to the start", 85),
-    "reset": ("Going back to the start", 50),
+    "retreat": ("Moving the arm away", 85),
+    "return": ("Moving the arm away and back to where it started", 85),
+    "reset": ("Moving the arm back to where it started", 50),
     "home": ("Going home", 95),
 }
 # mock place: the phases it walks through, and how long it shows each (s)
 MOCK_PHASES = ("carry", "lower", "open", "return")
 MOCK_PHASE_S = 1.0
+
+
+def about(item, panel):
+    """`panel` (InteractionPanel's dict) about `item`, where its words say "container"."""
+
+    def words(text):
+        return re.sub(r"\bcontainer\b", item, text) if isinstance(text, str) else text
+
+    return {key: words(value) for key, value in panel.items()}
 
 
 def title(action_id):
@@ -126,28 +129,21 @@ def error_panel(action_id, message):
 
 
 VIEW = (
-    "The picture shows the table from above. Green is where the container fits; the yellow circle is where it "
-    "will go, the free spot with the most room. Tap anywhere in the green to put it there instead. Press Place "
-    "here and the arm carries the container over, lowers it until it touches the table, lets go and moves back. "
-    "If the picture looks wrong, press Look again."
+    "Green shows where the container fits. The yellow circle is where it will go. Tap another green spot to move it, "
+    "then press Place here."
 )
 # a tap on the picture (node._pick_spot_view): it took, or why not
-VIEW_TAPPED = (
-    "The yellow circle is where you tapped. Press Place here to put the container there, or tap somewhere else "
-    "in the green."
-)
+VIEW_TAPPED = "The container will go in the yellow circle. Press Place here, or tap another green spot."
 
 
-LOOKING_MAP = "Looking at the table with the scene camera."
+LOOKING_MAP = "Looking at the table."
 MAP_PICK = (
-    "Tap where to put the container: the bright part of the table is where the arm can put it down. Pick a clear "
-    "spot: the robot doesn't check what is already there. Then press Place here."
+    "Tap a clear spot in the bright part of the table, then press Place here. The robot doesn't check for things "
+    "already there."
 )
-MAP_TAPPED = (
-    "The yellow circle is where the container will go. Press Place here, or tap somewhere else in the bright part."
-)
+MAP_TAPPED = "The container will go in the yellow circle. Press Place here, or tap another bright spot."
 MAP_CHECK = "Checking that the table hasn't moved."
-MAP_GONE = "The table or the chair has moved since you tapped. Tap the spot again in the bright part. "
+MAP_GONE = "The table or the wheelchair moved. "
 
 
 def map_tap_refused(why):
@@ -162,7 +158,7 @@ def view_message(note=""):
 
 def tap_refused_message(why):
     """The picture picker's text after a tap it can't use: `why` (table_view.tapped), then what to do."""
-    return f"{why[:1].upper()}{why[1:]}. The yellow circle stays where it was; tap inside the green to move it."
+    return f"{why[:1].upper()}{why[1:]}. Tap inside the green."
 
 
 def pick_message(n_spots, note=""):
@@ -175,65 +171,85 @@ def pick_message(n_spots, note=""):
 LOOK_AGAIN = "then press Look again"
 # The scene camera can't be trusted (not calibrated yet, or its mount moved): the arm's own mark still can. The
 # engine runs one action at a time and the picker reads the marked spot once, so the mark comes after a Stop.
-MARK_INSTEAD = (
-    " Or press Stop and ask the operator to mark a spot with the arm; Use marked spot then shows when you tap the "
-    "table again."
-)
+MARK_INSTEAD = " Or press Stop and ask the operator to mark a spot."
 _CALIBRATION = r"calibration|tilted|no tf "
 _PROBLEMS = (
     (
         # SceneCamera.grab: images arrive but there is no transform from the camera to the arm (most often the
         # camera's calibration isn't loaded yet; it can also come up late, hence Look again)
         r"camera isn't ready \(no tf ",
-        "The robot doesn't know where the scene camera is on the wheelchair, so it can't find spots on the table.",
-        f"Ask the operator to check that the scene camera's calibration is loaded, {LOOK_AGAIN}.",
+        "The wheelchair camera's calibration isn't loaded.",
+        f"Ask the operator to load it, {LOOK_AGAIN}.",
     ),
     (
         r"depth must be aligned to colour",
-        "The scene camera's depth image doesn't line up with its colour image.",
-        f"Ask the operator to check the scene camera's settings, {LOOK_AGAIN}.",
+        "The wheelchair camera isn't set up right.",
+        f"Ask the operator to check it, {LOOK_AGAIN}.",
     ),
     (
         r"camera isn't ready",
-        "The scene camera isn't sending images.",
-        f"Check that the scene camera is running, {LOOK_AGAIN}.",
+        "The wheelchair camera isn't sending images.",
+        f"Ask the operator to check the camera, {LOOK_AGAIN}.",
     ),
     (
         r"depth image is empty",
-        "The scene camera's depth image is empty.",
-        f"Check that the scene camera is running, {LOOK_AGAIN}.",
+        "The wheelchair camera isn't sending images.",
+        f"Ask the operator to check the camera, {LOOK_AGAIN}.",
     ),
     (
         # SceneCamera.grab: the segmenter (or SAM3) runs but hasn't found the table (out of view, or covered by the arm)
         r"didn't see the table",
-        "The robot can't make out the table in the scene camera's view.",
+        "The robot can't make out the table in the wheelchair camera's view.",
         f"Make sure the table is in front of the arm and nothing blocks the camera's view of it, {LOOK_AGAIN}.",
     ),
     (
         r"sees no table in reach",
-        "The scene camera doesn't see a table within the arm's reach.",
+        "The wheelchair camera doesn't see a table within the arm's reach.",
         f"Make sure the table is in front of the arm and in the camera's view, {LOOK_AGAIN}.",
     ),
     (
         r"no flat table surface",
-        "The scene camera can't find a flat table surface.",
+        "The wheelchair camera can't find a flat table surface.",
         f"Make sure the table is in front of the arm and in the camera's view, {LOOK_AGAIN}.",
     ),
     (
         r"too little of the table",
-        "The scene camera sees too little of the table.",
+        "The wheelchair camera sees too little of the table.",
         f"Move anything blocking the camera's view of the table, {LOOK_AGAIN}.",
     ),
     (
         r"table looks (\d+) degrees tilted",
-        lambda m: f"The table looks {m[1]} degrees tilted to the scene camera, so the camera's calibration is off and "
-        "its spots can't be trusted.",
+        lambda m: f"The table looks {m[1]} degrees tilted, so the camera's calibration is off.",
         "The camera's mount on the wheelchair may have moved: ask the operator to check it.",
+    ),
+    (  # the map picker's own (place_map.look), and its live picture's (node._pick_spot_map)
+        r"sees no table at the counter's height",
+        "The camera can't find the table.",
+        f"Park at the table and keep the camera's view clear, {LOOK_AGAIN}.",
+    ),
+    (
+        r"the live picture stopped",
+        "The camera picture stopped.",
+        "Press Stop, then start again.",
+    ),
+    (
+        r"no part of the table where the arm",
+        "The arm can't reach the part of the table the camera sees.",
+        "Move the wheelchair until part of the table lights up.",
+    ),
+    (
+        r"sees the table (\d+) cm (higher|lower) than the counter",
+        lambda m: f"The table looks {m[1]} cm {m[2]} than the one the arm is set up for.",
+        "Ask the operator for help.",
+    ),
+    (
+        r"can't be told by its colour",
+        "The camera can't tell where the table's edges are.",
+        f"Clear some space on the table, {LOOK_AGAIN}.",
     ),
     (
         r"sees the table (\d+) cm (higher|lower) than the arm measured",
-        lambda m: f"The scene camera sees the table {m[1]} cm {m[2]} than the arm measured it at the marked spot, so "
-        "the camera's calibration is off.",
+        lambda m: f"The table looks {m[1]} cm {m[2]} than it was before, so the camera's calibration is off.",
         "The camera's mount on the wheelchair may have moved: ask the operator to check it.",
     ),
     (
@@ -243,7 +259,7 @@ _PROBLEMS = (
     ),
     (
         r"none of the table the camera sees is within the arm's reach",
-        "The table the scene camera sees is out of the arm's reach.",
+        "The table the wheelchair camera sees is out of the arm's reach.",
         # in_reach == 0: the table may be too near the arm as well as too far
         f"Move the wheelchair so the table is within the arm's reach, {LOOK_AGAIN}.",
     ),
@@ -271,7 +287,7 @@ def no_spot_message(problem, marked, note=""):
         other = " Or press Use marked spot to place at the spot marked earlier."
     else:
         other = MARK_INSTEAD if re.search(_CALIBRATION, str(problem)) else ""
-    return f"{note}No spot to offer. {text} {todo}{other}"
+    return f"{note}Can't pick a spot yet. {text} {todo}{other}"
 
 
 def no_map_spot_message(problem, marked):
@@ -295,26 +311,50 @@ def table_note(why):
 # A refusal or a stop (plan.Refused / EngineError messages, written for the log) -> what happened, what to do.
 # The first match wins. Each entry: (pattern, function of the match -> (what happened, what to do or None)).
 TAP_OTHER = "Tap a different spot."
+KEEP_UPRIGHT = "Move the arm a little, keeping the container upright, then try again."
+HOLD_IT = "Have someone hold the container before you open the gripper."
 _FAILURES = (
+    (
+        r"can't get level from here: it would tilt ([\d.]+) deg",
+        lambda m: (
+            f"From where the arm is now, the container would tip {m[1]} degrees on the way.",
+            KEEP_UPRIGHT,
+        ),
+    ),
+    (
+        r"can't get level from here|too steeply up or down to tell",
+        lambda m: ("The arm can't safely level the container from where it is now.", KEEP_UPRIGHT),
+    ),
+    (
+        r"isn't holding a drink",
+        lambda m: (
+            "The gripper is open, so there is nothing to place.",
+            "Put the container in the gripper, then try again.",
+        ),
+    ),
+    (
+        r"\bmap '[^']*' can't be read",
+        lambda m: ("The robot's map of the table is missing.", "Ask the operator to load it."),
+    ),
     (
         r"maybe inside the microwave",
         lambda m: (
-            "The container is held low and far out, and may be inside the microwave, so the arm didn't move.",
-            "Bring the arm straight back out, then try again.",
+            "The arm may still be inside the microwave, so it didn't move.",
+            "Drive straight back, then try again.",
         ),
     ),
     (
         r"^(?!STOPPED)(?=.*can't get to the place's starting position)",
         lambda m: (
             "The arm can't get to its starting position safely from where it is.",
-            "Move it closer to the chair, then try again.",
+            "Move the arm closer to the wheelchair, then try again.",
         ),
     ),
     (
         r"allow_execute is false",
         lambda m: (
-            "Placing is switched off on this robot.",
-            "Ask the operator to turn on arm motion for placing, with someone at the emergency stop.",
+            "Placing is turned off on this robot.",
+            "Ask the operator to turn it on.",
         ),
     ),
     (
@@ -324,8 +364,8 @@ _FAILURES = (
     (
         r"isn't holding the container",
         lambda m: (
-            "The gripper isn't holding the container: it is open.",
-            "Put the container in the hand, gripped by its lip, then try again.",
+            "The gripper isn't holding the container.",
+            "Put the container in the gripper, then try again.",
         ),
     ),
     (
@@ -338,81 +378,69 @@ _FAILURES = (
     (
         r"the gripper only opened to ([\d.]+)",
         lambda m: (
-            "The gripper only opened partway, so the hand didn't back away from the container.",
-            "Open the gripper fully, then back the hand away.",
+            "The gripper opened only partway, so the arm stayed where it is.",
+            "Ask the operator for help.",
         ),
     ),
     (
         r"the hand stopped at tool z=[-\d.]+, (-?\d+) cm above where the bottom meets the table",
         lambda m: (
-            f"While lowering, the container touched something {m[1]} cm above the table, so the arm stopped "
-            "and didn't let go.",
-            "Look at what is under the container. Take the container out of the hand, then send the arm back "
-            "to its start.",
+            f"It touched something {m[1]} cm sooner than expected, so the arm didn't let go.",
+            HOLD_IT,
         ),
     ),
     (
-        r"the hand came down to the table's height .* without feeling the drink touch it",
-        lambda m: (
-            "The hand came all the way down without feeling the drink touch the table, so it didn't let go.",
-            "Take the drink out of the hand, then send the arm home and try again.",
-        ),
+        r"the hand came down .* the table's height .* without feeling|went down \d+ cm without stopping on anything",
+        lambda m: ("It lowered the container but didn't feel the table, so it didn't let go.", HOLD_IT),
     ),
     (
         r"the hand sank [\d.]+ cm after the touch",
         lambda m: (
-            "The drink didn't seem to be standing on the table, so the arm didn't let go.",
-            "Take the drink out of the hand, then send the arm home and try again.",
+            "The container didn't seem to be standing on the table, so the arm didn't let go.",
+            HOLD_IT,
         ),
     ),
     (
         r"the container is ([\d.]+) deg (?:from how the start held it|off level)\D*?\(max ([\d.]+)",
         lambda m: (
-            f"The container tilted {m[1]} degrees on the way (at most {m[2]} is allowed), so the arm stopped "
-            "above the spot without letting go.",
-            "Send the arm back to its start, then try again.",
+            f"The container tilted {m[1]} degrees on the way, so the arm stopped before lowering it.",
+            "Ask the operator to move the arm.",
         ),
     ),
     (
         r"the arm ended ([\d.]+) deg from the planned line's start|the arm is ([\d.]+) deg from the approach's start",
         lambda m: (
-            f"The arm ended {m[1] or m[2]} degrees away from where the lowering starts, so it stopped above "
-            "the spot without letting go.",
-            "Send the arm back to its start, then try again.",
+            "The arm didn't line up with the spot, so it stopped above it.",
+            "Ask the operator to move the arm.",
         ),
     ),
     (
         r"can only go down to tool z=[-\d.]+ here, (-?\d+) cm above where the bottom meets the table -- the spot is "
         r"([\d.]+) m from the base axis",
         lambda m: (
-            f"At that spot the arm can only lower the container to {m[1]} cm above the table (the spot is "
-            f"{m[2]} m from the arm's base).",
+            "The arm can't reach down to the table at that spot.",
             TAP_OTHER,
         ),
     ),
     (
         r"move the spot to ([\d.]+)-([\d.]+) m from the base axis",
         lambda m: (
-            f"That spot is out of the arm's reach: it can place only {m[1]} to {m[2]} m from its base.",
+            "That spot is out of the arm's reach.",
             TAP_OTHER,
         ),
     ),
     (
         r"ANOTHER arm posture reaches it",
         lambda m: (
-            "The arm could reach that spot only by changing its whole posture, which is turned off for " "placing.",
+            "The arm can't reach that spot safely.",
             TAP_OTHER,
         ),
-    ),
-    (
-        r"no arm pose puts the tool at .*?\(([\d.]+) m from the base axis\)",
-        lambda m: (f"That spot is out of the arm's reach ({m[1]} m from the arm's base).", TAP_OTHER),
     ),
     (r"no arm pose puts the tool", lambda m: ("That spot is out of the arm's reach.", TAP_OTHER)),
     (
         r"can't go straight down from tool z=[-\d.]+ m at ([\d.]+) m",
         lambda m: (
-            f"The arm can't lower the container straight down at that spot ({m[1]} m from the arm's base).",
+            "The arm can't lower the container straight down at that spot.",
             TAP_OTHER,
         ),
     ),
@@ -426,7 +454,7 @@ _FAILURES = (
     (
         r"would tilt ([\d.]+) deg \(max ([\d.]+)\)",
         lambda m: (
-            f"The container would tilt {m[1]} degrees on the way to that spot (at most {m[2]} is allowed).",
+            f"The container would tilt {m[1]} degrees on the way to that spot.",
             TAP_OTHER,
         ),
     ),
@@ -435,12 +463,12 @@ _FAILURES = (
         r"^back to the start: ",
         lambda m: (
             "The arm can't find a way back to its start position from here.",
-            "Move the arm a little by hand control (teleop), then try again.",
+            "Ask the operator to move the arm.",
         ),
     ),
     (
         r"past a joint limit|a joint jumps|a joint moves \d+ deg",
-        lambda m: ("The arm can't reach that spot without going past its joint limits.", TAP_OTHER),
+        lambda m: ("The arm can't bend far enough to reach that spot.", TAP_OTHER),
     ),
     (
         r"bottom ([\d.]+) cm over the table \(min (\d+)\)",
@@ -469,17 +497,17 @@ _FAILURES = (
         ),
     ),
     (
-        r"the arm moved ([\d.]+) deg while the place was planned",
+        r"the arm moved ([\d.]+) deg while (the place was|its way was) planned",
         lambda m: (
-            "The arm moved while the place was being planned, so nothing moved.",
+            "The arm was moved while the robot was getting ready, so it didn't start.",
             "Keep the arm still, then try again.",
         ),
     ),
     (
         r"tool frame at .*?([\d.]+) cm apart",
         lambda m: (
-            f"The arm's gripper setup doesn't match what placing expects ({m[1]} cm apart).",
-            "Ask the operator to check the arm driver's gripper settings.",
+            "The gripper isn't set up right for placing.",
+            "Ask the operator to check it.",
         ),
     ),
     (
@@ -514,8 +542,8 @@ _FAILURES = (
     (
         r"rosbag|recording|bag",
         lambda m: (
-            "The run's recording couldn't start, so nothing moved.",
-            "Ask the operator to check the robot's disk, or to turn recording off.",
+            "The robot couldn't start recording, so it didn't move.",
+            "Ask the operator for help.",
         ),
     ),
     (
@@ -544,22 +572,22 @@ _ARM_FAILURES = (
     (
         r"INVALID_START|START COLLIDES",
         (
-            "The arm is starting from a position the planner sees as touching the wheelchair.",
-            "Move the arm a little clear of the wheelchair (teleop), then try again.",
+            "The arm is too close to the wheelchair to start.",
+            "Move the arm a little away from it, then try again.",
         ),
     ),
     (
         r"COLLI(?!SION-FREE)",
         ("That spot is too close to the wheelchair for the arm.", "Tap a spot further from the wheelchair."),
     ),
-    (r"PLANNER BUSY", ("The planner was busy with another task.", "Wait a moment, then try again.")),
+    (r"PLANNER BUSY", ("The arm was busy with another task.", "Wait a moment, then try again.")),
     (
         r"CONSTRAINT_VIOLATED|\bHOLD\b",
-        ("The planner couldn't keep the container level on the way.", "Try again: a new plan is usually different."),
+        ("The arm couldn't keep the container level on the way.", "Try again."),
     ),
     (
         r"\bBLEND:",
-        ("The arm's moves couldn't be joined into one motion.", "Try again: a new plan is usually different."),
+        ("The arm couldn't find a smooth way to move.", "Try again."),
     ),
     (
         r"CM FROM THE GOAL|JOINTS WITHIN",
@@ -582,7 +610,7 @@ def _arm_reason(raw):
             return answer
     reason, todo = plain_explain(driver)
     if reason == clean(driver) and re.search(_TRAJOPT, up):  # no rule of capability_ui's knew it
-        return "The planner couldn't find a smooth path for the arm.", "Try again: a new plan is usually different."
+        return "The arm couldn't find a smooth path.", "Try again."
     if reason == clean(driver):  # nothing knew it: say what the arm was doing, never the driver's raw words
         return "The arm's motion didn't complete.", "Check for anything in the arm's way, then try again."
     return reason, todo
@@ -611,12 +639,12 @@ def state(action_id, raw):
         if "STOPPED on the way home" in text:
             return "The container is on the table. The arm stopped on its way home and is holding still."
         if "gripper only opened" in text:
-            return "The gripper is partly open around the container. The arm is holding still."
+            return "The gripper is still around the container."
         if "NOT letting go" in text:
-            return "The container is still in the hand. The arm is holding it still, gently."
+            return "The arm is still holding the container."
         if "STOPPED" in text:
-            return "The container is still in the hand. The arm is holding still."
-        return "Nothing moved: the container is still in the hand."
+            return "The arm has stopped and is still holding the container."
+        return "Nothing moved."
     return "The arm is holding still where it stopped." if "STOPPED" in text else "Nothing moved."
 
 
@@ -625,30 +653,33 @@ def failure_message(action_id, raw):
     said, todo = reason(raw)
     if todo == TAP_OTHER or (todo or "").startswith("Tap a spot"):
         if "STOPPED" in str(raw):  # the arm has moved: no picker to tap on any more
-            todo = "Once the arm is back at its start, try again at a different spot."
+            todo = "Ask the operator to move the arm back, then try again at a different spot."
         elif action_id != "place_here":  # a direct action: no picker
             todo = todo.replace("Tap", "Choose", 1)
+    if action_id in ("place", "place_here"):  # first whether the container is still held
+        return failure_text(state(action_id, raw), said, todo)
     return failure_text(said, state(action_id, raw), todo)
 
 
 def retry_note(raw):
     """The picker's note after a refusal before anything moved: why, and what to do (the picker says to tap)."""
     said, todo = reason(raw)
-    then = "" if not todo or todo == TAP_OTHER or todo.startswith("Tap a spot") else f" {sentence(todo)}"
-    return f"Couldn't place it there: {sentence(said)[0].lower()}{sentence(said)[1:]}{then} "
+    elsewhere = not todo or todo == TAP_OTHER or todo.startswith("Tap a spot")
+    what, then = ("Couldn't place it there", "") if elsewhere else ("Couldn't start", f" {sentence(todo)}")
+    return f"{what}: {sentence(said)[0].lower()}{sentence(said)[1:]}{then} "
 
 
 def bug_message(action_id):
     """A bug's panel: no exception class or traceback, where things may be, who can look."""
     where = (
-        "If the container is still in the hand, the arm is holding it still."
+        "It may still be holding the container."
         if action_id in ("place", "place_here")
         else "The arm is holding still."
     )
     return failure_text(
-        "Something went wrong in the placing software, so it stopped",
+        "Something went wrong, so the arm stopped",
         where,
-        "Ask the operator to check the place_container log",
+        "Ask the operator for help",
     )
 
 
@@ -657,8 +688,8 @@ def stopped_note(phase):
     if phase in ("retreat", "return", "reset", "home"):
         return "The container is on the table; the gripper had let go of it."
     if phase == "open":
-        return "The gripper was opening: the container may still be in the hand."
-    return "The container may still be in the hand."
+        return "The gripper was opening. It may still be holding the container."
+    return "The gripper is still closed on the container."
 
 
 def is_button(event, button_id):

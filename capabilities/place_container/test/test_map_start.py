@@ -53,9 +53,9 @@ class Model:
 
 @pytest.fixture
 def make():
-    def build(q=None, bottom=0.037, x=0.69, held=0.0, curobo=True, ends=None, refuse=None, code=0):
+    def build(q=None, bottom=0.037, x=0.69, curobo=True, joints=True, ends=None, code=0):
         q = START + np.radians([0, 100, 0, 0, 0, 100, 0]) if q is None else np.asarray(q, float)
-        seen = SimpleNamespace(planned=[], sent=[], checked=[], logs=[], phases=[])
+        seen = SimpleNamespace(planned=[], to_joints=[], sent=[], logs=[], phases=[])
         model = Model(x)
 
         def plan_to_pose(pos, quat, start, hold):
@@ -70,21 +70,18 @@ def make():
             seen.sent.append(points)
             return SimpleNamespace(error_code=code, error_string="path tolerance")
 
-        def check_samples(model, chair, samples, up, table_z, label, speed, min_bottom=None):
-            seen.checked.append(SimpleNamespace(samples=samples, min_bottom=min_bottom))
-            if refuse:
-                raise Refused(refuse)
-            return dict(tilt_deg=0.1, bottom_m=0.05, clear_m=0.03, clear_link="a", clear_box="b")
-
-        def timed(q_from, knots, model, speed):
-            qs = np.array([q_from + (knots[0] - q_from) * s for s in (0.0, 0.5, 1.0)])
-            return (np.array([0.0, 0.5, 1.0]), qs, np.zeros((3, 7))), None
+        def plan_to_joints(goal, start):
+            seen.to_joints.append(SimpleNamespace(goal=np.asarray(goal), start=np.asarray(start)))
+            qs = [start + (np.asarray(goal) - start) * s for s in np.linspace(0, 1, 6)]
+            return SimpleNamespace(
+                success=joints, message="start in collision", q=qs, t=np.linspace(0, 1, 6), qd=np.ones((6, 7))
+            )
 
         tree = ast.parse(NODE.read_text())
         cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Capability")
         cls.bases = []
         cls.body = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in METHODS]
-        numbers = [n for n in tree.body if isinstance(n, ast.Assign) and "START_" in ast.dump(n.targets[0])]
+        numbers = [n for n in tree.body if isinstance(n, ast.Assign) and "LOW_REACH_M" in ast.dump(n.targets[0])]
         scope = dict(
             np=np,
             Rotation=Rotation,
@@ -101,21 +98,23 @@ def make():
             level_path=SimpleNamespace(
                 MIN_BOTTOM_ABOVE_TABLE=0.10,
                 up_in_tool=lambda R: R.T @ np.array([0.0, 0.0, 1.0]),
+                tilt_from=lambda R, up: float(np.degrees(np.arccos(np.clip((R @ up)[2], -1.0, 1.0)))),
                 bottom_z=lambda model, q: TABLE_Z + bottom,
                 turned_to=lambda R, heading: R,
-                tilt_from=lambda R, up: held,
-                timed=timed,
-                check_samples=check_samples,
             ),
         )
         exec(compile(ast.Module(body=[*numbers, cls], type_ignores=[]), str(NODE), "exec"), scope)
         node = scope["Capability"]()
         node.cfg = dict(place_map_lineup_deg=3.0, place_map_start_speed=0.3, go_to_speed_scale=0.6)
-        node.arm = SimpleNamespace(raw_joints=lambda: q, plan_to_pose=plan_to_pose, execute_joint_trajectory=execute)
+        node.arm = SimpleNamespace(
+            raw_joints=lambda: q,
+            plan_to_pose=plan_to_pose,
+            plan_to_joints=plan_to_joints,
+            execute_joint_trajectory=execute,
+        )
         node._place_map = lambda: SimpleNamespace(
             q0=START, start_off_deg=lambda a: float(np.degrees(np.max(np.abs(scope["plan"].wrap(a - START)))))
         )
-        node._chair = lambda model: SimpleNamespace(set_container=lambda up: None)
         node._ready = lambda: None
         ctx = SimpleNamespace(checkpoint=lambda: None, progress=lambda phase, pct: seen.phases.append(phase))
 
@@ -138,39 +137,29 @@ def test_an_arm_anywhere_else_goes_there_level_in_one_motion(make):
     run()
     (asked,) = seen.planned
     assert asked.hold == HOLD_LEVEL and asked.pos == pytest.approx([0.21, 0.0, 0.43])
+    (last,) = seen.to_joints
+    np.testing.assert_allclose(last.start, START + np.radians([5.0, 0, 0, 0, 0, 0, 0]))  # on from the level move's end
     (points,) = seen.sent
     t, qs = np.array([p[0] for p in points]), np.array([p[1] for p in points])
     np.testing.assert_allclose(qs[0], q)
     np.testing.assert_allclose(qs[-1], START)  # to the map's own joints
     assert (np.diff(t) > 0).all() and t[10] == pytest.approx(2 / 0.3)  # at 0.3 of cuRobo's speed
     assert points[5][2][0] == pytest.approx(0.3)
-    assert len(seen.checked[0].samples[1]) == len(qs)  # all of it checked first
     assert seen.phases == ["to_start"]
 
 
-def test_the_container_goes_no_lower_than_it_starts(make):
-    run, seen, _ = make(bottom=0.037)
-    run()
-    assert seen.checked[0].min_bottom == pytest.approx(0.032)
-    run, seen, _ = make(bottom=0.20)
-    run()
-    assert seen.checked[0].min_bottom == 0.10
-
-
-@pytest.mark.parametrize(
-    "setup, why",
-    [
-        (dict(curobo=False), "no IK solution"),
-        (dict(refuse="arm_forearm_link 0.5 cm from person/lap"), "person/lap"),
-        (dict(x=0.9, bottom=0.02), "inside the microwave"),
-        (dict(ends=START + np.radians([60.0, 0, 0, 0, 0, 0, 0])), "bent another way"),
-    ],
-)
-def test_no_safe_way_is_refused_before_anything_moves(make, setup, why):
+@pytest.mark.parametrize("setup, why", [(dict(curobo=False), "no IK solution"), (dict(joints=False), "start in coll")])
+def test_no_way_there_is_not_refused_the_spot_is_planned_from_where_the_arm_is(make, setup, why):
     run, seen, _ = make(**setup)
-    with pytest.raises(Refused, match="can't get to the place's starting position") as error:
+    run()  # _place then plans the spot, as ever
+    assert not seen.sent and any(why in line and "planned from where the arm is" in line for line in seen.logs)
+
+
+def test_a_container_that_may_be_in_the_microwave_is_refused_before_anything_moves(make):
+    run, seen, _ = make(x=0.9, bottom=0.02)
+    with pytest.raises(Refused, match="can't get to the place's starting position.*inside the microwave.*nothing mov"):
         run()
-    assert why in str(error.value) and "nothing moved" in str(error.value) and not seen.sent
+    assert not seen.sent and not seen.planned
 
 
 def test_a_hand_high_over_the_table_may_be_far_out(make):
@@ -179,19 +168,22 @@ def test_a_hand_high_over_the_table_may_be_far_out(make):
     assert len(seen.sent) == 1
 
 
-def test_a_container_held_another_way_is_not_tipped_to_the_maps_joints(make):
-    end = START + np.radians([0, 0, 0, 0, 0, 26.0, 0])
-    run, seen, _ = make(held=10.0, ends=end)
+@pytest.mark.parametrize("ends", [[0, 0, 0, 0, 0, 26.0, 0], [40.0, -4.0, 51.0, -14.0, -28.0, 7.0, 51.0]])
+def test_however_the_level_move_ends_the_arm_goes_on_to_the_maps_joints(make, ends):
+    run, seen, _ = make(ends=START + np.radians(ends))  # the second: 2026-12-10, the container 22 deg off the map's
     run()
-    np.testing.assert_allclose(seen.sent[0][-1][1], end)  # level to the start's pose, no further
-    assert any("planned from the starting position" in line for line in seen.logs)
+    assert seen.planned[0].hold == HOLD_LEVEL
+    np.testing.assert_allclose(seen.sent[0][-1][1], START)
+    assert (np.diff([p[0] for p in seen.sent[0]]) > 0).all()  # one motion
 
 
-def test_a_container_held_another_way_already_there_stays(make):
-    q = START + np.radians([0, 0, 0, 0, 0, 26.0, 0])  # the hand at the start's pose, pitched another way
-    run, seen, _ = make(q=q, held=10.0)
+def test_a_hand_already_at_the_starts_pose_goes_straight_to_its_joints(make):
+    q = START + np.radians([0, 0, 0, 0, 0, 26.0, 0])  # left there, pitched another way, by a place that did not plan
+    run, seen, _ = make(q=q)
     run()
-    assert not seen.planned and not seen.sent
+    assert not seen.planned
+    np.testing.assert_allclose(seen.sent[0][0][1], q)
+    np.testing.assert_allclose(seen.sent[0][-1][1], START)
 
 
 def test_a_joint_that_reads_a_turn_away_goes_the_short_way(make):
@@ -212,4 +204,4 @@ def test_a_motion_that_fails_says_it_stopped(make):
 def test_a_dry_run_moves_nothing(make):
     run, seen, _ = make()
     run(execute=False)
-    assert seen.checked and not seen.sent
+    assert seen.planned and seen.to_joints and not seen.sent

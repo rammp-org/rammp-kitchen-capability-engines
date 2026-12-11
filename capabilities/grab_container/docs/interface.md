@@ -209,7 +209,7 @@ fragment), the approach at 0.6. The approach needs an arm driver with
 cuRobo refuses the start state; it is not collision-checked. A failed check
 stops the action with the arm holding where it is. It is activated when the
 user selects the tupperware (`food container`, the scene segmenter's class, or
-`food_container`), where the UI offers one button, "Grab from Table"
+`food_container`), where the UI offers one button, "Grab Container from Table"
 (see [UI](#ui)).
 
 Ported from the tupperware grasp in `dhyi-svg/feeding-deployment@8f5a3352`
@@ -284,12 +284,12 @@ elsewhere (`place_container`, `microwave_place`). It runs `grab` with fixed
 params under `capability_ui.RunUI` (`shared/capability_ui`); the panels'
 words are in `grab_container/ui_text.py`.
 
-| Action id         | Button            | Offered on a tap of                                 | Runs                       |
-| ----------------- | ----------------- | --------------------------------------------------- | -------------------------- |
-| `grab_from_table` | "Grab from Table" | the tupperware: `food_container` / `food container` | `grab` `{"execute": true}` |
+| Action id         | Button                      | Offered on a tap of                                 | Runs                       |
+| ----------------- | --------------------------- | --------------------------------------------------- | -------------------------- |
+| `grab_from_table` | "Grab Container from Table" | the tupperware: `food_container` / `food container` | `grab` `{"execute": true}` |
 
 `grab` and `park` stay callable directly (dry runs, `impedance`, CLI) but are
-not offered to the UI. On the demo the tupperware's "Grab Tupperware" button is
+not offered to the UI. On the demo the container's "Grab Container from Microwave" button is
 `microwave_place`'s `retrieve`; with both capabilities up, a tupperware tap
 shows both buttons.
 

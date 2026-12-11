@@ -387,12 +387,12 @@ def stop_now(run_ctx):
 @pytest.mark.parametrize(
     "steps, holds",
     [
-        ([("home", 0.0)], "Nothing has been grasped."),
-        ([("view", 5.0), ("grasp", 10.0)], "nothing is held"),
-        ([("approach", 30.0)], "at or near the tupperware's brim; nothing is held"),
-        ([("approach", 30.0), ("grasp", 70.0)], "it may be holding the tupperware"),
-        ([("raise", 85.0)], "closed on the brim: check by eye"),
-        ([("raise", 85.0), ("return", 95.0)], "on the way back: check by eye"),
+        ([("home", 0.0)], "Nothing was picked up."),
+        ([("view", 5.0), ("grasp", 10.0)], "It isn't holding anything"),
+        ([("approach", 30.0)], "near the rim. It isn't holding anything"),
+        ([("approach", 30.0), ("grasp", 70.0)], "It may be holding the container"),
+        ([("raise", 85.0)], "closed on the rim. Check"),
+        ([("raise", 85.0), ("return", 95.0)], "was going home. Check"),
     ],
 )
 def test_stop_cancels_and_says_what_the_hand_holds(scope, steps, holds):
@@ -412,22 +412,22 @@ def test_stop_cancels_and_says_what_the_hand_holds(scope, steps, holds):
 @pytest.mark.parametrize(
     "steps, raw, says",
     [
-        ([("home", 0.0)], "home: PLANNING_FAILED -- HOLDING HERE", "The arm couldn't get to its start position"),
+        ([("home", 0.0)], "home: PLANNING_FAILED -- HOLDING HERE", "The arm couldn't get home"),
         (
             [("locate", 2.0)],
             "no 'food container' >= 0.5 in the scene camera (sees ['table'])",
-            "The scene camera can't see the tupperware.",
+            "The wheelchair camera can't see the container.",
         ),
-        ([("view", 5.0)], "view: IK_FAIL -- HOLDING HERE", "The arm couldn't move the wrist camera above"),
+        ([("view", 5.0)], "view: IK_FAIL -- HOLDING HERE", "The arm couldn't get above the container"),
         (
             [("detect", 0.0)],
             "ring not seen stably (2/5 good frames; rejected: no ring detected x3)",
-            "The wrist camera couldn't find the tupperware's brim steadily (2 of 5 frames).",
+            "The arm camera couldn't see the container's rim clearly.",
         ),
         (
             [("detect", 0.0)],
             "frames disagree by 9 mm (> 5) -- not grasping",
-            "The wrist camera's views of the brim disagreed by 9 mm, so the hand didn't reach in.",
+            "The arm camera couldn't get a steady look at the rim.",
         ),
     ],
 )
@@ -438,7 +438,7 @@ def test_refusal_before_the_reach_offers_the_grab_again(scope, steps, raw, says)
     assert run(scope, node, ctx)["executed"]
     assert len(node.calls) == 2
     retry = next(p for p in ctx.sent if any(b["button_id"] == "retry" for b in p["buttons"]))
-    assert retry["title"] == f"{UI_TEXT.TITLE}: not done"
+    assert retry["title"] == UI_TEXT.FAILED_TITLE
     assert retry["message"].startswith(says)
     assert "The arm is holding still." in retry["message"]
     assert retry["message"].endswith(f"Press {UI_TEXT.RETRY_LABEL} to try again.")
@@ -538,9 +538,9 @@ def test_failure_after_the_reach_is_reported_never_retried(scope):
     assert len(node.calls) == 1
     assert not any(any(b["button_id"] == "retry" for b in p["buttons"]) for p in ctx.sent)
     last = ctx.sent[-1]
-    assert last["title"] == f"{UI_TEXT.TITLE}: failed" and last["buttons"] == DONE
-    assert last["message"].startswith("The arm stopped on its way in to the brim: the emergency stop is pressed")
-    assert "nothing is held" in last["message"] and "Release the emergency stop" in last["message"]
+    assert last["title"] == UI_TEXT.FAILED_TITLE and last["buttons"] == [panels.OK]
+    assert last["message"].startswith("The arm stopped on its way to the rim: the emergency stop is pressed")
+    assert "isn't holding anything" in last["message"] and "Release the emergency stop" in last["message"]
 
 
 def test_unexpected_errors_are_reported_without_retry(scope):
@@ -550,7 +550,7 @@ def test_unexpected_errors_are_reported_without_retry(scope):
         run(scope, node, ctx)
     assert len(node.calls) == 1
     assert "emergency stop is pressed" in ctx.sent[-1]["message"]
-    assert ctx.sent[-1]["title"] == f"{UI_TEXT.TITLE}: failed"
+    assert ctx.sent[-1]["title"] == UI_TEXT.FAILED_TITLE
 
 
 def test_orchestrator_cancel_takes_the_ui_back_without_notices(scope):
@@ -575,7 +575,7 @@ def test_execution_disabled_is_refused_before_anything(scope):
     assert node.calls == []
     (notice,) = ctx.sent
     assert notice["title"] == f"{UI_TEXT.TITLE}: not started"
-    assert "arm motion off" in notice["message"] and "allow_execute" not in notice["message"]
+    assert "turned off on this robot" in notice["message"] and "allow_execute" not in notice["message"]
 
 
 def test_no_ui_session_returns_the_recoverable_error_without_waiting(scope):
@@ -926,7 +926,7 @@ def test_direct_actions_stay_declared_and_the_tupperware_activates_the_engine(sc
     cap = scope["Capability"]
     assert {a.action_id for a in cap.actions} == {"grab", "park", "grab_from_table"}
     assert set(cap.perception_classes) == {"food_container", "food container"}
-    assert {a.action_id: a.label for a in cap.actions}["grab_from_table"] == "Grab from Table"
+    assert {a.action_id: a.label for a in cap.actions}["grab_from_table"] == "Grab Container from Table"
 
 
 # -- the words -----------------------------------------------------------------------------------------------------

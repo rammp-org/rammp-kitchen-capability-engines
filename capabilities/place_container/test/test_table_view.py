@@ -145,9 +145,9 @@ def test_a_tap_where_the_container_does_not_fit_or_off_the_table_is_said():
     spot, why = table_view.tapped(v, corner)  # the picture's corner: above the horizon or past the table
     assert spot is None and ("isn't on the table" in why or "doesn't fit" in why)
     spot, why = table_view.tapped(v, {**corner, "stream_id": "camera/wrist/color"})
-    assert spot is None and "doesn't read" in why
+    assert spot is None and "can't use a tap" in why
     spot, why = table_view.tapped(v, {"type": "image_tapped", "stream_id": table_view.OVERLAY_STREAM})
-    assert spot is None and "without a point" in why
+    assert spot is None and "didn't register" in why
 
 
 def test_a_tap_on_the_scene_cameras_image_is_the_table_point_under_it():

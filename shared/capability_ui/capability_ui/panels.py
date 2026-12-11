@@ -40,6 +40,7 @@ import time
 
 STOP = {"button_id": "stop", "label": "Stop"}
 DONE = {"button_id": "done", "label": "Done"}
+OK = {**DONE, "label": "OK"}  # DONE on a failure or a refusal
 
 # How long a final notice (Done) waits for its tap before execute() returns anyway: the action's outcome is already
 # decided, so not tapping must never turn it into a failure.
@@ -373,7 +374,7 @@ class RunUI:
         buttons = [{"button_id": "retry", "label": label}]
         return self.ask(text, buttons, timeout_s=timeout_s, title=title, style=style) == "retry"
 
-    def notice(self, message, title=None, timeout_s=NOTICE_TIMEOUT_S, style=None):
+    def notice(self, message, title=None, timeout_s=NOTICE_TIMEOUT_S, style=None, *, button=DONE):
         """A final message with Done, waited on for at most `timeout_s`. Never raises: by now the action's outcome
         is decided (an orchestrator cancel just ends the wait).
 
@@ -385,7 +386,7 @@ class RunUI:
         would keep seeing the earlier (stale) panel until some unrelated event (a Stop tap) happens to end that
         goal."""
         self.quiet()
-        if not self.send(message, [DONE], title=title, style=style):
+        if not self.send(message, [button], title=title, style=style):
             return
         self._wait_while_opening(GOAL_OPEN_WAIT_S)
         try:
@@ -400,8 +401,8 @@ class RunUI:
         self.notice(message)
 
     def error(self, message, title=None, timeout_s=NOTICE_TIMEOUT_S):
-        self.notice(message, title=title or f"{self.title}: failed", timeout_s=timeout_s, style="error")
+        self.notice(message, title=title or f"{self.title}: failed", timeout_s=timeout_s, style="error", button=OK)
 
     def refuse(self, message):
         """A refusal before anything moved (e.g. execution disabled)."""
-        self.notice(message, title=f"{self.title}: not started", style="warning")
+        self.notice(message, title=f"{self.title}: not started", style="warning", button=OK)

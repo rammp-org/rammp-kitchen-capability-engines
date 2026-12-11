@@ -75,6 +75,7 @@ def load(**scope):
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Capability")
     cls.bases = []
     cls.body = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in METHODS]
+    cls.body.append(ast.parse('ITEM = "container"').body[0])
     body.append(cls)
     exec(compile(ast.Module(body=body, type_ignores=[]), str(NODE), "exec"), scope)
     return scope
@@ -286,7 +287,7 @@ def test_execution_disabled_is_refused_before_anything(make):
         node._place_here({}, ctx)
     node._act.assert_not_called()
     assert picker_panels(ctx) == []
-    assert ctx.panels()[-1]["title"].endswith("not started") and ctx.panels()[-1]["buttons"][0]["label"] == "Done"
+    assert ctx.panels()[-1]["title"].endswith("not started") and ctx.panels()[-1]["buttons"][0]["label"] == "OK"
 
 
 def test_the_place_shows_its_phases_with_stop(make, mock_spots):
@@ -323,7 +324,7 @@ def test_stop_during_the_place_cancels_and_says_where_the_container_is(make, moc
         node._place_here({}, ctx)
     last = ctx.panels()[-1]
     assert last["title"].endswith("stopped") and last["message"].startswith(STOPPED_MESSAGE)
-    assert "may still be in the hand" in last["message"]
+    assert "still closed on the container" in last["message"]
     assert node._act.call_count == 1
 
 
@@ -359,8 +360,9 @@ def test_a_failure_after_the_arm_moved_is_shown_and_ends_it(make, mock_spots):
         node._place_here({}, ctx)
     last = ctx.panels()[-1]
     text = last["message"].replace("</>\n<body-sm-light>", " ")
-    assert last["title"].endswith("failed") and "touched something 4 cm above the table" in text
-    assert "still in the hand" in text and "Take the container out of the hand" in text
+    assert last["title"] == "Couldn't place the container"
+    assert text.startswith("The arm is still holding the container. It touched something 4 cm sooner than expected")
+    assert "Have someone hold the container" in text
     assert len(picker_panels(ctx)) == 1
 
 
@@ -440,7 +442,7 @@ def test_an_uncalibrated_camera_still_lets_the_marked_spot_place(make):
     node._place_here({}, ctx)
     picker = picker_panels(ctx)[0]
     text = picker["panel"]["message"].replace("</>\n<body-sm-light>", " ")
-    assert picker["objects"] == [] and "doesn't know where the scene camera is" in text and "isn't sending" not in text
+    assert picker["objects"] == [] and "calibration isn't loaded" in text and "isn't sending" not in text
     assert [b["label"] for b in picker["panel"]["buttons"]] == ["Look again", "Use marked spot", "Stop"]
     assert node._act.call_args.args[1] == {}  # {} = the marked spot
 
@@ -475,7 +477,7 @@ def test_the_picture_picker_shows_the_spot_and_places_there(make):
         assert gap >= PLAN.BOWL_RADIUS + PLAN.LIP_WIDTH + CFG["spot_clearance"] - 0.015
     assert result["spot"] == params
     picker = picker_panels(ctx)[0]
-    assert picker["panel"]["message"].startswith("The picture shows the table") and picker["objects"] is None
+    assert picker["panel"]["message"].startswith("Green shows where the container fits") and picker["objects"] is None
     assert [b["label"] for b in picker["panel"]["buttons"]] == ["Place here", "Look again", "Stop"]
     assert ctx.overlays and ctx.overlays[0].shape == (500, 800, 3)  # the picture, on the overlay feed
     assert ctx.overlay_visible == [True, False]  # shown while asking, hidden after
@@ -585,7 +587,7 @@ def test_a_tap_where_the_container_does_not_fit_keeps_the_spot(make):
     _, params, _ = node._act.call_args.args
     assert np.hypot(params["x"] - v.spot["x"], params["y"] - v.spot["y"]) < 1e-3
     refused = [p["message"] for p in ctx.panels() if "doesn't fit" in p["message"]]
-    assert refused and "tap inside the green" in refused[0]
+    assert refused and "Tap inside the green" in refused[0]
 
 
 def test_the_picture_picker_looks_again(make):
@@ -702,7 +704,7 @@ def test_placed_but_not_back_at_the_start_is_said_not_retried():
     from place_container import ui as pui
 
     said = pui.placed_message("back to the start: a joint moves 173 deg (empty hand: big_turn allows it)")
-    assert "on the table" in said and "stayed by it" in said and "back at its start" not in said
+    assert "container is down" in said and "still next to it" in said and "back at its start" not in said
     assert pui.placed_message(None) == pui.PLACED
     assert pui.placed_message(None, "PLANNING_FAILED IK_FAIL") == pui.NOT_HOME
 

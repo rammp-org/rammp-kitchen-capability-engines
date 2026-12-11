@@ -124,7 +124,7 @@ def test_tap_off_the_planned_area_says_why(tmp_path):
     k, why = place_map.tapped(pmap, v, box, _tap_at(v, box, 0.8, 0.45, v.table_z))
     assert k is None and why == "the arm can't put the container down there"
     k, why = place_map.tapped(pmap, v, box, {"stream_id": "camera/other", "tap_point": [1, 1], "image_size": [2, 2]})
-    assert k is None and "doesn't read" in why
+    assert k is None and "can't use a tap" in why
 
 
 def test_render_shows_the_pickable_table_and_the_ring(tmp_path):

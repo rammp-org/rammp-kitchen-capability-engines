@@ -28,7 +28,7 @@ def check_plain(text):
         (
             "adjust: no arm pose puts the tool at [0.9, 0.1, 0.3] m (0.91 m from the base axis) -- out of reach or "
             "joint limits; move the spot or the start position",
-            "out of the arm's reach (0.91 m",
+            "out of the arm's reach",
             ui.TAP_OTHER,
         ),
         (
@@ -45,7 +45,7 @@ def check_plain(text):
             "off it) (x15). Last kept shape: "
             "joints (deg) J1 0 J2 30 J3 180 J4 140 J5 0 J6 60 J7 90; arm_half_arm_1_link 9.9 cm from seat/scan_01_1 -- "
             "nothing moved",
-            "joint limits",
+            "can't bend far enough",
             ui.TAP_OTHER,
         ),
         (
@@ -98,10 +98,10 @@ def test_place_containers_own_refusals_in_plain_words(raw, words, todo):
     check_plain(f"{said} {then}")
 
 
-def test_a_spot_the_lowering_cant_reach_keeps_its_numbers():
+def test_a_spot_the_lowering_cant_reach_is_said_plainly():
     raw = plan.reach_refusal(([0.5, 0.31],), 0.20, np.array([0.95, 0.10])) + " -- nothing moved"
     said, then = ui.reason(raw)
-    assert "only lower the container to" in said and "0.96 m from the arm's base" in said and then == ui.TAP_OTHER
+    assert said == "The arm can't reach down to the table at that spot." and then == ui.TAP_OTHER
 
 
 @pytest.mark.parametrize(
@@ -109,7 +109,7 @@ def test_a_spot_the_lowering_cant_reach_keeps_its_numbers():
     [
         ("leg 2/3: MotionGenStatus.IK_FAIL: no collision-free joint solution", "can't reach"),
         ("go_to_ee_poses: arm is E-STOPPED -- nothing sent.", "emergency stop is pressed"),
-        ("leg 1/2: INVALID_START_STATE_WORLD_COLLISION", "touching the wheelchair"),
+        ("leg 1/2: INVALID_START_STATE_WORLD_COLLISION", "too close to the wheelchair to start"),
         ("leg 1/1: goal pose COLLIDES with world", "too close to the wheelchair"),
         ("execute ended -11 halted: unexpected contact", "unexpected push"),
         ("leg 1/1: TRAJOPT_FAIL", "smooth path"),
@@ -123,12 +123,12 @@ def test_a_motions_failure_reads_the_drivers_words_but_never_shows_them(driver, 
 
 
 def test_the_state_says_where_the_container_is():
-    assert "still in the hand" in ui.failure_message(
+    assert "still holding the container" in ui.failure_message(
         "place_here", "STOPPED in the carry, nothing let go: x [driver: y]"
     )
     down = "STOPPED in the back-out (the container is down, the gripper open): x [driver: y]"
     assert "on the table and the gripper is open" in ui.failure_message("place_here", down)
-    assert "Nothing moved: the container is still in the hand" in ui.failure_message(
+    assert "Nothing moved." in ui.failure_message(
         "place_here", "carry 4: the container would tilt 7.5 deg (max 5) -- nothing moved"
     )
     assert ui.failure_message("reset", "back to the start: a joint moves 200 deg").count("Nothing moved") == 1
@@ -137,7 +137,7 @@ def test_the_state_says_where_the_container_is():
 def test_after_the_arm_moved_it_doesnt_ask_for_a_tap():
     raw = "STOPPED above the spot: " + plan.reach_refusal(([0.5, 0.31],), 0.20, np.array([0.95, 0.1]))
     text = ui.failure_message("place_here", raw + " in the posture cuRobo chose -- nothing let go")
-    assert "Tap" not in text and "try again at a different spot" in text and "still in the hand" in text
+    assert "Tap" not in text and "try again at a different spot" in text and "still holding the container" in text
 
 
 def test_a_direct_action_has_no_picker_to_tap():
@@ -147,7 +147,7 @@ def test_a_direct_action_has_no_picker_to_tap():
 
 def test_the_pickers_note_says_why_and_leaves_the_tap_to_the_picker():
     note = ui.retry_note("adjust: no arm pose puts the tool at [0.9, 0.1, 0.3] m (0.91 m from the base axis) -- x")
-    assert note == "Couldn't place it there: that spot is out of the arm's reach (0.91 m from the arm's base). "
+    assert note == "Couldn't place it there: that spot is out of the arm's reach. "
     note = ui.retry_note("the arm moved 1.2 deg while the place was planned -- nothing moved; run it again")
     assert note.endswith("Keep the arm still, then try again. ")
 
@@ -168,7 +168,7 @@ def test_the_pickers_note_says_why_and_leaves_the_tap_to_the_picker():
             "none of the table the camera sees is within the arm's reach (0.70-1.10 m)",
             "Move the wheelchair so the table",
         ),
-        ("the depth image is 640x400 but camera_info 1280x800: depth must be aligned to colour", "doesn't line up"),
+        ("the depth image is 640x400 but camera_info 1280x800: depth must be aligned to colour", "isn't set up right"),
     ],
 )
 def test_no_spot_says_why_and_what_to_do(problem, words):

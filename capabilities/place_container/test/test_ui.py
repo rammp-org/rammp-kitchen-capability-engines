@@ -49,7 +49,7 @@ def test_the_panels_are_json_the_bridge_takes():
 
 
 def test_mock_walks_the_real_phases():
-    assert ui.progress_panel("place_here", "return")["message"].startswith("Backing the hand away")
+    assert ui.progress_panel("place_here", "return")["message"].startswith("Moving the arm away")
     assert ui.MOCK_PHASES[-1] == "return" and ui.title("place_here") == ui.title("place")
 
 
@@ -64,8 +64,8 @@ def test_the_picker_says_what_to_do_and_why_it_asks_again():
 
 def test_a_stop_says_where_the_container_was_left():
     for phase in (None, "plan", "carry", "lower"):
-        assert "may still be in the hand" in ui.stopped_note(phase)
-    assert "may still be in the hand" in ui.stopped_note("open")
+        assert "still closed on the container" in ui.stopped_note(phase)
+    assert "may still be holding" in ui.stopped_note("open")
     for phase in ("retreat", "return", "reset"):
         assert "on the table" in ui.stopped_note(phase)
 
@@ -76,3 +76,16 @@ def _no_ui_wrap(monkeypatch):
     from capability_ui import panels as ui_panels
 
     monkeypatch.setattr(ui_panels, "WRAP_CHARS", 10**6)
+
+
+def test_the_drinks_panels_say_drink():
+    panel = {"title": ui.title("place_here"), "message": ui.MAP_TAPPED, "buttons": [ui.PLACE]}
+    said = ui.about("drink", panel)
+    assert said["title"] == "Placing the drink" and said["message"].startswith("The drink will go in the yellow circle")
+    assert said["buttons"] == panel["buttons"] and ui.about("container", panel) == panel
+    failed = ui.failure_message(
+        "place_here", "STOPPED: the hand came down to tool z=0.194 (the table's height is 0.193) without feeling it"
+    )
+    assert ui.about("drink", {"message": failed})["message"].startswith(
+        "The arm has stopped and is still holding the drink."
+    )

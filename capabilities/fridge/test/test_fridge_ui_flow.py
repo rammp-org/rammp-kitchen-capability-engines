@@ -557,7 +557,7 @@ def test_a_failure_that_may_hold_the_handle_is_not_retried():
         f.press("open_door_ui")
     assert raised.value is error and len(f.calls) == 1
     failed = f.ctx.sent[-1]
-    assert failed["title"] == "Couldn't open the fridge" and failed["buttons"] == [DONE]
+    assert failed["title"] == "Couldn't open the fridge" and failed["buttons"] == [panels.OK]
     assert failed["message"].startswith("The arm stopped.")
     assert "still be holding the handle" in failed["message"] and "Open the gripper" in failed["message"]
 
@@ -578,7 +578,7 @@ def test_execution_off_says_so_and_runs_nothing():
         f.press("open_door_ui")
     assert raised.value.error_code == "execution_disabled" and raised.value.recoverable and f.calls == []
     assert len(f.ctx.sent) == 1
-    assert "Arm motion is turned off" in f.ctx.sent[-1]["message"] and f.ctx.sent[-1]["buttons"] == [DONE]
+    assert "Arm motion is turned off" in f.ctx.sent[-1]["message"] and f.ctx.sent[-1]["buttons"] == [panels.OK]
     assert "holding the handle" not in f.ctx.sent[-1]["message"]  # nothing moved
 
 

@@ -315,7 +315,7 @@ def test_auto_retract_on_reverse_homes_arm_once_clear(monkeypatch):
     assert "back_out" in phases and "retract" in phases
     assert all(p[2] is False for p in ctx.seen)  # every phase non-pausable
     assert any("25 cm" in m for m in messages)
-    assert messages[-1] == "Clear of the microwave. Retracting the arm home."
+    assert messages[-1] == "Clear of the microwave. The arm is going home."
     # Quantized messages never repeat back-to-back (no panel redraw spam)
     assert all(a != b for a, b in zip(messages, messages[1:], strict=False))
 

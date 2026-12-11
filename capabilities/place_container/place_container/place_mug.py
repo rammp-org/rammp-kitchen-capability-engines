@@ -9,6 +9,7 @@ a plan for every spot, from that start. A tap where the arm can't place takes th
 
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import rammp_arm
@@ -49,8 +50,10 @@ class _AtPhase:
 
 class PlaceMug(Capability):
     ENGINE_ID = "place_mug"
-    display_name = "Place mug"
-    actions = [Action("place_mug", "Place Mug")]
+    display_name = "Place drink"
+    ITEM = "drink"
+    SPEED_UP = 1.0
+    actions = [Action("place_mug", "Place Drink on Table")]
 
     def __init__(self, **node_kwargs):
         super().__init__(**node_kwargs)
@@ -83,9 +86,6 @@ class PlaceMug(Capability):
         )
 
     # -- the picker ---------------------------------------------------------------------------------
-
-    def _panel_title(self):
-        return "Placing the drink"
 
     def _map_name(self):
         return str(self.mug["mug_map"] or "")
@@ -162,7 +162,7 @@ class PlaceMug(Capability):
             return
         self._ready()
         ctx.checkpoint()
-        ctx.progress("level", 0.0, "Leveling the drink first.", pausable=False)
+        ctx.progress("level", 0.0, "Leveling the drink first. The arm is moving.", pausable=False)
         res = self.arm.execute_joint_trajectory(
             rammp_arm.JOINTS, list(zip(*samples, strict=True)), path_tolerance=rammp_arm.PATH_TOL_RAD
         )
@@ -196,7 +196,10 @@ class PlaceMug(Capability):
             self._map_spot, self._hand_first = k, str(pmap.hand[k])
             self._map_route = tuple(tuple(float(c) for c in p) for p in pmap.route(k))
             ctx.progress(
-                "nearest", 0.0, f"That spot doesn't work. Trying a clear one {off * 100:.0f} cm away.", pausable=False
+                "nearest",
+                0.0,
+                f"The arm can't place it there. Trying a clear spot {off * 100:.0f} cm away.",
+                pausable=False,
             )
             log(f"the spot doesn't plan: trying x={at[0]:.3f} y={at[1]:.3f}, {off * 100:.0f} cm from it")
             try:
@@ -216,7 +219,13 @@ class PlaceMug(Capability):
         return super()._lower_and_let_go(model, spot, table_z, q_now, descent, info, ctx, log, up_tool=up_tool)
 
     def _as_run(self, model, chair, p, up, table_z, speed, log):
-        """The carry and the approach as one motion that doesn't stop on the way."""
+        """The carry and the approach as one motion that doesn't stop on the way, and the line down as far under the
+        table as the hand may come, so that its command still goes well past the hand there: the touch is read by it."""
+        try:
+            down = mug_path.further_down(model, chair, p.descent, lower.UNDER_TABLE)
+            p = SimpleNamespace(**{**vars(p), "descent": down})  # a copy: `p` may be run again
+        except plan.Refused as e:
+            log(f"the arm can't go further down than the plan's line here ({e})")
         before = p.carry[0][-1] + (p.appr[0][-1] if p.appr is not None else 0.0)
         try:
             p = mug_path.chained(model, chair, p, up, table_z, speed, float(self.mug["mug_carry_speed"]))

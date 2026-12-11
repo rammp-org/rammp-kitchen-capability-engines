@@ -3,6 +3,7 @@
 from .panels import (
     DONE,
     NOTICE_TIMEOUT_S,
+    OK,
     PROMPT_TIMEOUT_S,
     STOP,
     STOPPED_MESSAGE,
@@ -17,6 +18,7 @@ from .wording import clean, describe, explain, failure_text, sentence
 __all__ = [
     "DONE",
     "NOTICE_TIMEOUT_S",
+    "OK",
     "PROMPT_TIMEOUT_S",
     "STOP",
     "STOPPED_MESSAGE",

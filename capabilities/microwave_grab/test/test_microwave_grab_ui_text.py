@@ -68,7 +68,7 @@ spec.loader.exec_module(T)
             "STOPPED: the approach did not complete (swing: STOPPED (-11 halted: unexpected contact))",
             "microwave",
             "Arm stopped: the arm felt an unexpected push",
-            "fault",
+            "reset it",
         ),
         (
             "the arm is 2.3 deg from where the plan starts (max 1): re-plan",
