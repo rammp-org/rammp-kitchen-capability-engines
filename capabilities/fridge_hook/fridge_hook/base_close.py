@@ -1099,6 +1099,43 @@ def stream_close(arm, base, close, clock=time, paused=lambda: False):
     return close.why
 
 
+# The empty-hand reach-round is planned and run by the driver (go_to_ee_poses). cuRobo sometimes rejects the path it
+# just solved in its own post-check (LIBRARY_VALIDATION_FAILED: a joint's velocity or acceleration a little over its
+# limit: 2 of ~260 twin closes and 1 of 120 bench placements on 12-10; the bench one planned 4 of 4 times when run
+# again, the twin's park 001 on its next run). With the arm still where it was, one more try is safe: the same world,
+# the same targets.
+REACH_RETRIES = 1
+UNMOVED_RAD = math.radians(0.5)  # every joint within this of where it started: the arm never left
+
+
+def _retryable(why):
+    return "VALIDATION" in why or "post-validation" in why
+
+
+def reach_round(arm, targets, retries=REACH_RETRIES):
+    """go_to_ee_poses(targets), tried again (up to `retries`) when the planner refused it and the arm never moved.
+    Raises dc.Refused when it doesn't get there."""
+    from capability_engine import ArmError
+
+    from fridge_hook._door import common as dc
+
+    q0 = np.asarray(arm.joint_states().position, float)
+    for attempt in range(retries + 1):
+        try:
+            if arm.go_to_ee_poses(targets):
+                return
+            why = "no plan"
+        except ArmError as e:
+            why = str(e)
+        moved = float(np.max(np.abs(np.asarray(arm.joint_states().position, float) - q0)))
+        if attempt < retries and moved < UNMOVED_RAD and (why == "no plan" or _retryable(why)):
+            dc.say(f"close_base: the reach-round was refused before the arm moved ({why}); planning it again")
+            continue
+        if moved < UNMOVED_RAD:
+            raise dc.Refused(f"no plan for the reach around the door ({why}); the arm didn't move")
+        raise dc.Refused(f"the arm stopped during the reach around the door ({why})")
+
+
 def _holding_try(arm, fk, door, q0, pre, base_max_m, base_speed, arm_speed):
     """One turn of the hand (holding_prepushes' `pre`): (why it fails, None), or (None, (start, goal, length, base
     distance, reach, the reach-round's Plan, push gaps, route gap, route handle gap, seat radius))."""
@@ -1420,13 +1457,13 @@ def run(
         else:
             world.push([door_box(door)], "close_base: the reach-round, the door as the look saw it")
             reach_speed = min(arm_speed, REACH_SPEED)
-            if not arm.go_to_ee_poses(
+            reach_round(
+                arm,
                 [
                     PoseTarget(pre["waypoint"], pre["quat"], blend_radius=WAYPOINT_BLEND_M, speed_scale=reach_speed),
                     PoseTarget(pre["pre"][:3, 3], pre["quat"], speed_scale=reach_speed),
-                ]
-            ):
-                raise dc.Refused("the arm stopped during the reach around the door")
+                ],
+            )
         world.push([], "close_base: the push, the back-off and home, no door (the hand is on it)")
         ctx.checkpoint()
         actual, quat = fk.pose(np.asarray(arm.joint_states().position, float))

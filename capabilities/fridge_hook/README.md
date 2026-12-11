@@ -29,7 +29,9 @@ way shut with the arm. `close_base` looks with the scene camera, reaches round
 the door's free edge and pushes it shut while the base drives forward (its
 goal settings are `base_close.SETTINGS`). cuRobo plans the reach with the
 door, as that look saw it, in its world; the back-off and the move home are
-planned without it. On its button, a close that doesn't end on the shut door
+planned without it. When the planner rejects its own reach-round plan
+(`LIBRARY_VALIDATION_FAILED`) before the arm has moved, close_base plans it
+once more (`base_close.reach_round`). On its button, a close that doesn't end on the shut door
 is shown as a failure. The push ends on the shut door when the hand meets it
 (contact), when its line runs out past the seat, or when a force stop or a
 stall comes with the hand's furthest point within 3 cm of the seat

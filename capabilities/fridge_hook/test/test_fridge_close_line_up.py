@@ -127,9 +127,11 @@ def test_the_box_is_on_the_floor_in_front_of_the_scene_camera():
     assert front < back  # the front edge (toward the fridge) further up the image: the box lies ahead on the floor
 
 
-@pytest.mark.parametrize("state", [PARKED, FAR])
-def test_every_state_draws_and_parked_is_green(state):
+@pytest.mark.parametrize("name", ["PARKED", "FAR"])  # names: PARKED/FAR don't exist where the import above failed
+def test_every_state_draws_and_parked_is_green(name):
     from ramms_ui_tools.render import render
+
+    state = {"PARKED": PARKED, "FAR": FAR}[name]
 
     chair = Chair(Pose2D(0.0, 0.0, 0.0))
     chair.look()

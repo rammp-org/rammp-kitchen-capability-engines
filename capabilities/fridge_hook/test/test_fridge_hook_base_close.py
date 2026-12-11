@@ -630,7 +630,7 @@ def test_a_refused_reach_round_takes_the_door_out_of_the_planner(monkeypatch, tm
     arm = _Arm(reach_ok=False)
     with pytest.raises(dc.Refused, match="reach around the door"):
         _run(monkeypatch, tmp_path, door, arm)
-    assert arm.events == [("world", ["fridge_hook_door"]), "reach", ("world", [])]
+    assert arm.events == [("world", ["fridge_hook_door"]), "reach", "reach", ("world", [])]  # one retry: unmoved
 
 
 def test_close_base_refuses_with_the_nodes_refused():
@@ -862,3 +862,61 @@ def test_the_seat_gap_is_the_hands_furthest_point_not_where_the_back_off_left_it
     monkeypatch.setattr(motion, "_start_bag", lambda run_dir: None)
     report = bc.run(*_RUN_ARGS[0], **_RUN_ARGS[1])
     assert report["seat_gap_m"] == pytest.approx(0.01) and report["seated"]
+
+
+class _ReachArm:
+    """go_to_ee_poses answers from `answers` in turn (True/False, or an exception to raise); the joints move by
+    `moves` (rad) on each failed try."""
+
+    def __init__(self, answers, moves=0.0):
+        self.answers, self.moves, self.calls, self.q = list(answers), moves, 0, np.zeros(7)
+
+    def joint_states(self):
+        return types.SimpleNamespace(position=self.q.copy())
+
+    def go_to_ee_poses(self, targets):
+        self.calls += 1
+        answer = self.answers.pop(0)
+        if answer is not True:
+            self.q = self.q + self.moves
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+REJECTED = "RammpArm: go_to_ee_poses ended PLANNING_FAILED LIBRARY_VALIDATION_FAILED: plan rejected by post-validation"
+
+
+@pytest.mark.parametrize("first", [False, "rejected"])
+def test_reach_round_tries_once_more_when_refused_before_moving(first):
+    from capability_engine import ArmError
+
+    arm = _ReachArm([ArmError(REJECTED) if first == "rejected" else False, True])
+    bc.reach_round(arm, [])
+    assert arm.calls == 2
+
+
+def test_reach_round_refuses_after_its_retry():
+    from capability_engine import ArmError
+
+    from fridge_hook._door import common as dc
+
+    arm = _ReachArm([ArmError(REJECTED), ArmError(REJECTED), True])
+    with pytest.raises(dc.Refused, match="didn't move"):
+        bc.reach_round(arm, [])
+    assert arm.calls == 2
+
+
+def test_reach_round_no_retry_once_the_arm_moved_or_for_other_errors():
+    from capability_engine import ArmError
+
+    from fridge_hook._door import common as dc
+
+    moved = _ReachArm([ArmError(REJECTED), True], moves=0.05)
+    with pytest.raises(dc.Refused, match="stopped during"):
+        bc.reach_round(moved, [])
+    assert moved.calls == 1
+    aborted = _ReachArm([ArmError("RammpArm: go_to_ee_poses ended ABORTED control lost"), True])
+    with pytest.raises(dc.Refused):
+        bc.reach_round(aborted, [])
+    assert aborted.calls == 1
