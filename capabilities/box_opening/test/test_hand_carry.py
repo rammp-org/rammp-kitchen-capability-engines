@@ -6,6 +6,7 @@ import math
 import time
 
 import numpy as np
+import pytest
 
 from box_opening import node, ui_text
 from box_opening.tasks import hand_carry as hc
@@ -235,3 +236,39 @@ def test_limit_room_is_the_least_over_the_joints_with_limits():
     q = [-1.83, -0.42, -1.67, -0.41, 0.65, -2.09, 1.31]  # snorlax 12-10 11:04, arm_joint_6 on its limit
     assert abs(hc.limit_room(q, lims)) < 1e-9
     assert hc.limit_room(q, [(None, None)] * 7) is None
+
+
+class _Child:
+    """A carry process that ends only at the signal `ends_at` ('terminate', 'kill' or None: of itself)."""
+
+    def __init__(self, ends_at):
+        self.ends_at, self.alive, self.calls = ends_at, ends_at is not None, []
+
+    def join(self, timeout=None):
+        self.calls.append("join")
+
+    def is_alive(self):
+        return self.alive
+
+    def terminate(self):
+        self.calls.append("terminate")
+        self.alive = self.alive and self.ends_at != "terminate"
+
+    def kill(self):
+        self.calls.append("kill")
+        self.alive = False
+
+
+@pytest.mark.parametrize(
+    "ends_at, calls",
+    [
+        (None, ["join"]),
+        ("terminate", ["join", "terminate", "join"]),
+        ("kill", ["join", "terminate", "join", "kill", "join"]),
+    ],
+)
+def test_the_carrys_process_is_gone_before_the_run_goes_on_even_one_that_ignores_terminate(ends_at, calls):
+    child = _Child(ends_at)
+    hc._end_child(child)
+    assert child.calls == calls
+    assert not child.is_alive()
