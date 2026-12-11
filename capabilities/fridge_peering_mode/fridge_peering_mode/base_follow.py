@@ -1056,28 +1056,19 @@ def _auto_grab_text(item, tk, b0) -> tuple:
     the window), then the grab."""
     lo, hi, b = tk.lo, tk.hi, tk.b
     if lo > hi:
-        return (
-            f"Can't get close enough to the {item.cls}",
-            "Pull the joystick back to back out.",
-            None,
-        )
+        return ("Out of reach", "Back up", None)
     if b > hi:
         back = max(1, round((b - hi) * 100))
-        return (
-            f"Too close: back up {back} cm",
-            f"Too close: back up {back} cm to grab the {item.cls}.",
-            1.0,
-        )
+        return (f"Back up {back} cm", f"Back up {back} cm", 1.0)
     if tk.holding:
-        return f"Grabbing the {item.cls}", "Hold still: grabbing.", 1.0
+        return "Grabbing…", "Grabbing…", 1.0
     if lo <= b <= hi:
-        return "In range: let go to grab", f"Let go of the joystick to grab the {item.cls}.", 1.0
-    go, most = max(lo - b, 0.0), max(hi - b, 0.0)
+        return "Stop", "Release joystick", 1.0
+    go = max(lo - b, 0.0)
     frac = min(max((b - b0) / (lo - b0), 0.0), 1.0) if lo > b0 else 1.0
     return (
         "",
-        f"Drive forward {go * 100:.0f} cm (no more than {most * 100:.0f}). "
-        f"The {item.cls} is grabbed when you get there.",
+        f"Drive +{go * 100:.0f} cm",
         frac,
     )
 
@@ -2113,18 +2104,14 @@ class ApproachViews:
                     # up at base_accel, at once to zero when let go (the MIB brakes on its profile)
                     v_cmd = 0.0 if want == 0.0 else max(want, v_cmd - p.base_accel * dt)
                     base.drive(v_cmd)
-                msg = "Chair backing up" if v_cmd < 0.0 else "Pull the joystick back"
+                msg = "Backing up" if v_cmd < 0.0 else "Pull back"
                 if remaining is not None:
                     left = max(0.0, float(remaining(b, b_start - b)))
                     fridge = None if d_front is None else d_front + (b_start - b)
                     self._ui("show_backoff", left, fridge, panel=False)
-                    msg = f"Back up {max(1, round(left * 100))} cm"
-                panel = (
-                    f"Pull the joystick back to back the chair out with the {item.cls}."
-                    if front is not None
-                    else "Pull the joystick back to back the chair out."
-                )
-                io.show(self._plain(ap.RETREATING, f"{name}: backing out", msg, panel))
+                    msg = f"Back {max(1, round(left * 100))} cm"
+                panel = msg
+                io.show(self._plain(ap.RETREATING, name, msg, panel))
                 time.sleep(dt)
         finally:
             if not (finished and not stop_on_done):
@@ -2135,9 +2122,7 @@ class ApproachViews:
     def _plain(self, phase, title, message, panel, buttons=()):
         from .shelf_view import Screen
 
-        return Screen(
-            phase, title=title, hints=("v back",), message=message, buttons=buttons, panel=panel
-        )
+        return Screen(phase, title=title, hints=(), message=message, buttons=buttons, panel=panel)
 
     def retreat(self, item, fwd, b_grab, got, f2):
         """After the grab's lift, with the chair (approach_chair): wheels first. The arm is held
@@ -2327,15 +2312,12 @@ class ApproachViews:
                 io.show(
                     Screen(
                         "held",
-                        title=f"{name}: confirm carry",
-                        hints=("press Carry home if safe", "hold < or > to cancel"),
-                        message=f"Uncertain clearance ({why_short}). Safe to continue?",
+                        title=name,
+                        hints=(),
+                        message=f"Check clearance ({why_short})",
                         countdown=hold.countdown(now),
                         buttons=(CARRY, BACK_OUT),
-                        panel=(
-                            f"Carry plan uncertain: {why_short}. "
-                            f"Check clearance and press Carry home if safe to continue, or Back out."
-                        ),
+                        panel=f"Check clearance ({why_short})",
                     )
                 )
             b = io.button()
@@ -2848,18 +2830,17 @@ class ApproachViews:
         """The panel and the feed's title for a step of the grab or its way back."""
         from .shelf_view import Screen
 
-        name, cls = item.cls.capitalize(), item.cls
-        title, panel = {
-            "reach": ("reaching in", f"Reaching in for the {cls}."),
-            "close": ("closing on it", f"Closing the gripper on the {cls}."),
-            "lift": ("lifting it", f"Lifting the {cls} off the shelf."),
-            "return": ("bringing it out", f"Bringing the {cls} out of the fridge."),
-            "back": ("backing out", f"The grab stopped: backing out from the {cls}."),
+        name = item.cls.capitalize()
+        panel = {
+            "reach": "Reaching…",
+            "close": "Grasping…",
+            "lift": "Lifting…",
+            "return": "Retreating…",
+            "back": "Backing out…",
         }[what]
         try:
             phase = ap.RETREATING if what in ("return", "back") else ap.APPROACHING
-            self._io.show(Screen(phase, title=f"{name}: {title}", message=title.capitalize(),
-                                 panel=panel))  # fmt: skip
+            self._io.show(Screen(phase, title=name, message="", panel=panel))
         except Exception as exc:  # noqa: BLE001 -- the panel's text must not stop the arm
             self._log.warning(f"approach: panel not updated ({exc!r})")
 
@@ -3014,12 +2995,12 @@ class ApproachViews:
 
         return Screen(
             ap.APPROACHING,
-            title=f"{item.cls.capitalize()}: moving to it",
-            hints=("hold < or > to exit",),
+            title=item.cls.capitalize(),
+            hints=(),
             message="",
             countdown=hold.countdown(now),
             buttons=(EXIT,),
-            panel=f"Moving the gripper toward the {item.cls}.",
+            panel="Reaching…",
         )
 
     def drive_in(
@@ -3220,38 +3201,31 @@ class ApproachViews:
             msg, panel, bar = _auto_grab_text(item, tk, self._drive_b0)
             return Screen(
                 ap.APPROACHING,
-                title=f"{name}: drive up to it",
-                hints=("^ drive forward", "v back", "hold < or > to exit"),
+                title=name,
+                hints=(),
                 message=msg,
                 countdown=hold.countdown(now),
                 buttons=(EXIT,),
                 panel=panel,
                 progress=bar,
             )
-        # stopped at a fence, a new push may still creep on: say how far (never a plain "push to
-        # drive closer" under "Can't get closer")
         cm = max(1, round(tk.closer * 100)) if tk.closer >= 0.005 else 0
         if tk.ready:
-            msg, panel = (
-                "Grab ready",
-                f"Grab ready: press Grab to pick up the {item.cls}."
-                + (f" A new push gets up to {cm} cm closer." if cm else ""),
-            )
+            msg, panel = "Ready", "Ready"
         elif tk.at_fence:
             if cm:
-                msg = f"Stopped short of the {item.cls}"
-                panel = f"Let go and push again to get up to {cm} cm closer."
+                msg, panel = f"+{cm} cm left", f"Push again (+{cm} cm)"
             else:
-                msg, panel = f"Can't get closer to the {item.cls}", "Stop here."
+                msg, panel = "Stop", "Stop"
         elif tk.to_go > 0.0:
-            msg = f"Drive forward: {tk.to_go * 100:.0f} cm"
-            panel = f"Push the joystick to drive closer to the {item.cls}."
+            msg = f"Drive +{tk.to_go * 100:.0f} cm"
+            panel = msg
         else:
-            msg, panel = "", "Hold still."
+            msg, panel = "", "Hold"
         return Screen(
             ap.APPROACHING,
-            title=f"{name}: drive up to it",
-            hints=("^ drive forward", "v back", "hold < or > to exit"),
+            title=name,
+            hints=(),
             message=msg,
             countdown=hold.countdown(now),
             buttons=(GRAB, EXIT) if tk.ready else (EXIT,),

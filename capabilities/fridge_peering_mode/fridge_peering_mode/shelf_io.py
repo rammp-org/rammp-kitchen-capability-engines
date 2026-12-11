@@ -87,15 +87,15 @@ from .shelf_view import (
 STOP_ID = "stop"
 BUTTONS = {
     GRAB: {"button_id": GRAB, "label": "Grab"},
-    ADD_OBJ: {"button_id": ADD_OBJ, "label": "Add object"},
+    ADD_OBJ: {"button_id": ADD_OBJ, "label": "Add"},
     RESCAN: {"button_id": RESCAN, "label": "Rescan"},
     EXIT: {"button_id": EXIT, "label": "Exit"},
     RETRY: {"button_id": RETRY, "label": "Retry"},
-    CONTINUE: {"button_id": CONTINUE, "label": "Continue anyway"},
+    CONTINUE: {"button_id": CONTINUE, "label": "Continue"},
     ADJUST: {"button_id": ADJUST, "label": "Adjust"},
-    BACK_OUT: {"button_id": BACK_OUT, "label": "Back out"},
-    PICK: {"button_id": PICK, "label": "Pick on screen"},
-    CARRY: {"button_id": CARRY, "label": "Carry home"},
+    BACK_OUT: {"button_id": BACK_OUT, "label": "Back"},
+    PICK: {"button_id": PICK, "label": "Pick"},
+    CARRY: {"button_id": CARRY, "label": "Carry"},
     TILT: {"button_id": TILT, "label": "Tilt"},
 }
 SCAN_PERIOD_S = 1.5  # one sweep of the scanning line
@@ -107,11 +107,11 @@ LIVE_DEADBAND_PX = 2.0  # pan_live: the crop's target moves only past this (proj
 STAGES = ("source", "boxes", "draw", "message", "publish", "total")  # the feed's timed stages
 STAGES_LOG_S = 10.0  # the per-stage times logged this often while the feed runs
 POLL_S = 0.05  # the UI's events read this often (poll_ui_event keeps only the latest)
-READY_TITLE = "Getting ready"  # the feed's title before the session (ShelfFeed.say)
-HOMING = "Homing arm…"
-MEASURING = "Measuring fridge…"
-FRIDGE_MODEL = "Fridge model built"
-MODEL_TITLE = "Fridge model"
+READY_TITLE = ""  # keep top bar clean before the session
+HOMING = "Homing…"
+MEASURING = "Scanning…"
+FRIDGE_MODEL = ""
+MODEL_TITLE = "Fridge"
 TAP_RADIUS_PX = 32.0  # a tap this close to a box (px of the 720 px frame) still picks it
 RIPPLE_S = 0.5  # a tap's ripple on the feed (ramms_ui_tools.taps.RIPPLE_S)
 WORKER_WAIT_S = 5.0  # the feed's first frames wait this long for the render worker to be up

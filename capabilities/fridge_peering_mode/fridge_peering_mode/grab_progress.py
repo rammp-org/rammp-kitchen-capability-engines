@@ -92,12 +92,12 @@ Z_MODEL = Z_BOXES - 0.5  # 3D fridge model wireframe: under item boxes and retic
 Z_MASK = Z_BOXES + 0.25  # YOLO/YOLOE/SAM3 segmentation mask: over boxes, under reticle
 
 # ---- perceived speed (reviewer-10): what the robot is doing while the arm is still
-PLOTTING = "Plotting path…"  # the press's route compute (not cached yet)
-RECHECKING = "Re-checking item…"  # recovery's wrist look
-LOOK_LABELS = {  # the strategy's own wrist look at the pre-look, by route (shelf_grab's)
-    "cup_handle": "Finding blue handle…",
+PLOTTING = "Planning…"
+RECHECKING = "Checking…"
+LOOK_LABELS = {
+    "cup_handle": "Finding handle…",
     "take_out": "Finding rim…",
-    "can": "Looking at the can…",
+    "can": "Aligning…",
 }
 # the path preview's states (GrabTracker.preview)
 TRYING, REJECTED, ACCEPTED, RAIL = "trying", "rejected", "accepted", "rail"
@@ -111,7 +111,7 @@ RAIL_ALPHA = 0.45  # the rail's opacity
 RAIL_EASE_S = 0.25  # solid to rail over this
 MARCH_PX_S = 60.0  # the trying dashes march toward the item this fast (px at 720)
 DASH_PX, GAP_PX = 20.0, 14.0  # the dashes (px at 720)
-PATH_CLEAR = "Path clear"
+PATH_CLEAR = ""
 
 
 def short_reason(why: str) -> str:

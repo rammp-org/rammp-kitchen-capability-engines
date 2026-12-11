@@ -72,12 +72,10 @@ def grabbable(item) -> bool:
     return ROUTES.get(item.cls) is None or route_of(item) is not None
 
 
-NOTHING = "Nothing to grab in the fridge"
-GRAB_PLANNED = "Grab planned (arm not moved in this test build)"
-LET_GO_TEXT = "Let go of the joystick to drive"
-CHOOSE_TEXT = (
-    "Choose an item with the joystick, then press Grab. Hold the joystick at an end to exit."
-)
+NOTHING = "No items"
+GRAB_PLANNED = "Planned"
+LET_GO_TEXT = "Release joystick"
+CHOOSE_TEXT = "Select item"
 
 
 class SessionError(Exception):
@@ -144,7 +142,7 @@ class ShelfView:
     def run(self) -> dict:
         io = self.io
         self._t0 = io.now()
-        self._show(SCANNING, panel="Scanning the fridge. The arm is moving.")
+        self._show(SCANNING, panel="Scanning…")
         self._progress(SCANNING, 0.0, "scanning the fridge", force=True)
         found = list(self.views.scan())
         self.metrics["scan_s"] = round(io.now() - self._t0, 2)
@@ -197,8 +195,7 @@ class ShelfView:
         while True:
             left = tries < NOTHING_TRIES
             buttons = ((RETRY, TILT) if can_tilt else (RETRY,)) if left else ()
-            ask = ["Retry looks again", "Tilt looks lower"][: len(buttons)]
-            panel = f"{NOTHING}. " + (", ".join(ask) + " or " if ask else "") + "Exit."
+            panel = NOTHING
             io.info(f"shelf view: nothing found: the arm holds at the look ({tries} rescans)")
             self.stick.disarm()
             k, choice = 0, None
@@ -210,7 +207,7 @@ class ShelfView:
                 if k % 4 == 0:
                     cd = self.stick.countdown(now)
                     io.show(Screen(NOTHING_HELD, message=NOTHING, buttons=(*buttons, EXIT),
-                                   hints=("hold < or > to exit",), countdown=cd,
+                                   hints=(), countdown=cd,
                                    panel=panel))  # fmt: skip
                 k += 1
                 b = io.button()
@@ -226,7 +223,7 @@ class ShelfView:
                 return []
             tries += 1
             io.info(f"shelf view: nothing found: {choice}")
-            self._show(SCANNING, panel="Scanning the fridge again.")
+            self._show(SCANNING, panel="Scanning…")
             if choice == TILT:
                 views.tilt()
             found = list(views.scan())
@@ -259,14 +256,14 @@ class ShelfView:
                 continue
             if button == RESCAN:
                 io.info("shelf view: rescan requested")
-                self._show(SCANNING, panel="Rescanning the fridge contents…")
+                self._show(SCANNING, panel="Scanning…")
                 self._progress(SCANNING, 0.0, "rescanning the fridge", force=True)
                 found = list(self.views.scan())
                 io.info(f"shelf view: rescan found {len(found)} item(s)")
                 if found and self._build_shelf(found):
-                    self._set_note(f"Rescanned: {len(found)} item(s) found")
+                    self._set_note(f"{len(found)} found")
                 else:
-                    self._set_note("Rescan found no new items — keeping previous scan")
+                    self._set_note("No new items")
                 self.stick.disarm()
                 self._show(CHOOSING)
                 continue
@@ -303,7 +300,7 @@ class ShelfView:
         """Show the selected row: the view changes (the arm moves, in (a))."""
         row = self.shelf.current
         if self.views.moves_arm:
-            self._show(MOVING, panel="Moving the camera to the next row.")
+            self._show(MOVING, panel="Moving…")
             self._progress(MOVING, 0.0, "moving the camera", force=True)
         called = self.io.now()
         started = self.views.show_row(row.row_id)
@@ -345,8 +342,8 @@ class ShelfView:
         )
         corners = []
         prompts = (
-            ("Add object (1/2)", "Tap FIRST corner of the missing object"),
-            ("Add object (2/2)", "Corner 1 set — tap OPPOSITE corner"),
+            ("Add (1/2)", "Tap corner 1"),
+            ("Add (2/2)", "Tap corner 2"),
         )
         try:
             while len(corners) < 2:
@@ -363,12 +360,12 @@ class ShelfView:
                         still=still,
                         crop=crop,
                         buttons=(EXIT,),
-                        panel=f"{msg} on the camera image (or Exit to cancel).",
+                        panel=msg,
                     )
                 )
                 b = io.button()
                 if b == EXIT:
-                    self._set_note("Add object cancelled")
+                    self._set_note("Cancelled")
                     return
                 pt = io.tap_point()
                 if pt is not None:
@@ -385,7 +382,7 @@ class ShelfView:
         if abs(x1 - x0) < 15.0 and abs(y1 - y0) < 15.0:
             cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
             x0, x1, y0, y1 = cx - 45.0, cx + 45.0, cy - 45.0, cy + 45.0
-        self._show(SCANNING, panel="Identifying selected object…")
+        self._show(SCANNING, panel="Scanning…")
         self._progress(SCANNING, 0.0, "identifying selected object", force=True)
         added, note = self.views.add_object_from_box(x0, y0, x1, y1)
         io.info(f"shelf view: add_object -> {len(added)} item(s) ({note})")
@@ -415,11 +412,7 @@ class ShelfView:
     def _grab(self) -> dict:
         item = self.shelf.selected
         self.io.info(f"shelf view: grab {item.item_id}")
-        text = (
-            f"Moving in front of the {item.cls}."
-            if getattr(self.views, "grab_execute", True)
-            else f"Planning the grab of the {item.cls}."
-        )
+        text = "Grabbing…" if getattr(self.views, "grab_execute", True) else "Planning…"
         self._show(GRABBING, message=text, panel=text)
         self._progress(GRABBING, 0.0, f"to {item.item_id}", force=True)
         pose = self.views.grab(item)
@@ -462,8 +455,8 @@ class ShelfView:
             f"shelf view: exit ({why}): " + ("the arm goes home" if home else "the arm is home")
         )
         if home:
-            panel = (f"{message}. " if message else "") + "Going home: the arm is moving."
-            self._show(EXITING, message=message or "Going home", panel=panel)
+            panel = message or "Going home…"
+            self._show(EXITING, message=message or "Going home…", panel=panel)
             self._progress(EXITING, 0.0, f"exit ({why}): home", force=True)
             self.views.home()
         # R5: the MIB drives at once on ENABLE, whatever the stick says
@@ -529,12 +522,6 @@ class ShelfView:
             self.io.show(Screen(phase, message=message, panel=panel or message))
             return
         row = sh.current
-        hints = []
-        if len(row.items) > 1:
-            hints.append("< > item")
-        if len(sh.rows) > 1:
-            hints.append("^ v row")
-        hints.append("hold at an end to exit")
         still, crop = (
             self.views.view(row, sh.selected) if phase in (CHOOSING, MOVING) else (None, None)
         )
@@ -544,7 +531,7 @@ class ShelfView:
                 items=tuple(row.items),
                 selected=sh.selected.item_id,
                 title=row_title(sh.row, len(sh.rows)),
-                hints=tuple(hints) if phase == CHOOSING else (),
+                hints=(),
                 message=message,
                 countdown=self.stick.countdown(self.io.now()) if phase == CHOOSING else None,
                 still=still,

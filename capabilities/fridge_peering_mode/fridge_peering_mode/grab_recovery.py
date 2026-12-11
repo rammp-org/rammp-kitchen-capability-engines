@@ -423,8 +423,7 @@ class Recovering:
                 a._log.warning(f"pipeline: recovery not written to the bundle ({exc!r})")
         if show:
             text = line[0].upper() + line[1:]
-            a._io.show(Screen(RECOVERING, title=f"{it.cls.capitalize()}: {what}", message=line,
-                              panel=f"{text}."))  # fmt: skip
+            a._io.show(Screen(RECOVERING, title=it.cls.capitalize(), message="", panel=text))
 
     def _recover_look(self, tally, g, reason, strat):
         """LOOK: one wrist look where the item should be; RETARGET the one candidate (moved more
@@ -672,12 +671,19 @@ class Recovering:
                 raise stopped(why)
             now = io.now()
             if k % SHOW_EVERY == 0:
-                io.show(Screen(PICKING, items=tuple(cands), selected=ids[sel], labels=labels,
-                               title=f"{name}: which one?", message=line,
-                               hints=("< > choose", "^ grab it", "v back"),
-                               buttons=(GRAB, BACK_OUT),
-                               panel=f"{line[0].upper()}{line[1:]}, or choose with the joystick "
-                               "and press Grab."))  # fmt: skip
+                io.show(
+                    Screen(
+                        PICKING,
+                        items=tuple(cands),
+                        selected=ids[sel],
+                        labels=labels,
+                        title=name,
+                        message="",
+                        hints=(),
+                        buttons=(GRAB, BACK_OUT),
+                        panel="Tap one",
+                    )
+                )
             b = io.button()
             if b == GRAB:
                 return rc.as_item(item, cands[sel])

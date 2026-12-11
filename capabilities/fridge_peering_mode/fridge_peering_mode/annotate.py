@@ -40,7 +40,7 @@ from ramms_ui_tools import (
 
 SIDES = ("left", "right", "up", "down")
 ARROWS = ("<", ">", "^", "v")  # each side's arrow, drawn as a triangle
-SCANNING_TEXT = "Scanning the fridge"
+SCANNING_TEXT = "Scanning…"
 NOMINAL_H = style.NOMINAL_H
 
 __all__ = [

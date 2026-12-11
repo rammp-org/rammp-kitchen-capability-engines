@@ -23,7 +23,7 @@ import numpy as np
 
 from .safe_cb import safe_callback
 
-CONFIRM_BTN = {"button_id": "confirm", "label": "Model looks good"}
+CONFIRM_BTN = {"button_id": "confirm", "label": "Confirm"}
 CANCEL_BTN = {"button_id": "exit", "label": "Cancel"}
 STOP_BTN = {"button_id": "stop", "label": "Stop"}
 
@@ -273,23 +273,14 @@ def run_drive_confirm(
                     feed.set_front(live_front)
                 d_m = float(np.asarray(live_front["origin"], dtype=float) @ axes[0])
                 if o_now is not None and o_now.moving:
-                    feed_msg = f"Fridge {d_m:.2f} m — stop when model lines up"
-                    panel_msg = (
-                        f"Tracking fridge ({d_m:.2f} m). Stop driving when the wireframe lines up, "
-                        "then press Model looks good."
-                    )
+                    feed_msg = f"{d_m:.2f} m"
+                    panel_msg = f"{d_m:.2f} m"
                 else:
-                    feed_msg = f"Fridge model ({d_m:.2f} m) — press Model looks good"
-                    panel_msg = (
-                        f"Fridge model locked at {d_m:.2f} m. Press Model looks good to scan "
-                        "inside, or keep driving to adjust."
-                    )
+                    feed_msg = ""
+                    panel_msg = f"Ready ({d_m:.2f} m)"
             else:
-                feed_msg = "Drive up to fridge — scanning model…"
-                panel_msg = (
-                    "Drive up to the open fridge. The 3D model will appear as soon as the fridge "
-                    "is in view."
-                )
+                feed_msg = "Drive closer"
+                panel_msg = "Drive up to fridge"
 
             if feed is not None:
                 feed.say(feed_msg, title=MODEL_TITLE)
@@ -312,12 +303,12 @@ def run_drive_confirm(
                 # Immediately replace the button panel (<50 ms) so nobody double-taps while
                 # base SHARED engages and the arm starts moving.
                 ui.send(
-                    "Model confirmed — moving arm to look inside…",
+                    "Scanning…",
                     buttons=(STOP_BTN,),
                     title=MODEL_TITLE,
                 )
                 if feed is not None:
-                    feed.say("Model confirmed — moving arm…", title=MODEL_TITLE)
+                    feed.say("Scanning…", title=MODEL_TITLE)
                 break
             elif ev and ev.get("type") == "button":
                 # Any button tap closes the UI bridge's RequestUserInput goal; re-send immediately

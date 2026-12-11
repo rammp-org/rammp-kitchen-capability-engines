@@ -841,7 +841,7 @@ class Pipeline(Recovering):
             if ceiling_uncertain and not confirm_ceiling:
                 reason = replace(
                     reason,
-                    line=f"fridge ceiling clearance uncertain ({reason.line}) — press Continue anyway if safe with low lift",
+                    line="Ceiling risk",
                 )
             elif wall_uncertain and not confirm_walls:
                 T_risk, risk_boxes, risk_label = self._wall_risk_overlay(
@@ -852,7 +852,7 @@ class Pipeline(Recovering):
                     risk_shown = True
                 reason = replace(
                     reason,
-                    line=f"wall collision risk shown in red ({reason.line}) — press Continue anyway if clear, or Back out",
+                    line="Wall risk (red)",
                 )
             cands = ()
             step = (
@@ -1153,16 +1153,12 @@ class Pipeline(Recovering):
         name = item.cls.capitalize()
         primary = CONTINUE if confirm_risk else RETRY
         buttons = (primary, ADJUST, BACK_OUT) if drive else (primary, BACK_OUT)
-        ask = (
-            ("Continue anyway, Adjust (drive) or Back out." if drive else "Continue anyway or Back out.")
-            if confirm_risk
-            else ("Retry, Adjust (drive) or Back out." if drive else "Retry or Back out.")
-        )
         if pick:
-            buttons, ask = (PICK, *buttons), "Pick on screen, " + ask[0].lower() + ask[1:]
+            buttons = (PICK, *buttons)
         if carry:
-            buttons, ask = (CARRY, BACK_OUT), f"Carry home with the {item.cls}, or Back out."
-        hints = (("^ adjust: drive",) if drive else ()) + ("hold < or > to back out",)
+            buttons = (CARRY, BACK_OUT)
+        hints = ()
+        panel_text = f"{reason.line[0].upper()}{reason.line[1:]}" if reason.line else "Stopped"
         if reason.drive_m and drive:
             d_front = a._front_m(front)
             if d_front is not None:
@@ -1178,10 +1174,17 @@ class Pipeline(Recovering):
                     raise stopped(why)
                 now = io.now()
                 if k % HOLD_SHOW_EVERY == 0:
-                    io.show(Screen(HELD, title=f"{name}: confirm risk" if confirm_risk else f"{name}: the grab stopped", hints=hints,
-                                   message=reason.line, countdown=hold.countdown(now),
-                                   buttons=buttons, panel=f"{reason.line[0].upper()}"
-                                   f"{reason.line[1:]}. The arm holds here. {ask}"))  # fmt: skip
+                    io.show(
+                        Screen(
+                            HELD,
+                            title=name,
+                            hints=hints,
+                            message=panel_text,
+                            countdown=hold.countdown(now),
+                            buttons=buttons,
+                            panel=panel_text,
+                        )
+                    )
                 b = io.button()
                 if b in (RETRY, CONTINUE, GRAB, CARRY):
                     if carry:
