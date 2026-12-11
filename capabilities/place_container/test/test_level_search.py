@@ -26,6 +26,7 @@ METHODS = {
     "_place_level",
     "_hand_headings",
     "_check_level_contact_zone",
+    "_as_run",
     "_plan_back_out",
     "_stored_plan",
     "_map_name",

@@ -33,9 +33,11 @@ import time
 
 import numpy as np
 import rammp_arm
+from capability_engine import ArmError
 from capability_engine.arm import IMPEDANCE, LATEST_WINS, POSITION, SUCCESSFUL, JointTarget
 from rammp_arm import JOINTS, _unwrap_from
 
+from . import touch
 from .plan import (
     RETURN_BLEND,
     FzContact,
@@ -253,6 +255,140 @@ def lower(arm, model, descent, cfg, rec, log):
             "the container; take it out of the hand, then reset"
         )
     log(f"contact at tool z={z_tool:.3f}")
+    return hold_q
+
+
+# -- Place Mug's lowering -----------------------------------------------------------------------
+
+SMOOTH_S = 0.6  # the lowering's start and stop are smoothed over this
+NEAR_TABLE = 0.03  # m: the hand's last this much above the table is at half speed
+TABLE_STOP = 0.005  # m: the hand is stopped this far above the table (it takes a moment to stop)
+BOTTOM_S = 0.7  # the command at the bottom of its line: this long for the hand to come down after it
+SETTLED_S = 0.4  # on the table: the hand watched for this long before it lets go ...
+SETTLED_M = 0.008  # ... in which it may sink this much: more, and nothing is holding the drink up
+
+
+def lower_until_touch(arm, model, descent, cfg, hand_below, rec, log):
+    """lower(), for a drink of any size and weight: down `descent` in one motion at cfg["mug_lower_speed"] until the
+    table holds the drink up (touch.Touch), pressed there to make sure, then a light hold. Returns the hold's joints.
+    However low the command goes, the hand itself is stopped at the table's height: its lowest part is `hand_below` (m)
+    under the tool. Raises Refused, nothing let go and the arm in position control, if it gets there or to the end of
+    the line untouched, or if anything else ends the lowering."""
+    zs, qs = descent
+    gains, fast = cfg["gains"], float(cfg["mug_lower_speed"])
+    stop_z = cfg["table_z"] + hand_below + TABLE_STOP
+    path = [np.asarray(arm.raw_joints(), dtype=float), *_unwrap_from(arm.raw_joints(), qs)]
+    heights = np.array([float(model.fk(q)[2, 3]) for q in path])
+    below = heights[1:] < stop_z + NEAR_TABLE
+    seconds = np.abs(np.diff(heights)) / np.where(below, 0.5 * fast, fast)
+    t, q, qd = touch.run(path, seconds, SMOOTH_S)
+    command = np.array([float(model.fk(x)[2, 3]) for x in q])
+    feel, state = touch.Touch(), dict(now=0.0, z=heights[0], why="")
+
+    def height():
+        return float(model.fk(arm.joint_states().position)[2, 3])  # refused where the driver stopped reporting
+
+    def progress(feedback):
+        """How far along its trajectory the driver is, so where its command is: slower than `t` at a speed scale."""
+        state["now"] = max(state["now"], min(float(feedback.fraction_complete), 1.0) * t[-1])
+
+    def look():
+        rec.poll(arm)
+        now, state["z"] = state["now"], height()
+        if feel.update(now, state["z"], float(np.interp(now, t, command))):
+            state["why"] = "touch"
+        elif state["z"] <= stop_z:
+            state["why"] = "table height"
+        return bool(state["why"])
+
+    def stop_here():
+        """Position control on the joints as they are, now: a compliant arm would go on sinking."""
+        try:
+            here = [float(v) for v in arm.raw_joints()]
+            res = arm.execute_joint_trajectory(
+                JOINTS, points([EXIT_HOLD_S], [here]), control_mode=POSITION, preemption=LATEST_WINS
+            )
+            ended = "" if res.error_code == SUCCESSFUL else f"ended {res.error_code} {res.error_string}"
+        except ArmError as e:  # e-stopped, say: what stopped the lowering is what is reported
+            ended = str(e)
+        if ended:
+            log(f"the arm could not be held in position control: {ended}")
+
+    def stopped(why, leg):
+        """Nothing is let go: the arm held where it is, and the Refused saying so."""
+        stop_here()
+        return Refused(f"STOPPED {leg}: {why} -- nothing let go")
+
+    def hold(q_hold):
+        """Held at joints q_hold for SETTLED_S. Refused if the driver ended it any other way (an e-stop, say)."""
+        try:
+            held = hold_goal(arm, q_hold, gains, hold_s=SETTLED_S)
+            ended = "" if held.error_code == SUCCESSFUL else f"hold ended {held.error_code} {held.error_string}"
+        except ArmError as e:
+            ended = f"{type(e).__name__}: {e}"
+        if ended:
+            raise stopped(explain_failure(ended, ["hold"]), "on the table")
+
+    rec.phase = "descend"
+    log(
+        f"lowering: {(command[0] - command[-1]) * 100:.0f} cm in at most {t[-1]:.1f} s ({fast * 100:g} cm/s) "
+        f"until the hand stays while its command goes {feel.behind * 100:g} cm on; never below tool z={stop_z:.3f}, "
+        f"where the hand is at the table"
+    )
+    try:
+        res = arm.execute_joint_trajectory(
+            JOINTS,
+            list(zip(t, q, qd, strict=True)),
+            path_tolerance=LOOSE_TOL_RAD,
+            goal_tolerance=LOOSE_TOL_RAD,
+            control_mode=IMPEDANCE,
+            gains=gains,
+            feedback=progress,
+            monitor=look,
+        )
+        if not state["why"] and res.error_code != SUCCESSFUL:
+            raise stopped(explain_failure(f"lower ended {res.error_code} {res.error_string}", ["lower"]), "lowering")
+        state["now"] = t[-1] if not state["why"] else state["now"]
+        t_end = time.monotonic() + BOTTOM_S
+        while not state["why"] and time.monotonic() < t_end:
+            look()
+            time.sleep(0.01)
+    except ArmError as e:  # no result in time, control lost, the arm's state gone: compliant until stopped
+        raise stopped(explain_failure(f"{type(e).__name__}: {e}", ["lower"]), "lowering") from e
+    if state["why"] != "touch" and not (not state["why"] and feel.at_end()):
+        stop_here()
+        raise Refused(
+            f"STOPPED: the hand came down to the table's height (tool z={state['z']:.3f}, table {cfg['table_z']:.3f}) "
+            "without feeling the drink touch it -- nothing let go"
+        )
+
+    rec.phase = "contact"
+    z_touch, (t_last, _, command_last) = state["z"], feel.rows[-1]
+    log(
+        f"touch at tool z={z_touch:.3f}, {(z_touch - cfg['table_z']) * 100:.1f} cm over the table: the hand stayed as "
+        f"its command went {(float(np.interp(feel.t_touch, t, command)) - command_last) * 100:.1f} cm on"
+    )
+
+    def at(when):
+        return np.array([np.interp(when, t, j) for j in q.T])
+
+    # the command kept down there, where only a table keeps the hand from following it: an arm that stopped for
+    # anything else sinks, and nothing is let go
+    hold(at(t_last))
+    try:
+        sank = z_touch - height()
+    except ArmError as e:
+        raise stopped(explain_failure(f"{type(e).__name__}: {e}", ["hold"]), "on the table") from e
+    if sank > SETTLED_M:
+        stop_here()
+        raise Refused(
+            f"STOPPED: the hand sank {sank * 100:.1f} cm after the touch, so the table isn't holding the drink up -- "
+            "nothing let go"
+        )
+    log(f"on the table: the hand sank {sank * 100:.1f} cm in {SETTLED_S:g} s, pressed")
+    # then back up to where it was as the hand stopped: the drink stands, hardly pressed, as it is let go
+    hold_q = at(feel.t_touch)
+    hold(hold_q)
     return hold_q
 
 

@@ -1684,7 +1684,7 @@ class Capability(CapabilityEngine):
         rec, cfg = lower.Recorder(), {**self.cfg, "table_z": table_z, "bowl_depth": plan.BOWL_DEPTH}
         try:
             ctx.progress("lower", 0.0)
-            hold_q = lower.lower(self.arm, model, descent, cfg, rec, log)
+            hold_q = self._lower(model, descent, cfg, rec, log)
             ctx.progress("open", 0.0)
             lower.let_go(self.arm, rec, log)
             drop = self.cfg["release_drop"]
@@ -2019,6 +2019,7 @@ class Capability(CapabilityEngine):
             else:
                 raise plan.Refused("no hand angle plans -- " + " | ".join(tried))
         log(f"hand {name}: plans" + (f" (after {len(tried)} other angle(s) refused)" if tried else ""))
+        p = self._as_run(model, chair, p, up, table_z, speed, log)
         height, knots, (t, q, qd), s_carry = p.height, p.knots, p.carry, p.s_carry
         table_tool, floor_z, line, approach, descent = p.table_tool, p.floor_z, p.line, p.approach, p.descent
         appr, s_appr, s_line, back, s_back = p.appr, p.s_appr, p.s_line, p.back, p.s_back
@@ -2113,6 +2114,14 @@ class Capability(CapabilityEngine):
         if first:
             out.sort(key=lambda h: h[0] != first)  # stable: the rest keep their order
         return out
+
+    def _as_run(self, model, chair, p, up, table_z, speed, log):
+        """The level plan `p` as its motions are run: as it was planned."""
+        return p
+
+    def _lower(self, model, descent, cfg, rec, log):
+        """Down to the table and the hold there (lower.lower's contract)."""
+        return lower.lower(self.arm, model, descent, cfg, rec, log)
 
     def _check_level_contact_zone(self, model, p, log):
         """cuRobo's check of a level plan's contact zone (_check_contact_zone), in this process: only it asks the
