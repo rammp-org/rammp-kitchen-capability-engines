@@ -67,7 +67,7 @@ from door_common.common import Refused, say
 from scipy.spatial.transform import Rotation as R
 from scipy.spatial.transform import Slerp
 
-from . import placement
+from . import placement, recording
 from .constants import DOOR_PAST_HANDLE, DOOR_T, HINGE_BEHIND_FACE
 
 # The goal's settings (the `close` action's schema) and their defaults.
@@ -1146,6 +1146,8 @@ def run(
     RETURNED_HOME = None
     s = {**CLOSE_DEFAULTS, **settings}
     log = dc.RunLog("close", log_args or {"execute": execute, **s}, ai)
+    recording.set_console(log.dir / "console.log" if dc.DEBUG_FILES else None)  # (as open_door.run)
+    bag = recording.start_bag(log.dir)  # record_bag: the cameras, the arm's state and the logs, as the open's
     ok, error = False, None
     try:
         log.frame("close_start")
@@ -1269,3 +1271,5 @@ def run(
         log.event("close", ok=ok, returned_home=RETURNED_HOME)
         log.frame("close_end")
         log.close(ok)
+        recording.stop_bag(bag)
+        recording.set_console(None)

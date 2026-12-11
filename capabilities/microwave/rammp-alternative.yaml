@@ -100,8 +100,9 @@ params:
   # An open from the UI shows its steps, its looks and cuRobo's plans on the UI until the hand takes the handle; a
   # close, every candidate its plan search checks on the scene camera until the arm moves.
   ui_planning_view: true
-  # Each run's rosbag (in its run folder): both cameras' colour, depth and intrinsics bag_frame_hz times a
-  # second, the detections and TF (~75 MB a minute at 0.5); no more frames past bag_max_mb. Off for the demo.
+  # Each open's and close's rosbag (in its run folder): both cameras' colour, depth and intrinsics bag_frame_hz
+  # times a second, the detections and TF (~75 MB a minute at 0.5), the arm's state at 10 Hz and /rosout (this
+  # node's lines from INFO, the others' from WARN); no more frames past bag_max_mb. Off for the demo.
   record_bag: false
   bag_frame_hz: 0.5
   bag_max_mb: 300.0

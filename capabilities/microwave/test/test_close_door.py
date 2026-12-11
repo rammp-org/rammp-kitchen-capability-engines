@@ -462,6 +462,29 @@ def _shut_then(fk, tmp_path, monkeypatch, done=("down", "sweep", "seat", "back-o
     return cd.run(arm, fk, True, door=DOOR), cd.RETURNED_HOME
 
 
+@pytest.mark.parametrize("done", [("down", "sweep", "seat", "back-off"), ("down",)])
+def test_a_close_records_a_rosbag_when_record_bag_is_on(fk, tmp_path, monkeypatch, done):
+    """record_bag (the node sets recording.BAG): each close records into its run folder, as each open does, and
+    closes it however the close ended."""
+    from microwave import recording
+
+    bags = []
+
+    class Bag:
+        def __init__(self, run_dir):
+            self.run_dir, self.closed = run_dir, False
+            bags.append(self)
+
+        def close(self):
+            self.closed = True
+            return 0
+
+    monkeypatch.setattr(recording, "BAG", Bag)
+    _shut_then(fk, tmp_path, monkeypatch, done=done)
+    assert len(bags) == 1 and bags[0].closed and bags[0].run_dir.parent == tmp_path / "runs"
+    assert bags[0].run_dir.name.endswith("_close")
+
+
 @pytest.mark.parametrize("home", [True, False])
 def test_a_shut_door_is_a_done_close_home_or_not(fk, tmp_path, monkeypatch, home):
     """12-11 on the arm: a close whose way home failed was reported failed, though the door was shut."""

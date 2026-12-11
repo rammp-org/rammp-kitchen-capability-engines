@@ -120,10 +120,11 @@ PARAMS = {
     # ... and the grasp itself (m, arm base to the grasp point): the farthest point of the open, since the handle
     # swings toward the arm as the door opens. Raise it with max_reach_m (the swing's first waypoint is the grasp)
     "grasp_max_reach_m": shared_open.MAX_REACH,
-    # record_bag: each run records a rosbag into its run folder (bag.RunBag): the wrist and scene cameras' colour,
-    # depth and intrinsics bag_frame_hz times a second, and TF. A 640x400 frame (colour + depth) is ~1.3 MB, so at
-    # 0.5 Hz the two cameras are ~75 MB a minute; past bag_max_mb no more frames (TF still). Off by default: the demo
-    # writes no recordings
+    # record_bag: each run (open and close) records a rosbag into its run folder (bag.RunBag): the wrist and scene
+    # cameras' colour, depth and intrinsics bag_frame_hz times a second, TF, the arm's state at 10 Hz and the logs
+    # (/rosout: this node's from INFO, the others' from WARN). A 640x400 frame (colour + depth) is ~1.3 MB, so at
+    # 0.5 Hz the two cameras are ~75 MB a minute; past bag_max_mb no more frames (TF, arm state and logs still). Off
+    # by default: the demo writes no recordings
     # the open's plan search (door_common.open_door.plan_open: grasp tilts x arm configurations x swings, PyBullet IK)
     # in this many forked processes; 1: in the node's own, as before. The plan picked is the same either way.
     # 12-03/04 and 12-07/08 on gen_1_5 with 8: the open's whole planning 14-23 s, ~55 s in one process
@@ -418,8 +419,11 @@ class Capability(CapabilityEngine):
             self.cfg[f"wrist_{k}"] for k in ("infra1_topic", "infra1_info_topic", "infra2_topic", "infra2_info_topic")
         )
         stereo = [stereo] if all(stereo) else []
+        from .bag import state_topics
+
+        state = state_topics()
         recording.BAG = lambda run_dir: RunBag(
-            self, run_dir, cams, self.cfg["bag_frame_hz"], extra, stereo, self.cfg["bag_max_mb"]
+            self, run_dir, cams, self.cfg["bag_frame_hz"], extra, stereo, self.cfg["bag_max_mb"], state
         )
 
     def _ui_run(self, ui_id, ctx):
