@@ -255,3 +255,77 @@ def test_cold_model_load_polls_stop_and_deadline(outcome):
     finally:
         release.set()
         camera._brim_loading.result(timeout=1) if outcome != "error" else None
+
+
+def _ring(size=60, r_out=25, r_in=18):
+    yy, xx = np.mgrid[:size, :size]
+    d = np.hypot(yy - size / 2, xx - size / 2)
+    return (d <= r_out) & (d >= r_in)
+
+
+def test_the_brim_height_is_the_median_over_the_whole_brim_not_its_nearest_edge():
+    """Camera looking straight down from 1 m: the brim mask's depth gives its height, outliers and all."""
+    brim = _ring()
+    depth = np.full(brim.shape, 0.5)
+    depth[: brim.shape[0] // 2] = 0.51  # the far half 1 cm lower: the median, not the 50 nearest, sets it
+    depth[30, 5] = 0.3  # a spike: dropped by the local check
+    T = np.diag([1.0, -1.0, -1.0, 1.0])
+    T[2, 3] = 1.0  # camera 1 m up, looking down
+    K = np.array([[600.0, 0, 30], [0, 600.0, 30], [0, 0, 1]])
+    z, info = detection.brim_height(depth, brim, K, T)
+    assert 0.49 <= z <= 0.50
+    assert info["px"] > 800
+    assert len(info["points"]) <= detection.OUTLINE_POINTS + 10
+
+
+def test_too_little_brim_depth_gives_no_height():
+    brim = _ring()
+    depth = np.zeros(brim.shape)  # stereo lost the brim
+    z, why = detection.brim_height(depth, brim, np.eye(3), np.eye(4))
+    assert z is None
+    assert "need" in why
+
+
+@pytest.mark.parametrize("why", ["near", "sparse"])
+def test_a_brim_seen_too_near_or_with_too_little_depth_gives_no_height(why):
+    brim = _ring()
+    depth = np.full(brim.shape, 0.6 if why == "sparse" else 0.32)
+    if why == "sparse":
+        depth[: brim.shape[0] * 3 // 5] = 0.0  # stereo lost the far side
+    z, reason = detection.brim_height(depth, brim, np.eye(3), np.eye(4))
+    assert z is None
+    assert ("from the camera" if why == "near" else "of the brim") in reason
+
+
+def _brim_camera(heights):
+    brim = _ring()
+    shots = iter(dict(container=brim, depth_m=np.full(brim.shape, h), depth_msg=None) for h in heights)
+    return SimpleNamespace(
+        detector="brim_yolo", shot=lambda *args: (next(shots), None), K=lambda: np.eye(3), _pose=lambda msg: np.eye(4)
+    )
+
+
+def test_a_brim_yolo_streak_measures_the_brim_height_and_keeps_its_outline():
+    result = detection.detect_container(
+        _brim_camera([0.600, 0.604, 0.602]), "c", 0.5, 3, 0.85, 5, lambda msg: None, lambda: None
+    )
+    assert result["brim_z"] == pytest.approx(0.602)
+    assert result["brim_z_info"]["spread_m"] == pytest.approx(0.002)
+    assert result["outline"].shape[1] == 3
+
+
+def test_brim_heights_that_disagree_start_the_streak_again():
+    result = detection.detect_container(
+        _brim_camera([0.60, 0.63, 0.60, 0.601, 0.602, 0.603]), "c", 0.5, 3, 0.85, 5, lambda msg: None, lambda: None
+    )
+    assert any(k.startswith("brim heights disagree") for k in result["rejected"])
+    assert result["brim_z"] == pytest.approx(0.602)
+
+
+def test_sam3_measures_no_brim_height():
+    mask = np.ones((20, 20), bool)
+    shots = iter(dict(container=mask, depth_m=np.full((20, 20), 0.5), depth_msg=None) for _ in range(3))
+    camera = SimpleNamespace(shot=lambda *args: (next(shots), None), K=lambda: np.eye(3), _pose=lambda msg: np.eye(4))
+    result = detection.detect_container(camera, "c", 0.5, 3, 0.85, 5, lambda msg: None, lambda: None)
+    assert result["brim_z"] is None
+    assert result["outline"] is None

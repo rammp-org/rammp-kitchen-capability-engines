@@ -191,7 +191,9 @@ Served under `/microwave_grab/`, types from `rammp_orchestrator_interfaces`:
 | `grip_open`                                                | `0.0`                                         | take_out: the gripper's opening for the reach in (0 = fully open)                                                                                                                  |
 | `impedance_in`, `impedance_speed`                          | `0.10`, `0.08`                                | take_out: the last this far (m) of the line in in joint impedance, at this peak speed (m/s); `impedance_in` 0: one line all the way to the grasp in position control, no impedance |
 | `take_impedance_kq`, `take_impedance_zeta`                 | `[400]*7`, `0.7`                              | take_out: that joint impedance (torque limits: `impedance_torque_limit`)                                                                                                           |
-| `cavity_brim_height_m`                                     | `0.059`                                       | Fitted-cavity grasp target height above the turntable glass (m).                                                                                                                   |
+| `cavity_brim_source`, `cavity_brim_offset_m`               | `measured`, `0.0`                             | Fitted-cavity grasp height: the brim's measured height (`brim_yolo`) plus this offset (m); `model`, or no measurement: `cavity_brim_height_m`                                      |
+| `cavity_brim_height_m`                                     | `0.059`                                       | The model's brim above the turntable glass (m): the grasp height when not measured, and the check on a measured one (`cavity_brim_tol`)                                            |
+| `grasp_view`                                               | `true`                                        | A UI press's take-out shows the wrist camera with the container's outline and the planned grasp                                                                                    |
 | `cavity_pitch_deg`                                         | `20.0`                                        | Fitted-cavity insertion pitch, positive nose-down (deg).                                                                                                                           |
 | `cavity_lift`                                              | `0.024`                                       | Nominal fitted-cavity rise after close (m). The measured-start lift limits rise above the grasp target.                                                                            |
 | `cavity_lift_pitch_deg`                                    | `-14.0`                                       | Relative fitted-cavity lift pitch in degrees, negative nose-up.                                                                                                                    |
@@ -268,21 +270,22 @@ The real and mock alternative fragments override the node defaults with the atte
 YOLO detector used in that test; retrieval with SAM3 needs an attended pass. These
 values are setup-specific and need validation on another robot or microwave installation.
 
-| Parameter                                            | Fragment value                | Purpose                                                                               |
-| ---------------------------------------------------- | ----------------------------- | ------------------------------------------------------------------------------------- |
-| `container_detector`                                 | `sam3`                        | Shared SAM3 perception; brim YOLO requires idle-memory measurements before deployment |
-| `dock_depth_m`                                       | `[0.90, 0.95]`                | Opening centre ahead of arm_mount, m (nearer: J4 at its limit for the carry home)     |
-| `dock_lateral_m`                                     | `[-0.30, -0.05]`              | Opening centre right of arm_mount, m                                                  |
-| `dock_yaw_deg`                                       | `[-5.0, 5.0]`                 | Dock yaw limits, deg                                                                  |
-| `dock_line_up_s`                                     | `90.0`                        | Live line-up on the UI, s                                                             |
-| `timeout_s`                                          | `45.0`                        | Cavity-fit timeout, s                                                                 |
-| `cavity_height_offset_m`                             | `-0.021`                      | Lower the fitted microwave by 21 mm                                                   |
-| `cavity_brim_height_m`                               | `0.060`                       | Grasp tool height above modeled glass, m                                              |
-| `cavity_grasp_depth`                                 | `-0.025`                      | Grasp target 25 mm short of detected brim front                                       |
-| `impedance_in`                                       | `0.0`                         | Entire insertion in position control                                                  |
-| `take_approach_speed_scale`, `take_exit_speed_scale` | `0.6`                         | Fractions of planned speed                                                            |
-| `take_home_joints`                                   | Seven angles in the fragments | Fixed tested wrist viewing pose, radians                                              |
-| `take_home_dock_m`                                   | Unset                         | Disable automatic view shifting with cavity-fit jitter                                |
+| Parameter                                            | Fragment value                | Purpose                                                                           |
+| ---------------------------------------------------- | ----------------------------- | --------------------------------------------------------------------------------- |
+| `container_detector`                                 | `brim_yolo`                   | Brim model: also measures the brim's height for the grasp                         |
+| `dock_depth_m`                                       | `[0.90, 0.95]`                | Opening centre ahead of arm_mount, m (nearer: J4 at its limit for the carry home) |
+| `dock_lateral_m`                                     | `[-0.30, -0.05]`              | Opening centre right of arm_mount, m                                              |
+| `dock_yaw_deg`                                       | `[-5.0, 5.0]`                 | Dock yaw limits, deg                                                              |
+| `dock_line_up_s`                                     | `90.0`                        | Live line-up on the UI, s                                                         |
+| `timeout_s`                                          | `45.0`                        | Cavity-fit timeout, s                                                             |
+| `cavity_height_offset_m`                             | `-0.021`                      | Lower the fitted microwave by 21 mm                                               |
+| `cavity_brim_source`                                 | `measured`                    | Grasp tool at the measured brim height                                            |
+| `cavity_brim_height_m`                               | `0.060`                       | Model brim above modeled glass, m: the check, and the fallback height             |
+| `cavity_grasp_depth`                                 | `-0.025`                      | Grasp target 25 mm short of detected brim front                                   |
+| `impedance_in`                                       | `0.0`                         | Entire insertion in position control                                              |
+| `take_approach_speed_scale`, `take_exit_speed_scale` | `0.6`                         | Fractions of planned speed                                                        |
+| `take_home_joints`                                   | Seven angles in the fragments | Fixed tested wrist viewing pose, radians                                          |
+| `take_home_dock_m`                                   | Unset                         | Disable automatic view shifting with cavity-fit jitter                            |
 
 The fixed viewing pose is reached only after the live cavity and door obstacles are
 loaded into the planner. A dry run requires the arm already at that view. The real

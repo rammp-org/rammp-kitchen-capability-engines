@@ -142,14 +142,19 @@ PARAMS = {
     # ... the gripper closed to this (0 open .. 1 closed) before the reach in: 0.5 = knuckle 0.4 rad, fingertips
     # ~43 mm apart round the 3.8 mm brim
     "cavity_grip_open": 0.5,
-    # ... the tool's target height over the fitted turntable glass, in metres
+    # ... the tool's height: "measured" (the brim's height the wrist camera measures, brim_yolo only, plus
+    # cavity_brim_offset_m; the model's below when it isn't measured) or "model" (the model's, always)
+    "cavity_brim_source": "measured",
+    "cavity_brim_offset_m": 0.0,
+    # ... the model's brim: this height over the fitted turntable glass, in metres (and the measured brim must be within
+    # cavity_brim_tol of it)
     "cavity_brim_height_m": 0.059,
     # ... nominal vertical rise and relative pitch during the lift after close
     "cavity_lift": 0.024,
     "cavity_lift_pitch_deg": -14.0,
     # ... the hull at least this far (m) off the glass and the ceiling at the chosen tool height
     "cavity_margin": 0.005,
-    # ... the detected container point at most this far (m) from the brim height the microwave model gives
+    # ... the measured brim (or, not measured, the detected container point) at most this far (m) from the model's
     "cavity_brim_tol": 0.04,
     # the scene camera's calibration error in height: the fitted oven is moved up by this (m) before anything is
     # built on it (both collision models, the grasp height). gen_1_5, 2026-12-07: the fit put the oven about 2 cm
@@ -211,6 +216,8 @@ PARAMS = {
     # the side shift and the transit: every arm and gripper link at least this far (m) from the microwave box
     "clear_min": 0.01,
     "take_clear_min": 0.005,  # local grab path clearance, metres
+    # a UI press's take-out shows the wrist camera with the container's outline and the planned grasp (grasp_view.py)
+    "grasp_view": True,
     # the hand's tilt vs the start, anywhere on the transit and the lines (deg)
     "tilt_max_deg": 2.0,
     # the hand's peak speed (m/s; position control, min-jerk: about half of it on average) on the approach
@@ -469,6 +476,7 @@ class _PhaseCtx:
         self.phase = ""
         self.dock_ui = None
         self.dock_press = None
+        self.run_ui = None  # the UI press's RunUI: the take-out's grasp view draws on its overlay
 
     def poll_ui_event(self):
         event = self._ctx.poll_ui_event()
@@ -654,6 +662,7 @@ class Capability(CapabilityEngine):
             run_ctx.phase, run_ctx.dock_press = "", None
             live_dock = not self.mock and site != "fridge" and self._live_dock()
             run_ctx.dock_ui = ui if live_dock and getattr(self, "orchestrated", True) else None
+            run_ctx.run_ui = ui
             try:
                 result = ui.motion(
                     dock_guide.LOOKING if live_dock else UI_MOVING[ui_id],
@@ -1413,7 +1422,29 @@ class Capability(CapabilityEngine):
             finally:
                 checker.close()
 
-    def _take_out(
+    def _take_out(self, model, execute, ctx, log, *args, **kwargs):
+        """_take_out_run with the grasp drawn on the UI's wrist feed (_grasp_view) while it runs, taken down after."""
+        view = self._grasp_view(ctx, log)
+        try:
+            return self._take_out_run(model, execute, ctx, log, *args, view=view, **kwargs)
+        finally:
+            if view is not None:
+                view.stop()
+
+    def _grasp_view(self, ctx, log):
+        """grasp_view.GraspView for a UI press's take-out (ctx.run_ui), not started; None in the mock, for a goal
+        without the UI, or without ramms_ui_tools."""
+        ui = vars(ctx).get("run_ui") if hasattr(ctx, "__dict__") else None  # _PhaseCtx's, set by _ui_run only
+        if getattr(self, "mock", False) or ui is None or not self.cfg.get("grasp_view", True):
+            return None
+        try:
+            from . import grasp_view  # ramms_ui_tools: only for this
+        except ImportError as error:
+            log(f"grasp view: not shown ({error!r})")
+            return None
+        return grasp_view.GraspView(self, ctx, ui, lambda: getattr(ctx, "phase", ""), log)
+
+    def _take_out_run(
         self,
         model,
         execute,
@@ -1424,9 +1455,11 @@ class Capability(CapabilityEngine):
         stop_after_first_insertion=False,
         height_offset_m=-0.020,
         motion_params=None,
+        view=None,
     ):
         """Find the nearest container-mask point, approach, insert, close, lift and retract. `site` "fridge": with the
-        fridge's settings (FRIDGE_TAKE), and executing only if fridge_accept_unmodeled_door (FRIDGE_DOOR_GAP)."""
+        fridge's settings (FRIDGE_TAKE), and executing only if fridge_accept_unmodeled_door (FRIDGE_DOOR_GAP). `view`:
+        the grasp view, started with the wrist camera and given the container and the grasp as they are found."""
         c = self.cfg
         if site != "microwave":
             c = {**self.cfg, **{key: self.cfg[name] for key, name in FRIDGE_TAKE.items()}}
@@ -1491,6 +1524,8 @@ class Capability(CapabilityEngine):
             ),
         )
         wrist._checkpoint = ctx.checkpoint  # (a camera kept from an earlier attempt: this attempt's Stop)
+        if view is not None:
+            view.start(wrist)
         rim = rim_detection.detect_container(
             wrist,
             c["container_prompt"],
@@ -1502,6 +1537,8 @@ class Capability(CapabilityEngine):
             ctx.checkpoint,
         )
         self._run_save("container", rim)
+        if view is not None:
+            view.set_container(rim)
         height_offset_m = float(height_offset_m)
         if not np.isfinite(height_offset_m):
             raise place_motion.Refused("height_offset_m must be finite")
@@ -1538,6 +1575,8 @@ class Capability(CapabilityEngine):
             if inside_dock and not str(error).startswith("Move the chair "):
                 raise place_motion.Refused(f"The chair is in the zone; the planner refused: {error}") from error
             raise
+        if view is not None:  # the fingertips' opening as the hand reaches in (open: the 2F-85's 85 mm)
+            view.set_grasp(cand, cavity_info["fingertip_gap_m"] if cavity_info else 0.085)
         if cavity and execute:
 
             def save_back_out(line=None, aperture=None, **grasp):
@@ -2257,11 +2296,13 @@ class Capability(CapabilityEngine):
     def _cavity_grasp(self, model, q0, rim, scene, c, log):
         """The take-out's grasp with the whole cavity modelled: (cand, cfg, info).
 
-        The tool goes to cavity_brim_height_m over the model's glass (the detection only checks that
-        height and gives the brim's front: wrist-camera depth on the black brim is too thin to trust for height), the
-        hand pitched cavity_pitch_deg nose-down with the gripper closed to cavity_grip_open, the line in along the
-        oven's axis. The hull of that hand must fit between the glass and the ceiling there with cavity_margin, and the
-        brim between the fingertips with 1 cm to spare; otherwise refused. Then cuRobo's world becomes the cavity
+        The tool goes to the brim's height the wrist camera measured (brim_yolo: the median height of the brim mask's
+        depth, rim_detection.brim_height) plus cavity_brim_offset_m; with cavity_brim_source "model", or when the
+        height wasn't measured, to cavity_brim_height_m over the model's glass. Either is refused more than
+        cavity_brim_tol off the model's. The detection gives the brim's front (x, y). The hand pitched
+        cavity_pitch_deg nose-down with the gripper closed to cavity_grip_open, the line in along the oven's axis. The
+        hull of that hand must fit between the glass and the ceiling there with cavity_margin, and the brim between
+        the fingertips with 1 cm to spare; otherwise refused. Then cuRobo's world becomes the cavity
         compensated for its spheres at this hand pose (_cavity_world), and every in-cavity path is checked at this
         finger opening and closed."""
         oven = scene["cavity"]["oven"]
@@ -2271,14 +2312,28 @@ class Capability(CapabilityEngine):
         lift_pitch = float(c["cavity_lift_pitch_deg"])
         if not np.isfinite([brim_height, lift_pitch]).all() or brim_height <= 0:
             raise place_motion.Refused("cavity grasp needs a positive finite brim height and a finite lift pitch")
-        brim_z = glass_z + brim_height
+        model_brim_z = glass_z + brim_height
         point = np.asarray(rim["point"], dtype=float)
-        off = float(point[2] - brim_z)
+        source = c.get("cavity_brim_source", "model")
+        if source not in ("measured", "model"):
+            raise place_motion.Refused(f"cavity_brim_source {source!r}: use measured or model")
+        measured = rim.get("brim_z")
+        if source == "measured" and measured is not None and np.isfinite(measured):
+            offset = float(c.get("cavity_brim_offset_m", 0.0))
+            brim_z, used = float(measured) + offset, "measured"
+            off = float(measured - model_brim_z)
+            seen = f"the brim's measured height is {off * 100:+.1f} cm off"
+        else:
+            if source == "measured":
+                why = (rim.get("brim_z_info") or {}).get("why", "no measurement")
+                log(f"brim height: the model's (glass + {brim_height * 100:.1f} cm), not measured: {why}")
+            brim_z, used = model_brim_z, "model"
+            off = float(point[2] - model_brim_z)
+            seen = f"the container's detected point is {off * 100:+.1f} cm off"
         if abs(off) > c["cavity_brim_tol"]:
             raise place_motion.Refused(
-                f"the container's detected point is {off * 100:+.1f} cm off the brim height the microwave model gives "
-                f"(glass + {brim_height * 100:.1f} cm): not standing on the glass, or a wrong "
-                "microwave fit -- not reaching in"
+                f"{seen} the brim height the microwave model gives (glass + {brim_height * 100:.1f} cm): not standing "
+                "on the glass, or a wrong microwave fit -- not reaching in"
             )
         heading = oven.n if c["cavity_heading"] == "oven" else None
         cand = take_out.grasp_pose(
@@ -2303,7 +2358,10 @@ class Capability(CapabilityEngine):
             glass_z=round(glass_z, 4),
             ceiling_z=round(ceiling_z, 4),
             brim_z=round(brim_z, 4),
-            detected_point_minus_brim_m=round(off, 4),
+            brim_source=used,
+            model_brim_z=round(model_brim_z, 4),
+            measured_brim_z=None if measured is None else round(float(measured), 4),
+            detected_point_minus_brim_m=round(float(point[2] - model_brim_z), 4),
             pitch_deg=float(c["cavity_pitch_deg"]),
             lift_pitch_deg=lift_pitch,
             grip_open=float(c["cavity_grip_open"]),

@@ -385,7 +385,7 @@ All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 | `debug_files`                                              | false                                        | true: the diagnostic files (`plans/`, `last_*.json`, `descents/`); false: only those an action reads back                                                                          |
 | `take_approach_speed_scale`                                | `0.3`                                        | take_out: fraction of cuRobo approach speed, finite and in (0, 1\]                                                                                                                 |
 | `wrist_topics`                                             | the wrist camera's colour, depth, info       | take_out: the camera the rim is found on                                                                                                                                           |
-| `container_detector`, `brim_model_path`                    | `sam3`, empty                                | take-out detector (`sam3` or `brim_yolo`) and optional path to its weights                                                                                                         |
+| `container_detector`, `brim_model_path`                    | `sam3`, empty                                | take-out detector (`sam3` or `brim_yolo`; only `brim_yolo` measures the brim's height) and optional path to its weights                                                            |
 | `brim_engine_dir`                                          | `/config/microwave_grab/engines`             | `brim_yolo` runs the TensorRT engine built from the weights into this directory (see below), else the weights on torch; empty: torch                                               |
 | `container_prompt`                                         | food container together with its blue sleeve | take_out: SAM3 prompt                                                                                                                                                              |
 | `sam3_threshold`                                           | 0.5                                          | take_out: SAM3's score threshold                                                                                                                                                   |
@@ -437,11 +437,30 @@ Then average the nearest 50 surviving samples per frame, refusing fewer than 50.
 The existing three-frame pairwise mask-IoU agreement and frame-point averaging remain unchanged.
 The overlay displays exactly the filtered samples used by the estimator.
 
+## The grasp on the UI
+
+A Grab Tupperware press shows the wrist camera on the UI's overlay from the look
+at the view pose until the take-out ends (`grasp_view.py`, `grasp_view: true`).
+It draws the container's outline (the measured brim points, `brim_yolo` only),
+then the planned grasp: the 2F-85 at the grasp pose with its fingertips at the
+reach in's opening, a crosshair on the grasp point and an arrow along the line
+in. Each frame is projected with the wrist camera's pose at its stamp and turned
+upright as the hand rolls; from the lift on only the title shows. Read-only:
+nothing it draws changes the detection, the plan or a command.
+
 ## Fitted-cavity grasp and lift
 
-For take-out with the fitted cavity, `cavity_brim_height_m` sets the tool's
-height above the fitted glass. The wrist point provides the horizontal grasp
-location and must agree with that height within `cavity_brim_tol`. The
+For take-out with the fitted cavity, the tool goes to the brim's height the
+wrist camera measures (`cavity_brim_source: measured`, `brim_yolo` only): the
+median arm_mount height of every brim-mask pixel that passes the depth check
+(`rim_detection.brim_height`, as grab_container's ring fit takes it), each frame
+of the agreeing streak within 1 cm of their median, plus `cavity_brim_offset_m`.
+On the 12-06 wrist frames (7 take-outs, 0.73 m away) the brim mask had depth on
+about 85% of its pixels and a frame's height varied by under 1 mm. Without a
+measurement (SAM3, too little depth) or with `cavity_brim_source: model`, the
+tool goes to `cavity_brim_height_m` above the fitted glass, as before. Either
+height must be within `cavity_brim_tol` of that model height. The wrist point
+provides the horizontal grasp location. The
 `cavity_pitch_deg` parameter sets nose-down insertion pitch. After close,
 `cavity_lift_pitch_deg` sets the relative nose-up turn during the rise. The
 lift is planned again from the measured joints where the reach in stopped,

@@ -43,7 +43,9 @@ params:
   dock_depth_m: [0.90, 0.95]
   dock_lateral_m: [-0.3, -0.05]
   dock_yaw_deg: [-5.0, 5.0]
-  container_detector: sam3
+  # the brim model: its mask also measures the brim's height for the grasp (cavity_brim_source); SAM3 (sam3) saw
+  # no container on the wrist view on 12-10 and its whole-container mask gives no brim height
+  container_detector: brim_yolo
   brim_model_path: ""  # empty: packaged weights
   brim_engine_dir: /config/microwave_grab/engines  # TensorRT engine built once per robot; empty: torch
   cavity_height_offset_m: -0.021  # lower the fitted oven by 21 mm
@@ -61,14 +63,17 @@ params:
   # /config/robot mount above)
   cavity_model: true
   cavity_pitch_deg: 16.0  # the hand nose-down for the reach in
-  cavity_brim_height_m: 0.060  # tool height over the fitted glass at the grasp
+  cavity_brim_source: measured  # the tool at the brim's height the wrist camera measures ("model": the line below)
+  cavity_brim_offset_m: 0.0  # the tool this far above the measured brim
+  cavity_brim_height_m: 0.060  # the model's brim over the fitted glass: the check, and the height when not measured
   cavity_grip_open: 0.5  # the gripper closed this far before the reach in (fingertips ~43 mm apart)
   cavity_grasp_depth: -0.025  # tool 25 mm short of the detected brim front
   cavity_lift: 0.024  # nominal vertical rise after closing
   cavity_lift_pitch_deg: -22.0  # the nose-up turn during the rise
   cavity_margin: 0.005  # the hand's hull off the glass and ceiling at the chosen height
-  cavity_brim_tol: 0.04  # detected container point vs the model's brim height
+  cavity_brim_tol: 0.04  # the measured brim (else the detected point) vs the model's brim height
   cavity_heading: oven  # the line in along the oven's axis ("home": the viewing pose's heading)
+  grasp_view: true  # Grab Tupperware shows the container's outline and the planned grasp on the wrist feed
   ui_bridge_node_name: ui_bridge_node
   record_bag: false  # the per-run bag (runs/); off for demos
   bag_frame_hz: 1.0

@@ -69,6 +69,8 @@ METHODS = {
     "_live_dock",
     "availability",
     "_take_out",
+    "_take_out_run",
+    "_grasp_view",
     "_manual_pick_ui",
     "_ui_step",
     "_ask",

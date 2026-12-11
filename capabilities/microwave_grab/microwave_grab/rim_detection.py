@@ -27,6 +27,17 @@ TF_WAIT_S = 2.0  # for the wrist TF at a frame's stamp: it arrived 0.6-0.9 s aft
 # (2026-12-07), so a 0.5 s wait refused every frame
 BRIM_CONF = 0.5
 BRIM_CLASS = "grabber"
+# The brim's height (brim_yolo only: SAM3's mask is the whole container): the median arm_mount height of every brim
+# pixel kept by select_depth_pixels' local check, as grab_container's ring_in_frame takes it (the brim is flat). On
+# the 12-06 wrist frames (gen_1_5, 7 take-outs, 0.73 m away) the brim mask had depth on ~85% of its ~1,450 px, and a
+# frame's median varied by < 1 mm across a still streak.
+BRIM_HEIGHT_MIN_PX = 200  # kept brim pixels with depth a frame needs for a height
+# ... and a brim seen whole, from the usual distance: from 0.32 m (two 12-06 take-outs started nearer) stereo had depth
+# on ~50% of the brim and read it ~1.5 cm under the 0.73 m reading of the same container (86-94% with depth there)
+BRIM_DEPTH_FRACTION_MIN = 0.7  # kept brim pixels / brim mask pixels
+BRIM_DEPTH_MIN_M = 0.45  # the brim's median depth from the camera
+BRIM_Z_AGREE_M = 0.01  # a streak's frame heights all within this of their median
+OUTLINE_POINTS = 400  # brim points kept (arm_mount) for the UI's outline of the container
 
 
 class NotDetected(Exception):
@@ -35,6 +46,14 @@ class NotDetected(Exception):
 
 def _stamp(msg):
     return int(msg.header.stamp.sec) * 1_000_000_000 + int(msg.header.stamp.nanosec)
+
+
+def _matrix(t):
+    """4x4 of a geometry_msgs/Transform."""
+    T = np.eye(4)
+    T[:3, :3] = Rotation.from_quat([t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w]).as_matrix()
+    T[:3, 3] = [t.translation.x, t.translation.y, t.translation.z]
+    return T
 
 
 def mask_iou(a, b):
@@ -54,8 +73,8 @@ def best_mask(response, prompt, labels):
     return (mask, float(best.score)) if mask.any() else None
 
 
-def select_depth_pixels(depth_m, container):
-    """Nearest samples after a masked 5x5 median/MAD depth consistency check.
+def select_depth_pixels(depth_m, container, keep=NEAREST_POINTS):
+    """Nearest samples after a masked 5x5 median/MAD depth consistency check (`keep` of them; None: all, unranked).
 
     Reject sparse neighborhoods and isolated depth spikes before ranking by depth.
     Real depth variation across the object is retained by using local statistics.
@@ -72,10 +91,12 @@ def select_depth_pixels(depth_m, container):
     median = np.nanmedian(windows, axis=1)
     mad = np.nanmedian(np.abs(windows - median[:, None]), axis=1)
     tolerance = np.maximum(DEPTH_OUTLIER_FLOOR_M, DEPTH_OUTLIER_MAD_SCALE * mad)
-    keep = (np.isfinite(windows).sum(axis=1) >= DEPTH_MIN_NEIGHBORS) & (np.abs(depth_m[ys, xs] - median) <= tolerance)
-    stats = dict(valid_depth_px=int(len(xs)), depth_outliers_px=int((~keep).sum()))
-    ys, xs = ys[keep], xs[keep]
-    pick = np.argsort(depth_m[ys, xs], kind="stable")[:NEAREST_POINTS]
+    ok = (np.isfinite(windows).sum(axis=1) >= DEPTH_MIN_NEIGHBORS) & (np.abs(depth_m[ys, xs] - median) <= tolerance)
+    stats = dict(valid_depth_px=int(len(xs)), depth_outliers_px=int((~ok).sum()))
+    ys, xs = ys[ok], xs[ok]
+    if keep is None:
+        return ys, xs, stats
+    pick = np.argsort(depth_m[ys, xs], kind="stable")[:keep]
     return ys[pick], xs[pick], stats
 
 
@@ -96,6 +117,31 @@ def container_point(depth_m, container, K, T):
         container_depth_px=stats["valid_depth_px"],
         depth_outliers_px=stats["depth_outliers_px"],
         container_px=int(container.sum()),
+    )
+
+
+def brim_height(depth_m, brim, K, T):
+    """The brim's height in arm_mount from one frame's brim mask: (median z, info with up to OUTLINE_POINTS of its
+    points), or (None, why). Every pixel select_depth_pixels keeps, not only its 50 nearest: the nearest are the brim's
+    front edge, and the median over the whole ring is its top face."""
+    ys, xs, stats = select_depth_pixels(depth_m, brim, keep=None)
+    if len(xs) < BRIM_HEIGHT_MIN_PX:
+        return None, f"{len(xs)} brim pixels with depth (need {BRIM_HEIGHT_MIN_PX})"
+    fraction = len(xs) / max(1, int(brim.sum()))
+    if fraction < BRIM_DEPTH_FRACTION_MIN:
+        return None, f"depth on {fraction:.0%} of the brim (need {BRIM_DEPTH_FRACTION_MIN:.0%})"
+    zs = depth_m[ys, xs].astype(float)
+    if float(np.median(zs)) < BRIM_DEPTH_MIN_M:
+        return None, f"the brim {np.median(zs):.2f} m from the camera (need {BRIM_DEPTH_MIN_M:.2f})"
+    fx, fy, cx, cy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
+    pts = np.column_stack(((xs - cx) * zs / fx, (ys - cy) * zs / fy, zs)) @ T[:3, :3].T + T[:3, 3]
+    z = float(np.median(pts[:, 2]))
+    keep = np.unique(np.linspace(0, len(pts) - 1, min(len(pts), OUTLINE_POINTS)).astype(int))
+    return z, dict(
+        px=int(len(xs)),
+        brim_px=int(brim.sum()),
+        z_iqr_m=[round(float(q), 4) for q in np.percentile(pts[:, 2], [25, 75])],
+        points=pts[keep],
     )
 
 
@@ -321,10 +367,19 @@ class WristCamera:
         t = self._tf.lookup_transform(
             self.frame, msg.header.frame_id, Time.from_msg(msg.header.stamp), timeout=Duration(seconds=TF_WAIT_S)
         ).transform
-        T = np.eye(4)
-        T[:3, :3] = Rotation.from_quat([t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w]).as_matrix()
-        T[:3, 3] = [t.translation.x, t.translation.y, t.translation.z]
-        return T
+        return _matrix(t)
+
+    def pose_nowait(self, msg):
+        """The camera's pose at msg's stamp if TF has it now, else the latest; None without any. For the UI's
+        drawing only (grasp_view): it never waits."""
+        from rclpy.time import Time
+
+        for stamp in (Time.from_msg(msg.header.stamp), Time()):
+            try:
+                return _matrix(self._tf.lookup_transform(self.frame, msg.header.frame_id, stamp).transform)
+            except Exception:  # noqa: BLE001 -- tf2's lookup errors: try the latest, then draw nothing
+                continue
+        return None
 
     def _publish_overlay(self, color, container=None, pixels=(), status=""):
         """Diagnostics must not change detection or make a valid action fail."""
@@ -411,6 +466,7 @@ def detect_container(camera, whole_prompt, threshold, frames, mask_iou_min, time
         # the container point on every frame of the streak (each with TF at its own stamp), averaged: the nearest depths
         # come in 2-3 cm steps at ~0.5 m, so one frame's is that coarse
         points, infos, why = [], [], None
+        heights, height_why = [], None
         for s_ in streak:
             try:
                 T = s_["pose"] if "pose" in s_ else camera._pose(s_["depth_msg"])
@@ -423,6 +479,16 @@ def detect_container(camera, whole_prompt, threshold, frames, mask_iou_min, time
                 break
             points.append(p_)
             infos.append(info_)
+            if getattr(camera, "detector", "sam3") == "brim_yolo" and height_why is None:
+                h_, hinfo_ = brim_height(s_["depth_m"], s_["container"], camera.K(), T)
+                if h_ is None:
+                    height_why = hinfo_
+                else:
+                    heights.append((h_, hinfo_))
+        if why is None and len(heights) == len(streak):
+            zs_ = np.array([h for h, _ in heights])
+            if float(np.max(np.abs(zs_ - np.median(zs_)))) > BRIM_Z_AGREE_M:
+                why = f"brim heights disagree ({np.round(zs_, 3).tolist()} m)"
         if why is not None:
             rejected[why] = rejected.get(why, 0) + 1
             streak = []
@@ -442,9 +508,33 @@ def detect_container(camera, whole_prompt, threshold, frames, mask_iou_min, time
             f"depths {info['depths_m']} m; per frame {info['frame_points']} -> mean {np.round(point, 3).tolist()} "
             f"(frames within {spread * 100:.1f} cm of it)"
         )
-        return dict(point=point, info=info, iou_min=iou_min, attempts=attempts, rejected=rejected)
+        result = dict(point=point, info=info, iou_min=iou_min, attempts=attempts, rejected=rejected)
+        result.update(brim_measurement(heights, height_why, getattr(camera, "detector", "sam3"), log))
+        return result
     raise NotDetected(
         f"the container not seen in {frames} agreeing frames within {timeout_s:.0f} s ({attempts} tries; rejected: "
         + ("; ".join(f"{k} x{n}" for k, n in rejected.items()) or "none")
         + ")"
     )
+
+
+def brim_measurement(heights, why, detector, log):
+    """detect_container's brim height from a streak's per-frame (height, info): dict(brim_z (None when not measured),
+    brim_z_info, outline (the last frame's brim points in arm_mount, or None))."""
+    if detector != "brim_yolo":
+        why = f"{detector} masks the whole container, not the brim"
+        return dict(brim_z=None, brim_z_info=dict(why=why), outline=None)
+    if why is not None or not heights:
+        log(f"brim height: not measured ({why})")
+        return dict(brim_z=None, brim_z_info=dict(why=why), outline=None)
+    zs = np.array([h for h, _ in heights])
+    z = float(np.median(zs))
+    info = dict(
+        frames_m=np.round(zs, 4).tolist(),
+        spread_m=round(float(np.max(np.abs(zs - z))), 4),
+        px=[i["px"] for _, i in heights],
+        brim_px=[i["brim_px"] for _, i in heights],
+        z_iqr_m=heights[-1][1]["z_iqr_m"],
+    )
+    log(f"brim height: {z:.4f} m in arm_mount (frames {info['frames_m']}, {info['px']} px with depth)")
+    return dict(brim_z=z, brim_z_info=info, outline=heights[-1][1]["points"])
