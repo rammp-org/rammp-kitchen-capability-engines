@@ -2,32 +2,34 @@
   "description": "Where the chair (the arm's base) should stand for the close, with an empty hand and holding the container microwave_grab took out: the target the close's line-up guides the user to (close_line_up.py), and how far off it may park (the floor box: ahead/back, left/right and turned, about the chair's base_link). Frame (microwave/placement.py): origin at the closed door's handle, x straight out of the door toward the chair, z up, y to the right of someone facing the microwave.",
   "empty": {
     "chair_in_microwave": {
-      "out_m": 0.632,
-      "right_m": -0.231,
-      "yaw_deg": -1.7
+      "out_m": 0.6396,
+      "right_m": -0.2322,
+      "yaw_deg": -2.95
     },
     "tolerance": {
       "across_m": 0.05,
-      "along_m": 0.05,
-      "yaw_deg": 5.0
+      "along_m": 0.04,
+      "exit": 1.25,
+      "yaw_deg": 3.0
     },
-    "why": "The empty-hand close plans on every 2.5 cm cell within 10.3 cm of here (yaw 0) and on every 5 cm cell within 5 cm at yaw -10 and +10. It is the nearest such place to the open's target (start_placement.json, 9.9 cm away), which is only 2.5-5 cm from the region's edge: further out or further right the way above the open door is out of reach. Moved 5 cm and turned 5 deg (3 cm at the arm base) the arm base stays inside."
+    "why": "Planned on all 5 recorded doors (12-06, 12-08 9 pm, 12-09 pm, 12-10 A and B) everywhere within 1.25x this box, where a parked chair stays accepted: 500 plans on a 2.5 cm / 2.5 deg grid plus its 8 corners at 1.25x. The 12-10 target turned 1.25 deg. Wider fails: 5 cm along with 5 deg turned, on the 12-06 door."
   },
   "holding": {
     "chair_in_microwave": {
-      "out_m": 0.68,
-      "right_m": -0.155,
-      "yaw_deg": -1.7
+      "out_m": 0.6732,
+      "right_m": -0.0941,
+      "yaw_deg": -2.95
     },
     "tolerance": {
-      "across_m": 0.05,
-      "along_m": 0.05,
-      "yaw_deg": 4.0
+      "across_m": 0.0175,
+      "along_m": 0.04,
+      "exit": 1.25,
+      "yaw_deg": 3.0
     },
-    "why": "The holding close plans on every 2.5 cm cell within 10.1 cm of here (yaw 0), 1.1 cm from the open's target: the open's placement suits it. At yaw -10 every 5 cm cell within 5 cm plans, at +10 one of three (the container meets the door after the hand): the turn's tolerance is the smaller."
+    "why": "The holding close plans only in a band about 7.5 cm wide across: either side J4 runs to its limit in the sweep. The target is that band's middle, 6.25 cm left of the 12-10 target, 1.25 cm ahead and turned 1.25 deg. Planned on all 5 recorded doors everywhere within 1.25x this box (the grid's 309 plans and its 8 corners at 1.25x); 2.5 cm across with 5 cm along and 4 deg fails at a corner on 3 doors. The old box (5 cm across) accepted 175 refused of 375."
   },
   "source": {
-    "sweep": "data/mw_close_level/feasible_1210 (sweep_arm.py, targets.py): close_door.plan on the 12-08 9 pm door file moved over a 2.5 cm grid at yaw 0 and a 5 cm grid at yaw -10 and +10, the door open 100 deg (the push-open's), the chair's keep-out on; empty from the open's view pose, holding from the 12-09 carry",
-    "time": "2026-12-10"
+    "sweep": "data/mw_lineup/close (sweep.py: close_door.plan as the node plans it, the chair off each target by the floor box's errors at the footprint's centre, door open 100 deg, the chair's keep-out on; empty from the view pose, holding from the 12-09 carry); fit/fit_box.py, fit/check_box.py",
+    "time": "2026-12-11"
   }
 }

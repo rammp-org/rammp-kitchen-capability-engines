@@ -104,7 +104,8 @@ def tolerance(placement, holding):
     from ramms_ui_tools.parking import Tolerance
 
     t = placement[mode(holding)]["tolerance"]
-    return Tolerance(float(t["along_m"]), float(t["across_m"]), float(t["yaw_deg"]))
+    # exit: how far past the box a parked chair stays parked -- the sweep checked the close plans out to there
+    return Tolerance(float(t["along_m"]), float(t["across_m"]), float(t["yaw_deg"]), float(t.get("exit", 1.5)))
 
 
 def _arm_in_odom(door, T_base_arm) -> np.ndarray:
