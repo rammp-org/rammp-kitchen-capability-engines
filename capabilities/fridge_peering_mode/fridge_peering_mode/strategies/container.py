@@ -1676,15 +1676,16 @@ class ContainerStrategy:
         if do_level:
             ctx.checkpoint()
             ctx.progress("approach", 30.0, f"{cls}: moving down to brim level")
-            out["level"] = stream.stream_move(
-                arm,
-                stream.FilletPath(p_now, None, p_level),
-                quat_grasp,
-                0.09,
-                "brim: level",
-                log,
-                rot_speed=0.35,
-            )
+            with sg.constants(stream, **sg.level_track_overrides(stream)):
+                out["level"] = stream.stream_move(
+                    arm,
+                    stream.FilletPath(p_now, None, p_level),
+                    quat_grasp,
+                    sg.LEVEL_STREAM_SPEED_MPS,
+                    "brim: level",
+                    log,
+                    rot_speed=sg.LEVEL_STREAM_ROT_SPEED_RADPS,
+                )
         ctx.checkpoint()
         p_cur, _, _ = stream.tool_state(arm)
         p_cur = np.asarray(p_cur, dtype=float)

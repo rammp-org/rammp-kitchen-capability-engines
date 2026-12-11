@@ -477,6 +477,153 @@ def test_can_direct_stream_stays_clear_of_cup_then_streams_straight_in():
     assert np.allclose(streams[1][3], p_grasp)
 
 
+def test_direct_level_stream_relaxes_midpath_tracking_only_for_level_on_brim_and_can():
+    from fridge_peering_mode import shelf_grab as sg
+    from fridge_peering_mode.strategies import container as ct
+    from scipy.spatial.transform import Rotation
+
+    R_grasp = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+
+    class _FakeArm:
+        def __init__(self, p_ref):
+            self._p = p_ref
+
+        def raw_joints(self):
+            return np.zeros(7)
+
+        def robot_description(self):
+            return ""
+
+        def get_state(self):
+            return {"ee_pos": self._p[0].tolist()}
+
+        def gripper(self, pos, **_k):
+            pass
+
+        def check_path(self, q, label, kind):
+            pass
+
+    class _FakeFillet:
+        def __init__(self, p0, corner, p1):
+            self.p0, self.corner, self.p1 = np.asarray(p0, float), corner, np.asarray(p1, float)
+            self.length = float(np.linalg.norm(self.p1 - self.p0))
+
+    def _make_stream(p_ref, seen):
+        fs = types.SimpleNamespace(
+            Abort=RuntimeError,
+            MAX_PATH_M=0.35,
+            STOP_FORCE_N=12.0,
+            STOP_TRACK_M=0.015,
+            STOP_TRACK_DEG=10.0,
+            FilletPath=_FakeFillet,
+            tool_state=lambda arm: (p_ref[0].copy(), Rotation.from_matrix(R_grasp), np.zeros(3)),
+        )
+
+        def _stream_move(arm, path, quat, speed, label, log, rot_speed=0.15):
+            seen[label] = (speed, rot_speed, fs.STOP_TRACK_M, fs.STOP_TRACK_DEG, fs.STOP_FORCE_N)
+            p_ref[0] = path.p1.copy()
+            return {"length_m": path.length}
+
+        fs.stream_move = _stream_move
+        return fs
+
+    # 1. Container brim direct stream
+    p_cur = [np.array([0.72, -0.02, 0.38])]
+    p_grasp = np.array([0.92, -0.02, 0.27])
+    seen_brim = {}
+    fs_brim = _make_stream(p_cur, seen_brim)
+    fake_grasp = types.SimpleNamespace(
+        Abort=RuntimeError,
+        CAN_GRIP_OPEN=0.0,
+        GRIP_OPEN=0.35,
+        GRIP_CLOSE=1.0,
+        GRIP_SETTLE_S=2.0,
+        GRIP_FORCE=0.5,
+        GRIP_SPEED=1.0,
+        HYBRID_RAISE_STOP_FORCE_N=20.0,
+        grasp_targets=lambda p, yaw: (p - [0.08, 0, 0], p, p + [0, 0, 0.02], R_grasp),
+        can_targets=lambda c, yaw: (
+            p_grasp - [0.08, 0, 0],
+            p_grasp,
+            p_grasp + [0, 0, 0.01],
+            R_grasp,
+        ),
+    )
+    strat = ct.ContainerStrategy(
+        detector=types.SimpleNamespace(),
+        execute=True,
+        libs=lambda: (fake_grasp, None, fs_brim),
+        robot_description=lambda: "",
+    )
+    strat._predict_stream_segment = lambda *_a, **_k: np.zeros((5, 7))
+    ctx = types.SimpleNamespace(checkpoint=lambda: None, progress=lambda *_a, **_k: None)
+    front = {
+        "origin": np.array([0.85, 0.0, 0.30]),
+        "normal": np.array([1.0, 0.0, 0.0]),
+        "R": np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]]),
+    }
+    strat._direct_stream(
+        fake_grasp,
+        fs_brim,
+        types.SimpleNamespace(item_id="food_container_1", cls="food container"),
+        front,
+        ct.PARAMS,
+        _FakeArm(p_cur),
+        ctx,
+        lambda _s: None,
+        True,
+        p_grasp,
+        0.0,
+        0.02,
+        lambda: None,
+    )
+    assert seen_brim["brim: level"] == (
+        sg.LEVEL_STREAM_SPEED_MPS,
+        sg.LEVEL_STREAM_ROT_SPEED_RADPS,
+        sg.LEVEL_STOP_TRACK_M,
+        sg.LEVEL_STOP_TRACK_DEG,
+        12.0,
+    )
+    assert seen_brim["brim: push in"][2:4] == (0.015, 10.0)
+    assert seen_brim["brim: raise"][2:4] == (0.015, 10.0)
+    assert (fs_brim.STOP_TRACK_M, fs_brim.STOP_TRACK_DEG) == (0.015, 10.0)
+
+    # 2. Can / plain-cup direct stream
+    p_cur2 = [np.array([0.74, 0.10, 0.50])]
+    p_grasp = np.array([0.911, 0.11, 0.44])
+    seen_can = {}
+    fs_can = _make_stream(p_cur2, seen_can)
+    orig_pred = sg._predict_can_stream_segment
+    sg._predict_can_stream_segment = lambda *_a, **_k: np.zeros((5, 7))
+    try:
+        sg._direct_can_stream(
+            types.SimpleNamespace(item_id="can_1", cls="can"),
+            sg.PARAMS,
+            _FakeArm(p_cur2),
+            ctx,
+            lambda _s: None,
+            True,
+            fake_grasp,
+            fs_can,
+            np.array([0.866, 0.11, 0.449]),
+            0.0,
+            0.01,
+            lambda: None,
+        )
+    finally:
+        sg._predict_can_stream_segment = orig_pred
+    assert seen_can["level"] == (
+        sg.LEVEL_STREAM_SPEED_MPS,
+        sg.LEVEL_STREAM_ROT_SPEED_RADPS,
+        sg.LEVEL_STOP_TRACK_M,
+        sg.LEVEL_STOP_TRACK_DEG,
+        12.0,
+    )
+    assert seen_can["push"][2:4] == (0.015, 10.0)
+    assert seen_can["raise"][2:4] == (0.015, 10.0)
+    assert (fs_can.STOP_TRACK_M, fs_can.STOP_TRACK_DEG) == (0.015, 10.0)
+
+
 def test_nearest_50_brim_detection_rejects_outliers_and_averages_3_frames():
     """LocalBrim.detect uses microwave_grab's 5x5 median/MAD + 50-nearest depth pixels
     across 3 agreeing frames (mask IoU >= 0.80) with exact TF."""
