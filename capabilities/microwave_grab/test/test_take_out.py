@@ -342,6 +342,45 @@ def test_lift_shortens_from_measured_grasp_above_target(motion, monkeypatch):
     assert line.call_args.kwargs["pitch_deg"] == -14
 
 
+def test_a_lift_that_misses_the_ceiling_is_tried_lower(motion, monkeypatch):
+    """12-11's tall container: the 2.4 cm lift's finger came 4.95 mm from the ceiling; the lift steps down
+    LIFT_STEP_M until the clearance check passes, not below CAVITY_MIN_LIFT_M."""
+    take, pm = motion
+    model = Mock()
+    model.fk.return_value = np.eye(4)
+    rises = []
+
+    def plan_line(model, q, delta, *a, **k):
+        rises.append(round(float(delta[2]), 4))
+        return [q, q]
+
+    monkeypatch.setattr(pm, "plan_line", plan_line, raising=False)
+    monkeypatch.setattr(pm, "check_line", Mock())
+    checked = []
+
+    def check(phase, samples):
+        checked.append(rises[-1])
+        if rises[-1] > 0.015:
+            raise ValueError(f"{phase}: finger vs microwave_top clearance 4.949 mm below 5.000 mm")
+
+    cfg = dict(take_lift=0.024, lift_pitch_deg=-22.0, collision_check=check)
+    log = Mock()
+    take._checked_lift(model, np.zeros(7), cfg, None, "lift", log)
+    assert checked == [0.024, 0.019, 0.014]
+    assert "1.4 cm" in log.call_args[0][0]
+
+    rises.clear()
+    checked.clear()
+
+    def never(phase, samples):
+        checked.append(rises[-1])
+        raise ValueError("too close")
+
+    with pytest.raises(pm.Refused, match="too close"):
+        take._checked_lift(model, np.zeros(7), {**cfg, "collision_check": never}, None, "lift")
+    assert checked[-1] == pytest.approx(take.CAVITY_MIN_LIFT_M) and min(checked) >= take.CAVITY_MIN_LIFT_M - 1e-9
+
+
 @pytest.mark.parametrize("speed", [0, -1, float("nan"), float("inf"), 1.1])
 def test_invalid_speed_refused_before_planning(motion, speed):
     take, pm = motion
