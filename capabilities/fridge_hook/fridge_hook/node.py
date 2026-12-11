@@ -375,14 +375,11 @@ UI_ACTIONS = {
     "open_door": ("open", "Open Fridge", {"execute": True, "speed": 0.7}),
     "close_door": ("close_base", "Close Fridge Door", {"execute": True}),
 }
-# The door's pre- and post-conditions, on the orchestrator's record of this fridge (`opened` in its object state).
-# Pre: the UI offers an open only while the door is closed and a close only while it is open (availability); with no
-# record yet (no executed open since the orchestrator started) both are offered. Post: an executed open that finished
-# writes `opened` true (_execute_action); an executed close that finished, with or without driving, clears the
-# record (`opened` null: its seal is unverified, so the door is neither known open nor known closed, and open and
-# close are both offered again, as before the first open); a dry run, a refusal, a stop or an open still waiting on
-# its push write nothing. go_to_start (the open's first leg, and a direct goal) has neither.
-UI_DOOR_NEEDS = {"open": False, "close": True, "close_base": True}  # the `opened` each action needs
+# Both buttons are always offered, whatever the orchestrator's record of the door says: the UI keeps no door state.
+# The open and close_base each look at the fridge themselves on every press (close_base refuses when it finds no
+# open door; the open says why when it can't see the handle). The record is still written for the orchestrator (an executed open that finished writes `opened` true;
+# an executed close that finished clears it, its seal unverified), but nothing here reads it. A dry run, a refusal,
+# a stop or an open still waiting on its push write nothing.
 UI_TITLE = {"open": "Open fridge", "close": "Close fridge", "close_base": "Close fridge"}
 UI_MOVING = {
     "open": "Opening the fridge door. The arm is moving.",
@@ -750,27 +747,10 @@ class Capability(CapabilityEngine):
         return q
 
     def availability(self, instance_id, world_state):
-        """The UI is offered only its buttons (UI_ACTIONS), each available only while the door meets its
-        pre-condition (_ui_unavailable); go_to_start / open / close / close_base stay callable directly, unchecked
-        (their settings are available through the one-press actions)."""
-        offered = []
-        for a in super().availability(instance_id, world_state):
-            if a.action_id not in UI_ACTIONS:
-                continue
-            why = self._ui_unavailable(a.action_id, instance_id, world_state)
-            if why:
-                a.available, a.reason = False, why
-            offered.append(a)
-        return offered
-
-    def _ui_unavailable(self, action_id, instance_id, world_state):
-        """Why the UI button `action_id` can't run on the door as the world state has it ("" when it can): an open
-        needs the door closed, a close needs it open (UI_DOOR_NEEDS). No record of the door: no objection."""
-        need = UI_DOOR_NEEDS.get(UI_ACTIONS[action_id][0])
-        opened = ((world_state.get("objects") or {}).get(instance_id) or {}).get("opened")
-        if need is None or not isinstance(opened, bool) or opened == need:
-            return ""
-        return "The fridge door is already open." if opened else "The fridge door is already closed."
+        """The UI is offered only its buttons (UI_ACTIONS), always available: no door state gates them (see above).
+        go_to_start / open / close / close_base stay callable directly (their settings are available through the
+        one-press actions)."""
+        return [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
 
     def execute(self, action_id, params, ctx):
         if action_id in UI_ACTIONS:
@@ -1491,7 +1471,9 @@ class Capability(CapabilityEngine):
             dc.set_output(None)
             if view is not None:
                 view.end(failed=failed)
-        if execute:  # the door's record cleared, as after the arm-only close (UI_DOOR_NEEDS)
+        if (
+            execute
+        ):  # the door's record cleared for the orchestrator, as after the arm-only close (nothing here reads it)
             ctx.update_object(self.instance_id, opened=None)
         if report.get("arm_not_home"):
             # the door is shut, but the back-off or the move home stopped short (an e-stop, lost control, an aborted
@@ -1950,12 +1932,11 @@ class Capability(CapabilityEngine):
                 recoverable=True,
                 payload=payload,
             )
-        # the post-condition (UI_DOOR_NEEDS): the door open after an open. An open that stopped for a wheelchair move
+        # the record for the orchestrator (no button reads it): the door open after an open. An open that stopped for a wheelchair move
         # left the door part way, the push still to come: not opened yet (the chair_moved goal that pushes it reports
         # that). A close never writes the door closed: its trajectory finishing doesn't show the door shut (WS11-CLOSE:
-        # reported closed at 59 deg), and nothing here measures the seal. It clears the record instead, so the door it
-        # did shut can be opened again and one it left ajar can be closed again (_ui_unavailable has no objection
-        # without a record). A recovery release only clears the hand.
+        # reported closed at 59 deg), and nothing here measures the seal. It clears the record instead. A recovery release
+        # only clears the hand.
         if execute and action_id == "open" and not release_only and not push_open.NEXT_STEP:
             ctx.update_object(self.instance_id, opened=True)
         elif execute and action_id == "close":

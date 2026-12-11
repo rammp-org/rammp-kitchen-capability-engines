@@ -236,16 +236,24 @@ def stopped_while_moving(ctx):
 OK = {"executed": True, "note": ""}
 START_CALL = ("go_to_start", {"execute": True, "speed": 1.0})
 OPEN_CALL = ("open", {"execute": True, "speed": 0.7})
-# the close button runs close_base, which reads the gripper (holding: its level close)
+# the close button runs close_base, always the empty-hand close
 CLOSE_CALL = ("close_base", {"execute": True})
 SEATED = {"executed": True, "why": "contact"}
 HOLDING = 0.965  # the gripper's reading holding the container (11-11)
 
 
-def test_the_ui_is_offered_only_its_buttons(_fridge_node):
+@pytest.mark.parametrize("opened", [None, True, False])
+def test_the_ui_is_offered_only_its_buttons_always_available(_fridge_node, opened):
     cap = engine()
-    offered = {a.action_id for a in cap.availability("fridge_1", {})}
-    assert offered == {"open_door", "close_door"}
+    record = (
+        {"perception_class": "fridge"}
+        if opened is None
+        else {"perception_class": "fridge", "opened": opened}
+    )
+    for world in ({}, {"objects": {"fridge_1": record}}):
+        offered = cap.availability("fridge_1", world)
+        assert {a.action_id for a in offered} == {"open_door", "close_door"}
+        assert all(a.available is not False and not getattr(a, "reason", "") for a in offered)
 
 
 def test_close_base_action_schema(_fridge_node):

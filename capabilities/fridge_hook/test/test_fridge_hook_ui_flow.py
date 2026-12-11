@@ -806,36 +806,6 @@ def _no_ui_wrap(monkeypatch):
 
 # -- the door's pre-condition (availability) --------------------------------------------------------------------------
 
-DOOR = load(NODE, {"UI_ACTIONS", "UI_DOOR_NEEDS"}, {"_ui_unavailable"})
-
-
-def _world(opened=None):
-    record = {"perception_class": "fridge"} if opened is None else {"perception_class": "fridge", "opened": opened}
-    return {"objects": {"fridge_1": record}}
-
-
-@pytest.mark.parametrize(
-    "opened, offered",
-    [
-        (False, {"open_door"}),  # closed: open, not close
-        (True, {"close_door"}),  # open: close, not open again
-        (None, {"open_door", "close_door"}),  # no record yet: everything
-    ],
-)
-def test_each_button_needs_the_door_its_action_starts_from(opened, offered):
-    node = DOOR["Capability"]()
-    why = {a: node._ui_unavailable(a, "fridge_1", _world(opened)) for a in DOOR["UI_ACTIONS"]}
-    assert {a for a, w in why.items() if not w} == offered
-    for _a, w in why.items():
-        if w:
-            assert w == ("The fridge door is already open." if opened else "The fridge door is already closed.")
-
-
-def test_no_object_record_or_a_non_bool_opened_is_no_objection():
-    node = DOOR["Capability"]()
-    for world in ({}, {"objects": {}}, {"objects": {"fridge_1": None}}, _world("yes")):
-        assert all(not node._ui_unavailable(a, "fridge_1", world) for a in DOOR["UI_ACTIONS"])
-
 
 def test_surveyed_mark_requires_confirmation_before_motion():
     button = "open_door"
@@ -1018,18 +988,6 @@ def test_a_shut_door_with_the_arm_short_of_home_fails_the_goal_after_clearing_th
     assert raised.value.error_code == "arm_not_home" and not raised.value.recoverable
     assert raised.value.payload["arm_not_home"] == report["arm_not_home"] and "door is shut" in str(raised.value)
     assert written == [("fridge_1", {"opened": None})]
-
-
-def test_open_close_open_is_offered_again():
-    f = OpenFlow()
-    record = {"perception_class": "fridge"}
-    f.ctx.update_object = lambda instance_id, **fields: record.update(fields)
-    world = {"objects": {"fridge_1": record}}
-    door = DOOR["Capability"]()
-    f.node.execute("open", {"execute": True}, f.ctx)
-    assert door._ui_unavailable("open_door", "fridge_1", world) == "The fridge door is already open."
-    f.node.execute("close", {"execute": True}, f.ctx)
-    assert all(not door._ui_unavailable(a, "fridge_1", world) for a in DOOR["UI_ACTIONS"])
 
 
 def test_a_finished_open_records_the_door_open():
