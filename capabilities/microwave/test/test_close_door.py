@@ -3,6 +3,7 @@
 make test-arm ARGS=capabilities/microwave/test/test_close_door.py
 """
 
+import json
 import os
 from contextlib import contextmanager
 from pathlib import Path
@@ -186,6 +187,18 @@ def test_a_line_without_force_done_runs_through_any_force(fk):
     assert line.done and line.why == "line end" and line.peak == pytest.approx(50.0)
 
 
+@pytest.mark.parametrize(("force_from", "force_to", "early"), [(0.005, 0.03, False), (0.045, 1.0, True)])
+def test_the_empty_hands_sweep_ends_on_its_force_only_near_its_end(fk, force_from, force_to, early):
+    """`watch`: the sweep's force counts only within SWEEP_WATCH_M of its end -- the door met its frame early (the real
+    door nearer the arm than the model); further out it's the door's swing, and the sweep runs on."""
+    quat, x0 = fk.pose(VIEW)[1], fk.pose(VIEW)[0][0]
+    arm = FakeArm(fk, lambda pos: (0.0, 0.0, 25.0 if force_from < pos[0] - x0 < force_to else 0.0))
+    line = cd.Line(fk, None, quat, 20.0, offset=(0.08, 0.0, 0.0), watch=(np.array([-1.0, 0.0, 0.0]), 0.03))
+    cd.stream_lines(arm, [line], clock=arm)
+    assert line.done
+    assert line.why.startswith("met the shut door early") if early else line.why == "line end"
+
+
 def test_seat_that_never_meets_the_door_is_not_done(fk):
     line = _seat(fk, FakeArm(fk))
     assert not line.done and line.why == "line end, no contact"
@@ -246,7 +259,9 @@ def test_a_non_finite_force_stops_the_stream(fk):
 
 def test_the_gripper_closes_with_the_reach_above_the_door(fk, tmp_path, monkeypatch):
     """No gripper call of its own while the arm stands still: the reach above the door carries the gripper's target."""
+    monkeypatch.setattr(cd.dc, "DOOR_FILE", tmp_path / "door.json")
     monkeypatch.setattr(cd.dc, "RUNS_DIR", tmp_path / "runs")
+    cd.dc.DOOR_FILE.write_text(json.dumps(DOOR))
     arm = FakeArm(fk)
     arm.calls = []
     arm.get_state = lambda: {"position": arm.q, "ee_pos": np.r_[fk.pose(arm.q)], "gripper_pos": 1.0}
@@ -260,10 +275,12 @@ def _reach(fk, tmp_path, monkeypatch, answer, q0=None, **run_kw):
     """What cd.run's reach above the door asks of an arm with a planner, for a door open 90 deg: `answer(start,
     goal, plan)` is the planner's Plan to the joints asked (`plan`: the close's own, from VIEW). `q0`: where the arm
     starts (default VIEW). The calls, in order."""
+    monkeypatch.setattr(cd.dc, "DOOR_FILE", tmp_path / "door.json")
     monkeypatch.setattr(cd.dc, "RUNS_DIR", tmp_path / "runs")
+    cd.dc.DOOR_FILE.write_text(json.dumps(DOOR))
     arm = FakeArm(fk)
     arm.calls = []
-    plan = cd.plan(fk, cd.door_frame(DOOR), VIEW)
+    plan = cd.plan(fk, cd.door_frame(DOOR, cd.OPEN_DEG), VIEW)  # (the door at the open's assumed angle)
     plan["way"] = cd.reach_above(fk, VIEW, plan["above"], plan["quat"])[0]
     arm.get_state = lambda: {"position": arm.q, "ee_pos": np.r_[fk.pose(arm.q)], "gripper_pos": 1.0}
     arm.gripper = lambda *a, **kw: arm.calls.append(("gripper", *a)) or True
@@ -405,6 +422,33 @@ def test_the_close_ends_at_home_with_the_shut_door_in_curobos_world(fk):
         ["door_model_door", "door_model_handle", "door_model_body", "door_model_wall"],
     )
     assert calls[-1] == ("world", [])  # the door out of cuRobo's world again
+
+
+@pytest.mark.parametrize("holding", [False, True])
+def test_the_close_watches_only_the_empty_hands_sweep(fk, tmp_path, monkeypatch, holding):
+    monkeypatch.setattr(cd.dc, "RUNS_DIR", tmp_path / "runs")
+    arm = FakeArm(fk)
+    arm.get_state = lambda: {"position": arm.q, "ee_pos": np.r_[fk.pose(arm.q)], "gripper_pos": 1.0}
+    monkeypatch.setattr(cd, "reach", lambda *a, **kw: True)
+    monkeypatch.setattr(cd, "return_home", lambda ai, df, found_m=0.0: True)
+    got = []
+
+    def stream(ai, lines):
+        got.extend(lines)
+        for line in lines:
+            line.done, line.why = True, "line end"
+        return lines
+
+    monkeypatch.setattr(cd, "stream_lines", stream)
+    try:
+        cd.run(arm, fk, True, door=DOOR, holding=holding)
+    except cd.Refused:
+        pytest.skip("this door doesn't plan for this hand from VIEW")
+    _down, sweep, seat, _back = got
+    assert (sweep.watch is None) == holding
+    assert seat.seat and seat.watch is None
+    # the seat ends where it was planned, SEAT_FROM_M + EXT_M past the sweep's end: no extra push past it
+    assert np.linalg.norm(seat.goal[:2] - sweep.goal[:2]) == pytest.approx(cd.SEAT_FROM_M + cd.EXT_M, abs=0.03)
 
 
 def test_a_refused_return_home_says_so_and_holds(fk):
@@ -691,7 +735,9 @@ def test_holding_now_is_an_empty_hand_unless_the_goal_says_holding(fk):
 def test_holding_runs_the_levelled_way_exactly_and_leaves_the_gripper(fk, tmp_path, monkeypatch):
     """Holding: the way above the door runs as checked (one timed joint trajectory through its knots), not as
     cuRobo's one move or its own way between knots; the gripper is left as it is."""
+    monkeypatch.setattr(cd.dc, "DOOR_FILE", tmp_path / "door.json")
     monkeypatch.setattr(cd.dc, "RUNS_DIR", tmp_path / "runs")
+    cd.dc.DOOR_FILE.write_text(json.dumps(DOOR_1209))
     arm = FakeArm(fk)
     arm.q, arm.calls = CARRY.copy(), []
     arm.get_state = lambda: {"position": arm.q, "ee_pos": np.r_[fk.pose(arm.q)], "gripper_pos": 0.97}
@@ -711,7 +757,7 @@ def test_holding_runs_the_levelled_way_exactly_and_leaves_the_gripper(fk, tmp_pa
     # holding: planned from the arm's state, whatever plan_from says
     assert cd.run(arm, fk, True, mock=True, plan_from=VIEW, door=DOOR_1209, holding=True)
     assert arm.calls == [("run", None)]
-    p = cd.plan(fk, cd.door_frame(DOOR_1209), CARRY, holding=True)
+    p = cd.plan(fk, cd.door_frame(DOOR_1209, cd.OPEN_DEG), CARRY, holding=True)
     np.testing.assert_allclose(sent[0][0][1], CARRY, atol=1e-9)
     np.testing.assert_allclose(sent[0][-1][1], p["knots"][-1], atol=1e-9)
     # every sample on the joints' straight lines between the checked knots: never tipped further than carried

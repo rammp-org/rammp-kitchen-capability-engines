@@ -40,7 +40,7 @@ def real():
     n.instance_id = "obj"
     n.cfg = defaultdict(str, allow_execute=True, open_contact_thresholds=OPEN, close_contact_thresholds=CLOSE)
     n._fk = Mock()
-    n._close_door_now = Mock(return_value={})  # the close's door, from the world state (node._door_now)
+    n._close_door_now = Mock(return_value=None)  # SAM 3's door (none here: close_door.run is mocked)
     n.sam3 = None  # the SAM 3 client the node makes in __init__ (#158)
     n._say = Mock()
     n._contact = Mock()  # (its restore() asks the driver only where a raise is outstanding: test_contact.py)

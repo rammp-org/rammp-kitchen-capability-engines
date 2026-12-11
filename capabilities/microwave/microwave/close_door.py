@@ -1,8 +1,8 @@
 """Action `close`: push the microwave door shut, reaching over its top -- no grasp.
 
-Where the door is comes from the caller (`door`, door_frame's fields): the node builds it from the microwave in the
-orchestrator's world state (scene_door: odom3d's box, read right before the close plans), open as far as the push-open
-leaves it (taken, not measured). The motion, all in arm_mount:
+Where the door is comes from the node, right before the close plans: SAM 3's microwave body on the scene camera
+(sam3_door: the hinge, the closed door's face and normal, the door's height), the door open the push-open's OPEN_DEG.
+The motion, all in arm_mount:
 
 1. Above: one cuRobo joint move (reach: the open door in cuRobo's world) to a point above the open door's outer
    side, the gripper closing on the way (a narrower hand), the hand pointing down (tipped so the wrist leans back
@@ -74,7 +74,7 @@ from .constants import DOOR_PAST_HANDLE, DOOR_T, HINGE_BEHIND_FACE
 CLOSE_DEFAULTS = {
     "push_force_n": 20.0,  # the push is done once the hand's force rises past this (the door against its frame)
     "push_z": None,  # arm_mount height of the push (m); None: searched (PUSH_ZS_FROM_MID_M)
-    "door_deg": None,  # how far the door is open now (deg); None: the door's door_open_deg (scene_door.OPEN_DEG)
+    "door_deg": None,  # how far the door is open now (deg); None: OPEN_DEG, the push-open's (not the door file's)
     "holding": None,  # the hand holds a container (keep it level); None or false: an empty hand
 }
 
@@ -198,6 +198,15 @@ LEAD_M = 0.02  # the commanded point at most this far ahead of the tool: it boun
 # the way down by 4-5 cm)
 KP, KR, QD_MAX, EMAX = 4.0, 1.5, 0.6, 0.04
 NO_PROGRESS_S = 3.0
+OPEN_DEG = 100.0  # the door's opening the close assumes (the push-open's: 98-101 deg in every open on record), unless
+# the goal's door_deg says otherwise -- not the door file's
+# the push tolerates the door this far off along its normal either way (the box's door read 2.2-4.2 cm off on the arm,
+# 12-11; twin, the 12-10 B door moved 5 cm: in, the sweep drove it into its frame at 153 N (empty) or stalled at 79 N
+# and left it 13 deg open (holding); out, the seat had 3 cm of line left past the real door):
+SWEEP_WATCH_M = 0.06  # the empty hand's sweep ends, done, on push_force_n within this far out of its end (the door met
+# its frame early: the real door closer to the arm than the model); further out its force is the door's swing. Not
+# holding: there the container can jam on the door with it open (twin, the door 5 cm closer: 21.5 N at 29 deg), and a
+# sweep that stalls fails the close as before
 
 
 def _unit(v):
@@ -206,9 +215,10 @@ def _unit(v):
 
 
 def door_frame(door, door_deg=None):
-    """The door as the close uses it: hinge H (the pivot, x y), closed normal n (out, toward the arm) and e (along
-    the closed door, hinge -> handle), the handle's distance from the hinge u_h, the door's width w, its front face's
-    offset from the pivot along the normal `face`, its height z (bottom, top) and how far it is open (deg)."""
+    """The door (sam3_door's fields) as the close uses it: hinge H (the pivot, x y), closed normal n (out, toward the
+    arm) and e (along the closed door, hinge -> handle), the handle's distance from the hinge u_h, the door's width w,
+    its front face's offset from the pivot along the normal `face`, its height z (bottom, top) and how far it is open
+    (deg)."""
     H = np.asarray(door.get("hinge_pivot") or door["hinge"], float)[:2]
     n = _unit(np.asarray(door["closed_normal"], float)[:2])
     handle = np.asarray(door["closed_handle"], float)[:2]
@@ -871,18 +881,32 @@ def _pass_tries(on_try):
 class Line:
     """Tool along a straight line, one tick at a time (tick()), orientation held; no I/O (stream_lines or a test feeds
     it). It ramps up at HAND_ACCEL to its speed and back down to stop at its end. Ends (self.why, self.done) on:
-    - force past `force_done` (default: none, the force isn't watched) for 3 ticks: done when `seat` (the door
-      against its frame), else not;
+    - force past `force_done` (default: none, the force isn't watched) for 3 ticks: done when `seat`
+      (the door against its frame) or `watch`ed (only that close to the goal: the sweep meeting the shut door early),
+      else not;
     - the line's end: done, except on a seat (it never met the door);
     - no progress, a tracking error: not done.
     The force is measured from `f0`: the line's first sample, or (carry_f0) the one the line before it started with --
     the seat starts with the hand already on the door. `offset`: the goal is this far from where the line starts."""
 
     def __init__(
-        self, fk, goal, quat, force_done=math.inf, v=None, seat=False, offset=None, carry_f0=False, always=False
+        self,
+        fk,
+        goal,
+        quat,
+        force_done=math.inf,
+        v=None,
+        seat=False,
+        offset=None,
+        carry_f0=False,
+        always=False,
+        watch=None,
     ):
         self.fk, self.goal, self.quat = fk, None if goal is None else np.asarray(goal, float), R.from_quat(quat)
         self.force_done, self.seat = force_done, seat
+        # (outward normal (3,), m): the force watched only within m out of the goal along it, and done when past
+        # force_done there (the sweep: the door met its frame before the line's end)
+        self.watch = None if watch is None else (np.asarray(watch[0], float), float(watch[1]))
         self.v_max = (V_SEAT if seat else V_LINE) if v is None else v
         self.offset, self.carry_f0 = offset, carry_f0
         self.always = always  # stream_lines runs it after the line before it however that ended (the back-off)
@@ -908,9 +932,11 @@ class Line:
         self.peak = max(self.peak, fmag)
         s = float((pos - self.start) @ self.u)
         self.prog = self.prog or (now, s)
-        self.touch = self.touch + 1 if fmag > self.force_done else 0
+        watched = self.watch is None or float((pos - self.goal) @ self.watch[0]) <= self.watch[1]
+        self.touch = self.touch + 1 if watched and fmag > self.force_done else 0
         if self.touch >= 3:
-            self.why, self.done = f"contact {fmag:.1f} N", self.seat
+            met = "" if self.watch is None else "met the shut door early: "
+            self.why, self.done = f"{met}contact {fmag:.1f} N", self.seat or self.watch is not None
         elif s >= self.L - 0.003:
             self.why, self.done = ("line end, no contact", False) if self.seat else ("line end", True)
         elif s > self.prog[1] + 0.005:
@@ -1164,8 +1190,7 @@ def run(
     False when a motion stopped short (the arm holds). Raises Refused when it can't plan (nothing moved). `holding` (a
     setting; None: an empty hand, holding_now()): the hand holds a container and the close keeps it level
     (module docstring); it is planned from where the arm is, whatever `plan_from` says. `view`: the UI's planning view
-    (close_view; None: none), shown the door and every candidate the search checks, until the arm moves. `door`: where
-    the door is (door_frame's fields, arm_mount; scene_door.door_from_box); None: refused.
+    (close_view; None: none), shown the door and every candidate the search checks, until the arm moves.
     """
     global RETURNED_HOME
     RETURNED_HOME = None
@@ -1178,14 +1203,12 @@ def run(
         log.frame("close_start")
         if not s["push_force_n"] > 0.0:
             raise Refused(f"need push_force_n > 0, not {s['push_force_n']}")
-        if door is None:
-            raise Refused("no door to close (the microwave isn't in the world state) -- refusing.")
-        if door.get("door_open_deg") is None and s["door_deg"] is None:
-            raise Refused("the door has no door_open_deg -- refusing.")
+        if door is None:  # the node passes the door SAM 3's microwave body puts where it is now (sam3_door)
+            raise Refused("no door to close (the node measures it with SAM 3 on the scene camera) -- refusing.")
         try:
-            df = door_frame(door, s["door_deg"])
+            df = door_frame(door, OPEN_DEG if s["door_deg"] is None else s["door_deg"])
         except (KeyError, TypeError, ValueError) as e:
-            raise Refused(f"the door is incomplete ({e!r}) -- refusing.") from e
+            raise Refused(f"door incomplete ({e!r}) -- refusing.") from e
         if df["deg"] < 30.0:
             raise Refused(f"the door is open only {df['deg']:.0f} deg -- nothing to push from.")
         holding = s["holding"]
@@ -1196,10 +1219,10 @@ def run(
         if holding:  # planned from where the arm is: the way from the view pose would turn the container on its side
             plan_from = None
         start = np.asarray(ai.joint_states().position if plan_from is None else plan_from, float)
-        say(f"close: planning the push (door open {df['deg']:.0f} deg)")
+        say(f"close: planning the push from {door.get('source') or 'the door'} (door open {df['deg']:.0f} deg)")
         tried = None
         if view is not None:
-            view.on_look(None, "world state", 1, view_door(df), None)
+            view.on_look(None, "SAM 3's microwave", 1, view_door(df), None)
 
             def tried(points, ok, why):
                 view.leg(points, ok)
@@ -1239,7 +1262,14 @@ def run(
         q = p["quat"]
         legs = {
             "down": Line(fk, p["pre"], q),
-            "sweep": Line(fk, p["near"], q, v=HOLD_V_SWEEP if holding else V_SWEEP),
+            "sweep": Line(
+                fk,
+                p["near"],
+                q,
+                s["push_force_n"],
+                v=HOLD_V_SWEEP if holding else V_SWEEP,
+                watch=None if holding else (np.asarray(p["back_dir"], float), SWEEP_WATCH_M),
+            ),
             "seat": Line(
                 fk, p["end"], q, s["push_force_n"], v=HOLD_V_SEAT if holding else None, seat=True, carry_f0=True
             ),
@@ -1261,6 +1291,8 @@ def run(
                 off = " -- backed off the door" if b.done else f" -- the back-off stopped too ({b.why})"
             say(f"close: the {name} stopped ({first.why}){off}; the arm holds where it is.")
             return False
+        if dc.DOOR_FILE.exists():
+            dc.save_door_geometry(door_open_deg=0.0)  # the door file: shut
         if not seat.done:
             say(f"close: the seat ended under {s['push_force_n']:g} N ({seat.why}) after a full sweep -- the door is "
                 "shut")  # fmt: skip
@@ -1297,9 +1329,9 @@ def run(
         raise
     finally:
         if door is not None and door.get("closed_handle") and door.get("closed_normal"):
-            # where the chair stood: the door as the world state's microwave put it
+            # where the chair stood: the door SAM 3's microwave body put there (sam3_door)
             placement.record(
-                log, "close", door["closed_handle"], door["closed_normal"], door.get("source", ""), ok,
+                log, "close", door["closed_handle"], door["closed_normal"], door.get("source") or "the door", ok,
                 error, door_open_deg=door.get("door_open_deg"),
             )  # fmt: skip
         log.event("close", ok=ok, returned_home=RETURNED_HOME)

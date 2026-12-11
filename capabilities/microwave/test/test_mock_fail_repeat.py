@@ -18,6 +18,9 @@ NODE = ROOT / "capabilities/microwave/microwave/node.py"
 sys.path.insert(0, str(ROOT / "shared/capability_ui"))
 
 
+from microwave import sam3_door  # noqa: E402
+
+
 def load(path, names, methods, **scope):
     tree = ast.parse(path.read_text())
     body = [n for n in tree.body if isinstance(n, ast.Assign) and any(getattr(t, "id", "") in names for t in n.targets)]
@@ -74,12 +77,13 @@ def scope():
     return load(
         NODE,
         {"UI_ACTIONS", "MOCK_FAILURE_CYCLE"},
-        {"execute", "_mock_outcome", "_say"},
+        {"execute", "_mock_outcome", "_say", "_close_door_now"},
         EngineError=EngineError,
         Cancelled=Cancelled,
         dc=dc,
         open_door=open_door,
         close_door=close_door,
+        sam3_door=sam3_door,  # the mock's door (mock_door): no SAM 3 look
     )
 
 
@@ -90,7 +94,6 @@ def node(scope, mock_fail_repeat=1, allow_execute=True):
     n.cfg = {"allow_execute": allow_execute, "mock_fail_repeat": mock_fail_repeat}
     n._mock_attempts = {}
     n._fk = Mock()  # the arm model close_door plans on
-    n._close_door_now = Mock(return_value={})  # the close's door, from the world state (node._door_now)
     n._contact = Mock()  # the driver's contact thresholds: nothing to ask in the mock
     n._said = []
     n.get_logger = Mock(return_value=Mock())

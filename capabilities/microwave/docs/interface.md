@@ -31,7 +31,7 @@ Every open and close also logs where the chair stood relative to the microwave, 
 (`microwave/placement.py`):
 the arm base's distance out from the door at the handle, how far to the right of the handle
 (seen facing the microwave), its height and its turn from square. The open takes it from its
-detection, the close from the world state's microwave. A later step can guide the user back to a placement
+detection, the close from SAM 3's microwave body (`sam3_door`). A later step can guide the user back to a placement
 that worked.
 
 ## Contact thresholds
@@ -81,9 +81,9 @@ needs `/clear_faults` before the gripper can open.
 | `/perception/object_detections`      | `rammp_perception_interfaces/ObjectDetections` | without boxer | The scene segmenter's (RF-DETR's) 2D `box_class` box on the scene camera (`scene_detections_topic`) |
 | `/tf`, `/tf_static`                  | `tf2_msgs/TFMessage`                           | yes           | Camera pose in `arm.frame` (hand-eye calib)                                                         |
 
-The camera subscriptions (and boxer's `box_topic`, when set) exist only while an `open` runs; the `close` subscribes
-to the scene camera's depth and camera_info for one look (up to 3 frames, at most 2 s) right before it plans, on a
-scope it closes before the plan search. The engine destroys them when it ends. `self.arm` subscribes to the arm driver's state topics
+The camera subscriptions (and boxer's `box_topic`, when set) exist only while an `open` runs (the
+`close` looks once with SAM 3 on a scope of its own, closed before it plans, so its run log has no camera frames);
+the engine destroys them when it ends. `self.arm` subscribes to the arm driver's state topics
 the same way.
 
 ## Orchestrator interface
@@ -120,24 +120,23 @@ on the arm's model before anything moves (`close_door.py`), in a forked process 
 search; the streamed lines are checked there against the chair's keep-out too (the stream doesn't check them), so a
 candidate that grazes the chair or its user gives way to the next. The way down passes the open door with the
 gripper's and its camera's boxes 1.5 cm clear of it (`HAND_CLEAR_M`), laid out 2-3 cm off beyond them (`HAND_PRE_M`);
-the seat goes on 8 cm past the deeper of the door's face and the hinge pivot's (`EXT_M`, `seat_face`); an empty hand pushes 4.5-6.5 cm under the door's top (`PUSH_ZS_BELOW_TOP_M`: the door files' tops agree, their bottoms don't) with the wrist camera 2 cm or more over it (`CAMERA_ABOVE_TOP_M`; placed from the middle of 12-10's short-measured doors, the camera pushed the door in the twin); on the
+the seat goes on 8 cm past the deeper of the door file's face and the hinge pivot's (`EXT_M`, `seat_face`); an empty hand pushes 4.5-6.5 cm under the door's top (`PUSH_ZS_BELOW_TOP_M`: the door files' tops agree, their bottoms don't) with the wrist camera 2 cm or more over it (`CAMERA_ABOVE_TOP_M`; placed from the middle of 12-10's short-measured doors, the camera pushed the door in the twin); on the
 stream, a joint that would pass `QD_MAX` slows every joint by the same factor, so the hand stays on its line (12-10 on
-the arm: clipped joint by joint from a near-straight elbow, it left the way down by 4-5 cm). Where the door is comes from the orchestrator's world state, read right before the close plans: the tapped microwave's
-`last_pose` (odom3d's box, in the scene camera's frame) through `get_world_state`, the median of up to 5 fresh poses. The
-door is built on it by a fixed calibration (`scene_door.py`, measured on seven opens' boxes with the door open against
-the door each open measured with the wrist camera), then put on the microwave's right side wall: a vertical plane in
-one look with the scene camera's depth, where the box says it is (the scene camera, right of the arm, sees that wall
-square on). Leave-one-out over those opens, RMS: the box alone 1.5 cm along the front, 0.9 cm out, 2.8 deg; on the
-wall 0.8 cm, 0.3 cm, 1.5 deg. Without depth, or a wall that puts the door more than 8 cm or 10 deg from the box, the
-box's door is used. Open as far as the push-open leaves it (100 deg, taken, not measured). No door file: the close works wherever the chair has
-been driven since the open. With no fresh microwave in the world state it refuses before anything moves (the mock uses a
-recorded one). The plan's clearances are the same as before. Its settings:
+the arm: clipped joint by joint from a near-straight elbow, it left the way down by 4-5 cm). It needs no door
+file. Right before it plans, the node asks SAM 3 (`sam3_service`) for "microwave" and, in a call of its own, for
+"microwave door" on the scene camera's colour image, and takes the door's mask out of the microwave's: the body
+(`microwave/sam3_door.py`). From the body's depth it fits the microwave's right side wall (heading and where its side
+is), the control panel's front and top, and puts the closed door there with this microwave's measured offsets, open
+the push-open's 100 deg. On the opens from 12-09 afternoon to 12-10 that put the door within 1 cm and 2.4 deg of the
+wrist-measured one; on the 12-11 closes the hand met the shut door -1.0 to +2.4 cm from it (the world state's box:
+2.2-4.2 cm). Without the side wall in view (the chair parked head-on, about 0.9 m off) the close refuses; up to 3
+looks. The offsets hold for the scene camera's calibration as it was 12-09 to 12-11. Its settings:
 
 | Setting        | Default  | Meaning                                                                            |
 | -------------- | -------- | ---------------------------------------------------------------------------------- |
 | `push_force_n` | `20.0`   | The seat ends once the hand's force rises past this (the door against its frame)   |
 | `push_z`       | searched | Height of the push (m, arm_mount)                                                  |
-| `door_deg`     | the file | How far the door is open now (deg)                                                 |
+| `door_deg`     | `100`    | How far the door is open now (deg): the push-open's opening, not the door file's   |
 | `holding`      | unset    | `true`: the hand holds a container, keep it level (below). Unset or `false`: empty |
 
 The close pushes with an empty hand unless the goal says `holding: true`: the orchestrator's world state and

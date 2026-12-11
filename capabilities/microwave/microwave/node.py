@@ -16,7 +16,6 @@ result says so. Someone stands at the e-stop whenever allow_execute is on.
     make action CAP=microwave ACTION=close PARAMS='{"execute": false}'
 """
 
-import json
 import math
 import sys
 import threading
@@ -32,9 +31,8 @@ from door_common import open_door as shared_open
 from door_common.contact import ContactThresholds
 from door_common.contact import parameter as contact_parameter
 from rammp_orchestrator_interfaces.msg import ActionAvailability
-from rammp_orchestrator_interfaces.srv import GetWorldState
 
-from . import close_door, close_line_up, handle_model, open_door, recording, scene_door, ui_text, ui_view
+from . import close_door, close_line_up, handle_model, open_door, recording, sam3_door, ui_text, ui_view
 from .kinematics import Chain
 from .perception import WristCamera
 from .tee_logger import TeeLogger
@@ -142,12 +140,10 @@ PARAMS = {
     "ui_line_up_mode": "floor_box_wrist",
     # the close's floor box (floor_box.close_target), before the arm moves: the chair driven to where the close plans
     # with this hand, empty or holding the container (config/close_placement.json, close_line_up.py), placed from the
-    # microwave as the orchestrator's world state has it (scene_door.py), on the scene camera
+    # open's door file and the chair's pose when the open took the handle, on the scene camera; then the door file
+    # moved by the chair's drive since, unless odometry's own wander explains it (close_line_up.drove). Without that
+    # pose in the door file (an older open, no odom) the close runs as without it
     "ui_close_line_up": True,
-    # where the close finds the microwave: the orchestrator's world state (its get_world_state), the tapped
-    # microwave's last_pose -- odom3d's box, in the scene camera's optical frame (scene_door.py)
-    "world_state_service": "/rammp_orchestrator/get_world_state",
-    "scene_camera_frame": "scene_camera_color_optical_frame",
     # lined up: the chair within these of the placement the open was tuned at (config/start_placement.json).
     # Provisional, from 12-09's chair runs: opens worked from 2.5 and 3.2 cm further out and 8 cm further right of it;
     # one 3.5 cm closer was refused (hinge fit 23 cm). The envelope itself is not measured
@@ -215,8 +211,8 @@ UI_NOT_HOME = " The arm didn't return home: it is holding where it stopped."
 # a close that found no plan from where the chair stands (close_line_up.plan_refused): its floor box comes again
 UI_CLOSE_BOX_NEXT = " Next, the box on the floor shows where to park the chair so the arm can close the door."
 ODOM_WAIT_S = 2.0  # the close's floor box: base_link <- arm_mount and odometry's pose, each waited on at most this long
-DEPTH_FRAMES, DEPTH_WAIT_S = 3, 2.0  # the scene camera's depth for the close's door: frames, waited on at most
-WORLD_WAIT_S = 2.0  # the orchestrator's get_world_state: ready, and each answer, waited on at most this long
+SCENE_WAIT_S = 5.0  # the close's look (sam3_door): the scene camera's first RGB-D frame, waited on at most this long
+SAM3_LOOKS = 3  # the close's look: SAM 3's "microwave" and "microwave door" asked again until the body is measured
 
 # mock_fail_repeat cycles through these, per action_id, in the order a real run would meet them: (holding, message).
 # "open"'s own failures are all real `raise Refused(message)`s, so execute() raises dc.Refused(message) for them too
@@ -267,11 +263,29 @@ MOCK_FAILURE_CYCLE = {
         (False, "push-open: 'up and back' stopped (ik unreachable) -- the arm holds where it is."),
     ),
     "close": (
-        (False, "close: no microwave with a pose in the orchestrator's world state -- refusing; the arm did not move."),
+        (False, "need /microwave_data/door.json -- refusing."),
+        (False, "door file has no door_open_deg/open_sign (the pull and push-open write them) -- refusing."),
         (False, "no plan passes every gate -- refusing, arm untouched."),
         (False, "the hand would tilt -- refusing, arm untouched."),
     ),
 }
+
+
+class _ScopeNode:
+    """The node as door_common's camera sees it, its subscriptions and TF buffer on an ActionScope of its own (closed
+    by the caller, before the close plans: the camera's callbacks would slow the plan search)."""
+
+    def __init__(self, node, scope):
+        self._node, self._scope = node, scope
+
+    def create_action_subscription(self, msg_type, topic, callback, qos):
+        return self._scope.create_subscription(msg_type, topic, callback, qos)
+
+    def create_action_tf_buffer(self):
+        return self._scope.create_tf_buffer()
+
+    def get_clock(self):
+        return self._node.get_clock()
 
 
 class _PanelCtx:
@@ -350,10 +364,6 @@ class Capability(CapabilityEngine):
             self.cfg[name] = contact_parameter(name, self.cfg[name])
         self._contact = ContactThresholds(self, self.arm)
         open_door.configure(self.cfg["data_dir"])
-        # the close's microwave: the orchestrator's world state, asked fresh (scene_door)
-        self._world_client = self.create_client(
-            GetWorldState, self.cfg["world_state_service"], callback_group=self._group
-        )
         dc.set_debug_files(self.cfg["debug_files"])
         dc.enable_chair_collision()  # the moves PyBullet plans stay out of the chair and user, as cuRobo's do
         open_door.VIEW_DISTS = tuple(float(v) for v in self.cfg["view_dists"])
@@ -375,9 +385,10 @@ class Capability(CapabilityEngine):
         if self.cfg["handle_source"] == "model" and not self.mock:
             threading.Thread(target=self._warm_handle_model, daemon=True).start()
         shared_open.configure(HANDLE_SOURCE=self.cfg["handle_source"], SAM3_ELSE_DEPTH=True)
-        # SAM 3's client lives as long as the node (a client gets no messages; only subscriptions are per action)
+        # SAM 3's client lives as long as the node (a client gets no messages; only subscriptions are per action):
+        # the open's handle (handle_source sam3/model) and the close's microwave (sam3_door) both ask it
         self.sam3 = None
-        if self.cfg["handle_source"] in ("sam3", "model") and not self.mock:
+        if not self.mock:
             from rammp_perception_interfaces.srv import Detect
             from rclpy.callback_groups import ReentrantCallbackGroup
 
@@ -548,7 +559,7 @@ class Capability(CapabilityEngine):
 
     def _close_planning_view(self, ui, params):
         """The close's view on the UI (close_view) while it plans, begun on this thread: close_door.run shows it the
-        door and every candidate its search checks. Its scene camera and TF are on a scope of its own,
+        door file's door and every candidate its search checks. Its scene camera and TF are on a scope of its own,
         made at its first frame and closed once the arm starts to move (close_view.CloseView). The caller ends it."""
         from types import SimpleNamespace
 
@@ -575,9 +586,9 @@ class Capability(CapabilityEngine):
     def _floor_box(self, ctx, ui, close=False, params=None):
         """Before the arm moves: the chair driven to the microwave on the scene camera, the box placed from odom3d's
         (the open's floor_box_scene) or, `close`, where this hand's close plans (close_line_up.goal: empty, or holding
-        the container), placed from the microwave in the orchestrator's world state (scene_door) and where the chair
-        stands now (without either the close goes on as it would have; it reads the microwave again before it plans).
-        Nothing moves; a timeout is a refusal the UI offers again, Stop a cancel with its notice."""
+        the container), placed from the microwave SAM 3 finds on the scene camera now (sam3_door) and the chair's pose
+        now (without either the close goes on as it would have; it looks again before it plans). Nothing moves; a
+        timeout is a refusal the UI offers again, Stop a cancel with its notice."""
         from . import close_line_up, floor_box, line_up  # here: ramms_ui_tools is only needed with ui_line_up on
 
         cfg, log = self.cfg, self.get_logger().info
@@ -598,8 +609,8 @@ class Capability(CapabilityEngine):
                     )
                     return
                 try:
-                    door = self._door_now(ctx, tf, scope)
-                except scene_door.NoMicrowave as error:
+                    door = self._sam3_door(ctx, scope)
+                except sam3_door.NoMicrowave as error:
                     log(f"close floor box: {error} -- the close goes on without it")
                     return
                 chair = self._tf_within(tf, "odom", "base_link", ODOM_WAIT_S, ctx)
@@ -641,112 +652,71 @@ class Capability(CapabilityEngine):
             ui.hide_overlay()
             scope.close()  # the scene camera and TF off before the open or close plans
 
-    def _world_now(self, ctx):
-        """The orchestrator's world state now (its get_world_state), as a dict; None when it doesn't answer within
-        WORLD_WAIT_S (standalone: the activate's snapshot). Stop is heard while it waits (ctx.checkpoint)."""
-        if not self.orchestrated:
-            return self.world_state_snapshot or None
-        check = _checker(ctx)
-        client, t0 = self._world_client, time.monotonic()
-        while not client.service_is_ready():
-            check()
-            if time.monotonic() - t0 > WORLD_WAIT_S:
-                return None
-            time.sleep(0.05)
-        future, t0 = client.call_async(GetWorldState.Request()), time.monotonic()
-        while not future.done():
-            try:
-                check()
-            except BaseException:
-                future.cancel()
-                raise
-            if time.monotonic() - t0 > WORLD_WAIT_S:
-                future.cancel()
-                return None
-            time.sleep(0.02)
-        try:
-            return json.loads(future.result().snapshot_json or "{}")
-        except (ValueError, AttributeError):
-            return None
-
-    def _door_now(self, ctx, tf, scope):
-        """The close's door where the microwave is now: the world state's (scene_door.collect, door_from_box), the
-        scene camera's pose moved to arm_mount by `tf` (line_up.tf_fns'), then put on the microwave's side wall in
-        the scene camera's depth (scene_door.refine; `scope` subscribes to it). Raises scene_door.NoMicrowave."""
-        frame = self.cfg["scene_camera_frame"]
-        to_arm = self._tf_within(tf, "arm_mount", frame, ODOM_WAIT_S, ctx)
-        if to_arm is None:
-            raise scene_door.NoMicrowave(f"no TF arm_mount <- {frame} within {ODOM_WAIT_S:g} s")
-        c, R, words = scene_door.collect(
-            lambda: self._world_now(ctx), to_arm, self.instance_id, checkpoint=_checker(ctx)
-        )
-        door = scene_door.door_from_box(c, R, source=f"the world state's microwave ({words})")
-        points = self._scene_points(tf, scope, ctx)
-        if points is None:
-            how = f"no scene camera depth within {DEPTH_WAIT_S:g} s: the box's door"
-        else:
-            door, how = scene_door.refine(door, points)
-        door["source"] += f"; {how}"
-        return door
-
-    def _scene_points(self, tf, scope, ctx=None):
-        """Up to DEPTH_FRAMES of the scene camera's depth as points in arm_mount (scene_door.cloud), taken within
-        DEPTH_WAIT_S on `scope`; None when none came (or no camera_info, or no TF to their frame)."""
-        from rclpy.qos import qos_profile_sensor_data
-        from sensor_msgs.msg import CameraInfo, Image
-
-        lock, got = threading.Lock(), {"K": None, "frames": []}
-
-        def on_info(msg):
-            with lock:
-                got["K"] = np.array(msg.k, float).reshape(3, 3)
-
-        def on_depth(msg):
-            if msg.encoding not in ("16UC1", "mono16", "32FC1"):
-                return
-            dtype = np.float32 if msg.encoding == "32FC1" else np.uint16
-            image = np.frombuffer(bytes(msg.data), dtype).reshape(msg.height, msg.width)
-            with lock:
-                if len(got["frames"]) < DEPTH_FRAMES:
-                    got["frames"].append((msg.header.frame_id, image.copy()))
-
-        scope.create_subscription(CameraInfo, self.cfg["scene_camera_info_topic"], on_info, qos_profile_sensor_data)
-        scope.create_subscription(Image, self.cfg["scene_depth_topic"], on_depth, qos_profile_sensor_data)
-        t0, check = time.monotonic(), _checker(ctx)
-        while time.monotonic() - t0 < DEPTH_WAIT_S:
-            check()
-            with lock:
-                if got["K"] is not None and len(got["frames"]) >= DEPTH_FRAMES:
-                    break
-            time.sleep(0.05)
-        with lock:
-            K, frames = got["K"], list(got["frames"])
-        if K is None or not frames:
-            return None
-        clouds = []
-        for frame, image in frames:
-            T = tf("arm_mount", frame)
-            if T is not None:
-                clouds.append(scene_door.cloud(image, K, T))
-        return np.vstack(clouds) if clouds else None
-
     def _close_door_now(self, ctx):
-        """Right before the close plans: its door from the world state (_door_now), TF on a scope of its own closed
-        again before the plan; the mock's (scene_door.mock_door) when the mock has none. Raises EngineError."""
-        scope = self._floor_box_scope()
-        try:
-            door = self._door_now(ctx, self._tf_fn(scope.create_tf_buffer()), scope)
-        except scene_door.NoMicrowave as error:
-            if not self.mock:
+        """Right before the close plans: its door from SAM 3's microwave body on the scene camera (_sam3_door), on a
+        scope of its own closed again before the plan; the mock's (sam3_door.mock_door). Raises EngineError."""
+        if self.mock:
+            door = sam3_door.mock_door()
+        else:
+            scope = self._floor_box_scope()
+            try:
+                door = self._sam3_door(ctx, scope)
+            except sam3_door.NoMicrowave as error:
                 raise EngineError(
                     "no_microwave", f"close: {error} -- refusing; the arm did not move.", recoverable=True
                 ) from None
-            door = scene_door.mock_door()
-            self._say(f"close: {error}; the mock's microwave instead")
-        finally:
-            scope.close()
-        self._say(f"close: the door from {door['source']}: {scene_door.summary(door)}")
+            finally:
+                scope.close()
+        self._say(f"close: the door from {door['source']}: {sam3_door.summary(door)}")
         return door
+
+    def _sam3_door(self, ctx, scope):
+        """The closed door where the microwave is now (sam3_door): SAM 3 asked for "microwave" and, at the same time
+        in a call of its own, for "microwave door" on the scene camera's colour image, the body's points from the
+        frame the microwave's mask is of. Up to SAM3_LOOKS looks. Stop is heard while it waits. Raises
+        sam3_door.NoMicrowave."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        if self.sam3 is None:
+            raise sam3_door.NoMicrowave("no SAM 3 client")
+        camera = WristCamera(
+            _ScopeNode(self, scope),
+            self.cfg["scene_color_topic"],
+            self.cfg["scene_camera_info_topic"],
+            self.cfg["scene_depth_topic"],
+            rammp_arm.FRAME,
+            sam3=self.sam3,
+        )
+        check = _checker(ctx)
+        t0 = time.monotonic()
+        while not camera.wait_for_frames(0.1):
+            check()
+            if time.monotonic() - t0 > SCENE_WAIT_S:
+                raise sam3_door.NoMicrowave(f"no scene camera frames within {SCENE_WAIT_S:g} s")
+        why = "SAM 3 found no microwave"
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for look in range(SAM3_LOOKS):
+                calls = [pool.submit(camera.sam3_detect, [prompt]) for prompt in sam3_door.PROMPTS]
+                while not all(c.done() for c in calls):
+                    check()
+                    time.sleep(0.02)
+                (mws, frame), (doors, _) = (c.result() for c in calls)
+                if not mws or frame is None:
+                    continue
+                if frame["base_T_cam"] is None:
+                    why = f"no TF {rammp_arm.FRAME} <- {frame['frame_id']}"
+                    continue
+                body = sam3_door.body_mask([(s, m) for s, m, _ in mws], [(s, m) for s, m, _ in doors])
+                points = sam3_door.cloud(frame["depth_mm"], frame["K"], frame["base_T_cam"], body)
+                try:
+                    m = sam3_door.measure(points)
+                except sam3_door.NoMicrowave as error:
+                    why = str(error)
+                    continue
+                return sam3_door.door_from_body(
+                    m, source=f"SAM 3's microwave body on the scene camera ({m['how']}, look {look + 1})"
+                )
+        raise sam3_door.NoMicrowave(f"{why} ({SAM3_LOOKS} looks)")
 
     @staticmethod
     def _tf_fn(buffer):
@@ -843,9 +813,32 @@ class Capability(CapabilityEngine):
         ui.moving(f"{label}: the arm is moving.")
 
     def _before_grasp(self, tf_buffer):
-        """Right after the open wrote the closed door's geometry, before the hand closes on the handle: the grasp's
-        contact thresholds."""
+        """Right after the open wrote the closed door's geometry (arm_mount), before the hand closes on the handle:
+        where the chair stands in odom, next to it in the door file (floor_box.CHAIR_KEY; None without odom, so an
+        older one can't linger) for the close's floor box; then the grasp's contact thresholds."""
+        try:
+            self._save_chair_pose(tf_buffer)
+        except Exception as error:  # noqa: BLE001 -- only the close's floor box needs it: the grasp goes on
+            self.get_logger().warning(f"open: chair pose not saved for the close: {error!r}")
         self._contact.raise_to(self.cfg["open_contact_thresholds"])
+
+    @staticmethod
+    def _save_chair_pose(tf_buffer):
+        from rclpy.time import Time
+
+        try:
+            t = tf_buffer.lookup_transform("odom", "base_link", Time()).transform
+        except Exception:  # noqa: BLE001 -- tf2's exceptions: no odom
+            pose = None
+        else:
+            q = t.rotation
+            yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+            pose = [t.translation.x, t.translation.y, yaw]
+        dc.save_door_geometry(chair_in_odom=pose)  # floor_box.CHAIR_KEY (floor_box needs ramms_ui_tools)
+        where = (
+            "none (no odom TF)" if pose is None else f"({pose[0]:.3f}, {pose[1]:.3f}, {math.degrees(pose[2]):.1f} deg)"
+        )
+        dc.say(f"open: the chair in odom at the grasp: {where}")
 
     def _mock_outcome(self, action_id):
         """mock_fail_repeat's own cycle (box_opening's convention): this action_id's next MOCK_FAILURE_CYCLE entry,
@@ -900,9 +893,9 @@ class Capability(CapabilityEngine):
             note = ""
         elif action_id == "open":
             # the camera's subscriptions and tf buffer are this action's: the engine destroys them when it ends.
-            # Only the open looks with the wrist camera: the close reads the microwave from the world state, and its
-            # plan search runs about twice as long with the camera's callbacks sharing the interpreter (12-08,
-            # snorlax), so it has none and its run log no frames
+            # Only the open looks at the door: the close plans from the door file, and its plan search runs about
+            # twice as long with the camera's callbacks sharing the interpreter (12-08, snorlax), so it has none
+            # and its run log no frames
             camera = WristCamera(
                 self,
                 self.cfg["color_topic"],
@@ -992,8 +985,8 @@ class Capability(CapabilityEngine):
                     settings.get("holding"), self.world_state_snapshot, self.arm.get_state()
                 )
                 self._say(f"close: {'holding a container' if settings['holding'] else 'an empty hand'} ({why})")
-                # where the door is: the microwave in the orchestrator's world state, read now, before anything
-                # moves (the mock's own microwave without one)
+                # the door where the microwave is now: SAM 3's body on the scene camera (sam3_door), not the door
+                # file -- with the door open, a detector's microwave takes the door in and lands centimetres off
                 door = self._close_door_now(ctx)
                 at_view = bool(params.get("from_view_pose", False)) and not settings["holding"]
                 stop = open_door.close_view_step(self.arm, execute) if at_view else ""
@@ -1011,8 +1004,8 @@ class Capability(CapabilityEngine):
                         mock=self.mock,
                         pushing=lambda: self._contact.during(self.cfg["close_contact_thresholds"]),
                         view=getattr(self, "_view", None),  # the UI's planning view (close_view), if one is up
-                        door=door,
                         checkpoint=ctx.checkpoint,  # Stop heard while the plan search runs
+                        door=door,
                         # planned from the view pose either way (from home the way above the door runs into joint
                         # limits), reached from where the arm is
                         plan_from=None if at_view or open_door.VIEW_JOINTS_DEG is None else open_door.view_joints(),

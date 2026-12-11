@@ -1,5 +1,11 @@
 {
   "chair_in_microwave": {
+    "out_m": 0.7247,
+    "right_m": -0.1927,
+    "up_m": -0.322,
+    "yaw_deg": -5.2
+  },
+  "chair_in_microwave_measured": {
     "out_m": 0.69,
     "right_m": -0.151,
     "up_m": -0.322,
@@ -12,6 +18,27 @@
     -0.002
   ],
   "measured_in_arm_base_m": {
+    "door_outward_normal": [
+      -0.9958,
+      0.0909,
+      0.0
+    ],
+    "door_z": [
+      0.2379,
+      0.4419
+    ],
+    "handle": [
+      0.7039,
+      -0.2581,
+      0.3215
+    ],
+    "hinge_edge": [
+      0.7522,
+      0.0415,
+      0.3198
+    ]
+  },
+  "measured_in_arm_base_m_at_measurement": {
     "door_outward_normal": [
       -0.9992,
       0.0387,
@@ -35,9 +62,10 @@
   "notes": {
     "hinge_in_microwave_m": "the door's hinge edge 30.3 cm to the left of the handle",
     "out_m": "the arm base's distance out from the door face at the handle",
-    "right_m": "negative: the arm base is 15.1 cm to the left of the handle, seen facing the microwave",
+    "right_m": "negative: the arm base is 19.3 cm to the left of the handle, seen facing the microwave",
+    "target": "12-11: the 12-08 placement (chair_in_microwave_measured) moved by the floor box's own errors 1.5 cm back, 4 cm left and 3 deg left (a left turn): of the 343-cell cuRobo sim grid around the 12-08 placement (data/mw_lineup/open, +-4.5 cm along, +-12 cm sideways, +-9 deg), a box this size (+-3 cm, +-8 cm, +-6 deg) round this centre holds 115 of 125 cells that plan (92%), round the 12-08 one 82 of 125 (66%). measured_in_arm_base_m is the 12-08 look moved the same way (what the wrist camera would see from here).",
     "up_m": "the arm base is 32.2 cm below the handle",
-    "yaw_deg": "the arm base's forward axis turned 2.2 deg from pointing straight at the door, to the left seen facing the microwave"
+    "yaw_deg": "the arm base's forward axis turned 5.2 deg from pointing straight at the door, to the left seen facing the microwave"
   },
   "source": {
     "close_run": "20261209_042144_close",

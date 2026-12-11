@@ -94,8 +94,8 @@ params:
   ui_line_up_style: ghost_top
   # PoC: a close from the UI first has the person drive the chair into the floor box where the close plans with
   # this hand, empty or holding the container (config/close_placement.json), until they press Close the door. The box
-  # is placed from the microwave in the orchestrator's world state (odom3d's track), put on its side wall in the scene
-  # camera's depth; the close plans on that same door, at the open's 100 deg.
+  # is placed from SAM 3's microwave body on the scene camera (sam3_door) and the chair's pose then. Every close
+  # looks again right before it plans and plans on that door, at the open's 100 deg (no door file).
   ui_close_line_up: true
   # An open from the UI shows its steps, its looks and cuRobo's plans on the UI until the hand takes the handle; a
   # close, every candidate its plan search checks on the scene camera until the arm moves.

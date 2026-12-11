@@ -3,12 +3,11 @@
 the live scene camera with every candidate the search checks drawn on it (the way above the door, then down, the sweep
 and the seat; close_door.try_points) and a "From above" card, until the arm starts to move.
 
-The door is the one the close plans on, from the world state's microwave (scene_door; close_door.view_door: the open
-door's handle is the ring, its hinge-to-handle line the card's door). Its search runs in a process of its own
-(close_door.plan_apart), which sends each candidate back as it checks it; a candidate that fails is said to the view
-alone ("close: option declined"), the one that passes ends the search with the close's plan line. The scene camera's
-subscriptions are the view's own (`scope`), closed as soon as the picture comes down:
-none of them runs while the arm streams its push."""
+The close doesn't look: the door is the door file's (close_door.view_door: the open door's handle is the ring, its
+hinge-to-handle line the card's door). Its search runs in a process of its own (close_door.plan_apart), which sends
+each candidate back as it checks it; a candidate that fails is said to the view alone ("close: option declined"), the
+one that passes ends the search with the close's plan line. The scene camera's subscriptions are the view's own
+(`scope`), closed as soon as the picture comes down: none of them runs while the arm streams its push."""
 
 import re
 import threading
