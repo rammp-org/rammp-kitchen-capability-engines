@@ -86,7 +86,8 @@ endif
 CHAIR_REPO = rammp-org/rammp-deployments
 CHAIR_ROBOT ?= gen_1_5
 CHAIR_SRC = december_2026/config/robots/$(CHAIR_ROBOT)/curobo
-CHAIR_DIRS = shared/door_common/door_common/chair capabilities/place_container/place_container/chair
+CHAIR_DIRS = shared/door_common/door_common/chair capabilities/place_container/place_container/chair \
+	capabilities/fridge_peering_mode/fridge_peering_mode/chair
 CHAIR_REF ?= dev
 sync-chair:
 	@set -e; sha=$$(gh api repos/$(CHAIR_REPO)/commits/$(CHAIR_REF) --jq .sha); \
