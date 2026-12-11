@@ -1,4 +1,4 @@
-"""Offline tests of grab_container's one-press UI action (grab_by_brim) on capability_ui.RunUI: the node's own
+"""Offline tests of grab_container's one-press UI action (grab_from_table) on capability_ui.RunUI: the node's own
 methods, loaded with `ast` (no ROS, no hardware), against a fake ctx that behaves as the engine's (one held UI event,
 cancel sets a flag checkpoint() raises on, update_user_panel False without a UI). As microwave_place's
 test_microwave_place_ui_flow.py.
@@ -698,11 +698,11 @@ def test_mock_phase_s_pacing_is_cancellable_mid_wait(scope):
 @pytest.mark.parametrize(
     "tapped, offered",
     [
-        ("food_container", {"grab_by_brim"}),
-        ("food container", {"grab_by_brim"}),  # the scene segmenter's class, with its space
+        ("food_container", {"grab_from_table"}),
+        ("food container", {"grab_from_table"}),  # the scene segmenter's class, with its space
         ("microwave", set()),
         ("table", set()),
-        (None, {"grab_by_brim"}),  # class unknown: every UI action
+        (None, {"grab_from_table"}),  # class unknown: every UI action
     ],
 )
 def test_availability_offers_only_the_ui_grab_on_the_tupperware(scope, tapped, offered):
@@ -717,7 +717,7 @@ def test_availability_refuses_grab_while_the_gripper_already_holds_something(sco
     node = scope["Capability"]()
     world_state = {"objects": {"obj": {"perception_class": "food_container"}}, "gripper": {"holding": "fd1"}}
     offered = node.availability("obj", world_state)
-    assert [a.action_id for a in offered] == ["grab_by_brim"]
+    assert [a.action_id for a in offered] == ["grab_from_table"]
     assert offered[0].available is False
     assert "fd1" in offered[0].reason
 
@@ -780,6 +780,7 @@ def make_real(scope, ctx, selected):
     wrist = Mock(name="wrist", set_upright=lambda: 1)
     node._sensors = lambda: (wrist, Mock(name="scene_cam"), Mock(name="detections"))
     node._model = lambda: node.model
+    node._view = lambda q_view, pos, quat, c, log, motion: True  # cuRobo's plan, the floor, the move: test_floor
     node.records = []
     scope["scene"].selected_container = lambda record, camera: node.records.append(record) or selected
     scope["scene"].tool_T_cam = lambda arm, camera: (np.eye(3), np.zeros(3))
@@ -923,9 +924,9 @@ def test_a_ui_retry_finds_the_container_itself(scope):
 
 def test_direct_actions_stay_declared_and_the_tupperware_activates_the_engine(scope):
     cap = scope["Capability"]
-    assert {a.action_id for a in cap.actions} == {"grab", "park", "grab_by_brim"}
+    assert {a.action_id for a in cap.actions} == {"grab", "park", "grab_from_table"}
     assert set(cap.perception_classes) == {"food_container", "food container"}
-    assert {a.action_id: a.label for a in cap.actions}["grab_by_brim"] == "Grab Tupperware by Brim"
+    assert {a.action_id: a.label for a in cap.actions}["grab_from_table"] == "Grab from Table"
 
 
 # -- the words -----------------------------------------------------------------------------------------------------

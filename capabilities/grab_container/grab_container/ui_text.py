@@ -9,12 +9,11 @@ import re
 
 from capability_ui import wording as W
 
-TITLE = "Grab tupperware"
-# The button on a tupperware tap. microwave_place's take_out is the demo's "Grab Tupperware"; this one pinches the
-# brim (grab_container's ring detector), so it says so.
-LABEL = "Grab Tupperware by Brim"
+TITLE = "Grab from table"
+# The button on a tupperware tap: it picks it up off the table, by its brim (grab_container's ring detector).
+LABEL = "Grab from Table"
 RETRY_LABEL = "Grab"
-MOVING = "Grabbing the tupperware by its brim: the arm is moving."
+MOVING = "Grabbing the tupperware from the table by its brim: the arm is moving."
 # grab doesn't check the grip after closing (grasp.grab: "confirm by eye"), so Done doesn't claim one
 DONE = (
     "The gripper closed on the tupperware's brim, lifted it and brought it back to the start position. Check by eye "

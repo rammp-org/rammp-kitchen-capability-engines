@@ -111,3 +111,30 @@ def test_ik_near_solutions_reach_the_goal_inside_the_limits(model):
         assert (R * Rotation.from_quat(quat).inv()).magnitude() <= grasp.IK_ROTATION_TOL_RAD + 1e-9
         assert np.all(np.abs(q) <= hi + 1e-9) and np.degrees(q[1]) <= grasp.PRE_J2_MAX_DEG + 1e-9
     assert solved >= 10
+
+
+def test_the_push_and_lift_of_many_grabs_solved_at_once_stay_on_their_lines(model):
+    """_add_pick_ups: every point of every line reached, the tool's rotation kept."""
+    edge = np.array([0.7, -0.2, 0.28])
+    options = grasp.pre_grasp_options(model, [(d, -35.0 + d, edge) for d in (0.0, -15.0)], VIEW_Q)
+    assert options
+    for o in grasp._add_pick_ups(model, options):
+        p, R = o["p_grasp"], o["R"]
+        for line, end in ((o["push"], p - o["standoff"] * R[:, 2]), (o["lift"], p + [0, 0, grasp.HYBRID_RAISE_M])):
+            assert line is not None
+            for part, q in zip(np.linspace(0, 1, len(line)), line, strict=True):
+                at, rot, _, _ = model.fk(q)
+                assert np.linalg.norm(at - (p + (end - p) * part)) < 0.002
+                assert (rot * Rotation.from_matrix(R).inv()).magnitude() < np.radians(0.6)
+
+
+def test_a_row_leaving_the_ik_batch_does_not_change_the_others(model):
+    """Each row's solution is the one it has solved on its own."""
+    pre, quat = target([0.675, -0.054, 0.229], [0.85, -0.49], 0.06)
+    hi = np.radians(grasp.PRE_LIMIT_DEG)
+    seeds = VIEW_Q + np.random.default_rng(3).normal(0.0, 0.6, (12, 7))
+    R = Rotation.from_quat(quat)
+    q, ok = grasp._ik_many(model, pre, R, seeds, -hi, hi)
+    for i, seed in enumerate(seeds):
+        alone, ok_alone = grasp._ik_many(model, pre, R, seed[None], -hi, hi)
+        assert ok[i] == ok_alone[0] and np.allclose(q[i], alone[0], atol=1e-6)
