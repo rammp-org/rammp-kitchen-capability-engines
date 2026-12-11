@@ -54,9 +54,8 @@ pick's back-up use: the scene camera with a yellow box on the floor where the
 chair should stand, a map from above, and the moves in words. The opening is
 fixed in odom from the first fit; after that only the chair's odometry moves
 the chair against the box, so the picture follows the driving without waiting
-for SAM3. The box steers the opening to `dock_target` (unset: the zone's
-centre; gen_1_5's fragment sets (0.955, -0.10, 0), where the twin's forearm never
-comes near the open door) and is as large as the zone allows
+for SAM3. The box steers the opening to the capability's own target, 0.955 m ahead
+and 10 cm right of arm_mount, square (`dock_zone.TARGET`), and is as large as the zone allows
 around it (80 % of the closest bound per axis), so a chair in the box is in
 the zone. Parked, the panel offers **Take out**; a press takes a fresh fit,
 and the take-out goes on only if that fit is inside the zone with the chair
@@ -387,12 +386,11 @@ All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 | `dock_check`                                               | `true`                                       | Refuse take-out outside the zone. Disable to record guidance and continue.                                                                                                         |
 | `ui_line_up`                                               | `true`                                       | Outside the zone, the touchscreen's floor box shows where to park while the joystick drives (base: manual).                                                                        |
 | `line_up_timeout_s`                                        | `300.0`                                      | The floor box gives up after this long (s), nothing moved.                                                                                                                         |
-| `dock_target`                                              | unset (the zone's centre)                    | The floor box steers the opening to this \[depth_m, lateral_m, yaw_deg\] in arm_mount; must be inside the zone.                                                                    |
 | `dock_line_up_s`                                           | `20.0`                                       | The text guide's time budget (s), without the floor box. Zero: a one-shot refusal there.                                                                                           |
 | `dock_back_up_m`                                           | `0.17` (fragment)                            | Extra depth beyond the far bound before moving sideways if over 15 cm out. Zero disables.                                                                                          |
-| `dock_depth_m`                                             | deployment fragment                          | Inclusive \[min, max\] for opening centre x in arm_mount (m).                                                                                                                      |
-| `dock_lateral_m`                                           | deployment fragment                          | Inclusive \[min, max\] for opening centre y in arm_mount (m), positive to the left.                                                                                                |
-| `dock_yaw_deg`                                             | deployment fragment                          | Inclusive \[min, max\] for the inward axis heading in arm_mount (deg), positive toward +y.                                                                                         |
+| `dock_depth_m`                                             | ignored (warned if set)                      | The dock zone is built in: `dock_zone.ZONE`, opening centre ahead of arm_mount.                                                                                                    |
+| `dock_lateral_m`                                           | ignored (warned if set)                      | The dock zone is built in: `dock_zone.ZONE`, opening centre left of arm_mount.                                                                                                     |
+| `dock_yaw_deg`                                             | ignored (warned if set)                      | The dock zone is built in: `dock_zone.ZONE`, inward heading in arm_mount.                                                                                                          |
 | `frames`                                                   | 3                                            | locate: most of this many consecutive detected frames must agree                                                                                                                   |
 | `agree_m`, `agree_deg`                                     | 0.01, 2.0                                    | ... within this of their median                                                                                                                                                    |
 | `timeout_s`                                                | 20.0                                         | locate (with the "microwave" frame): give up after this                                                                                                                            |

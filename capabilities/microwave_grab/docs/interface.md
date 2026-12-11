@@ -108,7 +108,7 @@ Under a UI press (`ui_line_up`, default true) the guidance is the floor box
 drawn on the floor, a map from above and the moves in words. The opening is
 fixed in odom from the fit (TF odom \<- arm_mount at the fit's stamp) and the
 chair is tracked by TF odom \<- base_link. The goal puts the opening at
-`dock_target` (unset: the zone's centre); the box's half-widths are 80 % of the
+`dock_zone.TARGET` (0.955 m ahead, 10 cm right, square); the box's half-widths are 80 % of the
 target's distance to the closest bound per axis. Parked (ramms_ui_tools'
 ParkModel: inside, settled 0.6 s), the panel offers **Take out**
 (`button_id` `dock_take_out`) and **Stop**. A press takes a fresh scene fit
@@ -174,12 +174,11 @@ Served under `/microwave_grab/`, types from `rammp_orchestrator_interfaces`:
 | `dock_check`                                               | `true`                                        | Refuse microwave take-out outside the dock zone, including dry runs. Disable to record guidance and continue.                                                                      |
 | `ui_line_up`                                               | `true`                                        | Under a UI press, the floor box (dock_line_up.py) outside the zone, with the base in manual mode.                                                                                  |
 | `line_up_timeout_s`                                        | `300.0`                                       | The floor box's time limit (s); then a recoverable refusal, nothing moved.                                                                                                         |
-| `dock_target`                                              | unset (the zone's centre)                     | The opening pose the floor box steers to: \[depth_m, lateral_m, yaw_deg\] in arm_mount, inside the zone.                                                                           |
 | `dock_line_up_s`                                           | `20.0`                                        | The text guide's time budget (s), without the floor box. Zero: a one-shot refusal there.                                                                                           |
 | `dock_back_up_m`                                           | `0.17` (fragment)                             | Extra depth beyond the far bound before moving sideways if over 15 cm out. Zero disables.                                                                                          |
-| `dock_depth_m`                                             | deployment fragment                           | Inclusive \[min, max\] for opening centre x in arm_mount (m).                                                                                                                      |
-| `dock_lateral_m`                                           | deployment fragment                           | Inclusive \[min, max\] for opening centre y in arm_mount (m), positive to the left.                                                                                                |
-| `dock_yaw_deg`                                             | deployment fragment                           | Inclusive \[min, max\] for the inward axis heading in arm_mount (deg), positive toward +y.                                                                                         |
+| `dock_depth_m`                                             | ignored (warned if set)                       | The dock zone is built in: `dock_zone.ZONE`, opening centre ahead of arm_mount.                                                                                                    |
+| `dock_lateral_m`                                           | ignored (warned if set)                       | The dock zone is built in: `dock_zone.ZONE`, opening centre left of arm_mount.                                                                                                     |
+| `dock_yaw_deg`                                             | ignored (warned if set)                       | The dock zone is built in: `dock_zone.ZONE`, inward heading in arm_mount.                                                                                                          |
 | `state_dir`                                                | `/config/microwave_grab`                      | Plans and the descent recordings                                                                                                                                                   |
 | `debug_files`                                              | `false`                                       | With true, the diagnostic files: `plans/`, `last_plan.json`, `descents/`, `last_*.json`. Off: only `plans/first_insertion_latest.json` and the diagnostic actions' files           |
 | `frames`                                                   | `3`                                           | Locate: most of this many consecutive detected frames must agree                                                                                                                   |
@@ -291,23 +290,19 @@ The real and mock alternative fragments override the node defaults with the atte
 YOLO detector used in that test; retrieval with SAM3 needs an attended pass. These
 values are setup-specific and need validation on another robot or microwave installation.
 
-| Parameter                                            | Fragment value                | Purpose                                                                            |
-| ---------------------------------------------------- | ----------------------------- | ---------------------------------------------------------------------------------- |
-| `container_detector`                                 | `brim_yolo`                   | Brim model: also measures the brim's height for the grasp                          |
-| `dock_depth_m`                                       | `[0.925, 0.99]`               | Opening centre ahead of arm_mount, m (nearer: J4 at its limit for the carry home)  |
-| `dock_lateral_m`                                     | `[-0.15, -0.05]`              | Opening centre right of arm_mount, m (further right: the forearm by the open door) |
-| `dock_yaw_deg`                                       | `[-5.0, 5.0]`                 | Dock yaw limits, deg                                                               |
-| `dock_target`                                        | `[0.955, -0.10, 0.0]`         | The floor box's goal for the opening (depth, lateral, yaw)                         |
-| `dock_line_up_s`                                     | `90.0`                        | Live line-up on the UI, s                                                          |
-| `timeout_s`                                          | `45.0`                        | Cavity-fit timeout, s                                                              |
-| `cavity_height_offset_m`                             | `-0.021`                      | Lower the fitted microwave by 21 mm                                                |
-| `cavity_brim_source`                                 | `measured`                    | Grasp tool at the measured brim height                                             |
-| `cavity_brim_height_m`                               | `0.060`                       | Model brim above modeled glass, m: the check, and the fallback height              |
-| `cavity_grasp_depth`                                 | `-0.025`                      | Grasp target 25 mm short of detected brim front                                    |
-| `impedance_in`                                       | `0.0`                         | Entire insertion in position control                                               |
-| `take_approach_speed_scale`, `take_exit_speed_scale` | `0.6`                         | Fractions of planned speed                                                         |
-| `take_home_joints`                                   | Seven angles in the fragments | Fixed tested wrist viewing pose, radians                                           |
-| `take_home_dock_m`                                   | Unset                         | Disable automatic view shifting with cavity-fit jitter                             |
+| Parameter                                            | Fragment value                | Purpose                                                               |
+| ---------------------------------------------------- | ----------------------------- | --------------------------------------------------------------------- |
+| `container_detector`                                 | `brim_yolo`                   | Brim model: also measures the brim's height for the grasp             |
+| `dock_line_up_s`                                     | `90.0`                        | Live line-up on the UI, s                                             |
+| `timeout_s`                                          | `45.0`                        | Cavity-fit timeout, s                                                 |
+| `cavity_height_offset_m`                             | `-0.021`                      | Lower the fitted microwave by 21 mm                                   |
+| `cavity_brim_source`                                 | `measured`                    | Grasp tool at the measured brim height                                |
+| `cavity_brim_height_m`                               | `0.060`                       | Model brim above modeled glass, m: the check, and the fallback height |
+| `cavity_grasp_depth`                                 | `-0.025`                      | Grasp target 25 mm short of detected brim front                       |
+| `impedance_in`                                       | `0.0`                         | Entire insertion in position control                                  |
+| `take_approach_speed_scale`, `take_exit_speed_scale` | `0.6`                         | Fractions of planned speed                                            |
+| `take_home_joints`                                   | Seven angles in the fragments | Fixed tested wrist viewing pose, radians                              |
+| `take_home_dock_m`                                   | Unset                         | Disable automatic view shifting with cavity-fit jitter                |
 
 The fixed viewing pose is reached only after the live cavity and door obstacles are
 loaded into the planner. A dry run requires the arm already at that view. The real

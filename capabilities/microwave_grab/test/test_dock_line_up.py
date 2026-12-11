@@ -102,3 +102,9 @@ def test_refix_moves_the_goal_with_a_fresh_fit():
 
 def test_dock_zone_axes_match():
     assert dock_zone.AXES == ("depth_m", "lateral_m", "yaw_deg")
+
+
+def test_the_built_in_target_sits_inside_the_built_in_zone_with_room_round_it():
+    assert dock_zone.assess(dock_zone.TARGET, dock_zone.ZONE)["inside"]
+    tol = dock_line_up.tolerance_for(dock_zone.ZONE, dock_zone.TARGET)
+    assert tol.along >= 0.02 and tol.across >= 0.03 and tol.yaw_deg >= 3.0

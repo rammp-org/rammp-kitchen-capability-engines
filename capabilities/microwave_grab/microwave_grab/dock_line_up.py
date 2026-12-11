@@ -1,7 +1,7 @@
 """Pick From Microwave's line-up: a floor box on the scene camera showing where to park, while the person drives.
 
-When the first scene fit (microwave_detection.locate) puts the opening outside the dock zone (dock_depth_m,
-dock_lateral_m, dock_yaw_deg: the opening's centre and inward heading in arm_mount), the take-out doesn't refuse with
+When the first scene fit (microwave_detection.locate) puts the opening outside the dock zone (dock_zone.ZONE:
+the opening's centre and inward heading in arm_mount), the take-out doesn't refuse with
 words. It fixes the opening in odom from that fit and shows ramms_ui_tools' floor box (as the microwave opener's and the
 manual pick's back-up, back_up.py): the scene camera with a yellow box on the floor where the chair should stand, a
 top-down map of it, and the moves in words. From then on only the chair's odometry moves the chair against the box,

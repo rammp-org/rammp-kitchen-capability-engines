@@ -551,13 +551,15 @@ class Capability(CapabilityEngine):
             Image, rim_detection.OVERLAY_TOPIC, QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         )
         self.cfg = {name: self.declare_parameter(name, default).value for name, default in PARAMS.items()}
-        for axis in dock_zone.AXES:
+        for axis, zone in zip(dock_zone.AXES, dock_zone.ZONE, strict=True):
             name = f"dock_{axis}"
-            # The deployment supplies the bounds. An unset typed parameter has no value.
-            self.cfg[name] = self.declare_parameter(name, Parameter.Type.DOUBLE_ARRAY).value
+            # The zone is the capability's own (dock_zone.ZONE, where the take-out plans). A deployment that still
+            # sets these keys is told they are ignored.
+            given = self.declare_parameter(name, Parameter.Type.DOUBLE_ARRAY).value
+            if given is not None and [float(v) for v in given] != list(zone):
+                self.get_logger().warning(f"{name} {list(given)} is ignored: the take-out's dock zone is {list(zone)}")
+            self.cfg[name] = list(zone)
         self.cfg["take_home_dock_m"] = self.declare_parameter("take_home_dock_m", Parameter.Type.DOUBLE_ARRAY).value
-        # the floor box steers the opening to this (depth_m, lateral_m, yaw_deg) in the zone; unset: its centre
-        self.cfg["dock_target"] = self.declare_parameter("dock_target", Parameter.Type.DOUBLE_ARRAY).value
         # where the microwave take-out carries the container to (rad, the driver's home preset); unset: it stays
         # where the withdrawal ends
         self.cfg["take_return_joints"] = self.declare_parameter("take_return_joints", Parameter.Type.DOUBLE_ARRAY).value
@@ -2204,7 +2206,7 @@ class Capability(CapabilityEngine):
             return None
         bounds = [c[f"dock_{axis}"] for axis in dock_zone.AXES]
         spot = dock_line_up.DockSpot(
-            loc["fit"], T_odom_arm, T_base_arm, bounds, c.get("dock_target"), warn=self.get_logger().warning
+            loc["fit"], T_odom_arm, T_base_arm, bounds, dock_zone.TARGET, warn=self.get_logger().warning
         )
         log(f"dock line-up: the floor box, steering the opening to {list(spot.target)} in {bounds}")
         self._drive_by_hand(log)

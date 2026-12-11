@@ -7,6 +7,13 @@ AXES = ("depth_m", "lateral_m", "yaw_deg")
 # The front casters are at +x and the left drive wheel is at +y in arm_mount.
 DRIVE_CENTRE = (-0.11595, -0.284325)
 
+# Where the take-out plans, owned by the capability (as the microwave opener's start_placement.json): the opening's
+# centre ahead of / left of arm_mount and its inward heading. From the twin sweep of 12-10 (27 spots, the gen_1_5
+# arm at its 0.572 m mount, the holder on the turntable's centre): nearer than 0.925 m the carry home hits J4's
+# limit; further right than 15 cm the forearm passes the open door under 5 mm. TARGET has the most room round it.
+ZONE = ((0.925, 0.99), (-0.15, -0.05), (-5.0, 5.0))
+TARGET = (0.955, -0.10, 0.0)
+
 
 def pose_from_fit(fit):
     """Return opening centre x/y and inward heading in arm_mount."""
