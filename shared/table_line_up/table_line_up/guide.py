@@ -84,16 +84,17 @@ class Task:
     radius_m: float = 0.087  # the ring's radius (the container's brim)
 
 
-# Where each task reaches best, in arm_mount (gen_1_5). grab: the 2026-12-08 dry run's grab that succeeded (20:05:13
-# UTC: the container 0.89 m ahead, 0.16 m right of the arm, the chair 10 deg off square; the try before it, the
-# container at 0.63 m / 0.26 m right, aborted). place: the spot of the place that succeeded next (20:06:56, from
-# the same parking: 0.76 m ahead, 0.13 m right), inside the place's reach (0.70-1.10 m out)
+# Where each task reaches best, in arm_mount (gen_1_5); the engines' line_up_item_xy overrides it. grab: the 2026-12-11
+# grab that worked with today's route (01:12 UTC: the container 0.79 m ahead, 0.32 m right of the arm; 5 cm further,
+# at 0.845 m, the grab refused "too far for the arm to look at safely". #175's 0.886 m / 0.156 m was the 12-08 dry
+# run's, on the grab before #140/#196). place: the spot of the 12-08 place that succeeded (20:06:56: 0.76 m ahead,
+# 0.13 m right), inside the place's reach (0.70-1.10 m out)
 GRAB = Task(
     "grab",
     "Line up with the table",
     "the container",
     ("food container",),
-    (0.886, -0.156),
+    (0.79, -0.32),
     "Grab",
     "Grab anyway",
     -10.0,

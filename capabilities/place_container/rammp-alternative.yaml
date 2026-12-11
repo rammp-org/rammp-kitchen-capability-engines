@@ -36,6 +36,8 @@ params:
   ui_line_up: false
   # floor_box (a box on the floor and a map from above) or ghost_top
   ui_line_up_style: floor_box
+  # where the line-up puts the spot in arm_mount (x ahead, y left; m)
+  line_up_item_xy: [0.756, -0.129]
   # Flange face to the closed fingertips (m): where the container centre lands. Not ruler-measured yet.
   tip_past_tool: 0.05955
   # The hand points this many deg down while placing, so the container touches before the fingers.
