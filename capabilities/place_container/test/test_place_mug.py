@@ -26,6 +26,9 @@ class Engine:
 class Base(Engine):
     """The shared Capability, as far as these tests need it."""
 
+    def _place_map(self):
+        return self.base_map
+
     def _spot_for_tap(self, pmap, view, box, event):
         return self.tap
 
@@ -63,34 +66,111 @@ def test_squared_is_level_the_nearest_way_up(roll):
     assert np.degrees(Rotation.from_matrix(W.T @ R).magnitude()) < 50
 
 
+def wrist(q):
+    """The hand of an arm with only a wrist: joints 5, 6, 7 about z, y, z; level and pointing forward at J6 90 deg."""
+    T = np.eye(4)
+    T[:3, :3] = Rotation.from_euler("ZYZ", [q[4], q[5], q[6]]).as_matrix()
+    return T
+
+
+def a_map():
+    q0 = np.radians([0.0, 0.0, 0.0, 0.0, 10.0, 90.0, 0.0])
+    q = np.linspace(q0, q0 + 0.1, 4)
+    p = dict(knots=[q[1], q[3]], carry=(np.arange(4.0), q, np.full((4, 7), 0.1)), line=(np.arange(4.0), q))
+    p |= dict(descent=(np.arange(4.0), q), approach=[("approach", q[0])], appr=None, back=(np.arange(4.0), q, q * 0))
+    return SimpleNamespace(q0=q0, id="m", plan=lambda i: SimpleNamespace(**p) if i == 0 else None, x=np.zeros(1)), q
+
+
+@pytest.mark.parametrize("flip", [False, True])
 @pytest.mark.parametrize("quarter", [0, 1, 2, 3])
-def test_it_gets_level_without_turning_the_drink_over(quarter, monkeypatch):
-    level = Rotation.from_euler("ZYZ", [0, 90, 0], degrees=True).as_matrix()
+@pytest.mark.parametrize("turns", [0, 1])
+def test_the_map_is_run_with_the_wrist_as_it_is(flip, quarter, turns):
+    """However the wrist holds the hand (either way round, rolled by quarters, read a whole turn on): the start taken
+    is a few degrees away, level, with the same side up; unrolled, the plans are the map's, in those joints."""
+    pmap, q = a_map()
+    at = mug_path.MapAs(pmap, flip, quarter, np.zeros(7)).q0 + np.radians([0, 0, 0, 0, 2.0, 8.0, -3.0])
+    at[6] += 2 * np.pi * turns
+    got = mug_path.map_for(pmap, SimpleNamespace(fk=wrist), at)
+    assert got.start_off_deg(at) == pytest.approx(8.0) and not got.turned(at)
+    R = wrist(got.q0)[:3, :3]
+    assert abs(R[2, 2]) < 1e-9
+    assert level_path.tilt_from(R, level_path.up_in_tool(mug_path.squared(wrist(at)[:3, :3]))) < 1e-3
+    p = got.plan(0)
+    assert got.plan(1) is None and got.x is pmap.x
+    if quarter:
+        assert p is None  # not checked with the hand rolled: planned when it is run
+        return
+    np.testing.assert_allclose(p.carry[1][0], got.q0)
+    for mine, maps in zip(p.carry[1], q, strict=True):  # the same hand all along
+        np.testing.assert_allclose(wrist(mine)[:3, :3], wrist(maps)[:3, :3], atol=1e-9)
+    sign = np.where(np.arange(7) == 5, -1.0 if flip else 1.0, 1.0)
+    np.testing.assert_allclose(p.carry[2], 0.1 * sign * np.ones((4, 7)))  # speeds: no offset, J6 the other way
+    for other in (p.line[1], p.descent[1], p.back[1]):
+        np.testing.assert_allclose(other, p.carry[1])
+    assert p.appr is None
 
-    def fk(q):
-        T = np.eye(4)
-        T[:3, :3] = Rotation.from_euler("y", q[5]).as_matrix() @ level @ Rotation.from_euler("z", -q[6]).as_matrix()
-        return T
 
+def test_it_goes_to_the_level_start_first(monkeypatch):
+    pmap, _ = a_map()
+    sent, held = [], []
     monkeypatch.setattr(
-        mug_path, "to_start", lambda m, c, a, b, up, s: (np.array([0.0, 1.0]), np.array([a, b]), np.zeros((2, 7)))
+        mug_path, "to_start", lambda m, c, a, b, up, s, over: (np.array([0.0, 1.0]), np.array([a, b]), np.zeros((2, 7)))
     )
-    q, sent = np.r_[np.zeros(5), np.radians(15.0), np.radians(90.0 * quarter + 4.0)], []
+    at = mug_path.MapAs(pmap, True, 0, np.zeros(7)).q0 + np.radians([0, 0, 0, 0, 0, 10.0, 0])
     node, _ = mug(
-        _place_map=lambda: SimpleNamespace(q0=np.zeros(7)),
         _ready=lambda: None,
         arm=SimpleNamespace(
-            raw_joints=lambda: q,
+            raw_joints=lambda: at,
             execute_joint_trajectory=lambda j, pts, path_tolerance: sent.append(pts) or SimpleNamespace(error_code=0),
         ),
     )
-    node._chair = lambda model: SimpleNamespace(set_container=lambda up: None)
-    node._get_level(
-        SimpleNamespace(fk=fk), True, SimpleNamespace(progress=lambda *a, **k: None, checkpoint=lambda: None), print
-    )
-    end = fk(np.asarray(sent[0][-1][1]))[:3, :3]
-    assert abs(end[2, 2]) < 1e-9  # level
-    assert level_path.tilt_from(end, level_path.up_in_tool(mug_path.squared(fk(q)[:3, :3]))) < 1e-6  # the same way up
+    node.base_map = pmap
+    node._chair = lambda model: SimpleNamespace(set_container=held.append)
+    ctx = SimpleNamespace(progress=lambda *a, **k: None, checkpoint=lambda: None)
+    node._get_level(SimpleNamespace(fk=wrist), -1.0, True, ctx, print)
+    np.testing.assert_allclose(sent[0][-1][1], node._place_map().q0)  # what the plans run from
+    assert len(held) == 1 and held[0] is not None  # the drink is checked against the chair and user too
+    assert node._place_map().start_off_deg(at) == pytest.approx(10.0)  # not half a turn away
+
+
+class Slide:
+    """An arm whose hand, level, is at height q[1]."""
+
+    def fk(self, q):
+        T = np.eye(4)
+        T[2, 3] = q[1]
+        return T
+
+    def limit_violations(self, q):
+        return []
+
+
+@pytest.mark.parametrize("lowest,refused", [(0.30, False), (0.12, False), (0.08, True), (-0.02, True)])
+def test_going_to_the_start_keeps_off_the_table(monkeypatch, lowest, refused):
+    way = [np.array([0, z, 0, 0, 0, 0, 0.0]) for z in (0.40, lowest, 0.45)]
+    monkeypatch.setattr(level_path, "timed_legs", lambda q, legs, m, s: (np.arange(3.0), way, np.zeros((3, 7))))
+    monkeypatch.setattr(level_path, "search_line", lambda *a: [way[-1]])
+    chair = SimpleNamespace(clearance=lambda q: (1.0, "arm", "box"))
+    args = (Slide(), chair, way[0], way[-1], np.array([0, 0, 1.0]), 0.2, lambda q: float(q[1]))
+    if refused:
+        with pytest.raises(plan.Refused, match="over the table on the way"):
+            mug_path.to_start(*args)
+    else:
+        mug_path.to_start(*args)
+
+
+def test_a_low_start_may_only_go_up(monkeypatch):
+    for second, refused in ((0.06, False), (0.03, True)):
+        way = [np.array([0, z, 0, 0, 0, 0, 0.0]) for z in (0.05, second, 0.45)]
+        monkeypatch.setattr(level_path, "timed_legs", lambda q, legs, m, s, w=way: (np.arange(3.0), w, None))
+        monkeypatch.setattr(level_path, "search_line", lambda *a, w=way: [w[-1]])
+        chair = SimpleNamespace(clearance=lambda q: (1.0, "arm", "box"))
+        args = (Slide(), chair, way[0], way[-1], np.array([0, 0, 1.0]), 0.2, lambda q: float(q[1]))
+        if refused:
+            with pytest.raises(plan.Refused, match="over the table"):
+                mug_path.to_start(*args)
+        else:
+            mug_path.to_start(*args)
 
 
 def table():
@@ -171,4 +251,4 @@ def test_nothing_is_held_once_the_action_ends():
 def test_an_unreadable_map_is_refused_before_anything_moves():
     node, _ = mug(_place_map=lambda: (_ for _ in ()).throw(FileNotFoundError("map.npz")), _map_name=lambda: "drink")
     with pytest.raises(plan.Refused, match="nothing moved"):
-        node._get_level(None, True, None, print)
+        node._get_level(None, 0.0, True, None, print)

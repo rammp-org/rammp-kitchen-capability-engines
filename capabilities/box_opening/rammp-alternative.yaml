@@ -43,6 +43,9 @@ params:
   world: world_flatbot.yaml
   # where runs keep their logs, captures and videos (the volume above)
   state_dir: /state
+  # The look's lid net runs the TensorRT engine built into this directory (in the volume above; by the node on
+  # its first start there, about 6 minutes, torch meanwhile), else its weights on torch. "" = torch.
+  lid_engine_dir: /state/engines
   # a video of both cameras from the grip to the set-down, written after each
   # run (the newest 20 kept): on for attended data collection only
   video: false
@@ -111,7 +114,7 @@ params:
   # once the lid is lifted and held, the user carries it with the chair's joystick (the base in SHARED: the chair
   # stands still) and presses Place here; the lid is set down there, the hand comes back up and back the way the
   # joystick took it, and home (tasks/hand_carry). No lid spot is looked for. Off: the planned carry, as before
-  hand_carry: false
+  hand_carry: true  # the owner, 12-10: the person places the lid, never the arm
   # a run's full lines on the node's console too, between the flight view's (off, with
   # console_file on: kept in that file, and the console is the flight view)
   full_console: false
@@ -156,6 +159,16 @@ params:
   # The node's own default is 0.0: this line is the deployment saying which orchestrator it runs. All the
   # line-ups of one goal wait 10 minutes at most together (node.UI_LINE_UPS_MAX_S, review of 2026-12-03)
   ui_line_up_s: 300.0
+  # The shared table line-up guide on the UI first (box_opening.table_guide): the person drives until the container
+  # sits at line_up_sweet_xy, then presses Open (offered only once lined up). Needs odom3d running.
+  ui_line_up_table: false
+  line_up_sweet_xy: [0.65, 0.0]  # provisional: set from the first good open
+  line_up_tolerance: [0.06, 0.08, 8.0]  # along m, across m, yaw deg
+  line_up_table_s: 300.0
+  # the camera the guide is drawn on: the wrist's, the arm at rest with its wrist turned to look (the owner, 12-10)
+  line_up_color_topic: /wrist_camera/color/image_raw
+  line_up_depth_topic: /wrist_camera/depth/image_rect_raw
+  line_up_camera_info_topic: /wrist_camera/color/camera_info
   # the mock only (mock: true): every failure box_opening can really report, cycled through once each (in
   # the order the real run would meet them), this many attempts apiece, before the mock always succeeds --
   # so the UI's every wait/fail/retry state can be rehearsed with no arm, no params to set. 1 (the default).

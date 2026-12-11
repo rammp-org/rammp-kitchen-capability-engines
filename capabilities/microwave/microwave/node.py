@@ -101,12 +101,12 @@ PARAMS = {
     "handle_source": "model",
     "sam3_service": "/perception/sam3/detect",
     # handle_source "model": its weights ("": those installed with the package), and where its TensorRT engine is
-    # kept (`ros2 run microwave build_handle_engine` builds it, once per robot; "" or none built: torch)
+    # kept (the node builds it the first time it starts on a robot, torch meanwhile; "": torch)
     "handle_model_path": "",
     "handle_engine_dir": handle_model.ENGINE_DIR,
     # the robot's arm presets, the arm driver's own file (ROS params format): its presets.home is where the open's
     # way back from the door ends, in the same blended motion (open_door.HOME_JOINTS). Not there, or with no
-    # presets.home of seven angles: the way back ends over the door and the driver's go_to_preset goes home from it
+    # presets.home of seven angles: the way back ends off the door and the driver's go_to_preset goes home from it
     "arm_presets": "/config/robot/arm_presets.yaml",
     # the view pose in front of the box (open_door.VIEW_*): camera distances out from its front face, offsets along it
     # away from the user (+y) and heights above its middle (m), every combination tried, sides first. Per setup.
@@ -348,13 +348,11 @@ class Capability(CapabilityEngine):
         shared_open.configure(SWING_MAX_REACH=dc.MAX_REACH_M, MAX_REACH=float(self.cfg["grasp_max_reach_m"]))
         shared_open.PLAN_WORKERS = int(self.cfg["plan_workers"])
         open_door.HOME_JOINTS = home_joints(self.cfg["arm_presets"])
-        if open_door.HOME_JOINTS is not None:
-            self.get_logger().info(f"the open's way back ends at home, {self.cfg['arm_presets']}'s presets.home")
-        else:  # 12-09/10 on the arm: the manifest didn't mount the robot's config, every open went the long way home
-            self.get_logger().warning(
-                f"no presets.home in {self.cfg['arm_presets']} (is the robot's config mounted at /config/robot?): the"
-                " open goes back up over the door and then home (go_to_preset), not off the door straight home"
-            )
+        self.get_logger().info(
+            f"the open's way back ends at home, {self.cfg['arm_presets']}'s presets.home"
+            if open_door.HOME_JOINTS is not None
+            else f"no presets.home in {self.cfg['arm_presets']}: the open goes home from off the door (go_to_preset)"
+        )
         if self.cfg["handle_source"] not in ("depth", "sam3", "model"):
             raise ValueError(f"handle_source must be 'depth', 'sam3' or 'model', not {self.cfg['handle_source']!r}")
         handle_model.WEIGHTS_PATH = self.cfg["handle_model_path"]
@@ -389,7 +387,7 @@ class Capability(CapabilityEngine):
         """Load the handle model at start, not on the first open's first look (it waits for this one, LOCK)."""
         log = self.get_logger()
         try:
-            handle_model.warm(log.info)
+            handle_model.start(log.info)
         except Exception as e:  # noqa: BLE001 -- the open says so too, and takes the handle from SAM 3
             log.warning(f"handle model: not loaded ({e}): the open takes the handle from SAM 3")
 

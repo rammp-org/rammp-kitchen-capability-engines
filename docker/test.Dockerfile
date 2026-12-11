@@ -9,7 +9,7 @@ FROM ros:humble-ros-base
 # Pins. Interfaces is the release tag rammp-base 2.4.0-jp6 carries, so these tests and the
 # images compile the same contract; curobo is its release tag; kinova_gen3_description is dev.
 ARG INTERFACES_REF=v2.3.0
-ARG CUROBO_REF=v2.1.0
+ARG CUROBO_REF=v2.2.0
 ARG KINOVA_REF=2546edbab9cda031cdfe82b33289f05e01341f88
 ARG DEPLOYMENTS_REF=9e0cd960fd7e1876a8a592b8fdb33a27da82a734
 # feeding-deployment microwave-wip: the students' Cornell arm model.

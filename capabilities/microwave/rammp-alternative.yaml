@@ -29,7 +29,7 @@ container:
     # The robot's config, for the arm driver's own arm_presets.yaml (arm_presets below).
     - ./config/robots/current:/config/robot:ro
   # The GPU, through JetPack's NVIDIA runtime, not --gpus (10-29 on snorlax: "invoking the NVIDIA Container Runtime
-  # Hook directly ... is not supported"). It was for the YOLO handle detector, gone 11-09; nothing needs it now.
+  # Hook directly ... is not supported"). For the learned handle detector (handle_source: model, below).
   runtime: nvidia
 # Defaults for every value a deployment may change per robot or from the sheppy
 # TUI; a profile can override only keys listed here. Hosts, ports and file
@@ -67,11 +67,11 @@ params:
   handle_source: model
   sam3_service: /perception/sam3/detect
   # The learned detector's weights ("": the image's) and where its TensorRT engine is kept, built once
-  # per robot with `ros2 run microwave build_handle_engine` (none built: it runs on torch).
+  # per robot by the node on its first start there (about 6 minutes, torch meanwhile). "": torch.
   handle_model_path: ""
   handle_engine_dir: /microwave_data/engines
   # The robot's arm presets (the arm driver's file): its presets.home is where the open's way back from
-  # the door ends, in one blended motion. Not there: it ends over the door and go_to_preset goes home.
+  # the door ends, in one blended motion. Not there: it ends off the door and go_to_preset goes home.
   arm_presets: /config/robot/arm_presets.yaml
   # The view pose in front of the box: camera distances out from its front face and heights above
   # its middle (m), tried in order. Per camera and setup.

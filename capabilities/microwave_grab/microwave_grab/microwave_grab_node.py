@@ -256,7 +256,7 @@ PARAMS = {
     "container_detector": "sam3",
     "brim_model_path": "",  # empty: the weights installed in the package share directory
     # brim_yolo runs the TensorRT engine built from those weights into this directory (brim_engine.py:
-    # `ros2 run microwave_grab build_brim_engine`, once per robot), else the weights on torch; empty: torch
+    # built by the node the first time it starts on a robot, torch meanwhile), else the weights on torch; empty: torch
     "brim_engine_dir": "/config/microwave_grab/engines",
     # SAM3 prompt: the whole container with its sleeve
     "container_prompt": "food container together with its blue sleeve",
@@ -563,7 +563,7 @@ class Capability(CapabilityEngine):
     def _warm_brim_model(self):
         log = self.get_logger()
         try:
-            rim_detection.warm_brim_model(self.cfg["brim_model_path"], self.cfg["brim_engine_dir"], log.info)
+            rim_detection.start_brim_model(self.cfg["brim_model_path"], self.cfg["brim_engine_dir"], log.info)
         except Exception as error:  # noqa: BLE001 -- the take-out loads it itself and says why it cannot
             log.warning(f"brim YOLO not loaded at start: {type(error).__name__}: {error}")
 

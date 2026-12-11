@@ -7,6 +7,10 @@ chair so the arm pushes the door shut, then taps Closed and the arm goes home.
 Each action shows only on its own appliance. Nothing is seen and nothing is measured: the user confirms the path in
 front of the chair is clear before the arm goes out, and decides when the door is shut.
 
+The driver's contact stop watches the still arm too, and its default profile trips on a door push. So from the arm's
+arrival until the action ends (the push and the move home), the thresholds are raised to contact_thresholds; the
+driver's default comes back however the action ends.
+
     ros2 launch manual_close manual_close.launch.py use_orchestrator:=false mock:=true
     make action CAP=manual_close ACTION=microwave_manual_close
 """
@@ -17,6 +21,7 @@ import time
 from capability_engine import Action, Cancelled, CapabilityEngine, EngineError, run
 from capability_engine.driver_state import ArmError
 from capability_ui import PROMPT_TIMEOUT_S, STOP, STOPPED_MESSAGE, RunUI, cancel_own_run
+from door_common.contact import ContactThresholds, parameter
 
 # microwave_place's drive_in_joints (#209, gen_1_5): the hand out in front of the chair at x 0.75, y -0.15, z 0.33 m in
 # arm_mount, level.
@@ -25,6 +30,9 @@ PARAMS = {
     "microwave_joints": READY_JOINTS,
     "fridge_joints": READY_JOINTS,
     "speed_scale": 0.3,  # of cuRobo's speed, out and home
+    # N.m, joints 1..7: the driver's contact stop while the user pushes the door with the arm, and on the way home.
+    # The deployed contact_thresholds_ceiling (rammp-deployments #343); the driver refuses a value over its ceiling.
+    "contact_thresholds": [30.0, 30.0, 22.0, 22.0, 9.0, 9.0, 9.0],
 }
 CLEAR = {"button_id": "clear", "label": "Path is clear"}
 CLOSED = {"button_id": "closed", "label": "Closed"}
@@ -52,6 +60,8 @@ class Capability(CapabilityEngine):
     def __init__(self):
         super().__init__("manual_close")
         self.cfg = {name: self.declare_parameter(name, default).value for name, default in PARAMS.items()}
+        self.cfg["contact_thresholds"] = parameter("contact_thresholds", self.cfg["contact_thresholds"])
+        self._contact = ContactThresholds(self, self.arm)
 
     def execute(self, action_id, params, ctx):
         appliance, joints_name = DOORS[action_id]
@@ -62,6 +72,7 @@ class Capability(CapabilityEngine):
                 f"{joints_name} must be seven joint angles in radians -- nothing moved",
             )
         ui = RunUI(ctx, f"Close {appliance}", cancel=lambda: cancel_own_run(self), logger=self.get_logger())
+        self._contact.restore()  # asks only if the default did not come back when the last action ended
         if self.orchestrated:
             self._ask(
                 ui, ctx, "The arm will reach out in front of the chair. Is the path clear?", CLEAR, "Nothing moved."
@@ -72,6 +83,10 @@ class Capability(CapabilityEngine):
         if not self.orchestrated:  # no UI to tap Closed on
             self.get_logger().info("standalone: ending with the arm out in front of the chair")
             return {"closed": False, "home": False}
+        with self._contact.during(self.cfg["contact_thresholds"]):
+            return self._push_and_home(appliance, ui, ctx)
+
+    def _push_and_home(self, appliance, ui, ctx):
         door = f"{appliance} door"
         try:
             self._ask(

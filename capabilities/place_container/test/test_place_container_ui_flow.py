@@ -31,6 +31,7 @@ from place_container.scene import NoTableMask  # noqa: E402
 METHODS = {
     "_place_here",
     "_place_here_run",
+    "_looking",
     "_pick_spot",
     "_map_name",
     "_map_look",
@@ -197,6 +198,8 @@ def make():
             table_view=table_view,
             place_map=place_map,
             MAP_STALE_S=2.0,
+            NO_STOP_S=0.05,
+            contextlib=contextlib,
             threading=threading,
             SimpleNamespace=SimpleNamespace,
             _image_msg=lambda image: image,
@@ -477,7 +480,53 @@ def test_the_picture_picker_shows_the_spot_and_places_there(make):
     assert ctx.overlays and ctx.overlays[0].shape == (500, 800, 3)  # the picture, on the overlay feed
     assert ctx.overlay_visible == [True, False]  # shown while asking, hidden after
     looking = [x for x in ctx.sent if x["panel"] and x["panel"]["message"] == ui.LOOKING]
-    assert looking and [b["label"] for b in looking[0]["panel"]["buttons"]] == ["Stop"]  # Stop works while it looks
+    assert looking and looking[0]["panel"]["buttons"] == []  # no Stop yet (test_a_second_tap ...)
+
+
+def test_a_second_tap_on_what_opened_the_picker_does_not_stop_it(make):
+    """The Stop that would be under that tap isn't there for NO_STOP_S, however quick the look is (2026-12-10)."""
+    node, ctx = make([[]], mock=False)
+    run_ui = RunUI(ctx, "Placing the container", cancel=ctx.cancel)
+    type(node)._looking.__wrapped__.__globals__["NO_STOP_S"] = 0.3
+    shown, t0 = [], time.monotonic()
+    real = ctx.update_user_panel
+
+    def watched(panel_json=None, **kw):
+        shown.append((time.monotonic() - t0, [b["label"] for b in panel_json["buttons"]]))
+        return real(panel_json=panel_json, **kw)
+
+    ctx.update_user_panel = watched
+    with node._looking(ctx, run_ui, ui.LOOKING):
+        pass  # at once
+    assert time.monotonic() - t0 >= 0.3
+    assert shown[0][1] == [] and all(t >= 0.3 for t, labels in shown if "Stop" in labels)
+
+
+def test_a_changed_message_does_not_bring_the_stop_early_but_keeps_it(make):
+    node, ctx = make([[]], mock=False)
+    run_ui = RunUI(ctx, "Placing the container", cancel=ctx.cancel)
+    type(node)._looking.__wrapped__.__globals__["NO_STOP_S"] = 0.2
+    with node._looking(ctx, run_ui, ui.LOOKING) as say:
+        say(ui.LOOKING_HARDER)
+        assert ctx.sent[-1]["panel"]["buttons"] == []
+        time.sleep(0.4)
+        assert ctx.sent[-1]["panel"]["buttons"] == [STOP]
+        say(ui.LOOKING)
+        assert ctx.sent[-1]["panel"]["buttons"] == [STOP]
+
+
+def test_a_long_look_can_be_stopped(make):
+    node, ctx = make([[]], mock=False)
+    run_ui = RunUI(ctx, "Placing the container", cancel=ctx.cancel)
+    with pytest.raises(Cancelled):
+        with node._looking(ctx, run_ui, ui.LOOKING):
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:  # the look, until Stop's cancel reaches it
+                ctx.checkpoint()
+                if any(p["panel"] and p["panel"]["buttons"] == [STOP] for p in ctx.sent) and not ctx.events:
+                    ctx.push(press("stop"))
+                time.sleep(0.01)
+    assert run_ui.user_stopped
 
 
 def _picker_view():
@@ -655,6 +704,7 @@ def test_placed_but_not_back_at_the_start_is_said_not_retried():
     said = pui.placed_message("back to the start: a joint moves 173 deg (empty hand: big_turn allows it)")
     assert "on the table" in said and "stayed by it" in said and "back at its start" not in said
     assert pui.placed_message(None) == pui.PLACED
+    assert pui.placed_message(None, "PLANNING_FAILED IK_FAIL") == pui.NOT_HOME
 
 
 # -- the map picker: the table measured once and held ----------------------------------------------------------------
