@@ -933,7 +933,7 @@ def _release(ai, *, early=False, hold=False):
     a hook's release, which holds the measured joints first when HOLD_BEFORE_RELEASE is set.
 
     The open command streams until the fingers look still, judged 0.5 s after it starts. Jaws that start late (12-10
-    22:30, the door at 94 deg loading the bar: still judged at 0.86 s with them yet to move, the open refused, then they
+    22:37, the door at 94 deg loading the bar: still judged at 0.86 s with them yet to move, the open refused, then they
     opened on the latched command with the arm left at the handle) get up to the gripper's timeout more to reach
     RELEASED, the command resent; refused only if they never do."""
     if hold and HOLD_BEFORE_RELEASE:
