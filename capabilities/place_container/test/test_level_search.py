@@ -290,7 +290,6 @@ def with_map(tmp_path, spot=(0.8, 0.0), table_z=0.2):
         chair_id=place_map.chair_id(tmp_path, ("platform", "seat", "person")),
         urdf_id="urdf1",
         params={},  # a map from before they were recorded: the node's defaults
-        turned=lambda q: bool(np.max(np.abs(np.asarray(q))) > np.pi),
     )
     node.cfg.update(params)
     node.cfg.update(place_map="counter", place_map_plan_tol_deg=0.1, place_map_lineup_deg=3.0, curobo_check=True)
@@ -359,13 +358,17 @@ def test_a_map_planned_with_the_nodes_other_parameters_is_not_used(tmp_path):
     assert state.planned == []
 
 
-def test_an_arm_a_full_turn_from_the_maps_start_is_planned_now(tmp_path):
-    """The wrapped difference is 0, but the stored joints would unwind the turn."""
+def test_an_arm_a_full_turn_from_the_maps_start_runs_the_plan_that_turn_on(tmp_path, monkeypatch):
+    """The wrapped difference is 0: the stored joints, run as they are, would unwind the turn."""
     node, state, run, saved = with_map(tmp_path)
     state.q = np.r_[np.zeros(6), 2 * np.pi]
     node.pmap.start_off_deg = lambda q: 0.0
+    turned = []
+    monkeypatch.setattr(place_map, "turned_by", lambda p, turns: turned.append(turns) or p)
     result, logs, p, asked = run()
-    assert state.planned == [-30] and any("a full turn from the map's start" in line for line in logs)
+    assert state.planned == [] and any("spot 3's stored plan" in line for line in logs)
+    np.testing.assert_allclose(turned, [state.q])
+    np.testing.assert_allclose(node._level_memo.q0, state.q)
 
 
 def test_a_stored_plan_that_cannot_be_read_is_planned_now(tmp_path):

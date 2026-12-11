@@ -70,9 +70,9 @@ RUN pip install --no-cache-dir --no-deps \
 ENV MALLOC_MMAP_THRESHOLD_=33554432 MALLOC_TRIM_THRESHOLD_=268435456 MALLOC_TOP_PAD_=67108864
 
 # rammp_curobo_interfaces (the cuRobo planner's messages) is not in the base:
-# build it from the RAMMP-CuRobo v2.1.0 release (self.arm.set_obstacles needs its
+# build it from the RAMMP-CuRobo v2.2.0 release (self.arm.set_obstacles needs its
 # UpdateScene) alongside the packages below.
-ADD https://github.com/rammp-org/RAMMP-CuRobo/archive/refs/tags/v2.1.0.tar.gz /tmp/curobo.tar.gz
+ADD https://github.com/rammp-org/RAMMP-CuRobo/archive/refs/tags/v2.2.0.tar.gz /tmp/curobo.tar.gz
 RUN mkdir -p src && tar -xzf /tmp/curobo.tar.gz -C src --strip-components=1 --wildcards '*/rammp_curobo_interfaces' && rm /tmp/curobo.tar.gz
 
 # Dependencies first, from the package.xml files only, so a code-only change reuses this layer and

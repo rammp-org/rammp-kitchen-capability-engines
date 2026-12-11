@@ -15,7 +15,7 @@ import rammp_arm
 from scipy.spatial.transform import Rotation
 
 from . import level_path, plan
-from .plan import Refused
+from .plan import Refused, wrap
 
 HAND = "as the hand holds the mug"
 TURNS = (0, -30, 30, -60, 60, -90, 90, -120, 120)  # deg the hand may turn about vertical, the least first
@@ -66,6 +66,75 @@ def squared(R):
     return max(ways, key=lambda W: float(np.trace(W.T @ R)))
 
 
+WRIST = np.array([0, 0, 0, 0, 1, 0, 1]) * np.pi  # the wrist the other way round: J5 and J7 half a turn, J6 reversed
+
+
+class MapAs:
+    """A place map for an arm whose wrist is the other way round from the map's start (`flip`: the same hand pose, to
+    under a mm, with joints 5 and 7 half a turn on and 6 reversed), or its hand rolled by quarter turns (`quarter`), and
+    whose continuous joints read whole turns away: its start and its plans in the joints nearest `near`."""
+
+    def __init__(self, pmap, flip, quarter, near):
+        self._map, self._flip, self._quarter = pmap, flip, quarter
+        self._by = (WRIST if flip else np.zeros(7)) + np.r_[np.zeros(6), quarter * np.pi / 2]
+        c = list(rammp_arm.CONTINUOUS)
+        self._by[c] += 2 * np.pi * np.round((np.asarray(near, float)[c] - self._joints(pmap.q0)[c]) / (2 * np.pi))
+        self.q0 = self._joints(pmap.q0)
+        self.id = f"{pmap.id}:{'flipped' if flip else 'as is'}:{quarter}"
+
+    def __getattr__(self, name):
+        return getattr(self._map, name)
+
+    def near(self, q):
+        """The same, in the whole turns nearest q."""
+        return MapAs(self._map, self._flip, self._quarter, q)
+
+    def _joints(self, q):
+        q = np.array(q, dtype=float)
+        if self._flip:
+            q[..., 5] *= -1.0
+        return q + self._by
+
+    def _speeds(self, qd):
+        qd = np.array(qd, dtype=float)
+        if self._flip:
+            qd[..., 5] *= -1.0
+        return qd
+
+    def start_off_deg(self, q):
+        return float(np.degrees(np.max(np.abs(wrap(np.asarray(q, dtype=float)[:7] - self.q0)))))
+
+    def turned(self, q):
+        return bool(np.max(np.abs(np.asarray(q, dtype=float)[:7] - self.q0)) > np.pi)
+
+    def plan(self, i):
+        if self._quarter:
+            return None  # checked with the hand as the map has it: rolled, its camera may be nearer the user
+        p = self._map.plan(i)
+        if p is None:
+            return None
+        p.knots = [self._joints(q) for q in p.knots]
+        p.line, p.descent = ((z, self._joints(q)) for z, q in (p.line, p.descent))
+        p.approach = [(name, self._joints(q)) for name, q in p.approach]
+        for name in ("carry", "appr", "back"):
+            samples = getattr(p, name)
+            if samples is not None:
+                t, q, qd = samples
+                setattr(p, name, (t, self._joints(q), self._speeds(qd)))
+        return p
+
+
+def map_for(pmap, model, q):
+    """`pmap` as the arm at joints q can run it (MapAs): of the ways its start can be reached with what the hand has up
+    kept up, so the drink is never turned over, the one fewest degrees away. Refused if the map's start isn't level."""
+    held = level_path.up_in_tool(squared(model.fk(q)[:3, :3]))
+    ways = [MapAs(pmap, flip, quarter, q) for flip in (False, True) for quarter in range(4)]
+    ways = [w for w in ways if level_path.tilt_from(model.fk(w.q0)[:3, :3], held) < 1.0]
+    if not ways:
+        raise Refused("can't get level from here: the map's start isn't level -- nothing moved")
+    return min(ways, key=lambda w: w.start_off_deg(q))
+
+
 def turned(R0, deg):
     return Rotation.from_rotvec([0.0, 0.0, np.radians(deg)]).as_matrix() @ R0
 
@@ -98,11 +167,12 @@ def level_start(model, q0):
     return level_path.wrap_continuous(q)
 
 
-def to_start(model, chair, q_from, q_to, up_tool, speed_scale, slack_deg=3.0):
+def to_start(model, chair, q_from, q_to, up_tool, speed_scale, over_table, slack_deg=3.0):
     """(t, q, qd) from q_from to the level start q_to, every sample checked: what is held (its up at the start, up_tool
-    in the tool frame) never tilted more than it is now (+ slack_deg), the arm outside the chair and user boxes (or no
-    nearer than it is now), joint limits. Straight in the joints; else the hand straight to the start's pose, then the
-    elbow to the start's. Refused if neither does."""
+    in the tool frame) never tilted more than it is now (+ slack_deg); the arm, and what chair.set_container holds,
+    outside the chair and user boxes (or no nearer than now); joint limits; and over_table(q), the height (m) of what
+    is held over the table, at least a carry's (or no lower than it is now). Straight in the joints; else the hand
+    straight to the start's pose, then the elbow to the start's. Refused if neither does."""
     q_from, q_to = np.asarray(q_from, dtype=float), np.asarray(q_to, dtype=float)
     q_to = rammp_arm._unwrap_from(q_from, [q_to])[0]
     T_to = model.fk(q_to)
@@ -123,6 +193,7 @@ def to_start(model, chair, q_from, q_to, up_tool, speed_scale, slack_deg=3.0):
 
     most = max(level_path.tilt_from(model.fk(q_from)[:3, :3], up_tool), level_path.MAX_TILT_DEG) + slack_deg
     least = min(level_path.CLEAR_MIN_M, chair.clearance(q_from)[0] - 1e-3)
+    lowest = min(level_path.MIN_BOTTOM_ABOVE_TABLE, over_table(q_from)) - 1e-3
     first = None
     for way in (straight, by_the_hand):
         try:
@@ -131,6 +202,8 @@ def to_start(model, chair, q_from, q_to, up_tool, speed_scale, slack_deg=3.0):
                 tilt, (c, link, box) = level_path.tilt_from(model.fk(q)[:3, :3], up_tool), chair.clearance(q)
                 if tilt > most:
                     raise Refused(f"it would tilt {tilt:.0f} deg on the way")
+                if (high := over_table(q)) < lowest:
+                    raise Refused(f"it would come down to {high * 100:.1f} cm over the table on the way")
                 if c < least:
                     raise Refused(f"{link} {c * 100:.1f} cm from {box}")
                 bad = model.limit_violations(level_path.wrap_continuous(q))
