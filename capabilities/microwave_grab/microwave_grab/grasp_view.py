@@ -25,6 +25,7 @@ GraspView (ROS through ramms_ui_tools.ros).
 
 from __future__ import annotations
 
+import functools
 import threading
 import time
 from dataclasses import dataclass
@@ -496,6 +497,7 @@ class GraspView:
         self._unwatch = []
 
     def _watched(self, plan, to_pose, fk):
+        @functools.wraps(plan)
         def watched(*args, **kwargs):
             ends = None
             try:

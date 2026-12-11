@@ -40,6 +40,11 @@ GLASS_BELOW_BRIM_M = 0.03  # the glass: depth round the brim at least this far u
 GLASS_BIN_M = 0.005  # ...its lowest 5 mm layer holding a quarter of the densest one's points...
 GLASS_MIN_PX = 200  # ...from at least this many pixels a frame
 BRIM_Z_AGREE_M = 0.01  # a streak's frame heights all within this of their median
+# brim_yolo: prefer the central 50% horizontal band of the upright brim mask for the 50 nearest depths and pin the
+# horizontal pixel to the brim's centerline so specular reflections on the left/right edges cannot pull the aim
+# sideways; also require the 3D front-edge points to agree across frames (rejects single-frame stereo dropouts).
+BRIM_CENTER_BAND = 0.50
+BRIM_POINT_AGREE_M = 0.035
 # brim_yolo: this many wrist frames in a row run through the model without a brim mask end the detection (as its
 # timeout does) instead of waiting out rim_timeout_s: a few seconds on the GPU. Frames the model did not see (no TF,
 # the model still loading) do not count, and one frame with a brim starts the count again.
@@ -84,13 +89,14 @@ def best_mask(response, prompt, labels):
     return (mask, float(best.score)) if mask.any() else None
 
 
-def select_depth_pixels(depth_m, container, keep=NEAREST_POINTS):
-    """Nearest samples after a masked 5x5 median/MAD depth consistency check (`keep` of them; None: all, unranked).
+def upright_turns(arm_T_camera):
+    """Quarter-turns counterclockwise so image up (-y) points nearest to arm_mount up (+z)."""
+    camera_z = np.asarray(arm_T_camera, dtype=float)[2, :2]
+    return int(np.argmax([-camera_z[1], camera_z[0], camera_z[1], -camera_z[0]]))
 
-    Reject sparse neighborhoods and isolated depth spikes before ranking by depth.
-    Real depth variation across the object is retained by using local statistics.
-    """
-    valid = container & np.isfinite(depth_m) & (depth_m > DEPTH_RANGE[0]) & (depth_m < DEPTH_RANGE[1])
+
+def _select_in_mask(depth_m, mask, keep):
+    valid = mask & np.isfinite(depth_m) & (depth_m > DEPTH_RANGE[0]) & (depth_m < DEPTH_RANGE[1])
     ys, xs = np.nonzero(valid)
     if not len(xs):
         return ys, xs, dict(valid_depth_px=0, depth_outliers_px=0)
@@ -111,14 +117,56 @@ def select_depth_pixels(depth_m, container, keep=NEAREST_POINTS):
     return ys[pick], xs[pick], stats
 
 
-def container_point(depth_m, container, K, T):
-    """Mean of 50 nearest locally consistent container depths, in arm_mount."""
-    ys, xs, stats = select_depth_pixels(depth_m, container)
+def select_depth_pixels(depth_m, container, keep=NEAREST_POINTS, *, center_band=None, turns=0):
+    """Nearest samples after a masked 5x5 median/MAD depth consistency check (`keep` of them; None: all, unranked).
+
+    Reject sparse neighborhoods and isolated depth spikes before ranking by depth.
+    Real depth variation across the object is retained by using local statistics.
+    When `center_band` is in (0, 1) (e.g. BRIM_CENTER_BAND for brim_yolo), prefer the central fraction of the mask
+    along the upright horizontal axis (`turns` quarter-turns CCW from raw to upright) so specular reflections on the
+    brim's side edges cannot pull the aim sideways; fall back to the full mask if fewer than `keep` pixels survive.
+    """
+    if center_band is not None and 0.0 < float(center_band) < 1.0:
+        horiz_axis = 0 if (int(turns) % 2) else 1
+        coords = np.nonzero(container)[horiz_axis]
+        if len(coords):
+            center = 0.5 * float(coords.min() + coords.max())
+            span = float(coords.max() - coords.min())
+            if span >= 8.0:
+                half_w = 0.5 * float(center_band) * span
+                grid = np.arange(container.shape[horiz_axis], dtype=float)
+                in_band = np.abs(grid - center) <= half_w
+                band_mask = container & (in_band[:, None] if horiz_axis == 0 else in_band[None, :])
+                ys_b, xs_b, stats_b = _select_in_mask(depth_m, band_mask, keep)
+                if keep is None or len(xs_b) >= keep:
+                    stats_b.update(center_band=True, center_px=center, horiz_axis=horiz_axis)
+                    return ys_b, xs_b, stats_b
+            ys, xs, stats = _select_in_mask(depth_m, container, keep)
+            stats.update(center_band=False, center_px=center, horiz_axis=horiz_axis)
+            return ys, xs, stats
+    return _select_in_mask(depth_m, container, keep)
+
+
+def container_point(depth_m, container, K, T, *, center_band=None):
+    """Mean of 50 nearest locally consistent container depths, in arm_mount.
+
+    When `center_band` is set (brim_yolo), restrict depth selection to the central horizontal band of the upright brim
+    mask and pin the horizontal pixel to the brim mask's centerline so specular edge reflections do not pull the
+    lateral aim off-center.
+    """
+    turns = upright_turns(T) if center_band is not None else 0
+    ys, xs, stats = select_depth_pixels(depth_m, container, center_band=center_band, turns=turns)
     if len(xs) < NEAREST_POINTS:
         return None, f"{len(xs)} filtered container pixels with depth (need {NEAREST_POINTS})"
     zs = depth_m[ys, xs].astype(float)
     fx, fy, cx, cy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
-    cam = np.column_stack(((xs - cx) * zs / fx, (ys - cy) * zs / fy, zs))
+    xs_use, ys_use = xs.astype(float), ys.astype(float)
+    if center_band is not None and "center_px" in stats:
+        if stats["horiz_axis"] == 0:
+            ys_use = np.full(len(ys), float(stats["center_px"]), dtype=float)
+        else:
+            xs_use = np.full(len(xs), float(stats["center_px"]), dtype=float)
+    cam = np.column_stack(((xs_use - cx) * zs / fx, (ys_use - cy) * zs / fy, zs))
     pts = cam @ T[:3, :3].T + T[:3, 3]
     point = pts.mean(axis=0)
     return point, dict(
@@ -128,6 +176,7 @@ def container_point(depth_m, container, K, T):
         container_depth_px=stats["valid_depth_px"],
         depth_outliers_px=stats["depth_outliers_px"],
         container_px=int(container.sum()),
+        center_band=bool(stats.get("center_band", False)),
     )
 
 
@@ -246,8 +295,7 @@ def _predict(model, image):
 def brim_mask(model, bgr, arm_T_camera):
     """Predict on the nearest upright quarter-turn and return a mask in the raw image."""
     # As in grab_container: choose where image up (-y) points nearest to arm_mount up.
-    camera_z = arm_T_camera[2, :2]
-    turns = int(np.argmax([-camera_z[1], camera_z[0], camera_z[1], -camera_z[0]]))
+    turns = upright_turns(arm_T_camera)
     upright = np.ascontiguousarray(np.rot90(bgr, turns))
     result = _predict(model, upright)[0]
     if result.masks is None:
@@ -573,7 +621,13 @@ def detect_container(camera, whole_prompt, threshold, frames, mask_iou_min, time
             except Exception as e:  # noqa: BLE001 -- tf2's lookup errors: the streak is not used
                 why = f"no TF at a frame ({type(e).__name__})"
                 break
-            p_, info_ = container_point(s_["depth_m"], s_["container"], camera.K(), T)
+            p_, info_ = container_point(
+                s_["depth_m"],
+                s_["container"],
+                camera.K(),
+                T,
+                center_band=BRIM_CENTER_BAND if brim_yolo else None,
+            )
             if p_ is None:
                 why = info_
                 break
@@ -598,6 +652,24 @@ def detect_container(camera, whole_prompt, threshold, frames, mask_iou_min, time
                 # agreeing frames can come from a longer run instead of three fresh ones after every outlier
                 drop = 1
                 while not _heights_agree(zs_[drop:]):
+                    drop += 1
+                streak = streak[drop:]
+                continue
+        if why is None and brim_yolo and len(points) == len(streak):
+            K_mat = camera.K()
+            depths_mean = np.array([float(np.mean(i["depths_m"])) for i in infos], dtype=float)
+            pts_ = np.asarray(points, dtype=float)
+            check_3d = min(float(K_mat[0, 0]), float(K_mat[1, 1])) > 10.0
+            if not _front_points_agree(pts_, depths_mean, check_3d=check_3d):
+                spread_cm = (
+                    float(np.max(np.linalg.norm(pts_ - np.median(pts_, axis=0), axis=1))) * 100.0
+                    if check_3d
+                    else float(np.max(np.abs(depths_mean - np.median(depths_mean)))) * 100.0
+                )
+                rejected_why = f"brim front points disagree (spread {spread_cm:.1f} cm)"
+                rejected[rejected_why] = rejected.get(rejected_why, 0) + 1
+                drop = 1
+                while not _front_points_agree(pts_[drop:], depths_mean[drop:], check_3d=check_3d):
                     drop += 1
                 streak = streak[drop:]
                 continue
@@ -636,6 +708,19 @@ def detect_container(camera, whole_prompt, threshold, frames, mask_iou_min, time
 def _heights_agree(zs):
     """A streak's brim heights all within BRIM_Z_AGREE_M of their median (one frame always agrees)."""
     return float(np.max(np.abs(zs - np.median(zs)))) <= BRIM_Z_AGREE_M
+
+
+def _front_points_agree(points, depths_mean, *, check_3d=True):
+    """A streak's brim front-edge detections all agree within BRIM_POINT_AGREE_M (depth, and 3D when K is metric)."""
+    if len(depths_mean) <= 1:
+        return True
+    if float(np.max(np.abs(depths_mean - np.median(depths_mean)))) > BRIM_POINT_AGREE_M:
+        return False
+    if not check_3d:
+        return True
+    pts = np.asarray(points, dtype=float)
+    med = np.median(pts, axis=0)
+    return float(np.max(np.linalg.norm(pts - med, axis=1))) <= BRIM_POINT_AGREE_M
 
 
 def _rejections(rejected):

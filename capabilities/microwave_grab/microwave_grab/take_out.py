@@ -17,6 +17,7 @@ local insertion, lift and withdrawal retain IK and are gated against the microwa
 shell/door in PyBullet when the collision scene is supplied. The held container is not modelled.
 """
 
+import inspect
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -46,6 +47,91 @@ VIEW_JOINT_MARGIN_RAD = 0.10  # cuRobo goal margin for the fixture, in radians
 # rad: where the withdrawal ends, every limited joint this far inside its limit. The carry home is planned from there,
 # and cuRobo refuses a start within 0.1 rad of a limit (12-10: J4 0.011 rad off, the chair 0.864 m from the mouth)
 CARRY_START_MARGIN = 0.12
+# Seeded cavity planning (reused from fridge_peering_mode): pre-validate in-cavity local legs from local pre-grasp IK
+# before calling cuRobo, then warm-start cuRobo's trajopt with a continuous joint seed and preferred_joints.
+SEED_STEPS = 16
+SEED_IK_RESTARTS = 2
+SEED_IK_STAY = 0.05
+MIN_WRIST_DEG = 10.0  # deg: Kinova Gen3 wrist singularity guard (|J6| near 0 swings J5/J7 on straight lines)
+DEFAULT_BRIM_RADIUS_M = 0.0838  # m: BasicRAMMPContainerHolder.STL brim outer radius (BRIM_DIAMETER / 2)
+
+
+def _accepts_kwarg(fn, name):
+    """Whether `fn` explicitly declares keyword parameter `name` (False for plain Mock(*args, **kwargs) or older
+    ArmInterface builds that predate rammp_curobo v2.2.0's seed_traj / preferred_joints)."""
+    try:
+        return name in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def plan_to_joints_seeded(arm, q_goal, start_joints, *, seed_traj=None):
+    """arm.plan_to_joints with optional `seed_traj` forwarded only when supported by the installed arm interface."""
+    fn = arm.plan_to_joints
+    kw = {}
+    if seed_traj is not None and _accepts_kwarg(fn, "seed_traj"):
+        kw["seed_traj"] = seed_traj
+    return fn(q_goal, start_joints, **kw)
+
+
+def plan_to_pose_seeded(arm, pos, quat, start_joints, hold=None, *, preferred_joints=None, seed_traj=None):
+    """arm.plan_to_pose with optional `preferred_joints` and `seed_traj` forwarded only when supported."""
+    fn = arm.plan_to_pose
+    kw = {}
+    if hold is not None:
+        kw["hold"] = hold
+    if preferred_joints is not None and _accepts_kwarg(fn, "preferred_joints"):
+        kw["preferred_joints"] = preferred_joints
+    if seed_traj is not None and _accepts_kwarg(fn, "seed_traj"):
+        kw["seed_traj"] = seed_traj
+    return fn(pos, quat, start_joints, **kw)
+
+
+def min_wrist_angle_deg(*paths):
+    """Minimum |J6| (deg) across all 7-DOF waypoints in `paths` (90 deg when no 7-DOF waypoints are present)."""
+    worst = 90.0
+    for path in paths:
+        if path is None:
+            continue
+        arr = np.asarray(path, dtype=float)
+        if arr.ndim == 2 and len(arr) > 0 and arr.shape[1] >= 6:
+            j6 = np.abs((arr[:, 5] + np.pi) % (2.0 * np.pi) - np.pi)
+            worst = min(worst, float(np.degrees(np.min(j6))))
+    return worst
+
+
+def rotated_brim_candidate(model, q0, cand, dyaw_deg, grasp_depth, pitch_deg=0.0, brim_radius=DEFAULT_BRIM_RADIUS_M):
+    """Rotate a brim grasp candidate by `dyaw_deg` about the circular brim's vertical center axis.
+
+    Preserves the grasp height, nose-down pitch, and depth along the approach heading while letting the wrist and
+    forearm swing away from the microwave's open left door, side walls, or J4/J6 joint limits.
+    """
+    dyaw = float(dyaw_deg)
+    if abs(dyaw) < 1e-6:
+        return dict(cand)
+    h0 = np.asarray(cand["heading"], dtype=float)
+    h0 = np.array([h0[0], h0[1], 0.0], dtype=float)
+    h0 /= max(float(np.linalg.norm(h0)), 1e-9)
+    target0 = np.asarray(cand["target"], dtype=float)
+    reach_in = float(np.linalg.norm(target0 - np.asarray(cand["pre"], dtype=float)))
+    p_front = target0 - float(grasp_depth) * h0
+    p_centre = p_front + float(brim_radius) * h0
+    heading = Rotation.from_rotvec([0.0, 0.0, np.radians(dyaw)]).apply(h0)
+    heading = np.array([heading[0], heading[1], 0.0], dtype=float)
+    heading /= max(float(np.linalg.norm(heading)), 1e-9)
+    p_edge = p_centre - float(brim_radius) * heading
+    rotated = grasp_pose(
+        model,
+        q0,
+        p_edge,
+        reach_in,
+        float(grasp_depth),
+        0.0,
+        pitch_deg=float(pitch_deg),
+        heading=heading,
+    )
+    rotated["yaw_offset_deg"] = dyaw
+    return rotated
 
 
 def follow_view(model, home, reference_dock, mouth_xy, collision_check, log):
@@ -445,50 +531,189 @@ def check_carry_start(model, qs):
 
 
 def plan_cavity_take_out(
-    arm, model, q0, cand, cfg, minimum_withdrawal_m, checkpoint, log, first_reach=None, mouth_reach=None
+    arm,
+    model,
+    q0,
+    cand,
+    cfg,
+    minimum_withdrawal_m,
+    checkpoint,
+    log,
+    first_reach=None,
+    mouth_reach=None,
+    *,
+    yaw_offsets_deg=(0.0,),
+    for_yaw=None,
 ):
-    """Choose a stand-off with a complete checked plan before commanding any motion. `mouth_reach` (the pre-grasp just
-    outside the opening: cuRobo's approach does the travel, the straight line in only the part through the opening) is
-    tried first, then `first_reach` (the fixed one that worked last time), then the fixed ones longest first. The
-    chosen one is returned as the candidate's "reach_m"."""
+    """Choose a stand-off (and optional approach yaw around the circular brim) with a complete checked plan before
+    commanding any motion. Straight-on (`0 deg`) is tried first with `mouth_reach` (pre-grasp just outside the
+    opening), then `first_reach` (the fixed one that worked last time), then the fixed stand-offs longest first. If
+    `0 deg` fails or passes near the wrist singularity (`|J6| < cavity_min_wrist_deg`), additional angles in
+    `yaw_offsets_deg` are tried via `for_yaw(dyaw_deg) -> (cand, minimum_withdrawal_m, mouth_reach)`. The chosen
+    stand-off is returned as the candidate's "reach_m"."""
     configured = float(cfg["reach_in"])
     impedance = float(cfg["impedance_in"])
     if not np.isfinite([configured, impedance]).all() or not 0.0 <= impedance < configured:
         raise pm.Refused("take-out requires 0 <= impedance_in < reach_in")
+    limit = max(configured, CAVITY_WITHDRAWAL_LIMIT)
     if not cfg.get("stop_after_first_insertion", False):
-        limit = max(configured, CAVITY_WITHDRAWAL_LIMIT)
         if minimum_withdrawal_m > limit:
             raise pm.Refused(
                 f"the holder needs {minimum_withdrawal_m * 100:.1f} cm to clear the mouth "
                 f"(withdrawal limit {limit * 100:.1f} cm)"
             )
         cand = {**cand, "minimum_withdrawal_m": minimum_withdrawal_m}
-    reaches = (configured, *(reach for reach in CAVITY_STAND_OFFS if impedance < reach < configured))
-    if first_reach in reaches:
-        reaches = (first_reach, *(reach for reach in reaches if reach != first_reach))
-    if mouth_reach is not None and np.isfinite(mouth_reach) and impedance < mouth_reach < configured:
-        reaches = (float(mouth_reach), *reaches)
-    failures, chair = [], None
+    base_reaches = (configured, *(reach for reach in CAVITY_STAND_OFFS if impedance < reach < configured))
+    yaws = tuple(float(y) for y in yaw_offsets_deg) or (0.0,)
+    min_wrist_deg = float(cfg.get("cavity_min_wrist_deg", 0.0))
+    failures, chair, best_singular = [], None, None
     with _apart(model, cfg, checkpoint) as apart:
-        for reach in reaches:
-            checkpoint()
-            candidate = {**cand, "pre": cand["target"] - reach * cand["heading"], "reach_m": reach}
-            try:
-                legs = plan_take_out(arm, model, q0, candidate, cfg, **({} if apart is None else {"local": apart}))
-            except pm.Refused as error:
-                failure = f"{reach * 100:g} cm stand-off: {error}"
-                log(failure)
-                failures.append(failure)
-                if chair is None and str(error).startswith("Move the chair "):
-                    chair = str(error).split(":")[0]
+        for dyaw in yaws:
+            is_straight = abs(dyaw) < 1e-6
+            if is_straight:
+                yaw_cand, yaw_min_w, yaw_mouth = cand, minimum_withdrawal_m, mouth_reach
             else:
-                log(f"cavity take-out: {reach * 100:g} cm stand-off")
-                return candidate, legs
+                if for_yaw is None:
+                    continue
+                try:
+                    yaw_cand, yaw_min_w, yaw_mouth = for_yaw(dyaw)
+                except (pm.Refused, ValueError) as error:
+                    failure = f"{dyaw:+g} deg yaw: {error}"
+                    log(failure)
+                    failures.append(failure)
+                    continue
+                if not cfg.get("stop_after_first_insertion", False):
+                    if yaw_min_w > limit:
+                        failure = (
+                            f"{dyaw:+g} deg yaw: holder needs {yaw_min_w * 100:.1f} cm to clear the mouth "
+                            f"(withdrawal limit {limit * 100:.1f} cm)"
+                        )
+                        log(failure)
+                        failures.append(failure)
+                        continue
+                    yaw_cand = {**yaw_cand, "minimum_withdrawal_m": yaw_min_w}
+            reaches = base_reaches
+            if is_straight and first_reach in reaches:
+                reaches = (first_reach, *(reach for reach in reaches if reach != first_reach))
+            if yaw_mouth is not None and np.isfinite(yaw_mouth) and impedance < yaw_mouth < configured:
+                reaches = (float(yaw_mouth), *reaches)
+            for reach in reaches:
+                checkpoint()
+                candidate = {**yaw_cand, "pre": yaw_cand["target"] - reach * yaw_cand["heading"], "reach_m": reach}
+                if not is_straight:
+                    candidate["yaw_offset_deg"] = dyaw
+                tag = f"{reach * 100:g} cm stand-off" + ("" if is_straight else f" ({dyaw:+g} deg)")
+                try:
+                    legs = plan_take_out(arm, model, q0, candidate, cfg, **({} if apart is None else {"local": apart}))
+                except pm.Refused as error:
+                    failure = f"{tag}: {error}"
+                    log(failure)
+                    failures.append(failure)
+                    if chair is None and str(error).startswith("Move the chair "):
+                        chair = str(error).split(":")[0]
+                else:
+                    j6_deg = min_wrist_angle_deg(legs.get("line"), legs.get("lift"), legs.get("out"))
+                    if min_wrist_deg <= 0.0 or j6_deg >= min_wrist_deg:
+                        note = f" (min |J6| {j6_deg:.1f} deg)" if min_wrist_deg > 0.0 else ""
+                        log(f"cavity take-out: {tag}{note}")
+                        return candidate, legs
+                    log(
+                        f"{tag}: near wrist singularity (min |J6| {j6_deg:.1f} deg < {min_wrist_deg:g} deg); "
+                        "checking other candidates"
+                    )
+                    if best_singular is None or j6_deg > best_singular[0]:
+                        best_singular = (j6_deg, candidate, legs, tag)
+    if best_singular is not None:
+        j6_deg, candidate, legs, tag = best_singular
+        log(f"cavity take-out: {tag} (best available min |J6| {j6_deg:.1f} deg)")
+        return candidate, legs
     routes = "no checked cavity take-out route. " + " | ".join(failures)
     if chair:  # a route that failed only where the carry home starts: the chair's place is what to change
         log(routes)
         raise pm.Refused(f"{chair}: the arm would end the take-out too near a joint limit to carry the container home")
     raise pm.Refused(routes)
+
+
+def _call_pregrasp_ik(model, pos, quat, q0):
+    fn = model.ik
+    kw = {}
+    if _accepts_kwarg(fn, "restarts"):
+        kw["restarts"] = SEED_IK_RESTARTS
+    if _accepts_kwarg(fn, "stay"):
+        kw["stay"] = SEED_IK_STAY
+    return fn(pos, quat, q0, **kw)
+
+
+def _seed_and_check_cavity(model, q0, cand, cfg, arm):
+    """Fast local pre-grasp IK + full in-cavity pre-validation (insertion, lift, withdrawal, carry start) before
+    calling cuRobo. Returns (q_pre, seed_q, pre_legs), or (None, None, None) if local IK did not converge."""
+    q0 = np.asarray(q0, dtype=float)
+    q_pre = _call_pregrasp_ik(model, cand["pre"], cand["quat"], q0)
+    if q_pre is None:
+        return None, None, None
+    q_pre = np.asarray(rammp_arm._unwrap_from(q0, [q0, np.asarray(q_pre, dtype=float)])[-1], dtype=float)
+    pre_legs = local_cavity_legs(model, q_pre, cand, cfg, arm)
+    seed_q = np.linspace(q0, q_pre, SEED_STEPS)
+    if hasattr(model, "limit_violations") and any(model.limit_violations(q) for q in seed_q):
+        seed_q = None
+    return q_pre, seed_q, pre_legs
+
+
+def _plan_seeded_cavity_take_out(arm, model, q0, cand, cfg, local=None):
+    """Pre-validate in-cavity legs from local pre-grasp IK before asking cuRobo, then plan cuRobo to that verified
+    joint branch using `seed_traj` + `preferred_joints`. Never falls back to unchecked local IK if cuRobo refuses."""
+    if local is not None and hasattr(local, "seed_and_check"):
+        q_pre, seed_q, pre_legs = local.seed_and_check(q0, cand)
+    else:
+        q_pre, seed_q, pre_legs = _seed_and_check_cavity(model, q0, cand, cfg, arm)
+    if q_pre is None:
+        return None  # local IK did not converge: let standard unseeded plan_to_pose try
+
+    def check_approach(qs):
+        if local is not None and hasattr(local, "check_approach"):
+            local.check_approach(qs)
+        else:
+            check_local(cfg, "approach", qs)
+
+    def finish_from_approach(approach):
+        q_end = np.asarray(approach.q[-1], dtype=float)
+        if float(np.max(np.abs(pm.wrap_deg(q_end - q_pre)))) <= REUSE_TOL_DEG:
+            check_approach(approach.q)
+            legs = pre_legs
+        elif local is None:
+            legs = local_legs(model, approach.q, cand, cfg, arm)
+        else:
+            legs = local(approach.q, cand)
+        return dict(approach=approach.q, approach_t=approach.t, approach_qd=approach.qd, **legs)
+
+    last_error = None
+    # 1. Preferred path: plan_to_joints to the already-verified q_pre with continuous seed_traj warm-start.
+    if callable(getattr(arm, "plan_to_joints", None)):
+        approach = plan_to_joints_seeded(arm, q_pre, q0, seed_traj=seed_q)
+        if getattr(approach, "success", False) and len(getattr(approach, "q", ())) >= 2:
+            try:
+                return finish_from_approach(approach)
+            except pm.Refused as error:
+                last_error = str(error)
+        else:
+            last_error = str(getattr(approach, "message", "no executable trajectory"))
+
+    # 2. Fallback: cuRobo plan_to_pose biased to q_pre (without a colliding seed_traj if homotopy tripped),
+    #    allowing cuRobo to pick an obstacle-clearing detour or alternate collision-free branch for cand["pre"].
+    homotopy_tripped = last_error is not None and "homotopy" in last_error.lower()
+    pose_seed = None if homotopy_tripped else seed_q
+    approach = plan_to_pose_seeded(arm, cand["pre"], cand["quat"], q0, preferred_joints=q_pre, seed_traj=pose_seed)
+    if (
+        (not getattr(approach, "success", False) or len(getattr(approach, "q", ())) < 2)
+        and pose_seed is not None
+        and "homotopy" in str(getattr(approach, "message", "")).lower()
+    ):
+        approach = plan_to_pose_seeded(arm, cand["pre"], cand["quat"], q0, preferred_joints=q_pre)
+    if not getattr(approach, "success", False):
+        raise pm.Refused(f"take-out approach: cuRobo refused: {getattr(approach, 'message', last_error)}")
+    if len(getattr(approach, "q", ())) < 2:
+        raise pm.Refused("take-out approach: cuRobo returned no executable trajectory")
+    return finish_from_approach(approach)
 
 
 def plan_take_out(arm, model, q0, cand, cfg, local=None):
@@ -500,6 +725,10 @@ def plan_take_out(arm, model, q0, cand, cfg, local=None):
     speed = cfg["take_approach_speed_scale"]
     if not np.isfinite(speed) or not 0.0 < speed <= 1.0:
         raise pm.Refused("take_approach_speed_scale must be finite and in (0, 1]")
+    if cfg.get("seed_cavity_approach") and cfg.get("straight_insertion"):
+        seeded = _plan_seeded_cavity_take_out(arm, model, q0, cand, cfg, local=local)
+        if seeded is not None:
+            return seeded
     approach = arm.plan_to_pose(cand["pre"], cand["quat"], q0)
     if not approach.success:
         raise pm.Refused(f"take-out approach: cuRobo refused: {approach.message}")
@@ -512,11 +741,9 @@ def plan_take_out(arm, model, q0, cand, cfg, local=None):
     return dict(approach=approach.q, approach_t=approach.t, approach_qd=approach.qd, **legs)
 
 
-def local_legs(model, approach_q, cand, cfg, arm):
-    """plan_take_out's legs after cuRobo's approach (joints approach_q): its clearance check, the lines in and the
-    lift (plan_from_pregrasp) and the withdrawal, checked, and the carry home's start."""
-    check_local(cfg, "approach", approach_q)
-    legs = plan_from_pregrasp(model, approach_q[-1], cand, cfg, arm=arm)
+def local_cavity_legs(model, q_pre, cand, cfg, arm):
+    """The in-cavity local legs from pre-grasp joints `q_pre`: lines in, lift, withdrawal, and carry-home start."""
+    legs = plan_from_pregrasp(model, q_pre, cand, cfg, arm=arm)
     if cfg.get("stop_after_first_insertion", False):
         return legs
     withdrawal = _withdrawal_goal(model, legs["lift"][0], cand)
@@ -524,6 +751,13 @@ def local_legs(model, approach_q, cand, cfg, arm):
     if cfg.get("carry_home"):
         check_carry_start(model, exit_plan["out"])
     return {**legs, **exit_plan}
+
+
+def local_legs(model, approach_q, cand, cfg, arm):
+    """plan_take_out's legs after cuRobo's approach (joints approach_q): its clearance check, the lines in and the
+    lift (plan_from_pregrasp) and the withdrawal, checked, and the carry home's start."""
+    check_local(cfg, "approach", approach_q)
+    return local_cavity_legs(model, approach_q[-1], cand, cfg, arm)
 
 
 # -- the local legs in a forked process ---------------------------------------------------------------------------
@@ -572,6 +806,28 @@ def _apart_legs(approach_q, cand):
         return "refused", str(error), list(records)
 
 
+def _apart_seed_and_check(q0, cand):
+    """In the forked worker: local pre-grasp IK + in-cavity local legs pre-validation off the ROS callback GIL."""
+    records = _APART["records"]
+    records.clear()
+    try:
+        seeded = _seed_and_check_cavity(_APART["model"], np.asarray(q0, dtype=float), cand, _APART["cfg"], _NoPlanner())
+        return "ok", seeded, list(records)
+    except pm.Refused as error:
+        return "refused", str(error), list(records)
+
+
+def _apart_check_approach(approach_q):
+    """In the forked worker: clearance check for cuRobo's approach path alone."""
+    records = _APART["records"]
+    records.clear()
+    try:
+        check_local(_APART["cfg"], "approach", np.asarray(approach_q, dtype=float))
+        return "ok", None, list(records)
+    except pm.Refused as error:
+        return "refused", str(error), list(records)
+
+
 class _apart:
     """with _apart(model, cfg, checkpoint) as local: a forked worker for plan_take_out's `local` (None: plan in this
     process: no cfg "plan_apart", or no fork)."""
@@ -588,10 +844,10 @@ class _apart:
             self.pool = multiprocessing.get_context("fork").Pool(1, _apart_init, (self.model, self.cfg))
         except OSError:  # no fork (out of memory, process limit): the search in this process, as before
             return None
-        return self.legs
+        return self
 
-    def legs(self, approach_q, cand):
-        asked = self.pool.apply_async(_apart_legs, (np.asarray(approach_q, dtype=float), cand))
+    def _run(self, fn, args):
+        asked = self.pool.apply_async(fn, args)
         t0 = time.monotonic()
         while not asked.ready():
             self.checkpoint()  # a cancel leaves the with block, which ends the worker
@@ -604,6 +860,18 @@ class _apart:
         if status == "refused":
             raise pm.Refused(value)
         return value
+
+    def __call__(self, approach_q, cand):
+        return self.legs(approach_q, cand)
+
+    def legs(self, approach_q, cand):
+        return self._run(_apart_legs, (np.asarray(approach_q, dtype=float), cand))
+
+    def seed_and_check(self, q0, cand):
+        return self._run(_apart_seed_and_check, (np.asarray(q0, dtype=float), cand))
+
+    def check_approach(self, approach_q):
+        return self._run(_apart_check_approach, (np.asarray(approach_q, dtype=float),))
 
     def __exit__(self, *exc):
         if self.pool is not None:

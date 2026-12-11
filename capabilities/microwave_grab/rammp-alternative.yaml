@@ -70,6 +70,9 @@ params:
   cavity_margin: 0.005  # the hand's hull off the glass and ceiling at the chosen height
   cavity_brim_tol: 0.04  # the measured brim (else the detected point) vs the model's brim height
   cavity_heading: oven  # the line in along the oven's axis ("home": the viewing pose's heading)
+  cavity_seed_approach: true  # pre-validate in-cavity local legs before cuRobo and warm-start with seed_traj / preferred_joints
+  cavity_yaw_offsets_deg: [0.0, -10.0, 10.0, -15.0, 15.0]  # circular-brim approach yaws; 0 tried first
+  cavity_min_wrist_deg: 10.0  # prefer routes with |J6| >= 10 deg to avoid wrist-singularity whips
   grasp_view: true  # Pick From Microwave shows the container's outline and the planned grasp on the wrist feed
   ui_bridge_node_name: ui_bridge_node
   record_bag: false  # the per-run bag (runs/); off for demos

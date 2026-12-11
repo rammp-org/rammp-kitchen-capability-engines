@@ -170,6 +170,14 @@ PARAMS = {
     "cavity_height_offset_m": 0.0,
     # ... the line in along the oven's axis ("oven") or the hand's heading at take_home_joints ("home")
     "cavity_heading": "oven",
+    # ... pre-validate in-cavity local legs from local pre-grasp IK before calling cuRobo, then warm-start cuRobo with
+    # a continuous joint seed (seed_traj) and preferred_joints (reused from fridge_peering_mode)
+    "cavity_seed_approach": True,
+    # ... circular-brim approach yaw offsets (deg) around the oven axis; 0 is tried first, others only if 0 fails or
+    # passes near the wrist singularity (|J6| < cavity_min_wrist_deg)
+    "cavity_yaw_offsets_deg": [0.0, -10.0, 10.0, -15.0, 15.0],
+    # ... minimum |J6| (deg) preferred along insertion/lift/withdrawal to avoid wrist-singularity whips
+    "cavity_min_wrist_deg": take_out.MIN_WRIST_DEG,
     # the per-run bag (runs/); off for demos: no recording on the robot's disk
     "record_bag": False,
     "bag_frame_hz": 1.0,
@@ -1518,6 +1526,7 @@ class Capability(CapabilityEngine):
         c = {
             **c,
             "straight_insertion": bool(motion_params.get("straight_insertion", bool(cavity))),
+            "seed_cavity_approach": bool(cavity) and bool(c.get("cavity_seed_approach", True)),
             "before_command": self._clear_stopped_grasp,
             # the take-out ends with a carry home (_return_home): a route must end where that can start
             "carry_home": scene is not None and c.get("take_return_joints") is not None,
@@ -1615,8 +1624,34 @@ class Capability(CapabilityEngine):
                     cand["heading"],
                     microwave_detection.RECESS + take_out.MOUTH_STAND_OFF_M,
                 )
+                yaw_offsets = tuple(float(y) for y in c.get("cavity_yaw_offsets_deg", (0.0,))) or (0.0,)
+                plan_kw = {}
+                if len(yaw_offsets) > 1 and hasattr(take_out, "rotated_brim_candidate"):
+
+                    def _for_yaw(dyaw):
+                        rc = take_out.rotated_brim_candidate(
+                            model,
+                            q0,
+                            cand,
+                            dyaw,
+                            c["cavity_grasp_depth"],
+                            pitch_deg=c["cavity_pitch_deg"],
+                            brim_radius=collision_world.BRIM_DIAMETER / 2.0,
+                        )
+                        r_min = collision_world.minimum_withdrawal(
+                            cavity["oven"], np.asarray(rim["point"]), rc["heading"], place_motion.END_TOL + 0.005
+                        )
+                        r_mouth = collision_world.stand_off_outside(
+                            cavity["oven"],
+                            rc["target"],
+                            rc["heading"],
+                            microwave_detection.RECESS + take_out.MOUTH_STAND_OFF_M,
+                        )
+                        return rc, r_min, r_mouth
+
+                    plan_kw = dict(yaw_offsets_deg=yaw_offsets, for_yaw=_for_yaw)
                 cand, legs = take_out.plan_cavity_take_out(
-                    self.arm, model, q0, cand, c, minimum, ctx.checkpoint, log, self._take_reach, mouth
+                    self.arm, model, q0, cand, c, minimum, ctx.checkpoint, log, self._take_reach, mouth, **plan_kw
                 )
                 self._take_reach = cand["reach_m"]
             else:
@@ -1703,6 +1738,12 @@ class Capability(CapabilityEngine):
             pre_grasp=np.round(cand["pre"], 3).tolist(),
             grasp=np.round(cand["target"], 3).tolist(),
             heading=np.round(cand["heading"], 3).tolist(),
+            yaw_offset_deg=round(float(cand.get("yaw_offset_deg", 0.0)), 1),
+            min_wrist_deg=round(
+                float(take_out.min_wrist_angle_deg(legs.get("line"), legs.get("lift"), legs.get("out"))), 1
+            )
+            if hasattr(take_out, "min_wrist_angle_deg")
+            else None,
             fingers_line_from_up_deg=round(float(np.degrees(np.arccos(np.clip(T_pre[2, 0], -1.0, 1.0)))), 1),
             hand_pitch_deg=round(float(np.degrees(np.arcsin(-T_pre[2, 2]))), 1),
             joint_change_deg=dict(
@@ -1747,8 +1788,21 @@ class Capability(CapabilityEngine):
                         return
                     T = model.fk(ahead["goal"])
                     quat = take_out.Rotation.from_matrix(T[:3, :3]).as_quat()
+                    plan_pose = getattr(take_out, "plan_to_pose_seeded", None)
+                    if plan_pose is not None:
+                        carry_future = planner.submit(
+                            plan_pose,
+                            self.arm,
+                            T[:3, 3],
+                            quat,
+                            end,
+                            HOLD_LEVEL,
+                            preferred_joints=ahead["goal"],
+                        )
+                    else:
+                        carry_future = planner.submit(self.arm.plan_to_pose, T[:3, 3], quat, end, hold=HOLD_LEVEL)
                     ahead.update(
-                        carry=planner.submit(self.arm.plan_to_pose, T[:3, 3], quat, end, hold=HOLD_LEVEL),
+                        carry=carry_future,
                         carry_start=np.asarray(end, dtype=float),
                     )
 
@@ -1803,7 +1857,11 @@ class Capability(CapabilityEngine):
         ):
             plan = asked.result()  # asked during the withdrawal from where the arm now stands, to this goal
         else:
-            plan = self.arm.plan_to_pose(T[:3, 3], quat, start, hold=HOLD_LEVEL)
+            plan_pose = getattr(take_out, "plan_to_pose_seeded", None)
+            if plan_pose is not None:
+                plan = plan_pose(self.arm, T[:3, 3], quat, start, HOLD_LEVEL, preferred_joints=goal)
+            else:
+                plan = self.arm.plan_to_pose(T[:3, 3], quat, start, hold=HOLD_LEVEL)
         if not plan.success:
             log(f"return skipped ({plan.message}) -- holding the container in place")
             return False
