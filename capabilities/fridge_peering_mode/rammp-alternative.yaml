@@ -116,6 +116,8 @@ params:
   front_live_confirm: true
   fridge_width_m: 0.4477
   fridge_height_m: 0.8262
+  drive_lateral_target_m: 0.0
+  drive_lateral_tol_m: 0.08
   sam3_service: "/perception/sam3/detect"
   wrist_color_topic: "/wrist_camera/color/image_raw"
   wrist_depth_topic: "/wrist_camera/aligned_depth_to_color/image_raw"

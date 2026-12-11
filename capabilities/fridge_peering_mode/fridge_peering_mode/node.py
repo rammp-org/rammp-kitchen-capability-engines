@@ -179,6 +179,10 @@ PARAMS = {
     "front_max_lateral_disagreement_m": 0.15,
     "fridge_width_m": 0.4477,
     "fridge_height_m": 0.8262,
+    # Drive-up lateral alignment guide: target fridge-center offset in arm_mount (+y = left;
+    # 0.0 centers the left-mounted arm on the fridge, chair ~34 cm / 1.1 ft right of center)
+    "drive_lateral_target_m": 0.0,
+    "drive_lateral_tol_m": 0.08,
     # the wrist camera (depth ALIGNED TO COLOUR) and SAM 3 (sam3_service, Detect). The feed: the
     # wrist colour image with everything drawn on it, on the UI at ui_overlay_hz (0: none), as
     # frames ui_overlay_height_px tall (0: the camera's) of aspect ui_overlay_aspect (width /
@@ -1253,6 +1257,8 @@ class Capability(UiGoalRetry, CapabilityEngine):
             log=log,
             prior_front=prior.front,
             ui_button_poll=poll_btn,
+            lateral_target_m=float(cfg.get("drive_lateral_target_m", 0.0)),
+            lateral_tol_m=float(cfg.get("drive_lateral_tol_m", 0.08)),
         )
         if front is None:
             return None, "", {}

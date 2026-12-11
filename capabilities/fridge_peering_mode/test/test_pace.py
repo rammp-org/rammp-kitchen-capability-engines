@@ -138,3 +138,103 @@ def test_the_joints_ramp_with_the_tool_from_0_4_near_the_user_to_0_85_clear_of_t
     cfg = {"approach_route_fast_mps": 0.16, "approach_route_fast_joint_rad_s": 0.85}
     got = routes.Pace.of(cfg, types.SimpleNamespace(measure=None))
     assert (got.v_fast, got.w_fast, got.w_slow) == (0.16, 0.85, 0.4)
+
+
+def test_carry_path_ramps_to_zero_at_hairpin_reversal():
+    """Reproduces the 2026-12-11 snorlax backup hairpin (J2/J4 reversing direction at knot 6):
+    carry_path must decelerate smoothly to rest before reversing rather than snapping velocity."""
+    q0 = np.array([0.027, 0.045, -3.035, -1.387, 0.245, 0.215, 1.268])
+    q_mid = np.array([0.021, -0.740, -3.036, -2.348, 0.140, 0.319, 1.462])
+    q_end = np.array([0.094, -0.370, -3.109, -1.999, 0.122, 0.409, 1.415])
+    leg1 = np.linspace(q0, q_mid, 7)
+    leg2 = np.linspace(q_mid, q_end, 10)[1:]
+    q = np.vstack([leg1, leg2])
+    s1 = np.linspace(0.0, 0.28, len(leg1))
+    s2 = s1[-1] + np.linspace(0.0, 0.18, len(leg2) + 1)[1:]
+    s = np.r_[s1, s2]
+    path, _ = bf.carry_path(list(zip(s, q, strict=True)), q[0], 0.20, 0.75, 0.35)
+    assert path is not None
+    # Peak joint acceleration across the hairpin must stay gentle (previously >25 rad/s^2 snap)
+    qdd = np.diff(path.qd, axis=0) / np.diff(path.t)[:, None]
+    assert float(np.max(np.abs(qdd))) < 4.5
+    # J2 velocity must pass near zero around the reversal instead of jumping +v -> -v in one tick
+    idx_turn = int(np.argmin(path.q[:, 1]))
+    assert abs(float(path.qd[idx_turn, 1])) < 0.08
+
+
+def test_stitch_unfold_route_keeps_stowed_start_and_trims_overshoot_backtrack():
+    """After velocity-coupled unfold + overshoot trim that pulls back along the corridor,
+    _stitch_unfold_route starts at stowed look-at, ends at the trim's pre-look, and stays
+    monotonic on J2 (no out-and-back wiggle)."""
+    from fridge_peering_mode.pipeline import _stitch_unfold_route
+
+    q_stowed = np.array([0.478, -2.038, -3.055, -2.170, -0.325, -1.200, 1.601])
+    q_unfolded = np.array([0.094, -0.370, -3.109, -1.999, 0.155, 0.340, 1.384])
+    q_overshoot_pre = np.array([0.021, -0.740, -3.036, -2.348, 0.140, 0.319, 1.462])
+
+    q_u = np.linspace(q_stowed, q_unfolded, 40)
+    t_u = np.linspace(0.0, 4.0, 40)
+    unfold = bf.JointPath(True, "", t_u, q_u, np.zeros_like(q_u))
+
+    q_t = np.linspace(q_unfolded, q_overshoot_pre, 20)
+    t_t = np.linspace(0.0, 2.0, 20)
+    trim = bf.JointPath(True, "", t_t, q_t, np.zeros_like(q_t))
+
+    full = _stitch_unfold_route(unfold, trim)
+    assert np.allclose(full.q[0], q_stowed)
+    assert np.allclose(full.q[-1], q_overshoot_pre)
+    # J2 should never overshoot past q_overshoot_pre toward -0.370 and then back up
+    assert float(np.max(full.q[:, 1])) < -0.60
+
+
+def test_carry_plan_skips_reversed_route_when_start_is_far_from_home():
+    """Defense-in-depth: _carry_plan must refuse level_reverse_route if route_path.q[0] is not
+    near home (e.g., an unfolded pose), falling through to level_home instead of halting mid-air."""
+
+    class _MockLevel:
+        def cameras(self, qs):
+            qs = np.atleast_2d(qs)
+            out = np.tile(np.eye(4), (len(qs), 1, 1))
+            out[:, 0, 3] = 0.5 + 0.3 * qs[:, 1]
+            return out
+
+    q_home = np.array([0.471, -2.005, -3.100, -2.185, 0.061, -1.179, 1.279])
+    q_unfolded = np.array([0.094, -0.370, -3.109, -1.999, 0.155, 0.340, 1.384])
+    q_now = np.array([0.027, 0.045, -3.035, -1.387, 0.245, 0.215, 1.268])
+
+    short_route = bf.JointPath(
+        True,
+        "",
+        np.linspace(0.0, 2.0, 10),
+        np.linspace(q_unfolded, q_now, 10),
+        np.zeros((10, 7)),
+    )
+    logs = []
+    av = bf.ApproachViews.__new__(bf.ApproachViews)
+    av._v = types.SimpleNamespace(
+        _arm=types.SimpleNamespace(raw_joints=lambda: q_now),
+        _level=_MockLevel(),
+        _T_cam_G=np.eye(4),
+        home_joints=q_home,
+        _cfg={"carry_speed_mps": 0.20, "carry_accel_mps2": 0.35},
+    )
+    av._log = types.SimpleNamespace(info=logs.append, warning=logs.append)
+    av._ui = lambda *a, **k: None
+    av.guard = types.SimpleNamespace(
+        measure=lambda qs, remember=False: types.SimpleNamespace(
+            ok=True, person_m=0.2, seat_m=0.2, forearm_m=0.2, why=""
+        )
+    )
+    item = types.SimpleNamespace(cls="can", handle=False)
+
+    # Monkeypatch level_home/level_carry on bf temporarily so only the reverse-route gate runs
+    orig_lh, orig_lc = bf.level_home, bf.level_carry
+    try:
+        bf.level_home = lambda *a, **k: (None, "stubbed")
+        bf.level_carry = lambda *a, **k: (None, "stubbed", None)
+        path, label, _tilt, _why = av._carry_plan(item, route_path=short_route)
+    finally:
+        bf.level_home, bf.level_carry = orig_lh, orig_lc
+
+    assert path is None
+    assert any("reversed move-out skipped" in m for m in logs)

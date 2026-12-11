@@ -130,3 +130,42 @@ def test_default_footprint_is_gen15():
     assert g.footprint == dg.GEN15_FOOTPRINT
     assert g.footprint.front == pytest.approx(0.61)
     assert g.footprint.back == pytest.approx(-0.59)
+
+
+def test_lateral_align_guide_sign_hysteresis_pickle_and_render():
+    """Fridge at y < 0 in arm_mount (e.g. 11:37 run at -0.167 m) sits right of the arm -> Right;
+    fridge near y = 0 (11:39 run at -0.011 m) -> Aligned; y > 0 -> Left. Must render cleanly and
+    pickle for the render worker."""
+    import pickle
+
+    tr = dg.LateralTracker(target_m=0.0, tol_m=0.08)
+
+    # 11:37 run: fridge center 16.7 cm right of arm_mount -> steer RIGHT 17 cm
+    g_right = tr.update(-0.167, dist_m=1.12)
+    assert not g_right.aligned
+    assert g_right.direction == "right"
+    assert g_right.cm == 17
+    assert g_right.panel_text == "Right 17 cm (1.12 m)"
+
+    # 11:39 run: fridge center 1.1 cm right of arm_mount -> Aligned
+    g_ok = tr.update(-0.011, dist_m=0.98)
+    assert g_ok.aligned
+    assert g_ok.direction == ""
+    assert g_ok.panel_text == "Aligned (0.98 m)"
+
+    # Hysteresis: stays aligned at 9 cm (< 8 * 1.25 = 10 cm), exits at 12 cm -> Left 12 cm
+    assert tr.update(0.09, dist_m=0.98).aligned
+    g_left = tr.update(0.12, dist_m=0.95)
+    assert not g_left.aligned
+    assert g_left.direction == "left"
+    assert g_left.cm == 12
+    assert g_left.panel_text == "Left 12 cm (0.95 m)"
+
+    # Renders at 360 and 720 px and survives pickle round-trip (FeedRenderer worker)
+    img = np.zeros((480, 640, 3), np.uint8)
+    for g in (g_right, g_ok, g_left):
+        ov = pickle.loads(pickle.dumps(g.apply(an.Overlay(title="Fridge", message="ignored"))))
+        assert ov.message == ""
+        for h in (360, 720):
+            out = an.render(img, ov, bgr=True, aspect=1.0, height=h)
+            assert out.shape == (h, h, 3)

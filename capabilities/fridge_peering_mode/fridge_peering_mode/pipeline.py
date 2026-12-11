@@ -70,6 +70,45 @@ ADJUST_M = 0.05  # Adjust's drive when the reason suggests none
 HELD = "held"  # the hold's screen phase
 
 
+def _stitch_unfold_route(unfold_path, trim_path):
+    """Combine a completed velocity-coupled `unfold_path` (from stowed look-at) with a subsequent
+    post-overshoot / post-drive-in `trim_path` so return and reverse-carry always reach stowed
+    look-at instead of halting mid-air at the unfolded pose. When `trim_path` backed up along
+    `unfold_path`, truncates the out-and-back loop to a clean monotonic corridor."""
+    from .base_follow import JointPath, nearest_point
+
+    if unfold_path is None:
+        return trim_path
+    if trim_path is None:
+        return unfold_path
+    q_u = np.asarray(unfold_path.q, dtype=float)
+    q_t = np.asarray(trim_path.q, dtype=float)
+    if q_u.ndim != 2 or len(q_u) < 2:
+        return trim_path
+    if q_t.ndim != 2 or len(q_t) < 2:
+        return unfold_path
+    shift = routes._wrapped(q_t[0] - q_u[-1]) - (q_t[0] - q_u[-1])
+    q_t = q_t + shift
+    idx = nearest_point(q_u, q_t[-1])
+    d_idx = float(np.linalg.norm(q_u[idx] - q_t[-1]))
+    d_end = float(np.linalg.norm(q_u[-1] - q_t[-1]))
+    if 1 <= idx < len(q_u) - 1 and d_idx < d_end * 0.9:
+        prefix = q_u[: idx + 1]
+        if d_idx > 1e-4:
+            u = np.linspace(0.0, 1.0, 7)[1:]
+            bridge = prefix[-1][None] + np.outer(u, q_t[-1] - prefix[-1])
+            q_comb = np.vstack([prefix, bridge])
+        else:
+            q_comb = prefix.copy()
+    else:
+        q_comb = np.vstack([q_u, q_t[1:]])
+    dt = 0.02
+    t_comb = np.arange(len(q_comb), dtype=float) * dt
+    qd_comb = np.gradient(q_comb, t_comb, axis=0)
+    qd_comb[0] = qd_comb[-1] = 0.0
+    return JointPath(True, "", t_comb, q_comb, qd_comb)
+
+
 class _GrabCtx:
     """The views' ctx for a strategy's grasp: progress also drives the panel's phase text and
     spots the close (#142's "grasp" phase with "clos" in it); gripper_closed() for strategies that
@@ -459,6 +498,7 @@ class Pipeline(Recovering):
         _, fwd = self._frames or self.frames()
         front, it, b, f2 = v._front, item, 0.0, None
         already_unfolded = False
+        unfold_done_path = None
         if route.path is None and route.excess_m > routes.DIRECT_DRIVE_MIN_M:
             if a._base is None or not a.p.base_enabled:
                 why = route.why + " (no chair: approach_chair off or the base not ours)"
@@ -537,6 +577,8 @@ class Pipeline(Recovering):
                     "unfolded at pre-look: starting final solve immediately"
                 )
             else:
+                if bool(getattr(a, "_unfold_done", False)) and unfold_path is not None:
+                    unfold_done_path = unfold_path
                 if out == "overshot":
                     lo, hi = f2.grab_window()
                     log.warning(
@@ -559,8 +601,15 @@ class Pipeline(Recovering):
         if route.path is None:
             log.warning(f"pipeline: {item.item_id} refused, nothing moved: {route.why}")
             self._refuse(item, route.why, "1 out", route=route)
+            if unfold_done_path is not None and hasattr(a, "_rewind_unfold"):
+                a._rewind_unfold(unfold_done_path, "drive-in: rewind unfold (overshoot refused)")
             self._chair_back(f2, item)
             return None
+        return_path = (
+            _stitch_unfold_route(unfold_done_path, route.path)
+            if unfold_done_path is not None
+            else route.path
+        )
         env = self.env(it, front, b)
         env.q_pre = np.asarray(route.path.q[-1], dtype=float) if route.at_pre_look else None
         env.measure = a.guard.measure
@@ -608,10 +657,12 @@ class Pipeline(Recovering):
                         raise
                     log.warning(f"pipeline: refused, nothing moved: {a.guard.last_refused}")
                     self._refuse(item, a.guard.last_refused, "1 out: the body check", route=route)
+                    if unfold_done_path is not None and hasattr(a, "_rewind_unfold"):
+                        a._rewind_unfold(unfold_done_path, "drive-in: rewind unfold (refused)")
                     self._chair_back(f2, item)
                     return None
                 if out == "exit":
-                    self._back(route.path, "grab: back along the move out (Exit)")
+                    self._back(return_path, "grab: back along the move out (Exit)")
                     self._chair_back(f2, item)
                     return {"ended": "exit", "why": "approach_exit"}
                 if getattr(strat, "settle", True):
@@ -628,7 +679,7 @@ class Pipeline(Recovering):
         else:
             self.last["warm_s"] = round(warm.get("s", 0.0), 2)
         # 3: the strategy's grasp
-        self._last_route_path = route.path
+        self._last_route_path = return_path
         held_front = v._front
         v._front = front  # as the arm sees it now (the grab's boxes, the way back)
         closed = {}
@@ -798,7 +849,7 @@ class Pipeline(Recovering):
                     got = {"executed": True, "carry_after_failure": str(err)}
                     break
                 self._unview()
-                self._back(route.path, "grab: back along the move out (the grab stopped)")
+                self._back(return_path, "grab: back along the move out (the grab stopped)")
                 v._front = held_front
                 self._chair_back(anchor, item)
                 io.warn(f"pipeline: the grab of {item.item_id} stopped: backed out to the look")
@@ -947,7 +998,7 @@ class Pipeline(Recovering):
             note = reason.line.split(":")[0]
             a._refused(reason.why, note[0].upper() + note[1:])
             self._unview()
-            self._back(route.path, "grab: back along the move out (Back out)")
+            self._back(return_path, "grab: back along the move out (Back out)")
             v._front = held_front
             self._chair_back(anchor, item)
             if failed and self._holding(err):  # (the gripper closed since): home, as before

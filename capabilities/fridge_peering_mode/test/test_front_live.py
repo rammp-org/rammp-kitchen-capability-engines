@@ -217,3 +217,40 @@ def test_drive_confirm_cancel_never_enters_base():
     )
     assert front is None and report is None
     assert base_entered == []
+
+
+def test_drive_confirm_updates_and_clears_lateral_align_guide():
+    odom = _FakeOdom(fl.OdomPose(100, x=0.0, y=0.0, yaw=0.0))
+    ui, feed, log = _FakeUI(), _FakeFeed(), _FakeLog()
+    guides = []
+    feed.set_guide = guides.append
+    events = []
+    orig_send = ui.send
+
+    def send_and_confirm(msg, buttons=(), title=None, **kw):
+        orig_send(msg, buttons=buttons, title=title, **kw)
+        if any(b["button_id"] == "confirm" for b in buttons) and not events:
+            events.append({"type": "button", "button_id": "confirm"})
+
+    ui.send = send_and_confirm
+    ctx = types.SimpleNamespace(
+        checkpoint=lambda: None,
+        cancelled=lambda: False,
+        poll_ui_event=lambda: events.pop(0) if events else None,
+    )
+    front, _ = fl.run_drive_confirm(
+        ctx=ctx,
+        ui=ui,
+        feed=feed,
+        axes=_axes(),
+        odom=odom,
+        measure_once=lambda moving=False: (_front((1.12, -0.17, 0.30)), {}, 100),
+        enter_base=lambda: None,
+        log=log,
+        sleep=lambda _dt: time.sleep(0.01),
+    )
+    assert front is not None
+    non_none = [g for g in guides if g is not None]
+    assert non_none and non_none[-1].direction == "right" and not non_none[-1].aligned
+    assert guides[-1] is None  # always cleared on exit
+    assert any("Right 17 cm" in m for _, m, _ in ui.panels)
