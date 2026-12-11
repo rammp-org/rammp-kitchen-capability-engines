@@ -144,8 +144,30 @@ chair's keep-out while planning, so a heading that grazes the armrest gives way 
 (never from the view pose) and ends level over where it started, not at home.
 
 Failures: `refused` (a check failed; the message says which and the arm holds), `stopped`
-(a motion stopped short), `bad_params`. On an executed success it marks the object `opened`
-(true after `open`, false after `close`). Nothing measures whether the door latched: watch it.
+(a motion stopped short), `bad_params`. On an executed success `open` marks the object `opened`
+and `close` clears that record (it does not write it closed: nothing measures whether the door
+latched, so watch it). The UI's **Open Microwave Door** is refused only while the record says
+open, and **Close Microwave Door** only while it says closed (`manual_close` writes that when the
+user confirms the door shut); with no record both are offered.
+
+The close plans from `<data_dir>/door.json` while that holds an open door. When it does not (no
+open since the files were cleared, a door opened by hand, a close already run) and
+`close_default_door` names a file, the close plans from that one: a copy of the `door.json` an
+open wrote with the chair at the line-up's spot. The file is in arm_mount, so it is only right
+while the chair stands where it stood for that open. To make one: line the chair up, run **Open
+Microwave Door**, and copy `<data_dir>/door.json` before anything closes the door.
+
+The kept file's door angle is the angle of the open it was copied from, not the door's now:
+nothing measures the door before such a close. It assumes the door is fully open, and a door that
+is shut or part open still gets the whole push. So before the UI's close plans from the kept
+file it asks "Is the microwave door fully open?" (**Door Is Fully Open**, or Stop); with no
+answer it is refused (`door_not_confirmed`) and nothing moves. A direct `close` (no UI) asks
+nothing.
+
+A kept-file close runs no line-up (`ui_close_line_up`): the floor box is placed from the open's
+`door.json` and the chair's odometry pose saved in it, and the kept file's pose is from another
+run's odometry. Park the chair by eye where the open's line-up puts it. The kept file is only
+read, never written; everything that writes or moves a door file works on `door.json`.
 
 `open_door` and `close_door` are the UI actions **Open Microwave Door** and **Close Microwave Door**.
 Each runs the whole `open` or `close` from one press, with no params and no intermediate prompts: `open` with
@@ -187,6 +209,7 @@ passes them as a params file.
 | `allow_execute`           | `false`                              | `true` lets execute goals move the arm. Attended runs only                                                                                                                  |
 | `ui_bridge_node_name`     | `ui_bridge_node`                     | The UI bridge the UI buttons' panels go to (`/<name>/request_user_input`)                                                                                                   |
 | `data_dir`                | `/microwave_data`                    | Door file, grasp record, run logs, detection frames (a host volume)                                                                                                         |
+| `close_default_door`      | `""`                                 | A kept door file the close plans from when `data_dir`'s has no open door (see `close` above). Empty: the close refuses then                                                 |
 | `debug_files`             | `false`                              | Write the run logs, detection frames, `console.log`, dry-run `plan.json` and `placements.jsonl`. Off: only `door.json`                                                      |
 | `color_topic`             | `/wrist_camera/color/image_raw`      | Wrist colour image                                                                                                                                                          |
 | `camera_info_topic`       | `/wrist_camera/color/camera_info`    | Wrist camera intrinsics                                                                                                                                                     |

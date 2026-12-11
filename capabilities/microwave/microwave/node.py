@@ -173,6 +173,11 @@ PARAMS = {
     # 8.6 at the stop, the others under half their thresholds. J6's motor was then at 8.5 of the stream's 9 N.m
     # torque limit (close_door.GAINS), so the seat can load J6 to about 7.8 at most
     "close_contact_thresholds": [16.0, 16.0, 12.0, 12.0, 7.0, 8.0, 4.0],
+    # a door file (the open's door.json, kept from an open with the chair at the line-up's spot) the close plans from
+    # when data_dir's has no open door in it: no open since the files were cleared, a door opened by hand, or a
+    # close already run (close_door.door_for_close). "" (off): the close then refuses, as before. Only right while
+    # the chair stands where it stood for that open: the file is in arm_mount
+    "close_default_door": "",
 }
 
 
@@ -334,6 +339,7 @@ class Capability(CapabilityEngine):
         dc.set_debug_files(self.cfg["debug_files"])
         dc.enable_chair_collision()  # the moves PyBullet plans stay out of the chair and user, as cuRobo's do
         open_door.VIEW_DISTS = tuple(float(v) for v in self.cfg["view_dists"])
+        close_door.DEFAULT_DOOR = str(self.cfg["close_default_door"] or "")
         open_door.VIEW_HEIGHTS = tuple(float(v) for v in self.cfg["view_heights"])
         open_door.VIEW_SIDES = tuple(float(v) for v in self.cfg["view_sides"])
         dc.MAX_REACH_M = float(self.cfg["max_reach_m"])  # check_curobo_goal reads it at call time
@@ -407,7 +413,8 @@ class Capability(CapabilityEngine):
         )
 
     def _ui_run(self, ui_id, ctx):
-        """One UI press runs the whole open or close (UI_ACTIONS) with no intermediate prompts, under a panel with Stop
+        """One UI press runs the whole open or close (UI_ACTIONS) with no intermediate prompts (but the close's
+        question before it plans from a kept door file, _confirm_kept_door), under a panel with Stop
         (capability_ui.RunUI: Stop cancels this run as the orchestrator's cancel does; the motion stops and a "Stopped"
         notice says whether the hand may be on the handle). A recoverable failure before the hand is on the handle (a
         check refused, nothing past it moved) shows its reason and offers the same button again, with Stop, waiting
@@ -429,6 +436,8 @@ class Capability(CapabilityEngine):
             arm_error_before = getattr(getattr(self, "arm", None), "last_error", "")
             line_up = action_id == "open" and self.cfg.get("ui_line_up") and not self.mock
             close_box = action_id == "close" and self.cfg.get("ui_close_line_up") and not self.mock
+            if action_id == "close" and self._confirm_kept_door(ui):
+                close_box = False  # the kept file's chair pose is another run's odometry: no box to drive back into
             mode = self.cfg.get("ui_line_up_mode")  # read only with ui_line_up on
             if line_up and mode != "floor_box_scene":
                 open_door.LINE_UP = lambda mode=mode: self._line_up(ctx, ui, label, mode)
@@ -500,6 +509,42 @@ class Capability(CapabilityEngine):
         view = getattr(self, "_view", None)
         if view is not None:
             view.say(text)
+
+    def _close_door(self):
+        """(door, its file) the close will plan from (close_door.door_for_close: the open's door file, or the kept one
+        of close_default_door); ({}, "") where the close would refuse for want of one."""
+        try:
+            return close_door.door_for_close(dc.DOOR_FILE, self.cfg.get("close_default_door", ""))
+        except dc.Refused:
+            return {}, ""
+
+    def _confirm_kept_door(self, ui):
+        """True when the close will plan from the kept door file (close_default_door) and not from the open's. Before
+        such a UI close the user says the door is fully open: that file's door angle is the one of the open it was
+        copied from, not the door's now, and nothing measures it; the close would run its whole push at a door that is
+        shut or half open. No answer is a refusal, Stop a cancel with its notice; nothing moves. A close planned from
+        the open's own file asks nothing.
+
+        The caller runs no floor box for a kept-file close: the box is placed from the open's door file and the chair's
+        odometry pose saved in it, and what follows the box belongs to that file alone. The kept file's chair pose is
+        from another run's odometry, so the chair is parked by eye where the open's line-up puts it."""
+        _, source = self._close_door()
+        if not source or source == str(dc.DOOR_FILE):
+            return False
+        if not getattr(self, "orchestrated", False):
+            return True
+        self.get_logger().info(f"close: planning from the kept door file {source} -- asking that the door is open")
+        try:
+            answer = ui.ask(ui_text.CONFIRM_DOOR_OPEN, [{"button_id": "door_open", "label": ui_text.BUTTON_DOOR_OPEN}])
+        except Cancelled:
+            if ui.user_stopped:
+                ui.notice("Stopped. The arm did not move.", title=f"{ui.title}: stopped", style="warning")
+            raise
+        if answer != "door_open":
+            raise EngineError(
+                "door_not_confirmed", "no answer that the door is fully open -- nothing moved.", recoverable=True
+            )
+        return True
 
     def _planning_view(self, ui):
         """The open's view on the UI (ui_view) while it looks and plans, begun on this thread and hooked to the looks
@@ -677,17 +722,20 @@ class Capability(CapabilityEngine):
     def availability(self, instance_id, world_state):
         """The UI is offered only the one-press actions (UI_ACTIONS); `open` / `close` stay callable directly (their
         params need setting: from the UI they would only dry-run). Gated (not omitted -- still applies to this
-        object) on the door's own opened state, written by execute() below on a real success: open_door refused
-        once it's already open, close_door refused while it isn't -- unknown (never touched) counts as closed,
-        matching a microwave that starts shut (box_opening's own gate, same pattern)."""
+        object) on the door's `opened` record, only where the record says otherwise: open_door refused while it
+        says open (a finished open writes that), close_door refused while it says closed (manual_close writes that
+        when the user confirms the door shut). With no record both are offered: the record is by instance, and it
+        is missing after an orchestrator restart, for a door opened by hand or by another action, and after this
+        node's own close (execute() clears it: nothing measures the seal)."""
         offered = [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
-        opened = ((world_state.get("objects") or {}).get(instance_id) or {}).get("opened") is True
+        opened = ((world_state.get("objects") or {}).get(instance_id) or {}).get("opened")
         action_of = {"open_door": "open", "close_door": "close"}
         out = []
         for a in offered:
             wants_open = action_of[a.action_id] == "open"
-            why = "the microwave door is already open" if wants_open and opened else ""
-            why = why or ("the microwave door is already closed" if not wants_open and not opened else "")
+            why = ""
+            if isinstance(opened, bool) and opened == wants_open:
+                why = "the microwave door is already open" if opened else "the microwave door is already closed"
             out.append(ActionAvailability(action_id=a.action_id, available=not why, reason=why))
         return out
 
@@ -845,7 +893,9 @@ class Capability(CapabilityEngine):
                 recoverable=True,
             )
         if execute:
-            ctx.update_object(self.instance_id, opened=action_id == "open")
+            # an open: the door is open. A close: its record cleared, not written closed -- the push ending on its
+            # force doesn't show the latch caught, and a door left ajar must stay closable (availability)
+            ctx.update_object(self.instance_id, opened=True if action_id == "open" else None)
         extra = {"mock": True} if self.mock else {}
         if returned_home is not None:
             extra["returned_home"] = returned_home
