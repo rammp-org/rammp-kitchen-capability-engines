@@ -1472,8 +1472,8 @@ def run(
                     found = next(holding_prepushes(ahead, fk, q0, quat0, push_z_m), None) is not None
                 else:
                     found = plan_prepush(ahead, fk, q0, push_z_m) is not None
-                if found:
-                    moved = -move_chair(forward)
+                if found:  # move_chair: + backs away from the fridge, so forward is negative (#105 had it backing)
+                    moved = -move_chair(-forward)
                     report["backed_m"] -= moved
                     door = shifted(door, moved)
                     if container:

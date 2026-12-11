@@ -556,7 +556,18 @@ class _Arm:
 
 
 def _run(
-    monkeypatch, tmp_path, door, arm, container=False, backed_off=False, view=None, why="line end", gap=None, off=0.0
+    monkeypatch,
+    tmp_path,
+    door,
+    arm,
+    container=False,
+    backed_off=False,
+    view=None,
+    why="line end",
+    gap=None,
+    off=0.0,
+    cut_offs=None,
+    prepush=None,
 ):
     """bc.run executed on `door`, its look, planning checks and push replaced; the node's own PlannerWorld. The push
     ends on `why` with the hand `gap` m short of the seat (None: where it started), the tool point `off` m out from
@@ -583,10 +594,10 @@ def _run(
     monkeypatch.setattr(bc, "cloud", lambda frame: (np.zeros((1, 3)), np.zeros((1, 2))))
     monkeypatch.setattr(bc, "fit_planes", lambda points, cam: [])
     monkeypatch.setattr(bc, "find_door", lambda planes: door)
-    monkeypatch.setattr(bc, "door_cut_off", lambda *args: [])
-    monkeypatch.setattr(
-        bc, "plan_prepush", lambda *args: {"pre": pre, "pre_q": np.zeros(7), "waypoint": pre[:3, 3], "quat": quat}
-    )
+    cuts = list(cut_offs or [])  # door_cut_off's answers, one per look (then none)
+    monkeypatch.setattr(bc, "door_cut_off", lambda *args: cuts.pop(0) if cuts else [])
+    planned = {"pre": pre, "pre_q": np.zeros(7), "waypoint": pre[:3, 3], "quat": quat}
+    monkeypatch.setattr(bc, "plan_prepush", lambda d, *args: planned if prepush is None or prepush(d) else None)
     held = {"pre": pre, "pre_q": np.zeros(7), "waypoint": pre[:3, 3], "quat": quat, "yaw": 15.0, "push_by": "container"}
     route = types.SimpleNamespace(t=np.zeros(2), q=np.zeros((2, 7)), qd=np.zeros((2, 7)))
     monkeypatch.setattr(bc, "holding_prepushes", lambda *args: iter([held]))
@@ -1015,3 +1026,32 @@ def _box(back_m):
         "rpy_deg": [0.0, 0.0, 0.0],
         "dims": [0.5, 0.1, 0.8],
     }
+
+
+def test_backed_up_to_see_the_door_and_out_of_reach_the_chair_drives_forward_again(monkeypatch, tmp_path, door):
+    """From another review (12-11): the forward move was move_chair(+d), which backs the chair further away."""
+    from fridge_hook import base_drive
+
+    drives = []
+
+    def move_chair(base, arm_, ctx, move, **kw):
+        drives.append(move)
+        return move  # it moves as asked (+ back)
+
+    monkeypatch.setattr(base_drive, "move_chair", move_chair)
+    seen = door["hinge"][0]
+    arm = _Arm()
+    # the first look cut the door off: back up one step; from there the push start is out of reach until the room
+    # is 4 cm nearer again
+    report = _run(
+        monkeypatch,
+        tmp_path,
+        door,
+        arm,
+        backed_off=True,
+        cut_offs=[[1]],
+        prepush=lambda d: d["hinge"][0] <= seen - 0.04 + 1e-9,
+    )
+    assert drives[0] == pytest.approx(bc.LOOK_BACK_STEP_M) and drives[0] > 0  # backing up: + back
+    assert drives[1] == pytest.approx(-0.04)  # then forward: - (toward the fridge)
+    assert report["backed_m"] == pytest.approx(bc.LOOK_BACK_STEP_M - 0.04)
