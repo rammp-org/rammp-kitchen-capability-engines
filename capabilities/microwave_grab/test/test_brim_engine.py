@@ -19,7 +19,9 @@ spec.loader.exec_module(brim_engine)
 
 @pytest.fixture
 def stack(monkeypatch, tmp_path):
-    """Stand-in tensorrt and ultralytics, weights on disk, an empty engine directory."""
+    """Stand-in tensorrt and ultralytics, weights on disk, an empty engine directory. Engines run unless
+    `engine_runs` is cleared, and note whether the final engine file was there when one first ran."""
+    state = SimpleNamespace(engine_runs=True, published_at_first_run=None)
 
     def yolo(path, task=None):
         model = Mock(path=path, task=task)
@@ -31,6 +33,16 @@ def stack(monkeypatch, tmp_path):
             return str(exported)
 
         model.export.side_effect = export
+        if Path(path).suffix == ".engine":
+
+            def predict(*args, **kwargs):
+                if state.published_at_first_run is None:
+                    state.published_at_first_run = brim_engine.engine_path(state.engines, state.weights).is_file()
+                if not state.engine_runs:
+                    raise RuntimeError("built for another GPU")
+                return [Mock(masks=None)]
+
+            model.predict.side_effect = predict
         return model
 
     ultralytics = SimpleNamespace(__version__="8.4.174", YOLO=Mock(side_effect=yolo))
@@ -39,7 +51,8 @@ def stack(monkeypatch, tmp_path):
     monkeypatch.setattr(brim_engine, "_MODELS", {})
     weights = tmp_path / "brim.pt"
     weights.write_bytes(b"weights v2")
-    return SimpleNamespace(weights=weights, engines=tmp_path / "engines", yolo=ultralytics.YOLO)
+    state.weights, state.engines, state.yolo = weights, tmp_path / "engines", ultralytics.YOLO
+    return state
 
 
 def test_engine_name_follows_the_weights_and_the_tensorrt_version(stack, monkeypatch):
@@ -83,3 +96,15 @@ def test_no_tensorrt_or_no_engine_directory_means_torch(stack, monkeypatch):
     log = Mock()
     assert brim_engine.load(stack.weights, stack.engines, log).path == str(stack.weights)
     assert "no TensorRT" in log.call_args.args[0]
+
+
+def test_the_engine_runs_once_before_it_is_published(stack):
+    brim_engine.build(stack.weights, stack.engines, Mock())
+    assert stack.published_at_first_run is False  # a take-out meanwhile finds the weights, never an untried engine
+
+
+def test_an_engine_that_builds_but_does_not_run_is_never_published(stack):
+    stack.engine_runs = False
+    with pytest.raises(RuntimeError):
+        brim_engine.build(stack.weights, stack.engines, Mock())
+    assert not stack.engines.exists() or not list(stack.engines.iterdir())  # no engine, no scratch directory

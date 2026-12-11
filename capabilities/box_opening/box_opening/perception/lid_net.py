@@ -126,6 +126,7 @@ def _serve(log, path, address, engine_dir=""):
         return
     log("lid net: loaded, served on %s" % address)
     net = {"model": model}  # the build's thread switches it to the engine
+    del model  # net's is the only reference: the switch frees the weights on torch
     if to_build is not None:
         threading.Thread(target=_switch_to_engine, args=(net, path, engine_dir, log), daemon=True).start()
     while True:
@@ -144,9 +145,9 @@ def _switch_to_engine(net, path, engine_dir, log):
     try:
         engine = _loaded(build_engine(path, engine_dir, log))
     except Exception as e:  # noqa: BLE001 - no room on the disk, ...: the weights on torch keep serving
+        log("lid net: building the engine failed, staying on torch: %s" % e)
         # one that was built and does not run must not be the next start's
         engine_path(engine_dir, path).unlink(missing_ok=True)
-        log("lid net: building the engine failed, staying on torch: %s" % e)
         return
     net["model"] = engine
     log("lid net: switched to its engine")

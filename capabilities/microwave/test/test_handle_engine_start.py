@@ -20,7 +20,7 @@ spec.loader.exec_module(handle_model)
 @pytest.fixture
 def stack(monkeypatch, tmp_path):
     """Stand-in tensorrt and ultralytics, weights on disk, an empty engine directory, the warm-up a bare load."""
-    state = SimpleNamespace(export_fails=False)
+    state = SimpleNamespace(export_fails=False, engine_runs=True, published_at_first_run=None)
 
     def yolo(path, task=None):
         model = Mock(path=path, task=task)
@@ -33,6 +33,16 @@ def stack(monkeypatch, tmp_path):
             return str(exported)
 
         model.export.side_effect = export
+        if Path(path).suffix == ".engine":
+
+            def predict(*args, **kwargs):
+                if state.published_at_first_run is None:
+                    state.published_at_first_run = handle_model.engine_path(state.engines, state.weights).is_file()
+                if not state.engine_runs:
+                    raise RuntimeError("built for another GPU")
+                return [Mock(masks=None)]
+
+            model.predict.side_effect = predict
         return model
 
     ultralytics = SimpleNamespace(__version__="8.4.174", YOLO=Mock(side_effect=yolo))
@@ -77,3 +87,17 @@ def test_no_engine_directory_or_no_tensorrt_builds_nothing(stack, monkeypatch):
     monkeypatch.setitem(sys.modules, "tensorrt", None)  # importing it raises ImportError
     handle_model.start(Mock())
     assert not stack.engines.exists() and list(handle_model._MODELS) == [stack.weights]
+
+
+def test_the_engine_runs_once_before_it_is_published(stack):
+    handle_model.start(Mock())
+    assert stack.published_at_first_run is False  # a look meanwhile finds the weights, never an untried engine
+
+
+def test_an_engine_that_builds_but_does_not_run_is_never_published(stack):
+    stack.engine_runs = False
+    log = Mock()
+    handle_model.start(log)
+    assert "staying on torch" in log.call_args.args[0]
+    assert stack.published_at_first_run is False and not list(stack.engines.glob("*.engine"))
+    assert handle_model.load(Mock()).path == str(stack.weights)

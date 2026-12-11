@@ -983,9 +983,9 @@ class Capability(CapabilityEngine):
                 self._warmed(brim_engine.load(self.cfg["model_path"], self.cfg["model_engine_dir"], log))
             )
         except Exception as e:  # noqa: BLE001 -- no GPU, a full disk, ...: the weights on torch keep working
+            log(f"ring detector: building the engine failed, staying on torch: {e}")
             # one that was built and does not run must not be the next start's
             brim_engine.engine_path(self.cfg["model_engine_dir"], self.cfg["model_path"]).unlink(missing_ok=True)
-            log(f"ring detector: building the engine failed, staying on torch: {e}")
             return
         self.model = switched
         log("ring detector: switched to the engine")

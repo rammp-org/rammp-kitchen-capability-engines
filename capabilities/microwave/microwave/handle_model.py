@@ -66,6 +66,15 @@ def build(weights, engine_dir, log=print):
         link.symlink_to(Path(weights).resolve())
         log(f"building {out.name}: takes a few minutes")
         exported = YOLO(str(link), task="segment").export(format="engine", imgsz=list(IMGSZ), half=True, device=0)
+        # run once before it is published: a look finds the engine by its name, so the file there must run
+        YOLO(exported, task="segment").predict(
+            np.zeros((400, 640, 3), np.uint8),
+            imgsz=list(IMGSZ),
+            conf=CONF,
+            retina_masks=True,
+            rect=False,
+            verbose=False,
+        )
         os.replace(exported, out)  # in one step: a node never loads a half-written engine
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -174,8 +183,8 @@ def start(log=print):
         build(weights, ENGINE_AT, log)
         warm(log)  # load() takes the engine now it is there
     except Exception as e:  # noqa: BLE001 -- no GPU, a full disk, ...: the weights on torch keep working
-        engine.unlink(missing_ok=True)  # one that was built and does not run must not be the next look's
         log(f"handle model: building the engine failed, staying on torch: {e}")
+        engine.unlink(missing_ok=True)  # one that was built and does not run must not be the next look's
         return
     with LOCK:
         _MODELS.pop(weights, None)  # the weights on torch are not needed again

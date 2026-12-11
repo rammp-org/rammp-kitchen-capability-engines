@@ -189,8 +189,8 @@ def start_brim_model(model_path, engine_dir, log):
         brim_engine.build(weights, engine_dir, log)
         warm_brim_model(model_path, engine_dir, log)  # the load takes the engine now it is there
     except Exception as e:  # noqa: BLE001 -- no GPU, a full disk, ...: the weights on torch keep working
-        engine.unlink(missing_ok=True)  # one that was built and does not run must not be the next take-out's
         log(f"brim YOLO: building the engine failed, staying on torch: {e}")
+        engine.unlink(missing_ok=True)  # one that was built and does not run must not be the next take-out's
         return
     brim_engine.forget(weights)  # the weights on torch are not needed again
     log(f"brim YOLO: switched to {engine.name}")

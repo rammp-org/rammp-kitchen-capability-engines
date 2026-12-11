@@ -18,6 +18,8 @@ import tempfile
 import threading
 from pathlib import Path
 
+import numpy as np
+
 IMGSZ = 640  # the engine's input (square: Ultralytics letterboxes the wrist image, upright or on its side, into it)
 ENGINE_DIR = "/config/microwave_grab/engines"
 WEIGHTS = "food_container_brim_seg.pt"  # in the package share directory, models/
@@ -52,6 +54,8 @@ def build(weights, engine_dir, log=print):
         link.symlink_to(Path(weights).resolve())
         log(f"building {out.name}: takes a few minutes")
         exported = YOLO(str(link), task="segment").export(format="engine", imgsz=IMGSZ, half=True, device=0)
+        # run once before it is published: a take-out finds the engine by its name, so the file there must run
+        YOLO(exported, task="segment").predict(np.zeros((480, 640, 3), np.uint8), retina_masks=True, verbose=False)
         os.replace(exported, out)  # in one step: a node never loads a half-written engine
     finally:
         shutil.rmtree(work, ignore_errors=True)
