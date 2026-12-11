@@ -43,6 +43,9 @@ LOOP_S = 0.05
 PANEL_MIN_S = 1.5
 BEAT_S = 20.0  # ctx.progress while the person drives: the orchestrator cancels a run silent for 120 s
 CHECKING = "Checking where the chair is. Keep it still."
+FRESH_M = 0.015  # a prefetched fit stands for the chair's spot while it has moved less than this since the fit...
+FRESH_DEG = 2.0  # ...and turned less than this (odometry's heading wanders about 2 deg with the chair still)
+PREFETCH_IDLE_S = 0.3  # between the prefetch's looks at odometry
 
 
 def target_pose(bounds, target=None, warn=None):
@@ -149,6 +152,85 @@ class NoUI(RuntimeError):
     """No touchscreen session to show the floor box on."""
 
 
+def moved(a: Pose2D, b: Pose2D, m=FRESH_M, deg=FRESH_DEG):
+    """The chair moved more than `m` or turned more than `deg` from `a` to `b`."""
+    turn = abs((math.degrees(a.yaw - b.yaw) + 180.0) % 360.0 - 180.0)
+    return math.hypot(a.x - b.x, a.y - b.y) > m or turn > deg
+
+
+class Prefetch:
+    """Scene fits taken in the background while the floor box is up, so a press of Take out needs no wait: each time
+    the chair stops somewhere new (moved FRESH_M / FRESH_DEG from the newest fit), one fit (`fit_fn()`, a one-frame
+    locate: about 3 s) with the chair's odometry pose, kept only if the chair did not move during it. `fresh(chair)`:
+    the newest fit taken where the chair is now, or None. `pause()` waits out a fit in flight and holds the next, so
+    the press's own fit never runs beside one; `resume()` lets them go on."""
+
+    def __init__(self, fit_fn, odom, log, idle_s=PREFETCH_IDLE_S):
+        self._fit_fn, self._odom, self._log, self._idle_s = fit_fn, odom, log, idle_s
+        self._lock = threading.Condition()
+        self._newest = None  # (fit, chair pose)
+        self._busy = False
+        self._held = False
+        self._quit = threading.Event()
+        self._thread = None
+        self.fits = 0
+
+    def start(self):
+        self._thread = threading.Thread(target=self._loop, name="dock-prefetch", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._quit.set()
+        with self._lock:
+            self._lock.notify_all()
+        if self._thread is not None:
+            self._thread.join(timeout=10.0)
+
+    def pause(self, timeout_s=10.0):
+        with self._lock:
+            self._held = True
+            self._lock.wait_for(lambda: not self._busy, timeout=timeout_s)
+
+    def resume(self):
+        with self._lock:
+            self._held = False
+            self._lock.notify_all()
+
+    def fresh(self, chair):
+        with self._lock:
+            newest = self._newest
+        if newest is None or chair is None or moved(newest[1], chair):
+            return None
+        return newest[0]
+
+    def _loop(self):
+        while not self._quit.is_set():
+            chair = self._odom()
+            with self._lock:
+                newest = self._newest
+                go = not self._held and chair is not None and (newest is None or moved(newest[1], chair))
+                if go:
+                    self._busy = True
+            if not go:
+                self._quit.wait(self._idle_s)
+                continue
+            try:
+                fit = self._fit_fn()
+            except Exception as error:  # noqa: BLE001 -- a Stop (Cancelled), no fit: the press fits for itself
+                fit = None
+                if type(error).__name__ == "Cancelled":
+                    self._quit.set()
+            after = self._odom()
+            with self._lock:
+                if fit is not None and after is not None and not moved(chair, after):
+                    self._newest = (fit, after)
+                    self.fits += 1
+                self._busy = False
+                self._lock.notify_all()
+            if fit is None:
+                self._quit.wait(1.0)
+
+
 def tf_fns(buffer):
     """(tf, odom) on a tf2 buffer: tf(target, source, stamp_s=None) -> 4x4 or None (at `stamp_s`, seconds, else the
     newest), odom() -> base_link in odom as a Pose2D or None."""
@@ -242,10 +324,13 @@ def run(engine, ctx, ui, tf, odom, spot: DockSpot, cfg, color_topic, timeout_s: 
             log(f"dock line-up: {ANYWAY if anyway else BUTTON} pressed, the opening predicted at {where}")
             with lock:
                 state["message"] = CHECKING
-            ui.send(CHECKING, [{"button_id": "stop", "label": "Stop"}])
+            # the Stop watcher (moving) runs through the check: a Stop then cancels it (a plain panel's Stop would
+            # only be read after it, and is lost when the next panel replaces this one)
+            ui.moving(CHECKING)
             try:
                 done, fit, T_odom_arm = confirm(anyway)
             finally:
+                ui.quiet()
                 with lock:
                     state["message"] = ""
             if done:
@@ -253,7 +338,7 @@ def run(engine, ctx, ui, tf, odom, spot: DockSpot, cfg, color_topic, timeout_s: 
             if fit is not None and T_odom_arm is not None:
                 with lock:
                     spot.refix(fit, T_odom_arm)
-                log("dock line-up: the fresh fit is outside the zone: the box moved to it")
+                log("dock line-up: the box moved to the fresh fit")
             said = None
     finally:
         feed.stop()

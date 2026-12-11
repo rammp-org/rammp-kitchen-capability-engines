@@ -36,6 +36,9 @@ BRIM_HEIGHT_MIN_PX = 200  # kept brim pixels with depth a frame needs for a heig
 # on ~50% of the brim and read it ~1.5 cm under the 0.73 m reading of the same container (86-94% with depth there)
 BRIM_DEPTH_FRACTION_MIN = 0.7  # kept brim pixels / brim mask pixels
 BRIM_DEPTH_MIN_M = 0.45  # the brim's median depth from the camera
+GLASS_BELOW_BRIM_M = 0.03  # the glass: depth round the brim at least this far under it...
+GLASS_BIN_M = 0.005  # ...its lowest 5 mm layer holding a quarter of the densest one's points...
+GLASS_MIN_PX = 200  # ...from at least this many pixels a frame
 BRIM_Z_AGREE_M = 0.01  # a streak's frame heights all within this of their median
 # brim_yolo: this many wrist frames in a row run through the model without a brim mask end the detection (as its
 # timeout does) instead of waiting out rim_timeout_s: a few seconds on the GPU. Frames the model did not see (no TF,
@@ -151,6 +154,62 @@ def brim_height(depth_m, brim, K, T):
         z_iqr_m=[round(float(q), 4) for q in np.percentile(pts[:, 2], [25, 75])],
         points=pts[keep],
     )
+
+
+def glass_height(depth_m, brim, K, T, brim_z):
+    """The turntable's height in arm_mount from one frame round the brim mask: (z, info) or (None, why). The pixels
+    within one brim width of the mask, at least GLASS_BELOW_BRIM_M under the brim: the container's sides and the glass
+    it stands on; the glass is their lowest dense layer (GLASS_BIN_M bins, the lowest with a quarter of the densest
+    one's points), its median the height. On the 12-11 robot frames: 0.232-0.235 m, the brim 8.5 cm over it."""
+    import cv2
+
+    mask = np.asarray(brim, dtype=np.uint8)
+    ys, xs = np.nonzero(mask)
+    if len(xs) == 0:
+        return None, "no brim mask"
+    k = int(xs.max() - xs.min()) | 1
+    ring = cv2.dilate(mask, np.ones((k, k), np.uint8)).astype(bool) & ~mask.astype(bool)
+    depth = np.asarray(depth_m, dtype=float)
+    ring &= np.isfinite(depth) & (depth > 0.1)
+    vs, us = np.nonzero(ring)
+    zs = depth[vs, us]
+    fx, fy, cx, cy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
+    z = (np.column_stack(((us - cx) * zs / fx, (vs - cy) * zs / fy, zs)) @ T[:3, :3].T + T[:3, 3])[:, 2]
+    z = z[z < brim_z - GLASS_BELOW_BRIM_M]
+    if len(z) < GLASS_MIN_PX:
+        return None, f"{len(z)} pixels under the brim round it (need {GLASS_MIN_PX})"
+    counts, edges = np.histogram(z, bins=np.arange(z.min(), z.max() + 2 * GLASS_BIN_M, GLASS_BIN_M))
+    low = edges[int(np.nonzero(counts >= 0.25 * counts.max())[0][0])]
+    layer = z[(z >= low - GLASS_BIN_M) & (z <= low + 2 * GLASS_BIN_M)]
+    if len(layer) < GLASS_MIN_PX // 2:
+        return None, f"{len(layer)} pixels in the glass layer (need {GLASS_MIN_PX // 2})"
+    return float(np.median(layer)), dict(px=int(len(layer)), under_px=int(len(z)))
+
+
+def glass_measurement(frames, brim_z, K, log):
+    """The glass under the container from a streak's frames (rim's `frames`: mask, depth_m, pose): dict(glass_z (None
+    when not measured), glass_z_info). The frames must agree within BRIM_Z_AGREE_M."""
+    heights, why = [], None
+    for f in frames:
+        z, info = glass_height(f["depth_m"], f["mask"], K, np.asarray(f["pose"]), brim_z)
+        if z is None:
+            why = info
+            break
+        heights.append((z, info))
+    if why is None and heights:
+        zs = np.array([h for h, _ in heights])
+        if not _heights_agree(zs):
+            why = f"the frames' glass heights disagree ({np.round(zs, 4).tolist()} m)"
+    if why is not None or not heights:
+        log(f"glass height: not measured ({why or 'no frames'})")
+        return dict(glass_z=None, glass_z_info=dict(why=why or "no frames"))
+    z = float(np.median(zs))
+    info = dict(frames_m=np.round(zs, 4).tolist(), px=[i["px"] for _, i in heights])
+    log(
+        f"glass height: {z:.4f} m in arm_mount (frames {info['frames_m']}), the brim "
+        f"{(brim_z - z) * 100:.1f} cm over it"
+    )
+    return dict(glass_z=z, glass_z_info=info)
 
 
 def overlay_image(rgb, container, pixels, status):
@@ -565,6 +624,8 @@ def detect_container(camera, whole_prompt, threshold, frames, mask_iou_min, time
         # container file's .npz): the height and the point can be recomputed from them offline
         result = dict(point=point, info=info, iou_min=iou_min, attempts=attempts, rejected=rejected, frames=kept)
         result.update(brim_measurement(heights, height_why, getattr(camera, "detector", "sam3"), log))
+        if result["brim_z"] is not None:
+            result.update(glass_measurement(kept, result["brim_z"], camera.K(), log))
         return result
     raise NotDetected(
         f"the container not seen in {frames} agreeing frames within {timeout_s:.0f} s ({attempts} tries; rejected: "

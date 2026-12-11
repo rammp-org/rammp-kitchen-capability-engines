@@ -489,3 +489,51 @@ def test_sam3_measures_no_brim_height():
     result = detection.detect_container(camera, "c", 0.5, 3, 0.85, 5, lambda msg: None, lambda: None)
     assert result["brim_z"] is None
     assert result["outline"] is None
+
+
+def _looking_down(h=1.0):
+    """A camera `h` m over the glass plane z=0, looking straight down: (K, T camera -> world)."""
+    K = np.array([[300.0, 0, 100], [0, 300.0, 100], [0, 0, 1]])
+    T = np.eye(4)
+    T[:3, :3] = np.diag([1.0, -1.0, -1.0])
+    T[2, 3] = h
+    return K, T
+
+
+def test_the_glass_is_the_lowest_dense_layer_round_the_brim():
+    """Round the brim: the container's sides (8 cm) and the glass (z 0.234) it stands on; the glass is the answer."""
+    K, T = _looking_down()
+    depth = np.full((200, 200), 1.0 - 0.234)  # the glass
+    yy, xx = np.mgrid[0:200, 0:200]
+    r = np.hypot(yy - 100, xx - 100)
+    depth[r < 40] = 1.0 - 0.30  # the container's lid / sides seen inside and just round the brim
+    brim = (r >= 30) & (r < 36)
+    depth[brim] = 1.0 - 0.32
+    depth[(r >= 36) & (r < 42)] = 1.0 - 0.27  # the side just outside the brim
+    z, info = detection.glass_height(depth, brim, K, T, 0.32)
+    assert z == pytest.approx(0.234, abs=0.003)
+    assert info["px"] >= detection.GLASS_MIN_PX // 2
+
+
+def test_no_glass_without_pixels_under_the_brim():
+    K, T = _looking_down()
+    depth = np.full((200, 200), 1.0 - 0.32)
+    brim = np.zeros((200, 200), bool)
+    brim[95:105, 80:120] = True
+    z, why = detection.glass_height(depth, brim, K, T, 0.32)
+    assert z is None and "under the brim" in why
+
+
+def test_glass_frames_that_disagree_are_not_used():
+    K, T = _looking_down()
+    frames = []
+    for glass in (0.234, 0.260):
+        depth = np.full((200, 200), 1.0 - glass)
+        brim = np.zeros((200, 200), bool)
+        brim[95:105, 80:120] = True
+        depth[brim] = 1.0 - 0.32
+        frames.append(dict(mask=brim, depth_m=depth, pose=T))
+    out = detection.glass_measurement(frames, 0.32, K, lambda *_: None)
+    assert out["glass_z"] is None and "disagree" in out["glass_z_info"]["why"]
+    out = detection.glass_measurement(frames[:1], 0.32, K, lambda *_: None)
+    assert out["glass_z"] == pytest.approx(0.234, abs=0.003)

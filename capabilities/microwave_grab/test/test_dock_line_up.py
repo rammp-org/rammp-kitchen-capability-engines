@@ -2,6 +2,7 @@
 anywhere in the dock zone, and odometry carries the opening as the chair drives."""
 
 import math
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -170,6 +171,13 @@ class _UI:
         self.waits += 1
         return dock_line_up.BUTTON_ID if self.waits == self.press_on else None
 
+    def moving(self, text):
+        self.sent.append((text, ["Stop"]))
+        self.watching = True
+
+    def quiet(self):
+        self.watching = False
+
     def show_overlay(self):
         pass
 
@@ -239,3 +247,99 @@ def test_a_parked_press_takes_out_without_anyway(monkeypatch):
     out, asked, ui = _run(monkeypatch, spot, spot.goal, press_on=5)
     assert asked == [False]
     assert any(dock_line_up.BUTTON in labels for _, labels in ui.sent)
+
+
+def test_the_check_after_take_out_runs_under_the_stop_watcher(monkeypatch):
+    """12-11: Stop during the check after Take out did nothing (a plain panel's Stop is read only after it): the check
+    now runs under ui.moving (the Stop watcher), quiet again once it returns."""
+    spot = _spot()
+    seen = {}
+
+    def confirm(anyway):
+        seen["watching"] = ui.watching
+        return (dict(fit=1), dict(inside=True)), None, None
+
+    ui = _UI(1)
+    ui.watching = False
+
+    class Engine:
+        def create_action_subscription(self, *a, **k):
+            pass
+
+        def get_logger(self):
+            return Mock()
+
+    class Ctx:
+        def progress(self, *a, **k):
+            pass
+
+    from ramms_ui_tools import ros as uiros
+
+    monkeypatch.setattr(uiros, "overlay_feed", lambda *a, **k: _Feed())
+    monkeypatch.setattr(uiros, "subscribe_camera", lambda *a, **k: None)
+    chair = dock_line_up.Pose2D(0.0, 0.0, 0.0)
+    dock_line_up.run(
+        Engine(),
+        Ctx(),
+        ui,
+        lambda *a: None,
+        lambda: chair,
+        spot,
+        dict(camera_info_topic="i"),
+        "c",
+        5.0,
+        confirm,
+        Mock(),
+    )
+    assert seen["watching"] is True
+    assert ui.watching is False
+    assert (dock_line_up.CHECKING, ["Stop"]) in ui.sent
+
+
+def test_prefetch_keeps_a_fit_only_where_the_chair_still_is():
+    """A fit taken in the background stands for the chair's spot until it moves FRESH_M / FRESH_DEG; one taken while
+    the chair moved is dropped."""
+    import time as _time
+
+    poses = [dock_line_up.Pose2D(0.0, 0.0, 0.0)]
+    calls = []
+
+    def fit():
+        calls.append(poses[0])
+        return dict(fit=len(calls))
+
+    p = dock_line_up.Prefetch(fit, lambda: poses[0], Mock(), idle_s=0.01)
+    p.start()
+    try:
+        deadline = _time.monotonic() + 5.0
+        while p.fits < 1 and _time.monotonic() < deadline:
+            _time.sleep(0.01)
+        assert p.fresh(dock_line_up.Pose2D(0.005, 0.0, 0.0)) == dict(fit=1)  # within FRESH_M
+        assert p.fresh(dock_line_up.Pose2D(0.05, 0.0, 0.0)) is None  # moved since
+        _time.sleep(0.1)
+        assert len(calls) == 1  # still: no second fit
+        poses[0] = dock_line_up.Pose2D(0.10, 0.0, 0.0)  # the chair stops somewhere new
+        while p.fits < 2 and _time.monotonic() < deadline:
+            _time.sleep(0.01)
+        assert p.fresh(poses[0]) == dict(fit=2)
+        p.pause()
+        n = len(calls)
+        poses[0] = dock_line_up.Pose2D(0.30, 0.0, 0.0)
+        _time.sleep(0.1)
+        assert len(calls) == n  # paused: none starts beside the press's own fit
+    finally:
+        p.stop()
+
+
+def test_prefetch_drops_a_fit_taken_while_the_chair_moved():
+    import itertools
+    import time as _time
+
+    xs = itertools.count()
+    p = dock_line_up.Prefetch(
+        lambda: dict(fit=1), lambda: dock_line_up.Pose2D(0.1 * next(xs), 0.0, 0.0), Mock(), idle_s=0.01
+    )
+    p.start()
+    _time.sleep(0.2)
+    p.stop()
+    assert p.fits == 0  # every fit spanned a 10 cm move: none kept
