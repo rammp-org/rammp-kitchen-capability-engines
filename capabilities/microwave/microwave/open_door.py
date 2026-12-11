@@ -1172,7 +1172,6 @@ PUSH_OVER_BLEND_M = 0.03  # ... passing its two corners this close, not PUSH_BLE
 #   its middle clears the door's inner face (PUSH_BEHIND_DOOR_M). 12-03, 5 cm over the top and 5 cm behind the door,
 #   the hand hit the door's top edge dropping in
 HOME_PRESET = "home"  # the open ends at this preset of the driver's (return_home), where the other tasks end
-HOME_RETRIES, HOME_RETRY_WAIT_S = 2, 1.0  # return_home: a goal the driver refused outright, asked again
 HOME_JOINTS = None  # ... its joints (rad), read by the node from the robot's arm_presets.yaml: the way back from the
 #   door goes on to them in the same blended motion (12-08, the user: straight home, not stopping at the view pose).
 #   None: the way back ends off the door and return_home's go_to_preset takes it from there
@@ -1496,20 +1495,17 @@ def return_home(ai):
     the push-open ends: home itself when its way back went on there (HOME_JOINTS; the driver then holds the arm
     without planning), else over the door. The driver runs that plan unseen, so the open door and the microwave's body
     (the door file's, as the push left it) are in cuRobo's world for it (dc.door_in_curobo); without them the arm
-    stays where it is. Its world has no table. The door is open either way: a return that is refused or stops short is
-    said and kept in RETURNED_HOME, and the arm holds where it stopped. Returns whether it got there."""
+    stays where it is. Its world has no table. The door is open either way: a way home cuRobo couldn't find is said
+    and kept in RETURNED_HOME, and the arm holds where it stopped; a goal the driver rejected or aborted raises
+    close_door.ArmGoalFailed, not asked again (REVIEW_RULES C5). Returns whether it got there."""
     global RETURNED_HOME
     say(f"\nto the '{HOME_PRESET}' preset ...")
     with dc.door_in_curobo(ai, _door_boxes(), f"to '{HOME_PRESET}'") as inside:
         RETURNED_HOME = bool(inside and ai.go_to_preset(HOME_PRESET))
-        # 12-10 22:53 on the arm: the driver refused the goal outright ("no joint state measured yet", its log) right
-        # after the back-off ended -- a state of the driver's that passes; a refused goal moved nothing, so ask again
-        for _ in range(HOME_RETRIES if inside else 0):
-            if RETURNED_HOME or "goal REJECTED" not in (getattr(ai, "last_error", "") or ""):
-                break
-            say(f"  the driver refused the goal; asking again in {HOME_RETRY_WAIT_S:g} s")
-            time.sleep(HOME_RETRY_WAIT_S)
-            RETURNED_HOME = bool(ai.go_to_preset(HOME_PRESET))
+    if not RETURNED_HOME and inside:
+        from . import close_door  # (it imports this module where it uses it)
+
+        close_door.goal_failed(ai, f"to '{HOME_PRESET}' (the door is open)")
     if not RETURNED_HOME:
         why = getattr(ai, "last_error", "") if inside else "the door is not in cuRobo's world"
         say(f"  did not reach '{HOME_PRESET}' ({why}) -- the door is open, the arm holds")

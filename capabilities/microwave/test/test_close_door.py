@@ -409,24 +409,26 @@ def test_the_close_ends_at_home_with_the_shut_door_in_curobos_world(fk):
 
 def test_a_refused_return_home_says_so_and_holds(fk):
     arm = SimpleNamespace(
-        set_obstacles=lambda boxes, **kw: (True, ""), go_to_preset=lambda *a, **kw: False, last_error="no plan"
+        set_obstacles=lambda boxes, **kw: (True, ""),
+        go_to_preset=lambda *a, **kw: False,
+        last_error="RammpArm: go_to_preset home ended PLANNING_FAILED no path",
     )
     assert not cd.return_home(arm, cd.door_frame(DOOR))
 
 
-def test_a_home_goal_the_driver_refused_is_asked_again(fk, monkeypatch):
-    """12-10 22:53 (the open's): the driver refused go_to_preset outright right after a move; the close asks again."""
-    monkeypatch.setattr(cd.time, "sleep", lambda s: None)
-    answers = [False, True]
-    arm = SimpleNamespace(set_obstacles=lambda boxes, **kw: (True, ""), last_error="")
-
-    def go(name, *a, **kw):
-        ok = answers.pop(0)
-        arm.last_error = "" if ok else f"RammpArm: go_to_preset {name}: goal REJECTED -- nothing moved"
-        return ok
-
-    arm.go_to_preset = go
-    assert cd.return_home(arm, cd.door_frame(DOOR)) and not answers
+@pytest.mark.parametrize(
+    "why",
+    ["RammpArm: go_to_preset home: goal REJECTED -- nothing moved", "RammpArm: go_to_preset home ended PREEMPTED"],
+)
+def test_a_home_goal_the_driver_rejected_or_aborted_fails_the_close_not_asked_again(why):
+    """REVIEW_RULES C5: a rejected or aborted arm goal ends the action failed, no automatic retry (it can mean an
+    e-stop or lost control); a way cuRobo couldn't find (PLANNING_FAILED) is only "not home"."""
+    sent = []
+    arm = SimpleNamespace(set_obstacles=lambda boxes, **kw: (True, ""), last_error=why)
+    arm.go_to_preset = lambda name, *a, **kw: sent.append(name) or False
+    with pytest.raises(cd.ArmGoalFailed, match="the door is shut"):
+        cd.return_home(arm, cd.door_frame(DOOR), -0.03)
+    assert sent == ["home"]
 
 
 @pytest.mark.parametrize(("off", "found"), [(-0.03, -0.03), (0.0, 0.0), (0.025, 0.025), (0.09, 0.0)])
@@ -475,9 +477,9 @@ def test_a_start_in_the_modelled_door_is_planned_again_with_the_door_where_the_s
             assert a["dims"] == b["dims"] and a["rpy_deg"] == b["rpy_deg"]
 
 
-def _shut_then(fk, tmp_path, monkeypatch, done=("down", "sweep", "seat", "back-off"), home=True):
-    """cd.run with the streamed lines ending done where named (`done`), the way home answering `home`: what it
-    returns, and RETURNED_HOME."""
+def _shut_then(fk, tmp_path, monkeypatch, done=("down", "sweep", "seat", "back-off"), home=True, why="stopped"):
+    """cd.run with the streamed lines ending done where named (`done`), the others with `why`, the way home answering
+    `home`: what it returns, and RETURNED_HOME."""
     monkeypatch.setattr(cd.dc, "RUNS_DIR", tmp_path / "runs")
     arm = FakeArm(fk)
     arm.get_state = lambda: {"position": arm.q, "ee_pos": np.r_[fk.pose(arm.q)], "gripper_pos": 1.0}
@@ -487,7 +489,7 @@ def _shut_then(fk, tmp_path, monkeypatch, done=("down", "sweep", "seat", "back-o
     def stream(ai, lines):  # as stream_lines: after a line that stopped, only an `always` one (the back-off)
         names = ["down", "sweep", "seat", "back-off"]
         for k, (name, line) in enumerate(zip(names, lines, strict=True)):
-            line.done, line.why = name in done, "line end" if name in done else "stopped"
+            line.done, line.why = name in done, "line end" if name in done else why
             if not line.done:
                 nxt = lines[k + 1] if k + 1 < len(lines) and lines[k + 1].always else None
                 if nxt is not None:
@@ -532,13 +534,20 @@ def test_a_back_off_that_stopped_after_the_seat_is_a_done_close_not_home(fk, tmp
     assert _shut_then(fk, tmp_path, monkeypatch, done=("down", "sweep", "seat")) == (True, False)
 
 
-def test_a_close_that_never_seated_the_door_stopped_short(fk, tmp_path, monkeypatch):
-    assert _shut_then(fk, tmp_path, monkeypatch, done=("down", "sweep")) == (False, None)
+def test_a_close_whose_sweep_stopped_stopped_short(fk, tmp_path, monkeypatch):
+    assert _shut_then(fk, tmp_path, monkeypatch, done=("down",)) == (False, None)
 
 
-def test_a_seat_not_done_still_backs_off_and_stops_short(fk, tmp_path, monkeypatch, capsys):
-    assert _shut_then(fk, tmp_path, monkeypatch, done=("down", "sweep", "back-off")) == (False, None)
-    assert "the seat stopped (stopped) -- backed off the door" in capsys.readouterr().out
+@pytest.mark.parametrize("why", ["line end, no contact", "no progress at 3.1 cm", "tracking error 4.2 cm"])
+def test_a_seat_under_its_force_after_a_full_sweep_is_a_done_close(fk, tmp_path, monkeypatch, capsys, why):
+    """12-11 on the arm: the door shut (the sweep had it within SEAT_FROM_M of its frame, the seat pushed on), but a
+    seat that ended under its force was reported a failed close. It backs off and goes home as any done close."""
+    assert _shut_then(fk, tmp_path, monkeypatch, done=("down", "sweep", "back-off"), why=why) == (True, True)
+    assert f"({why}) after a full sweep -- the door is shut" in capsys.readouterr().out
+
+
+def test_a_seat_on_a_stale_arm_state_stops_short(fk, tmp_path, monkeypatch):
+    assert _shut_then(fk, tmp_path, monkeypatch, done=("down", "sweep"), why=cd.STALE_WHY) == (False, None)
 
 
 @pytest.mark.parametrize(
@@ -799,3 +808,22 @@ def test_the_way_down_stays_on_its_line_from_a_near_straight_elbow(fk):
     assert line.done
     assert fastest == pytest.approx(cd.QD_MAX)  # it did need to slow
     assert off < 0.002
+
+
+def test_stop_is_heard_while_the_plan_search_runs(fk):
+    """REVIEW_RULES C1: plan_apart calls the action's checkpoint between polls; a Cancelled from it ends the search
+    (its process with the pool) and propagates."""
+
+    class Cancelled(Exception):
+        pass
+
+    calls = []
+
+    def checkpoint():
+        calls.append(1)
+        if len(calls) >= 2:
+            raise Cancelled()
+
+    with pytest.raises(Cancelled):
+        cd.plan_apart(fk, cd.door_frame(DOOR_1208), VIEW, checkpoint=checkpoint)
+    assert len(calls) == 2

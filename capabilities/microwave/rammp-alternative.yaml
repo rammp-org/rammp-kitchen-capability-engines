@@ -93,9 +93,9 @@ params:
   ui_line_up_mode: floor_box_wrist
   ui_line_up_style: ghost_top
   # PoC: a close from the UI first has the person drive the chair into the floor box where the close plans with
-  # this hand, empty or holding the container (config/close_placement.json), placed from the open's door file and
-  # the chair's pose at its grasp, until they press Close the door; the door file then moves with the chair, unless
-  # the drive is within odometry's own wander (about 5 deg, 4 cm).
+  # this hand, empty or holding the container (config/close_placement.json), until they press Close the door. The box
+  # is placed from the microwave in the orchestrator's world state (odom3d's track), put on its side wall in the scene
+  # camera's depth; the close plans on that same door, at the open's 100 deg.
   ui_close_line_up: true
   # An open from the UI shows its steps, its looks and cuRobo's plans on the UI until the hand takes the handle; a
   # close, every candidate its plan search checks on the scene camera until the arm moves.

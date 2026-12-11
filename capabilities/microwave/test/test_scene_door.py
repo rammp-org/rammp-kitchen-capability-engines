@@ -96,6 +96,27 @@ def test_collect_takes_the_median_of_fresh_distinct_poses():
     assert math.degrees(math.atan2(R[1, 0], R[0, 0])) == pytest.approx(-171.0, abs=1e-6)
 
 
+def test_stop_is_heard_while_the_world_state_is_sampled():
+    """REVIEW_RULES C1: collect calls the action's checkpoint each round; a Cancelled from it propagates."""
+
+    class Cancelled(Exception):
+        pass
+
+    clock, calls = _Clock(), []
+
+    def checkpoint():
+        calls.append(1)
+        if len(calls) == 3:
+            raise Cancelled()
+
+    def get():
+        return _world(_microwave("microwave_7", (0.9, -0.07, 0.33), -171.0, clock.t - 0.2))
+
+    with pytest.raises(Cancelled):
+        sd.collect(get, np.eye(4), "microwave_7", now=clock.now, sleep=clock.sleep, checkpoint=checkpoint)
+    assert len(calls) == 3
+
+
 def test_collect_refuses_a_stale_microwave():
     clock = _Clock()
     get = lambda: _world(_microwave("microwave_7", (0.9, -0.07, 0.33), 0.0, clock.t - 30.0))  # noqa: E731
