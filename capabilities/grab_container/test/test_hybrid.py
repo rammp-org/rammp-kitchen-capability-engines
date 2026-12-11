@@ -45,8 +45,13 @@ class HybridArm(FakeArm):
         qs = np.array([start, q], dtype=float)
         return Plan(True, "", t, qs, np.zeros_like(qs))
 
-    def execute_joint_trajectory(self, names, points, **kw):
+    def gripper_state(self):
+        return SimpleNamespace(position=0.0)
+
+    def execute_joint_trajectory(self, names, points, *, gripper=None, **kw):
         points = list(points)
+        self.narrowed = gripper  # what the fingers do as the arm moves
+        self.grips += [] if gripper is None else [gripper.position]
         self.moves.append(("approach: view -> pre-grasp", [float(x) for x in points[-1][1]], kw))
         if len(self.planned) - 1 == self.moves_then_fails:
             self.q = [0.2] * 7
@@ -104,7 +109,7 @@ def run(
     monkeypatch.setattr(grasp, "pre_grasp_options", pre_grasp_options)
     monkeypatch.setattr(grasp, "_add_pick_ups", lambda model, options: options)
     monkeypatch.setattr(grasp, "_pick_up_low", pick_up)
-    monkeypatch.setattr(grasp, "_way_low", lambda option, plan: low(index(option)))
+    monkeypatch.setattr(grasp, "_way_low", lambda option, plan, gripper: low(index(option)))
     monkeypatch.setattr(route_check, "ToolModel", lambda description: object())
     out = grasp.grab(arm, cam, FakeModel(cam), True, lambda s: None, progress, VIEW_POS, "hybrid", **motion)
     return out, pushed, seen["points"], seen["options"]
@@ -197,6 +202,41 @@ def test_every_way_under_the_floor_holds_at_the_view(monkeypatch):
     assert arm.moves == []  # nothing ran
 
 
+def test_the_fingers_narrow_as_the_arm_sets_off_not_before(monkeypatch):
+    arm, order = HybridArm(), []
+    real = arm.gripper
+    arm.gripper = lambda position, *a, **kw: order.append(("gripper", position)) or real(position, *a, **kw)
+    move = arm.execute_joint_trajectory
+    arm.execute_joint_trajectory = lambda *a, **kw: order.append(("move", kw["gripper"].position)) or move(*a, **kw)
+    run(monkeypatch, arm)
+    assert order == [("move", grasp.GRIP_OPEN), ("gripper", grasp.GRIP_CLOSE)]
+    assert (arm.narrowed.force, arm.narrowed.speed) == (grasp.GRIP_FORCE, grasp.GRIP_SPEED)
+
+
+def test_the_start_of_the_way_is_checked_with_the_fingers_where_they_are(monkeypatch):
+    """Wider open they hang lower, until they have narrowed (GRIP_MOVE_S)."""
+    checked = []
+
+    class Floor:
+        def __init__(self, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def check(self, qs, gripper, what):
+            checked.append((len(qs), gripper))
+
+    monkeypatch.setattr(grasp.floor, "Floor", Floor)
+    monkeypatch.setattr(grasp.rammp_arm, "GO_TO_SPEED_SCALE", 0.5)  # the plan's 0.75 s are 1.5 s
+    plan = SimpleNamespace(t=np.arange(0.0, 4.01, 0.5), q=np.zeros((9, 7)))
+    assert grasp._way_low(dict(floor={}), plan, 0.0) is None
+    assert checked == [(3, 0.0), (9, grasp.GRIP_OPEN)]  # t 0, 0.5, and the first point after 0.75
+
+
 def test_the_push_length_is_the_chosen_pre_grasps(monkeypatch):
     out, pushed, _, _ = run(monkeypatch, HybridArm(), standoff=grasp.HYBRID_STANDOFFS_M[2])
     assert pushed[0][1].length == pytest.approx(grasp.HYBRID_STANDOFFS_M[2])
@@ -257,7 +297,7 @@ def test_every_point_refused_holds_and_says_so(monkeypatch):
     with pytest.raises(grasp.Abort, match="no safe way to the brim"):
         run(monkeypatch, arm)
     assert len(arm.planned) == 13 and arm.moves == []  # every brim point asked, nothing ran
-    assert arm.grips == [grasp.GRIP_OPEN]  # nothing streamed, never closed
+    assert arm.grips == []  # not even the fingers moved
 
 
 def test_hybrid_refuses_at_the_view_when_no_brim_point_has_a_pre_grasp(monkeypatch):

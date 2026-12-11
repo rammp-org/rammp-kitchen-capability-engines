@@ -34,6 +34,7 @@ import cv2
 import numpy as np
 import rammp_arm
 from capability_engine.arm import HOLD_FIXED, PoseTarget, Refused
+from capability_engine.arm_messages import GripperTarget
 from scipy.spatial.transform import Rotation
 
 from . import floor, gpd, stream
@@ -93,6 +94,7 @@ GRIP_CLOSE = 1.0  # CLOSE stalls on the ring at the force ceiling
 GRIP_SPEED = 1.0
 GRIP_FORCE = 0.5  # force = motor-current ceiling, not a force setpoint
 GRIP_SETTLE_S = 2.0
+GRIP_MOVE_S = 1.5  # at most this long after the arm sets off, hybrid's fingers are at GRIP_OPEN from wherever they were
 BLEND_M = 0.02  # view -> pre-grasp -> grasp is one motion (go_to_ee_poses): the pre-grasp corner cut
 APPROACH_SPEED_SCALE = 0.6  # that approach's speed_scale; the free-space moves run at arm.go_to_speed_scale
 # ---- grab's routes from the view into the grasp:
@@ -763,7 +765,7 @@ ALTERNATIVE_SEEDS = 16  # ... and per brim point for the others, all in ONE batc
 #   the detected point's
 OPTION_ITERATIONS = 30  # the pre-grasps' IK steps: more find the same ones, only later
 PUSH_MAX_CHANGE_DEG = 30.0  # the grasp's joints within this of the pre-grasp's: the straight push stays on that shape
-# cuRobo, while the gripper opens
+# cuRobo, in the background
 _BACKGROUND = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pre-grasp search")
 _ALTERNATIVES = ThreadPoolExecutor(max_workers=1, thread_name_prefix="brim points IK")  # ... and the other points' IK
 SEARCH_BEAT_S = 20.0  # s: while the search is still planning, progress this often
@@ -910,10 +912,15 @@ def _pick_up_low(o):
     return None
 
 
-def _way_low(o, plan):
-    """Why cuRobo's `plan` to option `o`'s pre-grasp may not run, or None: the hand under o's floor (_pick_up_low)."""
+def _way_low(o, plan, gripper):
+    """Why cuRobo's `plan` to option `o`'s pre-grasp may not run, or None: the hand under o's floor (_pick_up_low). The
+    fingers go from `gripper` (where they are now) to GRIP_OPEN as the arm sets off: its first GRIP_MOVE_S is checked at
+    both. Wider open they hang lower."""
+    setting_off = np.asarray(plan.t, dtype=float) <= GRIP_MOVE_S * float(rammp_arm.GO_TO_SPEED_SCALE)
+    n = min(int(np.count_nonzero(setting_off)) + 1, len(plan.q))  # ... to the first point after it
     try:
         with floor.Floor(**o["floor"]) as lowest:
+            lowest.check(plan.q[:n], gripper, "the start of the way to the brim")
             lowest.check(plan.q, GRIP_OPEN, "the way to the brim")
     except floor.TooLow as e:
         return str(e)
@@ -975,13 +982,14 @@ def _grab_hybrid(arm, execute, log, progress, result, p_grasp, R, mock, mock_out
         return _add_pick_ups(model, pre_grasp_options(model, points[1:], q_now, seeds=ALTERNATIVE_SEEDS))
 
     def search(options, alternatives_done):
-        """The brim points' pre-grasps in order until cuRobo plans a way to one that stays over the floor (runs while
-        the gripper opens). Every point is tried, with no time limit on the whole search (each plan has
+        """The brim points' pre-grasps in order until cuRobo plans a way to one that stays over the floor (in the
+        background). Every point is tried, with no time limit on the whole search (each plan has
         arm.PLAN_TIMEOUT_S; a Stop ends it). A point whose push or lift goes under the floor (_pick_up_low) costs no
         cuRobo plan."""
         # cuRobo asked directly (plan_to_joints: nothing moves while it plans), then exactly the plan it returned runs
         # (execute_joint_trajectory)
         refused, k, t_plan, options = [], 0, time.monotonic(), _add_pick_ups(model, list(options))
+        gripper = float(arm.gripper_state().position)
         # the other brim points' IK (this process's CPU) solved while cuRobo (the planner's GPU) plans the first: ready
         # at once if it is refused
         alternatives = None if alternatives_done else _ALTERNATIVES.submit(others, arm.raw_joints())
@@ -1007,7 +1015,7 @@ def _grab_hybrid(arm, execute, log, progress, result, p_grasp, R, mock, mock_out
                 if not plan.success or len(plan.q) < 2:
                     who, why = "cuRobo", plan.message
                 else:
-                    why = _way_low(o, plan)
+                    why = _way_low(o, plan, gripper)
             took = f"cuRobo {planning:.2f} s, checks {time.monotonic() - t1 - planning:.2f} s"
             if why is None:
                 log(
@@ -1035,40 +1043,35 @@ def _grab_hybrid(arm, execute, log, progress, result, p_grasp, R, mock, mock_out
             f"{push.length * 100:.1f} cm, streamed raise {HYBRID_RAISE_M * 100:.0f} cm"
         )
         return result
-    searched = None
-    if options is not None:  # planning starts now, while the gripper opens: the arm doesn't stand still for it
-        searched = _BACKGROUND.submit(search, options, alternatives_done)
-    try:
-        progress("grasp", 10.0, "opening")
-        arm.gripper(GRIP_OPEN, timeout_s=GRIP_SETTLE_S, force=GRIP_FORCE, speed=GRIP_SPEED)
-        pace()
-    except BaseException:
-        quit_search.set()
-        if searched is not None:  # a Stop while opening: the search ends first; its outcome unused
-            try:
-                searched.result()
-            except Exception:  # its refusal is not this run's error: the Stop is
-                pass
-        raise
-    progress("approach", 25.0, "view -> pre-grasp, planned")
+    searched = None if options is None else _BACKGROUND.submit(search, options, alternatives_done)
+    pace()
+    progress("approach", 25.0, "view -> pre-grasp, planning")
+    # the fingers go to GRIP_OPEN as the arm sets off for the pre-grasp, not before it: the arm doesn't stand still for
+    # them. The move ends once they have stopped too, so the push starts with them there.
+    fingers = GripperTarget(GRIP_OPEN, force=GRIP_FORCE, speed=GRIP_SPEED)
     if mock_outcome is not None and mock_outcome.step == "approach":
         raise Abort(mock_outcome.message)
     if options is None:  # mock
-        if not arm.go_to_ee_pose(pre, quat, "approach: view -> pre-grasp", **motion):
+        if not arm.go_to_ee_pose(pre, quat, "approach: view -> pre-grasp", gripper=fingers, **motion):
             raise Abort(f"approach: {arm.last_error} -- HOLDING HERE")
     else:
         # a joint goal: a pose goal let cuRobo take another IK solution, and the wrist spun ~180 deg (J5, J7) right
         # before the push (gen_1_5 2026-12-07 plswork). The brim points in order until cuRobo plans one.
-        # the search ran while the gripper opened. Not done: progress, which keeps the orchestrator from ending a quiet
-        # action (120 s)
-        while not wait([searched], timeout=SEARCH_BEAT_S).done:
-            progress("approach", 25.0, "view -> pre-grasp, still planning")
+        # while it plans: progress, which keeps the orchestrator from ending a quiet action (120 s)
+        try:
+            while not wait([searched], timeout=SEARCH_BEAT_S).done:
+                progress("approach", 25.0, "view -> pre-grasp, still planning")
+        except BaseException:  # this grab ended some other way: so does the search, at its next brim point
+            quit_search.set()
+            wait([searched])
+            raise
         o, plan = searched.result()
         try:
             run = arm.execute_joint_trajectory(
                 rammp_arm.JOINTS,
                 zip(plan.t, plan.q, plan.qd, strict=True),
                 speed_scale=float(rammp_arm.GO_TO_SPEED_SCALE),  # as a go_to goal's (arm.go_to_speed_scale)
+                gripper=fingers,
                 **motion,
             )
         except Refused as e:

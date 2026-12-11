@@ -50,7 +50,7 @@ the run starts with the first two steps below and finds the container itself.
    the gripper reaches radially, tilted 10 degrees down. The view and the grasp
    use the same approach yaw, from the container's coarse position. It opens
    the gripper part way (0.35: fully open, the lower finger would reach below the
-   counter), goes into the grasp by the goal's `route` (the node's `default_route` when the goal has none, as
+   counter; before it moves, but on `hybrid` as it sets off for the pre-grasp), goes into the grasp by the goal's `route` (the node's `default_route` when the goal has none, as
    the UI's tap does), closes, and raises:
    - `streamed` (default): one move from the view into the grasp. With the route check
      enabled, the stream follows the accepted joint trajectory on `joint_velocity` using
@@ -83,7 +83,9 @@ the run starts with the first two steps below and finds the container itself.
        or the floor (below) refuses its plan, the other points round the brim are tried (`brim_points`: every 15
        degrees up to 90 either side, nearest the hand first), all of them if need be, with no time limit. Their IK is
        solved in one batch while cuRobo plans the detected point, and one whose push or lift goes under the floor is
-       dropped without asking cuRobo. This runs while the gripper opens. None: it holds at the view.
+       dropped without asking cuRobo. None: it holds at the view, the gripper as it was.
+     - **Fingers.** They go to 0.35 as the arm sets off for the pre-grasp, which ends once they have stopped too. The
+       first 1.5 s of that move is checked over the floor with them where they were as well: wider open they hang lower.
      - **Push.** A streamed straight line into the grasp (`ee_twist`), no turn, the 12 N force stop on: the one leg
        that can touch what cuRobo's world lacks (the container, the counter, a fork holder).
      - **Raise.** Streamed 15 cm straight up with the tool as it gripped (the container stays as it sat; cuRobo's
@@ -296,7 +298,7 @@ In `execute()`:
 - `allow_execute` false (not mock): a "not started" notice with Done, then
   `execution_disabled` (recoverable). Nothing moves.
 - While it runs: a progress panel with **Stop** that names each step as `grab`
-  reports it (home and locate when it finds the container itself, then view, detect, opening, approach,
+  reports it (home and locate when it finds the container itself, then view, detect, opening (not on `hybrid`), approach,
   closing, raise, return).
   Stop cancels the engine's own run, as the orchestrator's cancel does:
   `self.arm` stops the motion in flight and raises `Cancelled`. A "Stopped"
