@@ -173,6 +173,15 @@ PARAMS = {
     # out sideways, not toward the base (gen_1_5 offline model, 2026-11-19: 77 -> ~174 of 195 spots on the table
     # 0.50-0.92 m out, 10 cm right to 50 cm left of the arm). [] = only straight out, as before
     "hand_angles_deg": [-30.0, -15.0, -45.0, 0.0, -60.0, -75.0, -90.0, 15.0],
+    # The map picker with a fixed hand (place_map.look's hand_deg), as grab_container's fixed grasp_around_deg: only
+    # the spots whose stored plan came in with the hand at place_hand_deg (within place_hand_tol_deg) are offered, and
+    # of those only the ones with nothing standing in the container's footprint or in the strip the hand sweeps
+    # coming in (place_map.CORRIDOR_*: 25 x 12 cm). A spot elsewhere says to drive the chair so it comes into range
+    # (the table line-up's place target is in the -30 deg part of the gen_1_5 map). Off: any planned spot, nothing
+    # on the table checked (as before)
+    "place_fixed_hand": False,
+    "place_hand_deg": -30.0,
+    "place_hand_tol_deg": 8.0,
     # the level place searches its hand directions in this many forked processes at once (forked.py; each a copy of
     # the model, none with ROS callbacks to compete with) and asks cuRobo about each in the listed order: the hand
     # picked is the one a search one direction after another picks. 0 = in the node's own process, one after another
@@ -869,6 +878,8 @@ class Capability(CapabilityEngine):
             edge_margin=float(self.cfg["spot_edge_margin"]),
             max_tilt_deg=float(self.cfg["place_map_max_tilt_deg"]),
             whole=True,
+            hand_deg=float(self.cfg["place_hand_deg"]) if self.cfg.get("place_fixed_hand", False) else None,
+            hand_tol_deg=float(self.cfg.get("place_hand_tol_deg", place_map.HAND_TOL_DEG)),
         )
 
     def _place_map(self):

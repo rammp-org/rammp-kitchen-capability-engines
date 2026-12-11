@@ -46,6 +46,20 @@ DIM = 0.35  # brightness of what can't be picked (greyscale)
 OUT_SIZE = (960, 600)  # the overlay picture (w, h)
 # what reading a missing, truncated or foreign map or plan raises
 UNREADABLE = (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile, lzma.LZMAError, pickle.UnpicklingError)
+# The fixed hand (look's `hand_deg`, the node's place_fixed_hand): only the map's spots whose stored plan came in with
+# the hand within HAND_TOL_DEG of it are offered (grab_container's fixed grasp_around_deg, which just works, for the
+# place), and of those only the ones with nothing standing in the hand's way: the container's own footprint, and the
+# strip the hand and the wrist are in low over the table, CORRIDOR_LENGTH_M back from the container's edge along the
+# hand, CORRIDOR_WIDTH_M across (grab_container's free_space.py corridor, but shorter: the place carries level and
+# lowers straight down, so only the hand and the wrist behind the lip come down near the table, ~15 cm; grab's 25 cm
+# is its sweep in along the table). Only what the depth shows standing ON the table counts: the arm hovering over it,
+# people beside it and unseen table (behind something, the camera's blind spot) do not block (2026-12-11 bag: with
+# them, the corridor back toward the arm hit the arm's own wrist on 568 of the ~600 -30 deg spots).
+HAND_TOL_DEG = 8.0
+STANDS_ON_M = 0.05  # something stands on the table when the depth sees it within this of the top (the arm doesn't)
+STANDS_MIN_M = 0.03  # ... and rising at least this far over it (cups, holders: 6-19 cm; the near edge's noise: 1-3 cm)
+CORRIDOR_LENGTH_M = 0.15
+CORRIDOR_WIDTH_M = 0.12
 # the node's parameters a plan depends on (beside go_to_speed_scale): a stored plan runs only with its own
 PLAN_PARAMS = ("tip_past_tool", "pitch_deg", "lower_from", "back_out_back_m", "back_out_up_m")
 
@@ -295,6 +309,8 @@ def look(
     close_m=0.05,
     stride=1,
     whole=False,
+    hand_deg=None,
+    hand_tol_deg=HAND_TOL_DEG,
 ):
     """The pickable spots in one scene-camera frame (spots.Scene, `rgb` set; several, `fused`): the map's spots that
     plan with the table seen under the container's whole footprint plus `edge_margin` (`whole`: inside the table's
@@ -302,7 +318,10 @@ def look(
     (the user picks; the arm's collisions with the chair and its user are the map's and cuRobo's). A namespace:
     `problem` (why nothing can be picked, "" otherwise), `plane`, `tilt_deg`, `table_z` (the camera's table height,
     median over the pickable spots), `pick` (bool per map spot), `clear` (... with bare table seen under it and
-    nothing on it: for a spot that isn't the user's own pick), `K`, `T`, `size`, `rgb`, `depth`, `stamp`."""
+    nothing on it: for a spot that isn't the user's own pick), `K`, `T`, `size`, `rgb`, `depth`, `stamp`.
+    `hand_deg` (deg about vertical in arm_mount, 0 straight ahead, - to the arm's right; None: any): the fixed hand.
+    Then `pick` keeps only spots planned with it whose footprint and approach corridor nothing stands in
+    (`wrong_hand`, `beside`: the spots each took off)."""
     h_img, w_img = scene.depth_m.shape
     view = SimpleNamespace(
         problem="",
@@ -311,6 +330,8 @@ def look(
         table_z=None,
         pick=np.zeros(len(pmap.x), bool),
         clear=np.zeros(len(pmap.x), bool),
+        wrong_hand=np.zeros(len(pmap.x), bool),
+        beside=np.zeros(len(pmap.x), bool),
         K=scene.K,
         T=scene.T,
         size=(w_img, h_img),
@@ -389,8 +410,40 @@ def look(
     tall = (ij >= 0).all(axis=1) & (ij[:, 0] < shape[0]) & (ij[:, 1] < shape[1]) & (h > tol + 0.01) & (h < 0.5)
     stands = np.zeros(shape, bool)
     stands[ij[tall, 0], ij[tall, 1]] = True
+    # the side check's (hand_deg): what rises at least STANDS_MIN_M over the table (the depth's noise at the table's
+    # near edge, closest to the camera, reads 1-3 cm) and reaches down to it (within STANDS_ON_M: it stands on it,
+    # not hovers like the arm)
+    high = np.zeros(shape, bool)
+    up = tall & (h > tol + STANDS_MIN_M)
+    high[ij[up, 0], ij[up, 1]] = True
+    low = np.zeros(shape, bool)
+    reach = tall & (h < tol + STANDS_ON_M)
+    low[ij[reach, 0], ij[reach, 1]] = True
+    low = ndimage.binary_dilation(low, iterations=2)
     empty = ndimage.distance_transform_edt(~stands) > (footprint_r + cell) / cell if stands.any() else ~stands
     view.clear[k] = (bare & empty)[si[k, 0], si[k, 1]]
+    if hand_deg is not None:
+        view.wrong_hand = pmap.ok & ~hand_matches(pmap.hand, hand_deg, hand_tol_deg)
+        # what stands on the table's top only: inside its outline (`table`), and standing up from it, not hovering
+        on_top = ndimage.binary_dilation(high & low, iterations=1) & table
+        # ... not nearer the camera than NEAR_M: its depth there is wrong (2026-12-11: an arc by the table's near
+        # edge, under the image's bottom, read as standing and blocked most corridors back toward the arm)
+        gx, gy = (lo[a] + (np.arange(shape[a]) + 0.5) * cell for a in (0, 1))
+        gx, gy = np.meshgrid(gx, gy, indexing="ij")
+        gz = spots.plane_z(plane, gx, gy)
+        cam = scene.T[:3, 3]
+        on_top &= np.sqrt((gx - cam[0]) ** 2 + (gy - cam[1]) ** 2 + (gz - cam[2]) ** 2) >= NEAR_M
+        view.beside = pick & ~view.wrong_hand & blocked(pmap.x, pmap.y, hand_deg, footprint_r, on_top, lo, cell)
+        n_on, n_hand = int(pick.sum()), int((pick & view.wrong_hand).sum())
+        pick &= ~view.wrong_hand & ~view.beside
+        if n_on and not pick.any():
+            view.n_ok, view.n_on = int(pmap.ok.sum()), 0
+            view.problem = (
+                f"with the hand at its fixed {hand_deg:+.0f} degrees, no spot the camera sees on the table is in reach "
+                f"and clear ({n_hand} need another angle, "
+                f"{int(view.beside.sum())} have something beside them): drive the chair so the spot comes into range"
+            )
+            return view
     view.n_ok, view.n_on = int(pmap.ok.sum()), int(pick.sum())
     if not pick.any():
         view.problem = "the scene camera sees no part of the table where the arm can put the container down"
@@ -406,6 +459,50 @@ def look(
     # each spot by itself too: across a table tilted within max_tilt_deg the height differs by centimetres
     view.pick = pick & (np.abs(spots.plane_z(plane, pmap.x, pmap.y) - expected) <= z_tol)
     return view
+
+
+def hand_of(label) -> float:
+    """A map spot's stored hand in degrees ("-30 deg", "-39 deg (straight out from the base)"), NaN if none."""
+    try:
+        return float(str(label).split()[0])
+    except (IndexError, ValueError):
+        return float("nan")
+
+
+def hand_matches(labels, hand_deg, tol_deg=HAND_TOL_DEG):
+    """Per map spot: its stored hand is within tol_deg of hand_deg."""
+    a = np.array([hand_of(h) for h in np.asarray(labels).ravel()], float)
+    d = np.abs((a - float(hand_deg) + 180.0) % 360.0 - 180.0)
+    return np.isfinite(a) & (d <= tol_deg)
+
+
+def blocked(x, y, hand_deg, footprint_r, stands, lo, cell, length=CORRIDOR_LENGTH_M, width=CORRIDOR_WIDTH_M):
+    """Per spot (x, y, m in arm_mount): something stands (`stands`, the look's top-view grid from `lo` in `cell` m
+    cells) in the container's footprint (`footprint_r`) or in the hand's approach corridor: the strip `length` back
+    from the container's edge along the hand (`hand_deg`), `width` across."""
+    x, y = np.atleast_1d(np.asarray(x, float)), np.atleast_1d(np.asarray(y, float))
+    if not np.asarray(stands).any():
+        return np.zeros(x.shape, bool)
+    a = np.radians(float(hand_deg))
+    ahead, across = np.array([np.cos(a), np.sin(a)]), np.array([-np.sin(a), np.cos(a)])
+    step = cell / 2.0
+    # the footprint's disk and the corridor behind it, as offsets from the spot (m)
+    gx, gy = np.meshgrid(
+        np.arange(-footprint_r, footprint_r + step, step), np.arange(-footprint_r, footprint_r + step, step)
+    )
+    disk = np.stack([gx.ravel(), gy.ravel()], 1)
+    disk = disk[np.hypot(disk[:, 0], disk[:, 1]) <= footprint_r]
+    u = np.arange(footprint_r, footprint_r + length + step / 2, step)
+    v = np.arange(-width / 2.0, width / 2.0 + step / 2, step)
+    uu, vv = np.meshgrid(u, v)
+    strip = -uu.ravel()[:, None] * ahead + vv.ravel()[:, None] * across  # behind the spot: where the hand comes from
+    offsets = np.concatenate([disk, strip])
+    pts = np.stack([x, y], 1)[:, None, :] + offsets[None, :, :]
+    ij = np.floor((pts - np.asarray(lo, float)) / cell).astype(int)
+    inside = (ij[..., 0] >= 0) & (ij[..., 1] >= 0) & (ij[..., 0] < stands.shape[0]) & (ij[..., 1] < stands.shape[1])
+    hit = np.zeros(ij.shape[:2], bool)
+    hit[inside] = stands[ij[..., 0][inside], ij[..., 1][inside]]
+    return hit.any(axis=1)
 
 
 def whole_table(seen):
@@ -750,4 +847,8 @@ def tapped(pmap, view, box, event, snap=None, size=OUT_SIZE):
         return None, "the arm can't reach there"
     if not pmap.ok[j]:
         return None, "the arm can't put the container down there"
+    if getattr(view, "wrong_hand", None) is not None and view.wrong_hand[j]:
+        return None, "the hand can't come in at its fixed angle there: drive the chair so the spot comes into range"
+    if getattr(view, "beside", None) is not None and view.beside[j]:
+        return None, "something stands there or beside it, in the hand's way"
     return None, "that's too near the table's edge"
