@@ -340,6 +340,16 @@ def chained(model, chair, place, up, table_z, speed, tool_speed):
     raise first
 
 
+def further_down(model, chair, descent, by):
+    """The line down `descent` (its tool heights and joints), gone on straight down by `by` m, checked as the rest of it
+    is. Refused if the arm can't."""
+    zs, qs = descent
+    T = model.fk(qs[-1])
+    to = T[:3, 3] - [0.0, 0.0, by]
+    knots = level_path.search_line(model, chair, qs[-1], to, T[:3, :3], level_path.LINE_KNOT_M, "line down", EASY)
+    return np.r_[zs, [model.fk(q)[2, 3] for q in knots]], np.vstack([qs, knots])
+
+
 def hand_below(model, q):
     """How far (m) the lowest part of the hand (the wrist's last link and all past it) is under the tool frame at q."""
     c, body = model.rb.physics_client_id, model.rb.robot_id

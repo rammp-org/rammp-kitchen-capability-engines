@@ -261,8 +261,9 @@ def lower(arm, model, descent, cfg, rec, log):
 # -- Place Mug's lowering -----------------------------------------------------------------------
 
 SMOOTH_S = 0.6  # the lowering's start and stop are smoothed over this
-NEAR_TABLE = 0.03  # m: the hand's last this much above the table is at half speed
-TABLE_STOP = 0.005  # m: the hand is stopped this far above the table (it takes a moment to stop)
+TABLE_STOP = -0.05  # m over the table's height: the hand is stopped here, if it hasn't felt the table by then
+UNDER_TABLE = 0.055  # m: how much further down than the plan's line the lowering goes for that (mug_path.further_down)
+NEAR_TABLE = 0.085  # m: the hand's last this much above where it is stopped is at half speed
 BOTTOM_S = 0.7  # the command at the bottom of its line: this long for the hand to come down after it
 SETTLED_S = 0.4  # on the table: the hand watched for this long before it lets go ...
 SETTLED_M = 0.008  # ... in which it may sink this much: more, and nothing is holding the drink up
@@ -271,9 +272,9 @@ SETTLED_M = 0.008  # ... in which it may sink this much: more, and nothing is ho
 def lower_until_touch(arm, model, descent, cfg, hand_below, rec, log):
     """lower(), for a drink of any size and weight: down `descent` in one motion at cfg["mug_lower_speed"] until the
     table holds the drink up (touch.Touch), pressed there to make sure, then a light hold. Returns the hold's joints.
-    However low the command goes, the hand itself is stopped at the table's height: its lowest part is `hand_below` (m)
-    under the tool. Raises Refused, nothing let go and the arm in position control, if it gets there or to the end of
-    the line untouched, or if anything else ends the lowering."""
+    However low the command goes, the hand itself is stopped 5 cm under the table's height (TABLE_STOP): its lowest part
+    is `hand_below` (m) under the tool. Raises Refused, nothing let go and the arm in position control, if it gets there
+    or to the end of the line untouched, or if anything else ends the lowering."""
     zs, qs = descent
     gains, fast = cfg["gains"], float(cfg["mug_lower_speed"])
     stop_z = cfg["table_z"] + hand_below + TABLE_STOP
@@ -333,7 +334,7 @@ def lower_until_touch(arm, model, descent, cfg, hand_below, rec, log):
     log(
         f"lowering: {(command[0] - command[-1]) * 100:.0f} cm in at most {t[-1]:.1f} s ({fast * 100:g} cm/s) "
         f"until the hand stays while its command goes {feel.behind * 100:g} cm on; never below tool z={stop_z:.3f}, "
-        f"where the hand is at the table"
+        f"where the hand is {-TABLE_STOP * 100:g} cm under the table's height"
     )
     try:
         res = arm.execute_joint_trajectory(
@@ -358,7 +359,7 @@ def lower_until_touch(arm, model, descent, cfg, hand_below, rec, log):
     if state["why"] != "touch" and not (not state["why"] and feel.at_end()):
         stop_here()
         raise Refused(
-            f"STOPPED: the hand came down to the table's height (tool z={state['z']:.3f}, table {cfg['table_z']:.3f}) "
+            f"STOPPED: the hand came down to tool z={state['z']:.3f} (the table's height is {cfg['table_z']:.3f}) "
             "without feeling the drink touch it -- nothing let go"
         )
 

@@ -107,7 +107,7 @@ def lowered(arm, monkeypatch):
         T[2, 3] = q[0]
         return T
 
-    zs = np.linspace(arm.z, TABLE + plan.MIN_TOOL_HEIGHT, 81)
+    zs = np.linspace(arm.z, TABLE + plan.MIN_TOOL_HEIGHT - scope["UNDER_TABLE"], 81)  # (mug_path.further_down)
     qs = np.c_[zs, np.zeros((81, 6))]
     cfg = dict(gains={}, mug_lower_speed=0.04, table_z=TABLE)
     try:
@@ -117,14 +117,14 @@ def lowered(arm, monkeypatch):
     return arm.z, ""
 
 
-@pytest.mark.parametrize("hang", [0.062, 0.08, 0.11, 0.14, 0.17])
+@pytest.mark.parametrize("hang", [0.01, 0.03, 0.045, 0.062, 0.08, 0.11, 0.14, 0.17])  # under 0.056: the old limit
 @pytest.mark.parametrize("weight", [0.0, 3.0, 8.0])
 def test_a_drink_of_any_size_and_weight_is_put_on_the_table(monkeypatch, hang, weight):
     arm = Arm(hang, weight)
     z, refused = lowered(arm, monkeypatch)
     assert not refused
     assert z == pytest.approx(TABLE + hang, abs=1e-3)
-    assert arm.now < 8.0
+    assert arm.now < 11.0
 
 
 @pytest.mark.parametrize("ends", [-8, "raises"])
@@ -136,11 +136,11 @@ def test_an_e_stop_on_the_table_lets_nothing_go(monkeypatch, ends):
 
 @pytest.mark.parametrize("weight", [0.0, 3.0, 8.0])
 @pytest.mark.parametrize("friction", [0.0, 1.5, 3.0])
-def test_it_never_lets_go_over_nothing_nor_goes_under_the_table(monkeypatch, weight, friction):
+def test_it_never_lets_go_over_nothing_nor_goes_under_its_limit(monkeypatch, weight, friction):
     arm = Arm(None, weight, friction=friction)
     z, refused = lowered(arm, monkeypatch)
     assert "nothing let go" in refused and "table's height" in refused
-    assert z >= TABLE + BELOW  # the hand's lowest part
+    assert TABLE + BELOW - 0.055 <= z <= TABLE + BELOW - 0.045  # its lowest part, 5 cm under the table's height
     assert arm.sent[-1][0] == "position"  # and it doesn't sink from there
 
 
@@ -188,3 +188,27 @@ def test_a_lowering_the_driver_fails_is_stopped_and_said_so(monkeypatch, driver)
     _, refused = lowered(arm, monkeypatch)
     assert refused.startswith("STOPPED") and "nothing let go" in refused
     assert arm.sent[-1][0] == "position" or arm.reports_until < np.inf
+
+
+def test_the_line_down_goes_on_as_far_under_the_table_as_the_hand_may_come(monkeypatch):
+    """The touch is read from the command going on past the hand: it must still do so at the hand's new limit."""
+    mug_path = pytest.importorskip("place_container.mug_path")
+    asked = []
+
+    def search(model, chair, q, p_to, R_to, *_):
+        asked.append(p_to)
+        return [q - np.r_[d, np.zeros(6)] for d in (0.01, 0.02, 0.03)]
+
+    def fk(q):
+        T = np.eye(4)
+        T[2, 3] = q[0]
+        return T
+
+    monkeypatch.setattr(mug_path.level_path, "search_line", search)
+    zs = np.array([0.30, 0.25, 0.213])
+    qs = np.c_[zs, np.zeros((3, 6))]
+    z, q = mug_path.further_down(SimpleNamespace(fk=fk), None, (zs, qs), 0.03)
+    np.testing.assert_allclose(asked[0], [0.0, 0.0, 0.183])
+    np.testing.assert_allclose(z, [0.30, 0.25, 0.213, 0.203, 0.193, 0.183])
+    np.testing.assert_allclose(q[:, 0], z)
+    assert len(zs) == 3  # the stored line is left as it was
