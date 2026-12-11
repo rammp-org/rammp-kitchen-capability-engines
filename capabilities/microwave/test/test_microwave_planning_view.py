@@ -246,12 +246,13 @@ def test_a_failure_before_the_grasp_leaves_its_last_frame_up():
     assert view.overlay().message == uv.FAILED[1]
 
 
-def test_it_is_off_unless_asked_for():
+def test_it_is_on_by_default_for_the_open_and_the_close():
     node = (ROOT / "capabilities/microwave/microwave/node.py").read_text()
-    assert '"ui_planning_view": False,' in node
-    assert 'if action_id == "open" and self.cfg.get("ui_planning_view") else None' in node  # an open from the UI
+    assert '"ui_planning_view": True,' in node
+    # a press from the UI: the open's view on the wrist camera, the close's on the scene camera
+    assert 'self._planning_view(ui) if action_id == "open" else self._close_planning_view(ui, params)' in node
     assert node.count("view.end(failed=") == 1
     retry = node.index("ui_text.retry(action_id, str(error), said, arm_error)")
     assert node.index("ui.hide_overlay()  # the failed try's last picture", retry) - retry < 300
     fragment = (ROOT / "capabilities/microwave/rammp-alternative.yaml").read_text()
-    assert "  ui_planning_view: false\n" in fragment
+    assert "  ui_planning_view: true\n" in fragment

@@ -13,7 +13,7 @@ setup(
         (f"share/{package_name}", ["package.xml"]),
         (f"share/{package_name}/launch", [f"launch/{package_name}.launch.py"]),
         (f"share/{package_name}/models", ["models/microwave_handle_seg.pt"]),
-        (f"share/{package_name}/config", ["config/start_placement.json"]),
+        (f"share/{package_name}/config", ["config/start_placement.json", "config/close_placement.json"]),
     ],
     install_requires=["setuptools"],
     zip_safe=True,

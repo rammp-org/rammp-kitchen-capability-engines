@@ -261,3 +261,38 @@ def test_run_goes_home_only_after_a_finished_push_open(
     assert arm.sent == (["opened", DOOR_IN_WORLD, od.HOME_PRESET, []] if goes_home else [])
     assert od.RETURNED_HOME is (True if goes_home else None)
     assert Log.last.events["open"]["returned_home"] is od.RETURNED_HOME
+
+
+class RefusingArm(HomeArm):
+    """go_to_preset's goal refused outright (the driver's "no joint state measured yet", 12-10 22:53) `refusals`
+    times, then reached."""
+
+    def __init__(self, refusals):
+        super().__init__()
+        self.refusals = refusals
+
+    def go_to_preset(self, name):
+        self.sent.append(name)
+        if self.refusals:
+            self.refusals -= 1
+            self.last_error = f"RammpArm: go_to_preset {name}: goal REJECTED -- nothing moved"
+            return False
+        self.last_error = ""
+        return True
+
+
+@pytest.mark.parametrize("refusals", [1, 2, 3])
+def test_a_home_goal_the_driver_refused_is_asked_again(door_file, monkeypatch, refusals):
+    monkeypatch.setattr(od.time, "sleep", lambda s: None)
+    arm = RefusingArm(refusals)
+    reached = refusals <= od.HOME_RETRIES
+    assert od.return_home(arm) is reached
+    assert arm.sent.count(od.HOME_PRESET) == min(refusals, od.HOME_RETRIES) + 1
+    assert arm.sent[-1] == []  # the door's boxes cleared after the last try
+
+
+def test_a_home_plan_that_failed_is_not_asked_again(door_file, monkeypatch):
+    monkeypatch.setattr(od.time, "sleep", lambda s: None)
+    arm = HomeArm(reached=False)  # PLANNING_FAILED: cuRobo found no way, asking again would find none either
+    assert od.return_home(arm) is False
+    assert arm.sent.count(od.HOME_PRESET) == 1
