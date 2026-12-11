@@ -35,6 +35,8 @@ RUN mkdir -p src && tar -xzf /tmp/curobo.tar.gz -C src --strip-components=1 --wi
 
 COPY capability_engine/ src/capability_engine/
 COPY shared/capability_ui/ src/capability_ui/
+# door_common: only its contact module (the driver's contact thresholds while the user pushes the door)
+COPY shared/door_common/ src/door_common/
 COPY capabilities/manual_close/ src/manual_close/
 
 # /module_ws is an overlay on the base's /ros2_ws (the RAMMP interfaces); the
