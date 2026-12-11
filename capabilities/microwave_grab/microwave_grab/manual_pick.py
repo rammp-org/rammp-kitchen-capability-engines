@@ -82,6 +82,7 @@ def pick_close(arm, model, cfg, execute, ctx, log):
         return {"executed": False, "off_deg": round(off, 1)}
     ctx.progress("close", 0.3, pausable=False)
     pos = take_out.close_on_brim(arm, log)
+    getattr(ctx, "hand_closed", lambda: None)()  # the node's ctx tells the world state the hand holds it (_HandCtx)
     ctx.checkpoint()
     if line is not None:
         ctx.progress("lift", 0.7, pausable=False)

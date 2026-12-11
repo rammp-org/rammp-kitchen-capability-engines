@@ -7,6 +7,7 @@ methods are loaded through `ast`.
 
 import ast
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -25,11 +26,11 @@ def load(methods, **scope):
 
 class Ctx:
     def __init__(self):
-        self.writes = []
+        self.writes, self.taken = [], True
 
     def write_world_state(self, **updates):
         self.writes.append(updates)
-        return True
+        return self.taken
 
 
 @pytest.mark.parametrize("orchestrated, writes", [(True, [EMPTY]), (False, [])])
@@ -70,3 +71,11 @@ def test_the_real_place_clears_holding_right_after_letting_go():
     source = NODE.read_text()
     at = source.index("lower.let_go(self.arm, rec, log)")
     assert source[at:].split("\n")[1].strip() == "self._hand_empty(ctx)"
+
+
+def test_a_write_the_orchestrator_refuses_is_logged():
+    node, ctx, warnings = load({"_hand_empty"})(), Ctx(), []
+    node.orchestrated, ctx.taken = True, False
+    node.get_logger = lambda: SimpleNamespace(warning=warnings.append)
+    node._hand_empty(ctx)
+    assert ctx.writes == [EMPTY] and len(warnings) == 1 and "gripper.holding" in warnings[0]

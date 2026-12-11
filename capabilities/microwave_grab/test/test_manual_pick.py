@@ -86,6 +86,17 @@ def test_the_close_closes_then_lifts(fakes):
     assert out["lift_m"] == 0.024
 
 
+def test_the_close_tells_the_node_the_hand_holds_it_with_or_without_a_lift(fakes):
+    """The node's ctx writes the world state's gripper.holding from this call: with manual_pick_lift_m 0 no lift
+    phase follows the close to write it from."""
+    _, model = fakes
+    for lift in (0.0, 0.024):
+        told, c = [], ctx()
+        c.hand_closed = lambda told=told: told.append("held")
+        mp.pick_close(Arm(POSE), model, {**CFG, "manual_pick_lift_m": lift}, True, c, print)
+        assert told == ["held"]
+
+
 def test_the_close_refuses_off_the_pick_pose(fakes):
     _, model = fakes
     arm = Arm(np.asarray(POSE) + np.radians([0, 0, 0, 10, 0, 0, 0]))

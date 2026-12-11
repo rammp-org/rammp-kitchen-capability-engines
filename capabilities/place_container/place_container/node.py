@@ -1496,8 +1496,11 @@ class Capability(CapabilityEngine):
         further grab while it is set; box_opening refuses on it too). Written here, not at the end: a run that
         stops or is cancelled on its way back has still let go, and the base class takes no world-state write once
         the action is cancelled."""
-        if self.orchestrated:
-            ctx.write_world_state(gripper={"holding": None})
+        if self.orchestrated and not ctx.write_world_state(gripper={"holding": None}):
+            self.get_logger().warning(
+                "the world state did not take gripper.holding = None: the next grab stays refused until the "
+                "gripper's record is cleared (go_home's Open gripper)"
+            )
 
     def _act(self, action_id, params, ctx):
         execute = bool(params.get("execute", False)) and self.cfg["allow_execute"]
