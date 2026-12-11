@@ -417,14 +417,6 @@ def test_home_isnt_in_the_blend_when_neither_way_there_can_be_planned(door_sim, 
     assert _push_blend_run(monkeypatch, blended, no_plan_to=[(0, 27), (view, 27)]) == (["blend"], 2)
 
 
-def test_nothing_runs_when_only_the_way_home_is_wanted_and_there_is_none(door_sim, monkeypatch):
-    blended = Plan(True, "ok", q=np.zeros((4, 7)), corner_m=np.array([0.02, 0.02]))
-    view = round(microwave_open.VIEW_JOINTS_DEG[0])
-    none = [(0, 27), (view, 27)]
-    assert _push_blend_run(monkeypatch, blended, no_plan_to=none, only_home=True) == ([], None)
-    assert _push_blend_run(monkeypatch, blended, only_home=True) == (["blend"], 3)
-
-
 def test_home_isnt_in_the_blend_without_the_door_in_curobos_world(door_sim, monkeypatch):
     blended = Plan(True, "ok", q=np.zeros((4, 7)), corner_m=np.array([0.02]))
     assert _push_blend_run(monkeypatch, blended, door_in_world=False) == (["blend"], 2)
@@ -459,14 +451,10 @@ def test_a_blend_under_the_floor_isnt_run(door_sim, monkeypatch):
     assert _push_blend_run(monkeypatch, blended)[0] == ["over", "down", "home"]
 
 
-@pytest.mark.parametrize("home_from_the_door", [True, False])
-def test_the_push_opens_free_moves_blend_in_position_control_round_the_push(
-    door_sim, monkeypatch, home_from_the_door
-):
+def test_the_push_opens_free_moves_blend_in_position_control_round_the_push(door_sim, monkeypatch):
     """Off the handle and the push exactly, under the grasp's gains; the way in and the way back to
     home a blend each without them, the door said to be open after the push. The way back is off
-    the door and straight home (12-08, the user); up and back over the door first only where
-    there is no way home from behind it."""
+    the door and straight home, never up and back over the door (12-08, 12-10, the user)."""
     ran = []
 
     class Arm:
@@ -484,8 +472,8 @@ def test_the_push_opens_free_moves_blend_in_position_control_round_the_push(
     monkeypatch.setattr(
         microwave_open,
         "_run_push_blended",
-        lambda ai, P, plans, labels, speeds, held, home=False, ahead=None, only_home=False: (
-            ran.append((labels, speeds, held, home)) or home_from_the_door or not only_home
+        lambda ai, P, plans, labels, speeds, held, home=False, ahead=None: (
+            ran.append((labels, speeds, held, home)) or True
         ),
     )
     monkeypatch.setattr(microwave_open, "save_door_geometry", lambda **kw: None)
@@ -507,7 +495,6 @@ def test_the_push_opens_free_moves_blend_in_position_control_round_the_push(
         ("push open", push_speed, held),
         "opened",
         (("back off the door",), {}, None, True),
-        *([] if home_from_the_door else [(microwave_open.PUSH_BLENDED[1], {}, None, True)]),
     ]
 
 
@@ -563,12 +550,16 @@ def _way_in_run(monkeypatch, blended, back_off=lambda: None):
 def test_the_way_ins_blend_is_asked_while_the_hand_backs_off_the_handle(door_sim, monkeypatch):
     blended = Plan(True, "ok", q=np.zeros((4, 7)), corner_m=np.array([0.03, 0.03]))
     ran, radii = _way_in_run(monkeypatch, blended)
-    assert ran == ["blend asked", "back off the handle", "blend run", "push open"] + [
+    # with no home joints the way back is the one move off the door: run as checked, no blend asked
+    assert ran == [
         "blend asked",
+        "back off the handle",
         "blend run",
+        "push open",
+        "back off the door",
     ]
-    # the way in at its own radius, asked once; the way back at PUSH_BLEND_M
-    assert radii == [[microwave_open.PUSH_OVER_BLEND_M] * 2, [microwave_open.PUSH_BLEND_M] * 2]
+    # the way in at its own radius, asked once
+    assert radii == [[microwave_open.PUSH_OVER_BLEND_M] * 2]
 
 
 def test_a_way_in_the_planner_wont_blend_runs_move_by_move(door_sim, monkeypatch):
@@ -717,7 +708,9 @@ def test_the_push_open_goes_back_on_the_joints_it_came_by(door_sim, monkeypatch)
     ee = np.concatenate(sim.tool_pose(scene, rb, q))
     P, plans, why = microwave_open._plan_push_open(None, door, ee, q)
     by = dict(plans)
-    assert why is None and len(asked) == 5 and len(plans) == 8  # the three back moves aren't asked
+    assert (
+        why is None and len(asked) == 5 and len(plans) == 6
+    )  # the move back off the door isn't asked
     for back, there in microwave_open.PUSH_RETRACES.items():
         np.testing.assert_array_equal(by[back].q, by[there].q[::-1])
         np.testing.assert_array_equal(by[back].qd, -by[there].qd[::-1])
@@ -895,15 +888,15 @@ def test_plans_made_for_a_handle_further_in_arent_kept(door_sim, monkeypatch):
 
 
 def test_a_way_back_that_swings_a_joint_wide_is_asked_of_curobo(door_sim, monkeypatch):
-    """There, 0 -> -30 -> +20 deg is 10 past a straight move; back, it is 30: its own plan is
-    asked."""
+    """There (the push), 0 -> -30 -> +20 deg is 10 past a straight move; back, it is 30: its own
+    plan is asked."""
     scene, rb = door_sim
     asked = []
 
     def plan(ai, start, *a):
         asked.append(1)
         pl = _ramp(start, len(asked))
-        if len(asked) == 3:  # 'over the door'
+        if len(asked) == 5:  # 'push open'
             pl.q[:, 0] = start[0] + np.radians([0.0, -30.0, 20.0])
         return pl, ""
 
@@ -912,7 +905,7 @@ def test_a_way_back_that_swings_a_joint_wide_is_asked_of_curobo(door_sim, monkey
     door = {**MICROWAVE_DOOR, "door_open_deg": 50.0}
     ee = np.concatenate(sim.tool_pose(scene, rb, q))
     _, plans, why = microwave_open._plan_push_open(None, door, ee, q)
-    assert why is None and len(plans) == 8 and len(asked) == 6  # 'back over the door' asked afresh
+    assert why is None and len(plans) == 6 and len(asked) == 6  # 'back off the door' asked afresh
 
 
 class _Check(open_door.AfterSwing):

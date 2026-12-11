@@ -1,0 +1,189 @@
+{
+  "cfg": {
+    "door_depth_m": 0.10668,
+    "door_hinge_side": "left",
+    "door_open_deg": 180.0,
+    "door_pin_behind_face_m": 0.019,
+    "door_slab_m": 0.0445,
+    "door_width_m": 0.4477,
+    "grab_can_depth_m": 0.015,
+    "grab_can_height_frac": 0.6,
+    "grab_can_lateral_m": 0.0,
+    "grab_can_scene_offset_m": [
+      0.0,
+      -0.023,
+      -0.021
+    ],
+    "obstacle_body_depth_m": 0.44830000000000003,
+    "obstacle_cabinet_front_m": 0.0545,
+    "obstacle_cabinet_gap_m": 0.0318,
+    "obstacle_cabinet_top_m": 0.06,
+    "obstacle_cabinet_wall_m": 0.0476,
+    "obstacle_wall_m": 0.04
+  },
+  "front": {
+    "R": [
+      [
+        0.0,
+        0.0,
+        1.0
+      ],
+      [
+        -1.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        -1.0,
+        0.0
+      ]
+    ],
+    "depth": 0.3683,
+    "height": 0.8262,
+    "normal": [
+      1.0,
+      0.0,
+      0.0
+    ],
+    "origin": [
+      0.7963879359407603,
+      0.010270100465011908,
+      0.29296678343049304
+    ],
+    "width": 0.5755513691030129
+  },
+  "items": [
+    {
+      "bottom": -0.0538,
+      "box": [
+        322.0,
+        148.0,
+        352.0,
+        200.0
+      ],
+      "center": [
+        1.0475,
+        0.0393,
+        0.2967
+      ],
+      "cls": "can",
+      "depth": 0.2181,
+      "height": 0.0037,
+      "item_id": "can_1",
+      "lateral": 0.029,
+      "score": 0.9336,
+      "size": [
+        0.066,
+        0.066,
+        0.115
+      ],
+      "stamp_ns": 1796830851976306775
+    },
+    {
+      "bottom": -0.3748,
+      "box": [
+        388.0,
+        260.0,
+        422.0,
+        322.0
+      ],
+      "center": [
+        0.998,
+        -0.1281,
+        -0.0203
+      ],
+      "cls": "cup",
+      "depth": 0.1749,
+      "height": -0.3133,
+      "item_id": "cup_1",
+      "lateral": -0.1384,
+      "score": 0.9141,
+      "size": [
+        0.0534,
+        0.0534,
+        0.123
+      ],
+      "stamp_ns": 1796830851976306775
+    },
+    {
+      "bottom": 0.1408,
+      "box": [
+        308.0,
+        96.5,
+        352.0,
+        114.0
+      ],
+      "center": [
+        1.0887,
+        0.0575,
+        0.4458
+      ],
+      "cls": "food container",
+      "depth": 0.2536,
+      "height": 0.1528,
+      "item_id": "food_container_1",
+      "lateral": 0.0473,
+      "score": 0.668,
+      "size": [
+        0.0774,
+        0.0774,
+        0.0241
+      ],
+      "stamp_ns": 1796830851976306775
+    },
+    {
+      "bottom": 0.0973,
+      "box": [
+        404.0,
+        72.0,
+        444.0,
+        139.0
+      ],
+      "center": [
+        1.0348,
+        -0.1511,
+        0.448
+      ],
+      "cls": "cup",
+      "depth": 0.212,
+      "height": 0.155,
+      "item_id": "cup_2",
+      "lateral": -0.1614,
+      "score": 0.6484,
+      "size": [
+        0.0528,
+        0.0528,
+        0.1154
+      ],
+      "stamp_ns": 1796830851976306775
+    },
+    {
+      "bottom": 0.0728,
+      "box": [
+        368.0,
+        72.0,
+        442.0,
+        144.0
+      ],
+      "center": [
+        1.0735,
+        -0.1094,
+        0.423
+      ],
+      "cls": "cup",
+      "depth": 0.2155,
+      "height": 0.1301,
+      "item_id": "cup_3",
+      "lateral": -0.1197,
+      "score": 0.5195,
+      "size": [
+        0.1232,
+        0.1232,
+        0.1146
+      ],
+      "stamp_ns": 1796830851976306775
+    }
+  ],
+  "source": "snorlax 2026-12-09 15:40:54 run 27, /tmp/fpm_model/20261209-154054.json: the front, the items and the scan's cfg"
+}

@@ -44,16 +44,16 @@ On the bench (rammp_arm.RammpArm, no node):
    door); over to above the inside of the door, the hand held (HOLD_FIXED); down until the tool is at the door top,
    PUSH_BEHIND_DOOR_M behind its inner face at the handle; push toward the hinge until PUSH_HINGE_SHORT_M short of
    level with it, opening the door past 90 deg (saved as _pushed_open_deg); then back off the door and straight
-   home (back the way it came first, _back_legs, only where cuRobo has no way home from behind the door). From
-   up-and-back to inside the door is ONE blended motion, and the way back to home another
-   (PUSH_BLENDED, self.arm.blend through the checked plans), both in position control; the move off the handle and
-   the push run under GRASPED_GAINS. cuRobo is trusted with its moves (11-02) -- not
+   home, never back up and over the door (12-10, the user). From up-and-back to inside the door is ONE blended
+   motion, and the way back to home another (PUSH_BLENDED, self.arm.blend through the checked plans), both in
+   position control; the move off the handle and the push run under GRASPED_GAINS. cuRobo is trusted with its moves
+   (11-02) -- not
    sim-gated, and its world has no door: it is asked for each (plan_to_pose, nothing moves) from the planned swing's
    end before the grasp, and again from the real one before letting go.
 5. Home (return_home), after the push-open: the driver's `home` preset (go_to_preset), the open door and the
    microwave's body in cuRobo's world for that move. The way back from the door already ends there when the robot's
-   arm_presets.yaml gave its joints (HOME_JOINTS); else it goes from over the door. Not reached, the open is still
-   done: the result says so (returned_home) and the arm holds.
+   arm_presets.yaml gave its joints (HOME_JOINTS); else it goes from where the hand backed off the door. Not
+   reached, the open is still done: the result says so (returned_home) and the arm holds.
 
 `--release` (separate run, after the swing; instead of the push-open): open the gripper, then ONE blended cuRobo
 motion: back straight off the handle, toward the base to clear the door's free edge, on to `PARK_JOINTS`
@@ -322,20 +322,12 @@ def _push_legs(P):
 
 
 def _back_legs(P):
-    """After the push, back the way it came (as _push_legs, reversed): off the door to where the push started, up,
-    back over the door to up-and-back -- the hand held pointing down -- so the arm can go home from there."""
-    return (
-        ("back off the door", P.inside, HOLD_FIXED),
-        ("back up", P.above, HOLD_FIXED),
-        ("back over the door", P.up_back, HOLD_FIXED),
-    )
+    """After the push, off the door to where the push started -- the hand held pointing down -- and home from there.
+    12-10, the user: no more back up and back over the door after it (two moves up and over on the robot)."""
+    return (("back off the door", P.inside, HOLD_FIXED),)
 
 
-PUSH_RETRACES = {
-    "back off the door": "push open",
-    "back up": "down inside the door",
-    "back over the door": "over the door",
-}
+PUSH_RETRACES = {"back off the door": "push open"}
 # _back_legs' moves end where these began: each is that checked plan run backwards, not asked of cuRobo again (12-08:
 # three of the eight plans the arm waits for before the grasp). {}: every move asked
 
@@ -1170,7 +1162,7 @@ def _pose_move(ai, pos, quat, label, hold, speed=None, held=False, keep_shape=Tr
 # J6 ran 3-5 deg past each fast turn on the way back
 PUSH_BLENDED = (
     ("up and back", "over the door", "down inside the door"),
-    ("back off the door", "back up", "back over the door"),
+    ("back off the door",),
 )
 PUSH_BLEND = True  # False: PUSH_BLENDED's moves one by one as their checked plans, a stop between them
 PUSH_OVER_SPEED_SCALE = 0.6  # the way in (up, over, down inside the door) at this x the free moves' speed (12-08,
@@ -1182,7 +1174,7 @@ PUSH_OVER_BLEND_M = 0.03  # ... passing its two corners this close, not PUSH_BLE
 HOME_PRESET = "home"  # the open ends at this preset of the driver's (return_home), where the other tasks end
 HOME_JOINTS = None  # ... its joints (rad), read by the node from the robot's arm_presets.yaml: the way back from the
 #   door goes on to them in the same blended motion (12-08, the user: straight home, not stopping at the view pose).
-#   None: the way back ends over the door and return_home's go_to_preset takes it from there
+#   None: the way back ends off the door and return_home's go_to_preset takes it from there
 RETURNED_HOME = None  # whether the last open ended at HOME_PRESET, or None: it didn't get as far as going there
 
 
@@ -1301,7 +1293,7 @@ def _blend_ahead(ai, P, plans, labels, speeds, blend_m):
     return wait
 
 
-def _run_push_blended(ai, P, plans, labels, speeds, held, home=False, ahead=None, only_home=False):
+def _run_push_blended(ai, P, plans, labels, speeds, held, home=False, ahead=None):
     """The checked plans `labels` (in order) as ONE motion: self.arm.blend joins them (one planner call), each leg at
     its own speed (`speeds` {label: speed_scale}) and keeping the hold it was planned with, passing each junction
     within PUSH_BLEND_M; `home` (with HOME_JOINTS): the way home (_way_home) after them, in the same motion. `ahead`
@@ -1309,8 +1301,7 @@ def _run_push_blended(ai, P, plans, labels, speeds, held, home=False, ahead=None
     ran. The blend's corners are collision-checked by the planner; the result runs exactly. If it can't be blended
     (PUSH_BLEND off, the arm not at the first plan's start, no blend, a blend under the floor), the plans run one by
     one, the way home's too while the arm is at their start (PUSH_AT_START_DEG). Where the way home can't be planned
-    or isn't run, it is left to return_home's go_to_preset -- or, with `only_home`, nothing moves and False is
-    returned where there is no way home from these plans' end. 12-03: blending through every 4th checked waypoint had
+    or isn't run, it is left to return_home's go_to_preset. 12-03: blending through every 4th checked waypoint had
     the driver plan 27 legs, each at cuRobo's minimum duration (over, down and push 39 s). Returns True; raises
     Refused."""
     by = dict(plans)
@@ -1330,12 +1321,10 @@ def _run_push_blended(ai, P, plans, labels, speeds, held, home=False, ahead=None
             radius.append(PUSH_BLEND_M)
         if way:
             name += f", to '{HOME_PRESET}'"
-        elif not only_home:
-            say(f"push-open: to '{HOME_PRESET}': {home_why} -- left to go_to_preset")
         else:
-            say(f"push-open: no way to '{HOME_PRESET}' straight from {labels[-1]} ({home_why})")
-    if only_home and not way:
-        return False
+            say(f"push-open: to '{HOME_PRESET}': {home_why} -- left to go_to_preset")
+    if not why and len(legs) == 1:
+        why = "one move, nothing to blend"
     if not why:
         off = _settled_off(ai, np.asarray(legs[0].q, dtype=float)[0])
         why = f"the arm is {off:.1f} deg from the first plan's start" if off > PUSH_AT_START_DEG else ""
@@ -1365,9 +1354,8 @@ def _run_push_plans(ai, P, plans, gains, on_release, on_pushed=None):
     inside it, at PUSH_OVER_SPEED_SCALE, its blend asked of the planner while the hand backs off the handle (12-08,
     the user: less waiting), the gripper closing meanwhile (a narrower hand round the door: closed ~1 s into the up
     and back, 12-08) --, the push (exact, GRASPED_GAINS, at its own speed), then, in position control, back off the
-    door and, with HOME_JOINTS, straight on home; where there is no way home from there, PUSH_BLENDED's second
-    motion -- back off the door, up, back over it -- and home from there. Saves the door's new opening and calls
-    `on_pushed()` once the door is pushed, before the way back; returns True."""
+    door and, with HOME_JOINTS, straight on home (no way home from there: return_home's go_to_preset). Saves the
+    door's new opening and calls `on_pushed()` once the door is pushed, before the way back; returns True."""
     by = dict(plans)
     held = shared.GRASPED_GAINS if gains is not None else None
     push_speed = rammp_arm.GO_TO_SPEED_SCALE * PUSH_OPEN_SPEED_SCALE
@@ -1398,10 +1386,8 @@ def _run_push_plans(ai, P, plans, gains, on_release, on_pushed=None):
     say(f"door file: open {_pushed_open_deg(P):.0f} deg after the push (taken, not measured)")
     if on_pushed is not None:
         on_pushed()
-    # 12-08, the user: back off the door and straight home, not up and back over the door first -- where cuRobo has a
-    # way home from there; else back the way it came, then home
-    if not _run_push_blended(ai, P, plans, PUSH_BLENDED[1][:1], {}, None, home=True, only_home=True):
-        _run_push_blended(ai, P, plans, PUSH_BLENDED[1], {}, None, home=True)
+    # 12-08 / 12-10, the user: back off the door and straight home, never up and back over the door first
+    _run_push_blended(ai, P, plans, PUSH_BLENDED[1], {}, None, home=True)
     return True
 
 
@@ -1470,7 +1456,7 @@ def push_open(ai, execute, on_release=None, on_pushed=None):
     elif not ai.go_to_ee_poses(targets, "push-open: over, down, push", **go_to):
         why = getattr(ai, "last_error", "")
         raise Refused(f"push-open: over, down, push stopped ({why}) -- the arm holds where it is.")
-    # back the way it came, off the door and over it, so the arm can go home from there
+    # off the door, then home (return_home) from there
     back = _back_legs(P)
     if hasattr(ai, "execute_joint_trajectory") and hasattr(ai, "raw_joints"):  # one checked move per leg (11-10)
         ok, why, unmoved = False, "", True

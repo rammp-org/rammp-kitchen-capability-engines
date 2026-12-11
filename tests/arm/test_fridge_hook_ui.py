@@ -141,7 +141,9 @@ def engine(*outcomes, mock=False, allow_execute=True):
     cap = object.__new__(fridge_node.Capability)
     log = Log()
     cap.get_logger = lambda: log
-    cap.log, cap.mock, cap.cfg, cap.calls = log, mock, {"allow_execute": allow_execute}, []
+    # the close's floor box (on by default) has its own tests: here the close goes straight on
+    cap.log, cap.mock, cap.calls = log, mock, []
+    cap.cfg = {"allow_execute": allow_execute, "ui_close_line_up": False}
     cap.gripper = 0.004  # what the gripper reads at a close's press: an open, empty hand (11-11)
     cap.arm = types.SimpleNamespace(
         gripper_state=lambda: types.SimpleNamespace(position=cap.gripper)
@@ -163,7 +165,8 @@ def engine(*outcomes, mock=False, allow_execute=True):
         return out
 
     cap._execute = _execute
-    cap._close_base = lambda params, ctx: _execute("close_base", params, ctx)  # the close button
+    # the close button
+    cap._close_base = lambda params, ctx, scene=None, taps=None: _execute("close_base", params, ctx)
     return cap
 
 
@@ -233,16 +236,24 @@ def stopped_while_moving(ctx):
 OK = {"executed": True, "note": ""}
 START_CALL = ("go_to_start", {"execute": True, "speed": 1.0})
 OPEN_CALL = ("open", {"execute": True, "speed": 0.7})
-# the close button runs close_base, which reads the gripper (holding: its level close)
+# the close button runs close_base, always the empty-hand close
 CLOSE_CALL = ("close_base", {"execute": True})
 SEATED = {"executed": True, "why": "contact"}
 HOLDING = 0.965  # the gripper's reading holding the container (11-11)
 
 
-def test_the_ui_is_offered_only_its_buttons(_fridge_node):
+@pytest.mark.parametrize("opened", [None, True, False])
+def test_the_ui_is_offered_only_its_buttons_always_available(_fridge_node, opened):
     cap = engine()
-    offered = {a.action_id for a in cap.availability("fridge_1", {})}
-    assert offered == {"open_door", "close_door"}
+    record = (
+        {"perception_class": "fridge"}
+        if opened is None
+        else {"perception_class": "fridge", "opened": opened}
+    )
+    for world in ({}, {"objects": {"fridge_1": record}}):
+        offered = cap.availability("fridge_1", world)
+        assert {a.action_id for a in offered} == {"open_door", "close_door"}
+        assert all(a.available is not False and not getattr(a, "reason", "") for a in offered)
 
 
 def test_close_base_action_schema(_fridge_node):
@@ -320,19 +331,20 @@ def test_stop_while_the_arm_moves_cancels_the_run_and_says_stopped(clock):
     assert clock.t < 1.0  # ended at Done
 
 
-def test_holding_the_container_the_close_button_runs_close_bases_level_close(clock):
+def test_holding_the_container_the_close_button_still_runs_the_empty_hand_close(clock):
     cap, ctx = engine(SEATED), Ctx(clock, ["done"])
     cap.gripper = HOLDING
-    assert press(cap, "close_door", ctx) == SEATED  # close_base reads the same gripper
+    cap.world_state_snapshot = {"gripper": {"holding": "tupperware_1"}}  # neither is read
+    assert press(cap, "close_door", ctx) == SEATED
     assert cap.calls == [CLOSE_CALL]  # never the flick (`close`): a direct goal only
-    assert messages(ctx) == [fridge_node.UI_MOVING_HOLDING["close_base"], "Fridge door closed."]
+    assert messages(ctx) == [fridge_node.UI_MOVING["close_base"], "Fridge door closed."]
 
 
 def test_an_empty_hand_the_close_button_runs_close_base(clock):
     cap, ctx = engine(), Ctx(clock, ["done"])
     result = {"executed": True, "why": "contact"}
     based = []
-    cap._close_base = lambda params, ctx_: based.append(params) or result
+    cap._close_base = lambda params, ctx_, scene=None, taps=None: based.append(params) or result
     assert press(cap, "close_door", ctx) == result
     assert based == [{"execute": True}] and cap.calls == []
     assert messages(ctx) == [fridge_node.UI_MOVING["close_base"], "Fridge door closed."]

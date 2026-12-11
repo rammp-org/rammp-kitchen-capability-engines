@@ -90,11 +90,17 @@ BACK_OFF_M = 0.06  # on contact (or the line's end) the hand backs this far off 
 # straight off first did not avoid it (the joint path home crosses the handle). So the hand first backs straight off
 # the door to HOME_CLEAR_M, then the shut door with its handle (shut_door_box: out to HANDLE_OUT_M off the front) is in
 # the planner for the move home. HANDLE_OUT_M: world.HANDLE_PROTRUSION_M (8.9 cm) + 1 cm (this module imports none of
-# the package's). HOME_CLEAR_M (the tool point off the door, along the push's line) leaves room for the fingertips
+# the package's). HOME_CLEAR_M: the tool point this far out from the cabinet front, along its normal, before the move
+# home (_go_home), measured from the box itself, not from where the push ended. It leaves room for the fingertips
 # (4.1 cm past the tool point), the planner's 2 cm padding and its spheres: at + 4 cm the twin's planner refused the
-# move home, the start colliding with the box (12-10, 3 of 3 empty closes)
+# move home, the start colliding with the box (12-10, 3 of 3 empty closes); at + 10 cm along the push's slanted line
+# the robot's refused it, the start 11 mm in the box (12-10 10 pm). The microwave's close backs off to 12 cm off its
+# door for the same refusal (its BACK_OFF_M, 12-09).
 HANDLE_OUT_M = 3.5 * 0.0254 + 0.01
-HOME_CLEAR_M = HANDLE_OUT_M + 0.10
+HOME_CLEAR_M = HANDLE_OUT_M + 0.14
+HOME_BACK_MAX_M = 0.30  # the straight back-off before the move home goes at most this far
+HOME_BACK_STEP_M = 0.05  # a start still deep in the box: the hand backs this much further, then home again
+HOME_TRIES = 4  # the move home asked this many times round the shut door, then once without it (_go_home)
 SHUT_BOX_IN_M = 0.03  # the shut door's box reaches this far behind the cabinet front (the door, not the bins)
 V_BACK = 0.08  # m/s, that back-off
 # Holding the container, contact (hold_force_n) counts only within this of the seat: the container's first touch on the
@@ -102,6 +108,15 @@ V_BACK = 0.08  # m/s, that back-off
 # for one; the force stop still guards the whole line.
 HOLD_CONTACT_WITHIN_M = 0.15
 HOLD_MAX_S = 8.0  # the hand holds its room position after contact at most this long (the base finishing its ramp)
+# The push's ends on the seated door: the hand met it (contact) or its line ran out past the seat (line end). A force
+# stop, or a stall (no progress), with the hand's furthest point along the line within SEATED_WITHIN_M of the seat
+# counts as well: the hand got to where the shut door is. Tight on purpose: the empty hand's line goes to the shut
+# door's plane, and the twin's empty closes that shut the door met it ~5-16 cm short of that seat (12-10, their end
+# gaps less the 6 cm back-off), so a wider window would call a door still ~20 deg open shut. A force stop or a
+# stall further out stays a failure, as before.
+SEATED_ENDS = ("contact", "line end")
+SEATED_NEAR = ("force", "no progress")
+SEATED_WITHIN_M = 0.03
 SETTLE_S = 0.5  # zero joint velocities on the impedance before the line is anchored
 
 DT = 0.01  # the loop's period; the controller steps by the time each tick actually took (12-08: 48 Hz), up to DT_MAX
@@ -491,19 +506,20 @@ HOLD_HANDLE_CLEAR_M = 0.03
 HOLD_HANDLE_RAISE_M = 0.01  # the raise goes this far past the clearance: the push starts at the IK's pose, mm off
 
 
-def shut_door_box(door, close=None):
+def shut_door_box(door, close=None, back_m=0.0):
     """The shut door with its handle as a box of cuRobo's world (arm_mount): along the cabinet front from the hinge to
     the free edge, from SHUT_BOX_IN_M behind the front plane to HANDLE_OUT_M in front of it, over the height the look
     saw. Wherever the handle is on the door, it is inside. `door` is the look's, in the mount where the push started;
     with the push's `close`, the box is moved into the mount where the base is now (it drove during the push: 13 cm at
-    the twin's park 039, which left a box built in the look's frame 13 cm behind the handle)."""
+    the twin's park 039, which left a box built in the look's frame 13 cm behind the handle). `back_m`: the box slid
+    this far into the fridge (the move home's retry, _go_home)."""
     shut = np.asarray(door["shut"], float)[:2]
     shut = shut / np.linalg.norm(shut)
     out = np.asarray(door["front_n"], float)[:2]
     out = out / np.linalg.norm(out)  # the cabinet front's outward normal, toward the chair
     hinge = np.asarray(door["hinge"], float)[:2]
     on_front = hinge - out * float((hinge - np.asarray(door["front_c"], float)[:2]) @ out)  # the hinge on the plane
-    centre = on_front + shut * DOOR_WIDTH_M / 2 + out * (HANDLE_OUT_M - SHUT_BOX_IN_M) / 2
+    centre = on_front + shut * DOOR_WIDTH_M / 2 + out * ((HANDLE_OUT_M - SHUT_BOX_IN_M) / 2 - back_m)
     z0, z1 = door["z"]
     c = np.array([centre[0], centre[1], (z0 + z1) / 2])
     yaw = math.atan2(shut[1], shut[0])
@@ -1023,6 +1039,14 @@ class Close:
         return qd, cmd
 
 
+def seated(why, seat_gap_m):
+    """Whether the push ended on the shut door: SEATED_ENDS anywhere (contact counts only near the seat with the
+    container, Close.contact_within), SEATED_NEAR within SEATED_WITHIN_M of the seat. `seat_gap_m`: how far short of
+    the seat the hand's furthest point along the line was (negative: past it)."""
+    why = str(why or "")
+    return why.startswith(SEATED_ENDS) or (why.startswith(SEATED_NEAR) and seat_gap_m <= SEATED_WITHIN_M)
+
+
 TRACE_HEADER = (
     "t,s,s_cmd,force,base_s,base_v_est,est_x,est_y,est_yaw,odom_x,odom_y,odom_yaw,base_cmd,"
     "x,y,z,tx,ty,tz,lin_x,lin_y,lin_z"
@@ -1082,61 +1106,103 @@ def stream_close(arm, base, close, clock=time, paused=lambda: False):
     return close.why
 
 
-def _holding_plan(arm, fk, door, q0, quat0, push_z_m, base_max_m, base_speed, arm_speed, ctx, report):
+# The empty-hand reach-round is planned and run by the driver (go_to_ee_poses). cuRobo sometimes rejects the path it
+# just solved in its own post-check (LIBRARY_VALIDATION_FAILED: a joint's velocity or acceleration a little over its
+# limit: 2 of ~260 twin closes and 1 of 120 bench placements on 12-10; the bench one planned 4 of 4 times when run
+# again, the twin's park 001 on its next run). With the arm still where it was, one more try is safe: the same world,
+# the same targets.
+REACH_RETRIES = 1
+UNMOVED_RAD = math.radians(0.5)  # every joint within this of where it started: the arm never left
+
+
+def _retryable(why):
+    return "VALIDATION" in why or "post-validation" in why
+
+
+def reach_round(arm, targets, retries=REACH_RETRIES):
+    """go_to_ee_poses(targets), tried again (up to `retries`) when the planner refused it and the arm never moved.
+    Raises dc.Refused when it doesn't get there."""
+    from capability_engine import ArmError
+
+    from fridge_hook._door import common as dc
+
+    q0 = np.asarray(arm.joint_states().position, float)
+    for attempt in range(retries + 1):
+        try:
+            if arm.go_to_ee_poses(targets):
+                return
+            why = "no plan"
+        except ArmError as e:
+            why = str(e)
+        moved = float(np.max(np.abs(np.asarray(arm.joint_states().position, float) - q0)))
+        if attempt < retries and moved < UNMOVED_RAD and (why == "no plan" or _retryable(why)):
+            dc.say(f"close_base: the reach-round was refused before the arm moved ({why}); planning it again")
+            continue
+        if moved < UNMOVED_RAD:
+            raise dc.Refused(f"no plan for the reach around the door ({why}); the arm didn't move")
+        raise dc.Refused(f"the arm stopped during the reach around the door ({why})")
+
+
+def _holding_try(arm, fk, door, q0, pre, base_max_m, base_speed, arm_speed):
+    """One turn of the hand (holding_prepushes' `pre`): (why it fails, None), or (None, (start, goal, length, base
+    distance, reach, the reach-round's Plan, push gaps, route gap, route handle gap, seat radius))."""
+    from . import constants as F
+
+    start = fk.pose(pre["pre_q"])[0]
+    goal, length, seat_r = holding_line(door, start, pre["quat"])  # ends where the door shuts: the seat
+    if length <= SEAT_M:
+        return f"the line is only {100 * length:.1f} cm", None
+    if seat_r < HOLD_SEAT_MIN_R_M:
+        return f"the {pre['push_by']} meets the door {100 * seat_r:.1f} cm from the hinge as it shuts", None
+    if not chair_clear(door, start, goal, 0.0):
+        return "the chair inside the door's clearance", None
+    distance = base_distance(door, start, goal, base_max_m, base_speed)
+    reachable = reach(fk, pre["pre_q"], start, goal, pre["quat"], distance)
+    if reachable < length:
+        return f"reach {100 * reachable:.1f} cm of {100 * length:.1f}", None
+    gaps = push_clearance(
+        fk, door, pre["pre_q"], start, goal, pre["quat"], distance, with_door=pre["push_by"] == "hand"
+    )
+    if gaps is None:
+        return "no IK along the push", None
+    if gaps[0] < F.CONTAINER_CLEARANCE_M:
+        return f"the container {100 * gaps[0]:.1f} cm from the cabinet front (or the door) in the push", None
+    if gaps[1] < 0.0:
+        return f"the arm {100 * -gaps[1]:.1f} cm into the door in the push", None
+    if gaps[2] < HOLD_HANDLE_CLEAR_M:
+        return f"the container {100 * gaps[2]:.1f} cm from the handle in the push", None
+    route, failed = plan_reach_round(arm, fk, pre, q0, arm_speed)
+    if route is None:
+        return f"reach-round: {failed}", None
+    gap, h_route = route_container_gap(fk, door, route.q)
+    if gap < F.CONTAINER_CLEARANCE_M:
+        return f"reach-round: the container {100 * gap:.1f} cm from the door or the cabinet", None
+    if h_route < HOLD_HANDLE_CLEAR_M:
+        return f"reach-round: the container {100 * h_route:.1f} cm from the handle", None
+    return None, (start, goal, length, distance, reachable, route, gaps, gap, h_route, seat_r)
+
+
+def _holding_plan(arm, fk, door, q0, quat0, push_z_m, base_max_m, base_speed, arm_speed, ctx, report, view=None):
     """The holding close's plan: the first turn of the hand (holding_prepushes) whose line, chair clearance, reach and
     push clearance (push_clearance) pass and whose level reach-round plans and keeps the container clear (planned with
     the door in cuRobo's world). Returns (pre, start, goal, length, base distance, reach, the reach-round's Plan);
-    raises Refused naming why each turn failed."""
+    raises Refused naming why each turn failed. `view` (the UI's planning view, or None) is shown each turn's route:
+    refused, then the chosen one."""
     from fridge_hook._door import common as dc
 
-    from . import constants as F
-
+    view = view or NO_VIEW
     why, skipped = {}, {}
-    for pre in holding_prepushes(door, fk, q0, quat0, push_z_m, skipped):
+    for option, pre in enumerate(holding_prepushes(door, fk, q0, quat0, push_z_m, skipped), 1):
         ctx.checkpoint()
         yaw = pre["yaw"]
-        start = fk.pose(pre["pre_q"])[0]
-        goal, length, seat_r = holding_line(door, start, pre["quat"])  # ends where the door shuts: the seat
-        if length <= SEAT_M:
-            why[yaw] = f"the line is only {100 * length:.1f} cm"
+        failed, found = _holding_try(arm, fk, door, q0, pre, base_max_m, base_speed, arm_speed)
+        if found is None:
+            why[yaw] = failed
+            view.leg(route_points(fk, q0, pre), False)
+            dc.say(f"close_base: option {option} declined (the hand turned {yaw:+.0f} deg): {failed}")
             continue
-        if seat_r < HOLD_SEAT_MIN_R_M:
-            why[yaw] = f"the {pre['push_by']} meets the door {100 * seat_r:.1f} cm from the hinge as it shuts"
-            continue
-        if not chair_clear(door, start, goal, 0.0):
-            why[yaw] = "the chair inside the door's clearance"
-            continue
-        distance = base_distance(door, start, goal, base_max_m, base_speed)
-        reachable = reach(fk, pre["pre_q"], start, goal, pre["quat"], distance)
-        if reachable < length:
-            why[yaw] = f"reach {100 * reachable:.1f} cm of {100 * length:.1f}"
-            continue
-        gaps = push_clearance(
-            fk, door, pre["pre_q"], start, goal, pre["quat"], distance, with_door=pre["push_by"] == "hand"
-        )
-        if gaps is None:
-            why[yaw] = "no IK along the push"
-            continue
-        if gaps[0] < F.CONTAINER_CLEARANCE_M:
-            why[yaw] = f"the container {100 * gaps[0]:.1f} cm from the cabinet front (or the door) in the push"
-            continue
-        if gaps[1] < 0.0:
-            why[yaw] = f"the arm {100 * -gaps[1]:.1f} cm into the door in the push"
-            continue
-        if gaps[2] < HOLD_HANDLE_CLEAR_M:
-            why[yaw] = f"the container {100 * gaps[2]:.1f} cm from the handle in the push"
-            continue
-        route, failed = plan_reach_round(arm, fk, pre, q0, arm_speed)
-        if route is None:
-            why[yaw] = f"reach-round: {failed}"
-            continue
-        gap, h_route = route_container_gap(fk, door, route.q)
-        if gap < F.CONTAINER_CLEARANCE_M:
-            why[yaw] = f"reach-round: the container {100 * gap:.1f} cm from the door or the cabinet"
-            continue
-        if h_route < HOLD_HANDLE_CLEAR_M:
-            why[yaw] = f"reach-round: the container {100 * h_route:.1f} cm from the handle"
-            continue
+        start, goal, length, distance, reachable, route, gaps, gap, h_route, seat_r = found
+        view.leg(route_points(fk, q0, pre, start, goal, route), True)
         report.update(
             hand_yaw_deg=yaw,
             push_by=pre["push_by"],
@@ -1159,6 +1225,127 @@ def _holding_plan(arm, fk, door, q0, quat0, push_z_m, base_max_m, base_speed, ar
     raise dc.Refused(f"no level close holding the container ({tried})")
 
 
+def route_points(fk, q0, pre, start=None, goal=None, route=None, samples=24):
+    """The tool's way for the UI's planning view, in the arm's base frame: the reach-round (the planned route's tool
+    points, `samples` of them; without one, from where the tool is through the waypoint to the pre-push), then the push
+    line from `start` to `goal` (when known)."""
+    if route is not None and len(route.q):
+        q = np.asarray(route.q, float)
+        points = [fk.pose(q[i])[0] for i in np.unique(np.linspace(0, len(q) - 1, samples).round().astype(int))]
+    else:
+        points = [fk.pose(np.asarray(q0, float))[0], pre["waypoint"], pre["pre"][:3, 3]]
+    if start is not None and goal is not None:
+        points += [start, goal]
+    return [np.asarray(p, float)[:3] for p in points]
+
+
+def view_door(door, z):
+    """The door as the UI's planning view takes a look (UiView.on_look's det), in the arm's base frame at height `z`:
+    its free edge (the view's ring: where the hand reaches round), its face normal and its hinge-side line on the
+    cabinet front."""
+    return {
+        "handle": np.array([*door["E"], z]),
+        "normal": np.asarray(door["n"], float),
+        "hinge": np.array([*door["H"], z]),
+    }
+
+
+class _NoView:
+    """No planning view: its hooks do nothing."""
+
+    def on_look(self, *args):
+        pass
+
+    def leg(self, points, ok):
+        pass
+
+
+NO_VIEW = _NoView()
+
+
+def shut_box_front(door, close=None):
+    """The shut door's box's outer face (toward the chair: HANDLE_OUT_M off the cabinet front) as (a point on it
+    (2,), its outward normal (2,)) in arm_mount; with the push's `close`, in the mount where the base is now
+    (shut_door_box)."""
+    out = np.asarray(door["front_n"], float)[:2]
+    out = out / np.linalg.norm(out)
+    hinge = np.asarray(door["hinge"], float)[:2]
+    face = hinge - out * float((hinge - np.asarray(door["front_c"], float)[:2]) @ out) + out * HANDLE_OUT_M
+    p, n = np.r_[face, 0.0], np.r_[out, 0.0]
+    if close is not None:
+        Rm, pm = close.mount_pose()
+        p, n = Rm.T @ (close.R0 @ p + close.p0 - pm), Rm.T @ (close.R0 @ n)
+    return p[:2], n[:2] / np.linalg.norm(n[:2])
+
+
+def _go_home(arm, fk, world, door, close, arm_speed):
+    """After the push, always home: the hand backs straight out along the cabinet front's normal until the tool point
+    is HOME_CLEAR_M off the front (the box's own face, wherever the push ended), then the home preset with the shut
+    door and its handle in the planner. A start cuRobo finds inside that box (the look's error: the arm just moved
+    there freely) slides the box back by the depth (up to SHUT_SLIDE_MAX_MM), or backs the hand HOME_BACK_STEP_M
+    further; after HOME_TRIES, home without the box (the hand is then well clear of the handle). Returns None once
+    home; raises dc.Refused (or the arm's ArmError: an abort, an e-stop) if the arm doesn't get there."""
+    from capability_engine import ArmError
+
+    from fridge_hook._door import common as dc
+
+    def back_off(by, why):
+        world.push([], f"close_base: {why}, no door (the hand is at it)")
+        pos, quat = fk.pose(np.asarray(arm.joint_states().position, float))
+        face, out = shut_box_front(door, close)
+        step = min(HOME_BACK_MAX_M, by(float((pos[:2] - face) @ out)))
+        if step <= 0.005:
+            return
+        if not arm.go_to_ee_pose(pos + np.r_[out * step, 0.0], quat, speed_scale=arm_speed):
+            dc.say(f"close_base: couldn't back {100 * step:.0f} cm off the door ({why}); home from here")
+
+    back_off(lambda off: HOME_CLEAR_M - HANDLE_OUT_M - off, "backing clear of the handle")
+    back = 0.0
+    for _ in range(HOME_TRIES):
+        world.push(
+            [shut_door_box(door, close, back_m=back)],
+            "close_base: home, round the shut door and its handle"
+            + (f" (its box {100 * back:.1f} cm further in)" if back else ""),
+        )
+        try:
+            if arm.go_to_preset("home", speed_scale=arm_speed):
+                return None
+            raise dc.Refused("the arm stopped on the way home")
+        except ArmError as e:
+            inside = start_inside_mm(str(e), "door_shut")
+            if inside is None:
+                raise
+            dc.say(f"close_base: home refused, the arm's start {inside:.0f} mm inside the shut door's box")
+        if inside <= SHUT_SLIDE_MAX_MM:
+            back += inside / 1000.0 + SHUT_SLIDE_PAD_M  # the box is the look's: slid back until the arm is clear
+        else:
+            back_off(lambda off: HOME_BACK_STEP_M, "backing further off the door")
+    world.push([], "close_base: home without the shut door's box (the hand is clear of the handle)")
+    if not arm.go_to_preset("home", speed_scale=arm_speed):
+        raise dc.Refused("the arm stopped on the way home")
+    return None
+
+
+# The move home's start check (12-10 10 pm, robot): after a close that shut the door and the straight back-off, cuRobo
+# refused the home preset, "start collides with fridge_hook_door_shut (11 mm)" -- the box built from the scene look sat
+# 11 mm into an arm that had just moved there freely. Slid back by that much and SHUT_SLIDE_PAD_M more, it is planned
+# again; a start deeper than SHUT_SLIDE_MAX_MM in the box backs the hand further off instead (_go_home).
+SHUT_SLIDE_PAD_M = 0.015
+SHUT_SLIDE_MAX_MM = 40.0
+
+
+def start_inside_mm(message, box):
+    """How deep (mm) the arm's start stands in world box `box` by a planner refusal's message, or None."""
+    import re
+
+    if "START_STATE_WORLD_COLLISION" not in message:
+        return None
+    for name, depth in re.findall(r"([^,\[\]]+) \(([0-9.]+) mm\)", message.partition("start collides with ")[2]):
+        if name.strip().endswith(box):
+            return float(depth)
+    return None
+
+
 def run(
     node,
     ctx,
@@ -1175,10 +1362,14 @@ def run(
     look_back_max_m,
     push_z_m,
     container=False,
+    view=None,
 ):
     """Look, plan and optionally execute the coordinated close. Record the plan and the push trace. `container`: the
-    hand holds the container (the node reads the gripper): the close keeps it upright and clear (holding_prepushes)."""
+    hand holds the container (the node reads the gripper): the close keeps it upright and clear (holding_prepushes).
+    `view`: the UI's planning view (close_view; None: none), shown the look and every route checked; it hears the
+    steps through the lines said (dc.say, "close_base: ...")."""
     # Keep the geometry and controller importable without the driver or ROS.
+    from capability_engine import ArmError
     from capability_engine.arm import HOLD_FIXED, PoseTarget
 
     from fridge_hook._door import common as dc
@@ -1187,6 +1378,7 @@ def run(
     from .kinematics import JOINTS
 
     arm, base = node.arm, node.base
+    view = view or NO_VIEW
     base_drive.check(base, arm)
     base_cfg = {k: node.cfg[k] for k in base_drive.PARAMS}
     run_dir = None  # the plan, the push trace (dc.DEBUG_FILES) and the rosbag (motion.BAG): none of them, no folder
@@ -1237,6 +1429,7 @@ def run(
         back_budget = look_back_max_m
         while True:
             ctx.checkpoint()
+            dc.say("close_base: looking at the open door (scene camera)")
             try:
                 frame = camera.grab()
             except RuntimeError as e:
@@ -1262,6 +1455,8 @@ def run(
             report["backed_m"] = backed
 
         ctx.checkpoint()
+        dc.say(f"close_base: planning round the door (open {door['open_deg']:.0f} deg)")
+        view.on_look(frame, "scene", 1, view_door(door, push_z_m), None)
         t_plan = time.monotonic()
         q0 = np.asarray(arm.joint_states().position, float)
         if container:
@@ -1277,8 +1472,8 @@ def run(
                     found = next(holding_prepushes(ahead, fk, q0, quat0, push_z_m), None) is not None
                 else:
                     found = plan_prepush(ahead, fk, q0, push_z_m) is not None
-                if found:
-                    moved = -move_chair(forward)
+                if found:  # move_chair: + backs away from the fridge, so forward is negative (#105 had it backing)
+                    moved = -move_chair(-forward)
                     report["backed_m"] -= moved
                     door = shifted(door, moved)
                     if container:
@@ -1293,18 +1488,24 @@ def run(
         route = None
         if container:  # the first turn of the hand whose push and reach-round pass (holding_prepushes)
             world.push([door_box(door)], "close_base: the reach-round, the door as the look saw it")
+            reach_speed = min(arm_speed, REACH_SPEED)
             pre, start, goal, length, distance, reachable, route = _holding_plan(
-                arm, fk, door, q0, quat0, push_z_m, base_max_m, base_speed, min(arm_speed, REACH_SPEED), ctx, report
+                arm, fk, door, q0, quat0, push_z_m, base_max_m, base_speed, reach_speed, ctx, report, view
             )
         else:
             start = fk.pose(pre["pre_q"])[0]
             goal, length = plan_line(door, start)
+            refused = None
             if length <= SEAT_M:
-                raise dc.Refused(f"the planned close line is only {100 * length:.1f} cm")
-            if not chair_clear(door, start, goal, 0.0):
-                raise dc.Refused("the chair is inside the planned door clearance; move the chair back")
+                refused = f"the planned close line is only {100 * length:.1f} cm"
+            elif not chair_clear(door, start, goal, 0.0):
+                refused = "the chair is inside the planned door clearance; move the chair back"
+            if refused is not None:
+                view.leg(route_points(fk, q0, pre, start, goal), False)
+                raise dc.Refused(refused)
             distance = base_distance(door, start, goal, base_max_m, base_speed)
             reachable = reach(fk, pre["pre_q"], start, goal, pre["quat"], distance)
+            view.leg(route_points(fk, q0, pre, start, goal), reachable >= length)
         plan.update(door={k: v for k, v in door.items() if k != "idx"}, **pre, start=start, goal=goal)
         report.update(base_m=distance, line_m=length, reach_m=reachable, plan_s=round(time.monotonic() - t_plan, 2))
         if reachable < length:
@@ -1312,6 +1513,7 @@ def run(
         summary = f"Close line {100 * length:.1f} cm with {100 * distance:.1f} cm of forward base travel"
         if container:
             summary += f", holding the container (the hand turned {pre['yaw']:+.0f} deg, level)"
+        dc.say(f"close_base: plan: {summary}")
         if not execute:
             report["why"] = "dry run"
             ctx.progress("close_base", 100.0, summary)
@@ -1319,6 +1521,7 @@ def run(
 
         ctx.progress("close_base", 50.0, summary)
         ctx.checkpoint()
+        dc.say("close_base: reaching round the door")
         if container:  # the checked level reach-round (planned at REACH_SPEED), run as planned
             points = [(float(t), q, qd) for t, q, qd in zip(route.t, route.q, route.qd, strict=True)]
             if arm.execute_joint_trajectory(list(JOINTS), points).error_code != 0:
@@ -1326,13 +1529,13 @@ def run(
         else:
             world.push([door_box(door)], "close_base: the reach-round, the door as the look saw it")
             reach_speed = min(arm_speed, REACH_SPEED)
-            if not arm.go_to_ee_poses(
+            reach_round(
+                arm,
                 [
                     PoseTarget(pre["waypoint"], pre["quat"], blend_radius=WAYPOINT_BLEND_M, speed_scale=reach_speed),
                     PoseTarget(pre["pre"][:3, 3], pre["quat"], speed_scale=reach_speed),
-                ]
-            ):
-                raise dc.Refused("the arm stopped during the reach around the door")
+                ],
+            )
         world.push([], "close_base: the push, the back-off and home, no door (the hand is on it)")
         ctx.checkpoint()
         actual, quat = fk.pose(np.asarray(arm.joint_states().position, float))
@@ -1357,6 +1560,7 @@ def run(
             door=door,
         )
         node._drove = True
+        dc.say("close_base: pushing the door shut, the wheelchair driving forward")
         with node._contact_expected(execute, "close_base"):  # the push, and the back-off off the door it pressed on
             why = stream_close(arm, base, close, paused=ctx.paused)
             threading.Thread(target=keep_still, daemon=True).start()
@@ -1364,6 +1568,9 @@ def run(
             report["base_travel_m"] = close.trace[-1][4]
             report["base_stop"] = close.base_stop
             report["backed_off"] = close.backed_off
+            # from the hand's furthest point along the line: the trace ends after the back-off off the door
+            report["seat_gap_m"] = round(close.L_seat + SEAT_M - max(row[1] for row in close.trace), 4)
+            report["seated"] = seated(why, report["seat_gap_m"])
             go_home = home and why.startswith(("contact", "force", "line end", "no progress"))
             if go_home and not close.backed_off:  # a push that ended without its own back-off off the door
                 ctx.checkpoint()
@@ -1371,23 +1578,31 @@ def run(
                 mount_rot, _ = close.mount_pose()
                 back = pos - BACK_OFF_M * (mount_rot.T @ close.u_o)
                 hold = {"orientation_hold": HOLD_FIXED} if container else {}  # the container stays upright
-                if not arm.go_to_ee_pose(back, quat, speed_scale=arm_speed, **hold):
-                    raise dc.Refused("the arm stopped during the back-off")
+                try:
+                    if not arm.go_to_ee_pose(back, quat, speed_scale=arm_speed, **hold):
+                        raise dc.Refused("the arm stopped during the back-off")
+                except (dc.Refused, ArmError) as e:
+                    if not report["seated"]:
+                        raise
+                    dc.say(f"close_base: the door is shut, but the arm stopped backing off it: {e}")
+                    report["home"] = f"not taken: the arm stopped backing off the shut door ({e}); it stays there"
+                    report["arm_not_home"] = f"the arm stopped backing off the shut door: {e}"
+                    go_home = False
         if go_home and container:
             report["home"] = "not taken: the container is in the hand (a joint move would tip it); the arm stays"
         elif go_home:
             ctx.checkpoint()
-            # off the handle first: from BACK_OFF_M off the door on out to HOME_CLEAR_M, straight back along the line
-            pos, quat = fk.pose(np.asarray(arm.joint_states().position, float))
-            mount_rot, _ = close.mount_pose()
-            clear = pos - (HOME_CLEAR_M - BACK_OFF_M) * (mount_rot.T @ close.u_o)
-            if not arm.go_to_ee_pose(clear, quat, speed_scale=arm_speed):
-                # not swung home from beside the handle: the door is shut, the arm stays where it is
-                report["home"] = "not taken: the hand couldn't back clear of the handle; the arm stays"
-            else:
-                world.push([shut_door_box(door, close)], "close_base: home, round the shut door and its handle")
-                if not arm.go_to_preset("home", speed_scale=arm_speed):
-                    raise dc.Refused("the arm stopped on the way home")
+            dc.say("close_base: moving the arm back home")
+            try:
+                _go_home(arm, fk, world, door, close, arm_speed)
+            except (dc.Refused, ArmError) as e:
+                if not report["seated"]:
+                    raise
+                # the door is shut but the arm isn't home: the node fails the goal with arm_not_home (not
+                # recoverable: the orchestrator must not go on as if the arm were home); the UI says the door shut
+                dc.say(f"close_base: the door is shut, but the arm stopped on the way home: {e}")
+                report["home"] = f"stopped on the way home ({e}); the arm stays where it stopped"
+                report["arm_not_home"] = f"the arm stopped on the way home: {e}"
         ctx.progress("close_base", 100.0, why)
         return report
     except Exception as error:

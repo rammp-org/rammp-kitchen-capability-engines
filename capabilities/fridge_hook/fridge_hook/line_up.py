@@ -261,9 +261,12 @@ class Tracker:
     undoing the odometry's drift. Without, W is the reference placement's base_link and the chair's pose is the
     last fresh measurement's."""
 
-    def __init__(self, odom, clock=time.monotonic):
+    def __init__(self, odom, clock=time.monotonic, first_look_places=True):
         self.odom, self.clock = odom, clock
         self.face_W = None  # the fixed face in W (odom)
+        # the first look places the face at once (below); False: only a fix does (close_line_up: one scene look can
+        # take another plane for the door, and the box would jump when the fix comes)
+        self.first_look_places = first_look_places
         self.pending = []  # looks (faces in W) toward the next fix
         self.wants_looks = True
         self.last = None  # (face in base_link, monotonic time) of the last measurement
@@ -283,7 +286,7 @@ class Tracker:
                 fix = _median_face(self.pending[-2:])  # two looks that agree
             elif len(self.pending) >= LOCK_N:
                 fix = _median_face(self.pending[-LOCK_N:])
-            if fix is None and self.face_W is None:
+            if fix is None and self.face_W is None and self.first_look_places:
                 # the first look places the face at once (12-10: a look takes ~2.3 s and with the chair off to the
                 # side most miss the handle, so waiting for LOCK_N left the screen empty ~40 s); the looks go on and
                 # fix it as above, and it moves only if they disagree with it by more than REFIX

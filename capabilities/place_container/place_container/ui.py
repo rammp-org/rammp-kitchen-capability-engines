@@ -410,6 +410,20 @@ _FAILURES = (
         ),
     ),
     (
+        r"the hand came down to the table's height .* without feeling the drink touch it",
+        lambda m: (
+            "The hand came all the way down without feeling the drink touch the table, so it didn't let go.",
+            "Take the drink out of the hand, then send the arm home and try again.",
+        ),
+    ),
+    (
+        r"the hand sank [\d.]+ cm after the touch",
+        lambda m: (
+            "The drink didn't seem to be standing on the table, so the arm didn't let go.",
+            "Take the drink out of the hand, then send the arm home and try again.",
+        ),
+    ),
+    (
         r"the container is ([\d.]+) deg (?:from how the start held it|off level)\D*?\(max ([\d.]+)",
         lambda m: (
             f"The container tilted {m[1]} degrees on the way, so the arm stopped before lowering it.",
