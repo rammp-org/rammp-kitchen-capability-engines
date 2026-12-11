@@ -369,19 +369,28 @@ def _execute_checked_exit(arm, model, q, exit_plan, ctx, log):
 REUSE_TOL_DEG = 0.1  # the arm stops within 0.02 deg of a position move's end in 0.2 s (gen_1_5, 2026-12-07)
 
 
-def stopped_at(arm, q, what, log):
-    """Whether the arm, just sent to joints q, is within REUSE_TOL_DEG of them inside pm.SETTLE_AFTER_S. The path
-    already planned and checked from q (`what`) then runs as it is, and nothing is planned again from the measured
-    joints (two lines in, a lift and a withdrawal, about 5 s on the chair, for a start under 0.1 deg away)."""
+def arrived(arm, q, timeout_s=None):
+    """(whether, deg off): the arm, just sent to joints q, within REUSE_TOL_DEG of them inside timeout_s (default
+    pm.SETTLE_AFTER_S, the fixed settle this replaces: it returns as soon as the arm is there)."""
+    timeout_s = pm.SETTLE_AFTER_S if timeout_s is None else timeout_s
     t0 = time.monotonic()
     while True:
         off = float(np.max(np.abs(pm.wrap_deg(np.asarray(arm.raw_joints(), dtype=float) - q))))
         if off <= REUSE_TOL_DEG:
-            return True
-        if time.monotonic() - t0 >= pm.SETTLE_AFTER_S:
-            log(f"the arm is {off:.2f} deg from where the planned {what} starts: planning it again from here")
-            return False
+            return True, off
+        if time.monotonic() - t0 >= timeout_s:
+            return False, off
         time.sleep(0.02)
+
+
+def stopped_at(arm, q, what, log):
+    """Whether the arm, just sent to joints q, is within REUSE_TOL_DEG of them inside pm.SETTLE_AFTER_S. The path
+    already planned and checked from q (`what`) then runs as it is, and nothing is planned again from the measured
+    joints (two lines in, a lift and a withdrawal, about 5 s on the chair, for a start under 0.1 deg away)."""
+    there, off = arrived(arm, q)
+    if not there:
+        log(f"the arm is {off:.2f} deg from where the planned {what} starts: planning it again from here")
+    return there
 
 
 def plan_withdrawal(arm, model, q_start, pre, cfg):
@@ -413,7 +422,9 @@ def execute_withdrawal(arm, model, pre, cfg, ctx, log, route=None):
         cfg["insert_speed"],
         "holding the container",
         max_scale=cfg.get("motion_speed_scale"),
+        settle_s=0.0,  # waited for below: until the arm is at the withdrawal's end, at most the settle it had
     )
+    arrived(arm, np.asarray(route["out"][-1], dtype=float))
     actual = model.fk(np.asarray(arm.raw_joints(), dtype=float))[:3, 3]
     if np.linalg.norm(actual - route["out_target"]) > pm.END_TOL:
         raise pm.Refused("STOPPED holding container: local retreat endpoint tracking error")
@@ -492,21 +503,22 @@ def plan_cavity_take_out(
     if mouth_reach is not None and np.isfinite(mouth_reach) and impedance < mouth_reach < configured:
         reaches = (float(mouth_reach), *reaches)
     failures, chair = [], None
-    for reach in reaches:
-        checkpoint()
-        candidate = {**cand, "pre": cand["target"] - reach * cand["heading"], "reach_m": reach}
-        try:
-            legs = plan_take_out(arm, model, q0, candidate, cfg)
-        except pm.Refused as error:
-            failure = f"{reach * 100:g} cm stand-off: {error}"
-            log(failure)
-            refused(failure)
-            failures.append(failure)
-            if chair is None and str(error).startswith("Move the chair "):
-                chair = str(error).split(":")[0]
-        else:
-            log(f"cavity take-out: {reach * 100:g} cm stand-off")
-            return candidate, legs
+    with _apart(model, cfg, checkpoint) as apart:
+        for reach in reaches:
+            checkpoint()
+            candidate = {**cand, "pre": cand["target"] - reach * cand["heading"], "reach_m": reach}
+            try:
+                legs = plan_take_out(arm, model, q0, candidate, cfg, **({} if apart is None else {"local": apart}))
+            except pm.Refused as error:
+                failure = f"{reach * 100:g} cm stand-off: {error}"
+                log(failure)
+                refused(failure)
+                failures.append(failure)
+                if chair is None and str(error).startswith("Move the chair "):
+                    chair = str(error).split(":")[0]
+            else:
+                log(f"cavity take-out: {reach * 100:g} cm stand-off")
+                return candidate, legs
     routes = "no checked cavity take-out route. " + " | ".join(failures)
     if chair:  # a route that failed only where the carry home starts: the chair's place is what to change
         log(routes)
@@ -514,8 +526,9 @@ def plan_cavity_take_out(
     raise pm.Refused(routes)
 
 
-def plan_take_out(arm, model, q0, cand, cfg):
-    """Plan cuRobo approach and local insertion/lift/withdrawal before motion."""
+def plan_take_out(arm, model, q0, cand, cfg, local=None):
+    """Plan cuRobo approach and local insertion/lift/withdrawal before motion. `local`: what plans the local legs
+    from the approach's joints (local_legs' arguments but the arm; default local_legs here, in this process)."""
     exit_speed = cfg["take_exit_speed_scale"]
     if not np.isfinite(exit_speed) or not 0.0 < exit_speed <= 1.0:
         raise pm.Refused("take_exit_speed_scale must be finite and in (0, 1]")
@@ -527,21 +540,111 @@ def plan_take_out(arm, model, q0, cand, cfg):
         raise pm.Refused(f"take-out approach: cuRobo refused: {approach.message}")
     if len(approach.q) < 2:
         raise pm.Refused("take-out approach: cuRobo returned no executable trajectory")
-    check_local(cfg, "approach", approach.q)
-    legs = plan_from_pregrasp(model, approach.q[-1], cand, cfg, arm=arm)
+    if local is None:
+        legs = local_legs(model, approach.q, cand, cfg, arm)
+    else:
+        legs = local(approach.q, cand)
+    return dict(approach=approach.q, approach_t=approach.t, approach_qd=approach.qd, **legs)
+
+
+def local_legs(model, approach_q, cand, cfg, arm):
+    """plan_take_out's legs after cuRobo's approach (joints approach_q): its clearance check, the lines in and the
+    lift (plan_from_pregrasp) and the withdrawal, checked, and the carry home's start."""
+    check_local(cfg, "approach", approach_q)
+    legs = plan_from_pregrasp(model, approach_q[-1], cand, cfg, arm=arm)
     if cfg.get("stop_after_first_insertion", False):
-        return dict(approach=approach.q, approach_t=approach.t, approach_qd=approach.qd, **legs)
+        return legs
     withdrawal = _withdrawal_goal(model, legs["lift"][0], cand)
     exit_plan = plan_withdrawal(arm, model, legs["lift"][-1], withdrawal, cfg)
     if cfg.get("carry_home"):
         check_carry_start(model, exit_plan["out"])
-    return dict(
-        approach=approach.q,
-        approach_t=approach.t,
-        approach_qd=approach.qd,
-        **legs,
-        **exit_plan,
-    )
+    return {**legs, **exit_plan}
+
+
+# -- the local legs in a forked process ---------------------------------------------------------------------------
+# In the node the local legs' IK and clearance checks share the interpreter with the callbacks of every subscription
+# (arm state, the wrist camera, the grasp view): only one thread runs Python at a time, and the callbacks slow the
+# search down (rammp-deployments#261; the microwave's searches run forked since #148/#165). With cfg "plan_apart"
+# (the cavity take-out), plan_cavity_take_out forks one worker for its stand-offs: the parent asks cuRobo for each
+# approach, the worker plans and checks the legs from it on its copy of the arm model (the obstacle bodies included)
+# and returns them, or the refusal, with the clearance records its checks made; the parent logs those
+# (cfg["clearance_report"]). The same code on the same model: the same legs as in this process.
+APART_BUDGET_S = 60.0  # s: a worker that answers no stand-off in this long is taken as lost: refused, nothing moved
+_APART = {}
+
+
+class _NoPlanner:
+    """The worker's arm: the local legs only check that there is one (straight_insertion asks no planner)."""
+
+    def plan_to_pose(self, *args, **kwargs):
+        raise pm.Refused("the forked take-out search has no planner")
+
+
+def _apart_init(model, cfg):
+    """In the forked worker: its legs' clearance records collected, not logged (the parent logs them), and no
+    checkpoint (the parent's ctx is not the worker's; the parent stops the worker on a cancel). SIGTERM ends it (the
+    pool ends it so; the node's handler, inherited, would only begin the node's stop)."""
+    import signal
+
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    records = []
+    check = cfg["collision_check"]
+    cfg = {
+        **cfg,
+        "collision_check": lambda phase, qs: check(phase, qs, report=records.append, checkpoint=lambda: None),
+    }
+    _APART.update(model=model, cfg=cfg, records=records)
+
+
+def _apart_legs(approach_q, cand):
+    """In the forked worker: ("legs", local_legs) or ("refused", its message), and the clearance records."""
+    records = _APART["records"]
+    records.clear()
+    try:
+        legs = local_legs(_APART["model"], np.asarray(approach_q, dtype=float), cand, _APART["cfg"], _NoPlanner())
+        return "legs", legs, list(records)
+    except pm.Refused as error:
+        return "refused", str(error), list(records)
+
+
+class _apart:
+    """with _apart(model, cfg, checkpoint) as local: a forked worker for plan_take_out's `local` (None: plan in this
+    process: no cfg "plan_apart", or no fork)."""
+
+    def __init__(self, model, cfg, checkpoint):
+        self.model, self.cfg, self.checkpoint, self.pool = model, cfg, checkpoint, None
+
+    def __enter__(self):
+        if not self.cfg.get("plan_apart") or not self.cfg.get("straight_insertion"):
+            return None
+        import multiprocessing
+
+        try:
+            self.pool = multiprocessing.get_context("fork").Pool(1, _apart_init, (self.model, self.cfg))
+        except OSError:  # no fork (out of memory, process limit): the search in this process, as before
+            return None
+        return self.legs
+
+    def legs(self, approach_q, cand):
+        asked = self.pool.apply_async(_apart_legs, (np.asarray(approach_q, dtype=float), cand))
+        t0 = time.monotonic()
+        while not asked.ready():
+            self.checkpoint()  # a cancel leaves the with block, which ends the worker
+            if time.monotonic() - t0 > APART_BUDGET_S:
+                raise pm.Refused("the take-out search stopped answering (its process lost?) -- nothing moved")
+            asked.wait(0.05)
+        status, value, records = asked.get()
+        for record in records:  # as the checks in this process would have, in their order
+            self.cfg["clearance_report"](record)
+        if status == "refused":
+            raise pm.Refused(value)
+        return value
+
+    def __exit__(self, *exc):
+        if self.pool is not None:
+            self.pool.terminate()
+            self.pool.join()
+        return False
 
 
 def set_gripper(arm, position, log, what):
@@ -864,6 +967,10 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
     ctx.checkpoint()
     if save_back_out is not None:
         save_back_out()
+    if "before_lift" in c:  # e.g. the carry home asked from the withdrawal's end while the arm lifts and withdraws
+        # where the arm will stand: the end joints continued from the measured ones along the lift and withdrawal, as
+        # move_joints unwraps its knots (the continuous joints as the arm will report them, not wrapped)
+        c["before_lift"](rammp_arm._unwrap_from(arm.raw_joints(), [*lift, *route["out"]])[-1])
     move_timed(
         arm,
         model,

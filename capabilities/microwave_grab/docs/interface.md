@@ -440,7 +440,13 @@ the same boxes. Checks run during initial planning and on measured-state
 replans. A check measures only the links within 5 cm of a box (the same
 smallest distance as the full 0.5 m query wherever anything is nearer, in a
 third of the time), and logs "nothing within 50 mm" for a path that stays
-farther. They check nominal trajectories; they do not guarantee clearance under
+farther. In the take-out a sample is skipped when a bound on how far any point of the arm can have moved since
+the last measured one (each joint's change times the farthest any point it moves can be from its axis) proves it
+at least 1 mm more than the required clearance: a path fails at the same first sample as when every sample is
+measured, and the minimum logged is over the samples measured. The cavity take-out's search plans and checks each
+stand-off's local legs in a forked process of its own (as the microwave's plan searches), off the node's
+callbacks; the parent asks cuRobo and logs the checks' records. They check nominal trajectories; they do not
+guarantee clearance under
 tracking error or impedance deflection. **The held container is not modelled.**
 Direct fridge goals retain their earlier behavior and do not use this scene.
 Mock mode skips geometry acquisition and arm access.
