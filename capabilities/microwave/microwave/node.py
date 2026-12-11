@@ -327,7 +327,7 @@ class Capability(CapabilityEngine):
                     # by default (12-08, the user: skip it): the close plans from where the open left the arm, home
                     "from_view_pose": {"type": "boolean", "default": False},
                     **{k: _schema(v) for k, v in close_door.CLOSE_DEFAULTS.items()},
-                    # holding a container: true / false, or unset (close_door.holding_now decides)
+                    # holding a container: only true gives the holding close; unset or false, an empty hand
                     "holding": {"type": ["boolean", "null"], "default": None},
                 },
             },

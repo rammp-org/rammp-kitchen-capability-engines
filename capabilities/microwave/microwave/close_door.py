@@ -75,7 +75,7 @@ CLOSE_DEFAULTS = {
     "push_force_n": 20.0,  # the push is done once the hand's force rises past this (the door against its frame)
     "push_z": None,  # arm_mount height of the push (m); None: searched (PUSH_ZS_FROM_MID_M)
     "door_deg": None,  # how far the door is open now (deg); None: the door's door_open_deg (scene_door.OPEN_DEG)
-    "holding": None,  # the hand holds a container (keep it level); None: holding_now() decides
+    "holding": None,  # the hand holds a container (keep it level); None or false: an empty hand
 }
 
 # -- the plan ---------------------------------------------------------------------------------------------------------
@@ -179,9 +179,8 @@ HOLD_V_SWEEP = 0.05  # ... swept this fast (V_SWEEP with an empty hand): food in
 HOLD_V_SEAT = 0.02
 HOLD_APPROACH_KNOTS = 12  # the way above the door through this many knots, run exactly (run_level) ...
 HOLD_TILT_TOL_DEG = 2.0  # ... and the joints' straight line between two knots tips the hand at most this much
-HOLD_GRIPPER_CLOSED = 0.2  # holding_now: the fingers read more closed than this ...
-# ... and their line within this of vertical: microwave_grab's level carry. A carry on the arm read 10.0 deg (12-08
-# 9 pm, gripper 0.974); the open's view pose and the close's push read 86-89
+# holding, the carry the arm starts from must have the fingers' line within this of vertical (microwave_grab's level
+# carry read 10.0 deg on the arm, 12-08 9 pm; the open's view pose and the close's push read 86-89)
 HOLD_CARRY_TILT_DEG = 25.0
 
 # -- the stream (as the fridge's close_base) --------------------------------------------------------------------------
@@ -343,26 +342,15 @@ def container_leads(df, quat):
 
 
 def holding_now(setting, world_state, state):
-    """Whether the close holds a container: (bool, why). `setting` (the goal's `holding`) when it is given; else
-    holding when the orchestrator's world state names what the gripper holds (`gripper.holding`, what grab_container
-    and box_opening write); else the hand as microwave_grab's level carry leaves it: the fingers closed (past
-    HOLD_GRIPPER_CLOSED) with their line within HOLD_CARRY_TILT_DEG of vertical. The world state's None doesn't say
-    the hand is empty: it is the orchestrator's default (`gripper: {"holding": None}`) and microwave_grab doesn't
-    write it, so the hand is checked. The gripper's reading alone can't tell: an empty closed hand read 0.961 and one
-    holding a 16.5 cm container 0.970 (12-08, fridge_hook); the open and the close both end with the fingers' line
-    level, and only the carry leaves it upright. An empty hand taken for holding fails short: in the twin (12-08
-    door, the real carry's pose, empty) the finger pads swept the door to 30 deg at up to 10 N, the seat ended
-    without contact, and the arm held."""
-    if setting is not None:
-        return bool(setting), f"the goal says {'holding' if setting else 'empty'}"
-    held = ((world_state or {}).get("gripper") or {}).get("holding")
-    if held:
-        return True, f"the world state says the gripper holds {held!r}"
-    closed = float(state["gripper_pos"])
-    x = R.from_quat(np.asarray(state["ee_pos"][3:7], float)).as_matrix()[:, 0]
-    off = float(np.degrees(np.arccos(min(1.0, abs(float(x[2]))))))
-    held = closed > HOLD_GRIPPER_CLOSED and off <= HOLD_CARRY_TILT_DEG
-    return held, f"gripper {closed:.3f}, the fingers' line {off:.0f} deg off vertical"
+    """Whether the close holds a container: (bool, why). Only the goal's `holding: true` gives the holding close;
+    unset or false, the close pushes with an empty hand (12-11, the user: the empty push is the default, whatever the
+    orchestrator's world state or the gripper reads). `world_state` and `state` are kept in the signature for the
+    callers and ignored."""
+    if setting:
+        return True, "the goal says holding"
+    if setting is None:
+        return False, "an empty hand (the default; the goal's holding: true for a container)"
+    return False, "the goal says empty"
 
 
 def boxes(df, deg, body=True, door=True):
@@ -1174,7 +1162,7 @@ def run(
     the arm is); the reach goes there from where the arm is (reach). `pushing()`: a context entered for the streamed
     lines, the close's contact with the door. Returns True when the door was pushed shut (or the dry run planned),
     False when a motion stopped short (the arm holds). Raises Refused when it can't plan (nothing moved). `holding` (a
-    setting; None: holding_now() from the arm's state): the hand holds a container and the close keeps it level
+    setting; None: an empty hand, holding_now()): the hand holds a container and the close keeps it level
     (module docstring); it is planned from where the arm is, whatever `plan_from` says. `view`: the UI's planning view
     (close_view; None: none), shown the door and every candidate the search checks, until the arm moves. `door`: where
     the door is (door_frame's fields, arm_mount; scene_door.door_from_box); None: refused.

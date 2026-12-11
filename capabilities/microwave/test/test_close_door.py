@@ -675,20 +675,17 @@ def test_empty_hand_plans_lines_clear_of_the_chair(fk, monkeypatch):
     assert (p["u"], p["z"], p["tilt"], p["toward"]) != (blind["u"], blind["z"], blind["tilt"], blind["toward"])
 
 
-def test_holding_now_reads_the_goal_then_the_world_state_then_the_hand(fk):
+def test_holding_now_is_an_empty_hand_unless_the_goal_says_holding(fk):
     carry = {"ee_pos": np.r_[fk.pose(CARRY)], "gripper_pos": 0.97}
     view = {"ee_pos": np.r_[fk.pose(VIEW)], "gripper_pos": 0.97}
-    assert cd.holding_now(False, {}, carry)[0] is False
     assert cd.holding_now(True, {}, view)[0] is True
-    assert cd.holding_now(None, {"gripper": {"holding": "container_1"}}, view)[0] is True
-    # the orchestrator's default world state (microwave_grab doesn't write gripper.holding): the hand decides
-    unset = {"gripper": {"holding": None}}
-    assert cd.holding_now(None, unset, carry)[0] is True  # closed, the fingers' line up: the grab's carry
-    assert cd.holding_now(None, {}, carry)[0] is True
+    assert cd.holding_now(False, {"gripper": {"holding": "container_1"}}, carry)[0] is False
+    # unset: an empty hand, whatever the world state names or the gripper reads (12-11)
+    assert cd.holding_now(None, {"gripper": {"holding": "container_1"}}, carry)[0] is False
+    assert cd.holding_now(None, {"gripper": {"holding": None}}, carry)[0] is False
+    assert cd.holding_now(None, {}, carry)[0] is False
     real = {"ee_pos": np.r_[fk.pose(REAL_CARRY)], "gripper_pos": 0.974}
-    assert cd.holding_now(None, unset, real)[0] is True  # as the arm carried it: 10 deg off vertical
-    assert cd.holding_now(None, unset, view)[0] is False  # the fingers' line level: the open's or the close's end
-    assert cd.holding_now(None, unset, {**carry, "gripper_pos": 0.0})[0] is False  # open
+    assert cd.holding_now(None, None, real)[0] is False
 
 
 def test_holding_runs_the_levelled_way_exactly_and_leaves_the_gripper(fk, tmp_path, monkeypatch):
@@ -712,7 +709,7 @@ def test_holding_runs_the_levelled_way_exactly_and_leaves_the_gripper(fk, tmp_pa
 
     arm.execute_joint_trajectory = execute
     # holding: planned from the arm's state, whatever plan_from says
-    assert cd.run(arm, fk, True, mock=True, plan_from=VIEW, door=DOOR_1209)
+    assert cd.run(arm, fk, True, mock=True, plan_from=VIEW, door=DOOR_1209, holding=True)
     assert arm.calls == [("run", None)]
     p = cd.plan(fk, cd.door_frame(DOOR_1209), CARRY, holding=True)
     np.testing.assert_allclose(sent[0][0][1], CARRY, atol=1e-9)
