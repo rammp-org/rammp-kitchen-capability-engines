@@ -367,3 +367,24 @@ def test_place_pressed_without_odom_is_refused_not_placed_at_the_old_spot(monkey
     with pytest.raises(EngineError) as e:
         _run_with_fakes(monkeypatch, spot_arm=(0.75, -0.13, 0.75), odom_at_press=False)
     assert e.value.error_code == "line_up_no_tf" and e.value.recoverable
+
+
+def test_the_grab_target_is_where_todays_grab_worked():
+    # 12-11 01:12 UTC: grabbed with the container 0.79 m ahead, 0.32 m right; refused at 0.845 m ("too far")
+    assert G.GRAB.sweet == (0.79, -0.32)
+
+
+def test_a_task_with_another_item_place_puts_the_item_there():
+    """The engines' line_up_item_xy: the task with its sweet replaced moves the goal so the item sits there."""
+    import dataclasses
+
+    task = dataclasses.replace(G.GRAB, sweet=(0.70, -0.25))
+    odom = {"P": Pose2D(0.0, 0.0, 0.0)}
+    g = G.Guide(task, T_BASE_ARM, T_BASE_CAM, K, (640, 400), lambda: odom["P"], clock=Clock())
+    face, item = Face(1.4, 0.0, math.pi, 1.6, 0.6, "table"), (1.75, -0.05)
+    for _ in range(G.LOCK_N):
+        g.measured(G.Look(face, TOP_Z, (*item, TOP_Z + 0.03)), odom["P"])
+    g.view()
+    seen = g.goal_W.inverse().points([item])[0]  # the item from the chair at its goal, in base_link
+    want = G.apply(T_BASE_ARM, [0.70, -0.25, 0.0])[0][:2]
+    assert seen == pytest.approx(want, abs=1e-6)

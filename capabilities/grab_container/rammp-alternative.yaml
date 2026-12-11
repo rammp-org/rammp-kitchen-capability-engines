@@ -37,6 +37,8 @@ params:
   ui_line_up: false
   # floor_box (a box on the floor and a map from above) or ghost_top
   ui_line_up_style: floor_box
+  # where the line-up puts the container in arm_mount (x ahead, y left; m)
+  line_up_item_xy: [0.79, -0.32]
   # The YOLO segmentation weights with the ring's `grabber` class (in the image: models/README.md).
   model_path: /module_ws/install/grab_container/share/grab_container/models/food_container_brim_seg.pt
   # Wrist camera (the flatbot's OAK-D); depth must be aligned to colour. camera_frame "" = the

@@ -41,6 +41,7 @@ progress panel with Stop that names each step, then Done, failed or Stopped (wha
     make action CAP=grab_container ACTION=grab PARAMS='{"execute": false}'
 """
 
+import dataclasses
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -96,6 +97,9 @@ PARAMS = {
     "line_up_across_m": 0.08,
     "line_up_yaw_deg": 8.0,
     "line_up_timeout_s": 300.0,
+    # where the line-up puts the container, in arm_mount (x ahead, y left; m): where the grab has worked
+    # (table_line_up.guide.GRAB.sweet); closer or further without a rebuild
+    "line_up_item_xy": [0.79, -0.32],
     "model_path": "/module_ws/install/grab_container/share/grab_container/models/food_container_brim_seg.pt",
     "color_topic": "/wrist_camera/color/image_raw",
     "camera_info_topic": "/wrist_camera/color/camera_info",
@@ -248,6 +252,8 @@ class Capability(CapabilityEngine):
     def __init__(self, **node_kwargs):
         super().__init__("grab_container", **node_kwargs)
         self.cfg = {name: self.declare_parameter(name, default).value for name, default in PARAMS.items()}
+        if len(self.cfg["line_up_item_xy"]) != 2:
+            raise ValueError(f"line_up_item_xy {self.cfg['line_up_item_xy']!r}: x, y in arm_mount (m)")
         if self.cfg["ui_line_up_style"] not in LINE_UP_STYLES:
             raise ValueError(f"ui_line_up_style {self.cfg['ui_line_up_style']!r}: one of {LINE_UP_STYLES}")
         # the detector's loading (a Future): from startup, so the first grab finds it warm; a grab
@@ -532,7 +538,7 @@ class Capability(CapabilityEngine):
                 self,
                 ctx,
                 ui,
-                line_up_guide.GRAB,
+                dataclasses.replace(line_up_guide.GRAB, sweet=tuple(float(v) for v in c["line_up_item_xy"])),
                 (c["scene_color_topic"], c["scene_depth_topic"], c["scene_camera_info_topic"]),
                 self.get_logger().info,
                 spot_arm=spot_arm,
