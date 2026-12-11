@@ -457,12 +457,23 @@ def check_carry_start(model, qs):
 
 
 def plan_cavity_take_out(
-    arm, model, q0, cand, cfg, minimum_withdrawal_m, checkpoint, log, first_reach=None, mouth_reach=None
+    arm,
+    model,
+    q0,
+    cand,
+    cfg,
+    minimum_withdrawal_m,
+    checkpoint,
+    log,
+    first_reach=None,
+    mouth_reach=None,
+    refused=lambda reason: None,
 ):
     """Choose a stand-off with a complete checked plan before commanding any motion. `mouth_reach` (the pre-grasp just
     outside the opening: cuRobo's approach does the travel, the straight line in only the part through the opening) is
     tried first, then `first_reach` (the fixed one that worked last time), then the fixed ones longest first. The
-    chosen one is returned as the candidate's "reach_m"."""
+    chosen one is returned as the candidate's "reach_m". `refused(reason)` is told each stand-off turned down (the
+    grasp view: its cuRobo approach is then no route); it changes nothing planned."""
     configured = float(cfg["reach_in"])
     impedance = float(cfg["impedance_in"])
     if not np.isfinite([configured, impedance]).all() or not 0.0 <= impedance < configured:
@@ -489,6 +500,7 @@ def plan_cavity_take_out(
         except pm.Refused as error:
             failure = f"{reach * 100:g} cm stand-off: {error}"
             log(failure)
+            refused(failure)
             failures.append(failure)
             if chair is None and str(error).startswith("Move the chair "):
                 chair = str(error).split(":")[0]

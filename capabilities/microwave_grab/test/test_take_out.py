@@ -167,6 +167,25 @@ def test_cavity_stand_off_retries_complete_route(motion, monkeypatch):
     assert legs["out"][0] is start
 
 
+def test_each_stand_off_our_checks_refuse_is_told_to_the_view_and_the_one_chosen_is_not(motion, monkeypatch):
+    take, pm = motion
+
+    def plan(arm, model, start, candidate, cfg):
+        if candidate["reach_m"] != 0.20:
+            raise pm.Refused("lift: clearance 4.9 mm below 5.0 mm")
+        return {}
+
+    monkeypatch.setattr(take, "plan_take_out", plan)
+    refused = Mock()
+    cand = dict(target=np.array([0.82, -0.25, 0.29]), heading=np.array([1.0, 0.0, 0.0]))
+    cfg = dict(reach_in=0.30, impedance_in=0.10)
+    selected, _ = take.plan_cavity_take_out(
+        Mock(), Mock(), np.zeros(7), cand, cfg, 0.28, Mock(), Mock(), refused=refused
+    )
+    assert selected["reach_m"] == 0.20
+    assert [c.args[0].split(":")[0] for c in refused.call_args_list] == ["30 cm stand-off", "25 cm stand-off"]
+
+
 def test_cavity_stand_off_tries_last_working_one_first(motion, monkeypatch):
     take, _ = motion
     reaches = []

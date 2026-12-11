@@ -1468,6 +1468,7 @@ class Capability(CapabilityEngine):
             return self._take_out_run(model, execute, ctx, log, *args, view=view, **kwargs)
         finally:
             if view is not None:
+                self._run_save("grasp_view", view.record())  # the plans it drew, kept or refused
                 view.stop()
 
     def _grasp_view(self, ctx, log):
@@ -1606,7 +1607,18 @@ class Capability(CapabilityEngine):
                     microwave_detection.RECESS + take_out.MOUTH_STAND_OFF_M,
                 )
                 cand, legs = take_out.plan_cavity_take_out(
-                    self.arm, model, q0, cand, c, minimum, ctx.checkpoint, log, self._take_reach, mouth
+                    self.arm,
+                    model,
+                    q0,
+                    cand,
+                    c,
+                    minimum,
+                    ctx.checkpoint,
+                    log,
+                    self._take_reach,
+                    mouth,
+                    # a stand-off our checks turn down is drawn refused, not as the route
+                    refused=view.refused if view is not None else lambda reason: None,
                 )
                 self._take_reach = cand["reach_m"]
             else:
