@@ -67,6 +67,9 @@ class Node:
     def get_logger(self):
         return self.logger
 
+    def _hand_ctx(self, params, ctx):  # Capability.execute's: standalone it hands the ctx back unwrapped
+        return ctx
+
 
 def recorder(tmp_path, node=None, **kwargs):
     return bag.RunBag(node or Node(), tmp_path, "take_out", {"execute": False}, {"mock": True}, CAMERA, **kwargs)
