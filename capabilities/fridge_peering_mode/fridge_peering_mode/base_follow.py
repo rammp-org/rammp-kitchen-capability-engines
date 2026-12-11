@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import inspect
 import math
+import threading
 import time
 from dataclasses import dataclass, replace
 
@@ -3122,6 +3123,32 @@ class ApproachViews:
             if unfolding
             else nullcontext()
         )
+        # During velocity-coupled unfold, arm.stream("joint_velocity") has a 100 ms watchdog:
+        # offload synchronous UI/DDS calls (io.show + show_drive) to a coalescing worker thread so
+        # a slow UI bridge tick can never stall arm_stream.send() and trigger StreamClosed.
+        ui_stop = threading.Event() if unfolding else None
+        ui_pending: list = [None]
+        ui_lock = threading.Lock()
+        ui_th = None
+        if unfolding:
+
+            def _ui_worker():
+                while not ui_stop.is_set():
+                    with ui_lock:
+                        job = ui_pending[0]
+                        ui_pending[0] = None
+                    if job is not None:
+                        screen_obj, drive_args = job
+                        try:
+                            io.show(screen_obj)
+                            if drive_args is not None:
+                                self._ui("show_drive", *drive_args, panel=False)
+                        except Exception:  # noqa: BLE001 -- UI must never stall/break unfold
+                            pass
+                    ui_stop.wait(0.08)
+
+            ui_th = threading.Thread(target=_ui_worker, name="unfold_ui", daemon=True)
+            ui_th.start()
         try:
             with stream_ctx:
                 with arm.stream("joint_velocity") if unfolding else nullcontext() as arm_stream:
@@ -3201,14 +3228,19 @@ class ApproachViews:
                             + (", exit countdown" if hold.countdown(now) is not None else ""),
                         )
                         if k % ui_every == 0:
-                            io.show(self._drive_screen(item, tk, hold, now))
-                            if d_front is not None:  # b counts in: base_link's distance falls by it
-                                self._ui(
-                                    "show_drive",
-                                    d_front - (d.b_ready - d.b0),
-                                    d_front - (tk.b - d.b0),
-                                    panel=False,
-                                )
+                            scr = self._drive_screen(item, tk, hold, now)
+                            drv_args = (
+                                (d_front - (d.b_ready - d.b0), d_front - (tk.b - d.b0))
+                                if d_front is not None
+                                else None
+                            )
+                            if ui_th is not None:
+                                with ui_lock:
+                                    ui_pending[0] = (scr, drv_args)
+                            else:
+                                io.show(scr)
+                                if drv_args is not None:
+                                    self._ui("show_drive", *drv_args, panel=False)
                         if k % log_every == 0 and (
                             tk.v != 0.0
                             or abs(d.v_meas) > ap.STILL_MPS
@@ -3229,6 +3261,10 @@ class ApproachViews:
                         k += 1
                         time.sleep(max(0.0, dt - (time.monotonic() - now)))
         finally:
+            if ui_stop is not None:
+                ui_stop.set()
+            if ui_th is not None:
+                ui_th.join(timeout=0.5)
             base.stop()
             self._ui("clear_guide")
             log.info(

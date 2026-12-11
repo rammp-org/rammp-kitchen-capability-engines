@@ -47,6 +47,18 @@ SHOW_EVERY = 4  # the pick's screen sent every this many ticks
 POLL_S = 0.05  # the views' thread polled this often, a checkpoint between
 
 
+# Sim-verified elbow-left / high-elbow IK seeds (2026-12-11) for right-side items where the
+# straight-down demo corridor collides with person/lap. Used ONLY when the demo seed fails
+# body check (zero behavior change on already-clear scenes).
+ELBOW_LEFT_SEEDS = (
+    np.array([0.45, -0.25, -2.15, -1.75, 1.05, 1.05, 0.55], dtype=float),
+    np.array([0.70, -0.35, -1.75, -1.65, 1.35, 1.20, 0.30], dtype=float),
+    np.array([0.95, -0.20, -1.40, -1.55, 1.55, 1.15, 0.10], dtype=float),
+    np.array([0.55, 0.20, -2.20, -1.45, 1.00, 0.90, 0.70], dtype=float),
+)
+Q_ELBOW_LEFT_REST = np.array([0.85, -0.20, -1.75, -1.60, 1.20, 1.00, 0.40], dtype=float)
+
+
 class Recovering:
     """The pipeline's recovery (the module's docstring)."""
 
@@ -150,6 +162,55 @@ class Recovering:
                             seed_label = ""
                     break
 
+        # If the demo/comfort goal is missing or hits person/lap/seat (common for right-side items
+        # where the straight-down elbow swings over the lap), search our sim-verified elbow-left
+        # seeds (~5 ms pure NumPy) so cuRobo receives a body-clear q_goal / preferred_joints.
+        if (
+            hasattr(lv, "chain")
+            and hasattr(lv, "T_ee_cam")
+            and "goal" not in getattr(lv, "__dict__", {})
+        ):
+            need_alt_seed = q_goal is None
+            if not need_alt_seed and hasattr(a, "guard") and hasattr(a.guard, "measure"):
+                try:
+                    g_chk = a.guard.measure(np.asarray(q_goal, dtype=float)[None])
+                    need_alt_seed = not bool(getattr(g_chk, "ok", True))
+                except Exception:  # noqa: BLE001 -- keep demo goal if guard stub fails
+                    need_alt_seed = False
+            if need_alt_seed:
+                best_alt = None
+                q_rest = q0 + routes._wrapped(Q_ELBOW_LEFT_REST - q0)
+                for q_sd_raw in ELBOW_LEFT_SEEDS:
+                    q_sd = q0 + routes._wrapped(q_sd_raw - q0)
+                    q_try, _ = lv.chain.ik(
+                        T_pre_B @ T_G_cam,
+                        q_sd,
+                        lv.T_ee_cam,
+                        q_rest=q_rest,
+                        rest_gain=0.35,
+                    )
+                    if q_try is None:
+                        continue
+                    q_cand = q0 + routes._wrapped(np.asarray(q_try, dtype=float) - q0)
+                    try:
+                        chk = a.guard.measure(q_cand[None])
+                    except Exception:  # noqa: BLE001
+                        continue
+                    score = (
+                        1 if bool(getattr(chk, "ok", False)) else 0,
+                        float(getattr(chk, "person_m", -1.0)),
+                    )
+                    if best_alt is None or score > best_alt[0]:
+                        best_alt = (score, q_cand, chk)
+                if best_alt is not None and best_alt[0][0] == 1:
+                    q_goal = best_alt[1]
+                    seed_q = None  # avoid HOMOTOPY_VIOLATED against old elbow-down demo corridor
+                    seed_label = "elbow-left-seeded"
+                    log(
+                        f"route: switched cuRobo goal to elbow-left seed "
+                        f"(person {best_alt[2].person_m * 100:.1f} cm)"
+                    )
+
         # Never pass a truncated mid-corridor seed_traj that never reached T_pre to plan_to_pose:
         # its endpoint does not match T_pre and will distort IK / trip HOMOTOPY_VIOLATED.
         if q_goal is None:
@@ -191,7 +252,9 @@ class Recovering:
         if (plan is None or not getattr(plan, "success", False)) and callable(plan_to_pose):
             checkpoint()
             pose_kw = dict(seed_kw)
-            pose_kw["preferred_joints"] = seed_q[-1] if seed_q is not None else q_comfort
+            pose_kw["preferred_joints"] = (
+                seed_q[-1] if seed_q is not None else (q_goal if q_goal is not None else q_comfort)
+            )
             plan = _call_retry(
                 plan_to_pose, T_pre[:3, 3], geo.matrix_to_quat(T_pre[:3, :3]), q0, **pose_kw
             )

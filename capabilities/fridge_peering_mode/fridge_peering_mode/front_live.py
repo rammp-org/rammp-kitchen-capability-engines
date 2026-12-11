@@ -277,7 +277,15 @@ def run_drive_confirm(
                     feed.set_front(live_front)
                 origin = np.asarray(live_front["origin"], dtype=float)
                 d_m = float(origin @ axes[0])
-                lat_m = float(origin @ axes[1])
+                lat_axis = axes[1]
+                if "R" in live_front and "normal" in live_front:
+                    try:
+                        from .obstacles import front_axes
+
+                        _, lat_axis, _ = front_axes(live_front)
+                    except Exception:  # noqa: BLE001 -- fall back to chair left axis
+                        lat_axis = axes[1]
+                lat_m = float(origin @ lat_axis)
                 guide = align.update(lat_m, dist_m=d_m, title=MODEL_TITLE)
                 if feed is not None and hasattr(feed, "set_guide"):
                     feed.set_guide(guide)
