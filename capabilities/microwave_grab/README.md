@@ -509,7 +509,10 @@ outside the band where the hand fits puts the tool at the band's edge when the
 brim still sits 1 cm inside the fingertips there (`tool_minus_brim_m`). The wrist point
 provides the horizontal grasp location. The
 `cavity_pitch_deg` parameter sets nose-down insertion pitch. After close,
-`cavity_lift_pitch_deg` sets the relative nose-up turn during the rise. The
+`cavity_lift_pitch_deg` sets the relative nose-up turn during the rise. A lift
+that misses the clearance check is tried 5 mm lower each time, down to 1 cm
+(`take_out._checked_lift`): with 12-11's 8.5 cm brim the 2.4 cm lift brought a
+finger 4.95 mm from the ceiling. The
 lift is planned again from the measured joints where the reach in stopped,
 and checked against the cavity, while the fingers close (with them at the
 reach in's opening and closed); if the close moved the arm more than 0.1 deg,

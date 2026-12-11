@@ -41,6 +41,7 @@ CAVITY_STAND_OFFS = (0.25, 0.20, 0.15)  # m, tried only below the configured rea
 MOUTH_STAND_OFF_M = 0.05  # m: the deep pre-grasp's tool this far in front of the microwave's front face
 CAVITY_WITHDRAWAL_LIMIT = 0.30  # m, retain the original range even with a shorter approach
 CAVITY_MIN_LIFT_M = 0.010  # preserve a rise even when the measured grasp started above the target
+LIFT_STEP_M = 0.005  # a lift that misses the clearance check is tried this much lower, down to CAVITY_MIN_LIFT_M
 VIEW_SHIFT_LIMIT_M = 0.15
 VIEW_JOINT_MARGIN_RAD = 0.10  # cuRobo goal margin for the fixture, in radians
 # rad: where the withdrawal ends, every limited joint this far inside its limit. The carry home is planned from there,
@@ -244,9 +245,31 @@ def plan_from_pregrasp(model, q_pre, cand, cfg, arm=None):
     end = pm.end_pose_error(model, line[-1], cand["target"], cand["heading"])
     if end[0] > pm.END_TOL or end[1] > pm.END_TOL_DEG:
         raise pm.Refused(f"the line in ends {end[0] * 100:.1f} cm / {end[1]:.1f} deg off the grasp")
-    lift = _plan_lift(model, line[-1], cfg, cand["target"])
-    check_local(cfg, "lift", lift)  # the line in: checked above, a segment at a time
+    lift = _checked_lift(model, line[-1], cfg, cand["target"], "lift")  # the line in: checked above
     return dict(line=line, lift=lift, end=end, insertion_plans=plans)
+
+
+def _checked_lift(model, q_grasp, cfg, grasp_target, phase, log=None):
+    """The lift, checked (check_local): `take_lift`, else (a tall container's hand near the ceiling: 12-11's 8.5 cm
+    brim left the 2.4 cm lift's finger 4.95 mm from it) LIFT_STEP_M lower each try, down to CAVITY_MIN_LIFT_M -- the
+    holder off the glass. Only with a pitched (cavity) lift; the first refusal is raised if none passes."""
+    rise = float(cfg["take_lift"])
+    rises = [rise]
+    if cfg.get("lift_pitch_deg", 0.0) and "collision_check" in cfg:
+        while rises[-1] > CAVITY_MIN_LIFT_M + 1e-9:
+            rises.append(round(max(rises[-1] - LIFT_STEP_M, CAVITY_MIN_LIFT_M), 4))
+    first = None
+    for r in rises:
+        try:
+            lift = _plan_lift(model, q_grasp, {**cfg, "take_lift": r}, grasp_target)
+            check_local(cfg, phase, lift)
+        except pm.Refused as error:
+            first = first or error
+            continue
+        if r != rise and log is not None:
+            log(f"{phase}: {r * 100:.1f} cm (the {rise * 100:.1f} cm lift misses the clearance check: {first})")
+        return lift
+    raise first
 
 
 def _plan_lift(model, q_grasp, cfg, grasp_target=None):
@@ -773,8 +796,7 @@ def run_take_out(arm, model, q0, cand, legs, cfg, ctx, log):
     ctx.progress("close", 0.6)
 
     def way_out(q):
-        lift = _plan_lift(model, q, c, cand["target"])
-        check_local(c, "measured-start lift", lift)
+        lift = _checked_lift(model, q, c, cand["target"], "measured-start lift", log)
         # Account for impedance tracking error before committing to the lift.
         ctx.checkpoint()
         withdrawal = _withdrawal_goal(model, q, cand)
