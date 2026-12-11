@@ -109,13 +109,14 @@ Under a UI press (`ui_line_up`, default true) the guidance is the floor box
 drawn on the floor, a map from above and the moves in words. The opening is
 fixed in odom from the fit (TF odom \<- arm_mount at the fit's stamp) and the
 chair is tracked by TF odom \<- base_link. The goal puts the opening at
-`dock_zone.TARGET` (0.955 m ahead, 10 cm right, square); the box's half-widths are 80 % of the
-target's distance to the closest bound per axis. Parked (ramms_ui_tools'
-ParkModel: inside, settled 0.6 s), the panel offers **Take out**
-(`button_id` `dock_take_out`) and **Stop**. A press takes a fresh scene fit
-(`frames`, `timeout_s`); it continues only if that fit is inside the zone and
-`/base/odom` shows the chair still, else the box is fixed again from the fresh
-fit. Progress is reported every 20 s (`dock`). `line_up_timeout_s` (300 s)
+`dock_zone.TARGET` (0.955 m ahead, 10 cm right, square). Lined up is anywhere in `dock_zone.ZONE`
+(0.925–1.0 m ahead, 5–25 cm right, ±5°: `ZoneRegion`, ParkModel's region, leaving it only 1 cm / 1° past its
+bounds); the box drawn covers it. The first fit for the box is one frame. Parked (inside, settled 0.6 s), the
+panel offers **Take out** (`button_id` `dock_take_out`) and **Stop**; not parked, the same button reads **Take out
+anyway**. A press takes a fresh scene fit (`frames`, `timeout_s`). After **Take out** it continues only if that
+fit is inside the zone and `/base/odom` shows the chair still, else the box is fixed again from the fresh fit.
+After **Take out anyway** it continues from the fresh fit wherever the chair is (`last_dock.json` records
+`"anyway": true`); the take-out's planning and clearance checks still refuse before any motion. Progress is reported every 20 s (`dock`). `line_up_timeout_s` (300 s)
 ends it with a recoverable refusal. Before the box shows, the engine asks the
 base for its manual mode (`request_mode("manual")`: DriveCommand ENABLE, the
 joystick drives; `required_resources` includes `base`); it is left in that mode

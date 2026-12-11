@@ -1,5 +1,5 @@
-"""The floor box's geometry (dock_line_up.DockSpot): its goal puts the opening at the target, the box stays inside the
-dock zone, and odometry carries the opening as the chair drives."""
+"""The floor box's geometry (dock_line_up.DockSpot): its goal puts the opening at the target, parked means
+anywhere in the dock zone, and odometry carries the opening as the chair drives."""
 
 import math
 
@@ -61,19 +61,52 @@ def test_a_target_outside_the_zone_falls_back_to_its_centre():
     assert "outside the dock zone" in said[0]
 
 
-def test_the_box_is_inside_the_zone():
-    tol = dock_line_up.tolerance_for(BOUNDS, (0.925, -0.175, 0.0))
-    assert tol.along == pytest.approx(0.8 * 0.025)
-    assert tol.across == pytest.approx(0.8 * 0.125)
-    assert tol.yaw_deg == pytest.approx(0.8 * 5.0)
+def _chair_seeing(spot, depth, lateral, yaw_deg):
+    """The chair (base_link in odom) from which the opening sits at (depth, lateral, yaw_deg) in arm_mount."""
+    T_odom_arm = spot.T_odom_opening @ np.linalg.inv(_T(depth, lateral, math.radians(yaw_deg)))
+    T = T_odom_arm @ np.linalg.inv(spot.T_base_arm)
+    return Pose2D(float(T[0, 3]), float(T[1, 3]), math.atan2(T[1, 0], T[0, 0]))
+
+
+def _settle(spot, chair, clock, n=40):
+    state = None
+    for _ in range(n):
+        state = spot.update(chair).state
+        clock[0] += 0.05
+    return state
+
+
+@pytest.mark.parametrize("corner", [(0, 0, 0), (0, 1, 1), (1, 0, 0), (1, 1, 1), (0, 1, 0), (1, 0, 1)])
+def test_parked_anywhere_in_the_zone_not_only_at_the_goal(corner):
+    clock = [0.0]
     spot = _spot()
+    spot.clock = lambda: clock[0]
+    pose = [lo + 0.002 if k == 0 else hi - 0.002 for (lo, hi), k in zip(BOUNDS, corner, strict=True)]
+    assert _settle(spot, _chair_seeing(spot, *pose), clock) == PARKED
+
+
+def test_out_of_the_zone_is_not_parked_and_the_hysteresis_holds_a_parked_chair():
+    clock = [0.0]
+    spot = _spot()
+    spot.clock = lambda: clock[0]
+    (d0, _), (l0, l1), _ = BOUNDS
+    assert _settle(spot, _chair_seeing(spot, d0 - 0.02, (l0 + l1) / 2, 0.0), clock) != PARKED
+    assert _settle(spot, _chair_seeing(spot, d0 + 0.01, (l0 + l1) / 2, 0.0), clock) == PARKED
+    # 5 mm out of the zone after parking: still parked (EXIT); 3 cm out: not
+    assert _settle(spot, _chair_seeing(spot, d0 - 0.005, (l0 + l1) / 2, 0.0), clock, 5) == PARKED
+    assert _settle(spot, _chair_seeing(spot, d0 - 0.03, (l0 + l1) / 2, 0.0), clock) != PARKED
+
+
+def test_the_drawn_box_spans_the_zone():
+    spot = _spot()
+    sl = dock_line_up.zone_slack(BOUNDS, spot.target)
     g = spot.goal
-    # the chair moved to each edge of the box along the microwave's heading and across it stays in the zone
-    out = spot.opening.yaw + math.pi
-    for along, across in ((tol.along, 0), (-tol.along, 0), (0, tol.across), (0, -tol.across)):
-        dx = along * math.cos(out) - across * math.sin(out)
-        dy = along * math.sin(out) + across * math.cos(out)
-        assert spot.assess(Pose2D(g.x + dx * 0.99, g.y + dy * 0.99, g.yaw))["inside"]
+    for ahead in sl.ahead:  # the chair moved to the box's front and back edge sees the opening at the zone's bounds
+        chair = Pose2D(g.x + ahead * math.cos(g.yaw), g.y + ahead * math.sin(g.yaw), g.yaw)
+        assert min(abs(spot.opening_pose(chair)[0] - b) for b in BOUNDS[0]) < 1e-9
+    for left in sl.left:
+        chair = Pose2D(g.x - left * math.sin(g.yaw), g.y + left * math.cos(g.yaw), g.yaw)
+        assert min(abs(spot.opening_pose(chair)[1] - b) for b in BOUNDS[1]) < 1e-9
 
 
 def test_parked_at_the_goal_after_settling():
@@ -106,5 +139,103 @@ def test_dock_zone_axes_match():
 
 def test_the_built_in_target_sits_inside_the_built_in_zone_with_room_round_it():
     assert dock_zone.assess(dock_zone.TARGET, dock_zone.ZONE)["inside"]
-    tol = dock_line_up.tolerance_for(dock_zone.ZONE, dock_zone.TARGET)
-    assert tol.along >= 0.02 and tol.across >= 0.03 and tol.yaw_deg >= 3.0
+    (d0, d1), (l0, l1), (y0, y1) = dock_zone.ZONE
+    assert d1 - d0 >= 0.07 and l1 - l0 >= 0.20 and y1 - y0 >= 10.0  # what the chair has to hit, not a 2 cm box
+
+
+class _Feed:
+    source = None
+
+    def set_overlay(self, fn):
+        self.fn = fn
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+
+class _UI:
+    """Presses the go button on the `press_on`-th wait; records what the panel offered."""
+
+    def __init__(self, press_on):
+        self.sent, self.waits, self.press_on = [], 0, press_on
+
+    def send(self, text, buttons):
+        self.sent.append((text, [b["label"] for b in buttons]))
+        return True
+
+    def _wait(self, ids, timeout):
+        self.waits += 1
+        return dock_line_up.BUTTON_ID if self.waits == self.press_on else None
+
+    def show_overlay(self):
+        pass
+
+    def hide_overlay(self):
+        pass
+
+
+def _run(monkeypatch, spot, chair, press_on=3):
+    from ramms_ui_tools import ros as uiros
+
+    monkeypatch.setattr(uiros, "overlay_feed", lambda *a, **k: _Feed())
+    monkeypatch.setattr(uiros, "subscribe_camera", lambda *a, **k: None)
+    monkeypatch.setattr(dock_line_up, "PANEL_MIN_S", 0.0)  # every change of state re-sends the panel
+
+    class Engine:
+        def create_action_subscription(self, *a, **k):
+            pass
+
+        def get_logger(self):
+            return None
+
+    class Ctx:
+        def progress(self, *a, **k):
+            pass
+
+    asked = []
+
+    def confirm(anyway):
+        asked.append(anyway)
+        return ("go", anyway), None, None
+
+    ui = _UI(press_on)
+    out = dock_line_up.run(
+        Engine(),
+        Ctx(),
+        ui,
+        lambda *a: None,
+        lambda: chair,
+        spot,
+        {"camera_info_topic": "/i"},
+        "/c",
+        60.0,
+        confirm,
+        lambda *_: None,
+    )
+    return out, asked, ui
+
+
+def test_take_out_anyway_is_offered_and_goes_on_when_not_parked(monkeypatch):
+    pytest.importorskip("rclpy")
+    spot = _spot()
+    out, asked, ui = _run(monkeypatch, spot, Pose2D(2.0, 1.0, 0.3))  # where the fit was: far out of the zone
+    assert asked == [True] and out == ("go", True)
+    assert dock_line_up.ANYWAY in ui.sent[0][1] and "Stop" in ui.sent[0][1]
+
+
+def test_a_parked_press_takes_out_without_anyway(monkeypatch):
+    pytest.importorskip("rclpy")
+    clock = [0.0]
+    spot = _spot()
+
+    def tick():
+        clock[0] += 0.5
+        return clock[0]
+
+    spot.clock = tick  # each loop half a second: settled by the third
+    out, asked, ui = _run(monkeypatch, spot, spot.goal, press_on=5)
+    assert asked == [False]
+    assert any(dock_line_up.BUTTON in labels for _, labels in ui.sent)
