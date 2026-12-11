@@ -508,7 +508,7 @@ PARAMS = {
     "grab_mode": "grasp",
     "grab_reach_min_m": 0.70,
     "grab_reach_max_m": 1.15,
-    "grab_can_depth_m": 0.045,
+    "grab_can_depth_m": 0.025,
     "grab_can_direct_stream": True,
     # snorlax 12-09 run 16 (Alex floated the gripper to the right grasp): 2.3 cm right of and
     # 2.1 cm under #142's push end, the depth right (+0.1 cm), the approach within 0.4 deg

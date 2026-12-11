@@ -119,7 +119,7 @@ PARAMS = {
     "grab_mode": "grasp",
     "grab_reach_min_m": 0.70,
     "grab_reach_max_m": 1.15,
-    "grab_can_depth_m": 0.045,
+    "grab_can_depth_m": 0.025,
     "grab_can_lateral_m": 0.0,
     "grab_can_direct_stream": True,
     "grab_min_raise_m": 0.01,
