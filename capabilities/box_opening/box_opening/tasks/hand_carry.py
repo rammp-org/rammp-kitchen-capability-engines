@@ -274,7 +274,8 @@ def _carry_child(conn, p0_tool, limits=None):
             except Exception:  # noqa: BLE001 -- shutting down
                 return
 
-    threading.Thread(target=spin, daemon=True).start()
+    spinner = threading.Thread(target=spin, daemon=True)
+    spinner.start()
 
     def call(cli, req, timeout_s):
         if not cli.wait_for_service(timeout_sec=timeout_s):
@@ -376,11 +377,27 @@ def _carry_child(conn, p0_tool, limits=None):
         except (EOFError, OSError, BrokenPipeError):
             pass
         spinning["on"] = False
+        # the spin let go of the executor before the node and rclpy go: torn down under a spin_once, rclcpp
+        # aborted ("terminate called without an active exception", 12-10 20:00), and the crash dump that
+        # followed held the child, and with it the run's exit, past DONE until Stop
+        spinner.join(1.0)
         try:
             node.destroy_node()
             rclpy.shutdown()
         except Exception:  # noqa: BLE001
             pass
+
+
+def _end_child(proc, wait_s=2.0):
+    """The carry's process gone before the run goes on: `wait_s` for it to end of itself, then terminate(), then
+    kill(). One still there holds the run's exit: multiprocessing joins every child at exit, with no time limit
+    (12-10 20:01: a child dumping its crash held DONE until Stop, and the run ended CANCELLED)."""
+    proc.join(timeout=wait_s)
+    for end in (proc.terminate, proc.kill):
+        if not proc.is_alive():
+            return
+        end()
+        proc.join(timeout=1.0)
 
 
 def carry_by_hand(ctx, ear, out=None):
@@ -437,9 +454,7 @@ def carry_by_hand(ctx, ear, out=None):
                 if here.poll(0.05):
                     result = here.recv()
                     break
-        proc.join(timeout=2.0)
-        if proc.is_alive():
-            proc.terminate()
+        _end_child(proc)
     _kind, placed, why, path, worst, held_off = result
     log.info(
         "[hand_carry] %s, %d path points, worst tick %.0f ms%s"
