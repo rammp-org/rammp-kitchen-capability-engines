@@ -348,11 +348,13 @@ class Capability(CapabilityEngine):
         shared_open.configure(SWING_MAX_REACH=dc.MAX_REACH_M, MAX_REACH=float(self.cfg["grasp_max_reach_m"]))
         shared_open.PLAN_WORKERS = int(self.cfg["plan_workers"])
         open_door.HOME_JOINTS = home_joints(self.cfg["arm_presets"])
-        self.get_logger().info(
-            f"the open's way back ends at home, {self.cfg['arm_presets']}'s presets.home"
-            if open_door.HOME_JOINTS is not None
-            else f"no presets.home in {self.cfg['arm_presets']}: the open goes home from over the door (go_to_preset)"
-        )
+        if open_door.HOME_JOINTS is not None:
+            self.get_logger().info(f"the open's way back ends at home, {self.cfg['arm_presets']}'s presets.home")
+        else:  # 12-09/10 on the arm: the manifest didn't mount the robot's config, every open went the long way home
+            self.get_logger().warning(
+                f"no presets.home in {self.cfg['arm_presets']} (is the robot's config mounted at /config/robot?): the"
+                " open goes back up over the door and then home (go_to_preset), not off the door straight home"
+            )
         if self.cfg["handle_source"] not in ("depth", "sam3", "model"):
             raise ValueError(f"handle_source must be 'depth', 'sam3' or 'model', not {self.cfg['handle_source']!r}")
         handle_model.WEIGHTS_PATH = self.cfg["handle_model_path"]

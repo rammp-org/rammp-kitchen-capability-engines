@@ -1400,6 +1400,8 @@ def _run_push_plans(ai, P, plans, gains, on_release, on_pushed=None):
         on_pushed()
     # 12-08, the user: back off the door and straight home, not up and back over the door first -- where cuRobo has a
     # way home from there; else back the way it came, then home
+    if HOME_JOINTS is None:
+        say(f"push-open: no '{HOME_PRESET}' joints (arm_presets' presets.home not found) -- back over the door first")
     if not _run_push_blended(ai, P, plans, PUSH_BLENDED[1][:1], {}, None, home=True, only_home=True):
         _run_push_blended(ai, P, plans, PUSH_BLENDED[1], {}, None, home=True)
     return True
