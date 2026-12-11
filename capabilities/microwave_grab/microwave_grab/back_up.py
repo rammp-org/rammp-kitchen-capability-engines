@@ -1,4 +1,4 @@
-"""Pick up from microwave, before the arm reaches out: back the chair up until the reach is clear of the microwave.
+"""Manual Pick From Microwave, before the arm reaches out: back the chair up until the reach is clear of the microwave.
 
 The pick's reach (manual_pick_joints) puts the open hand out in front of the chair; with the chair too close, the hand
 would come down on the microwave. So, once, the scene camera locates the opening (microwave_detection.locate, as the
@@ -200,7 +200,7 @@ def run(engine, ctx, ui, tf, odom, clearance: Clearance, cfg, color_topic, timeo
                     text, [{"button_id": BUTTON_ID, "label": label}, {"button_id": "stop", "label": "Stop"}]
                 )
                 if not shown and said is None:  # no UI session: nobody to tap Reach out, refuse now (as _ask does)
-                    raise NoUI("Pick up from microwave needs the touchscreen to back the chair up")
+                    raise NoUI("Manual Pick From Microwave needs the touchscreen to back the chair up")
                 said, said_at = key, now
                 short = None if chair is None else clearance.short(chair)
                 log(f"back up: {p.state}" + ("" if short is None else f", {short * 100:+.0f} cm short of clear"))

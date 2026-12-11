@@ -1,5 +1,5 @@
-"""Pick up from microwave, while the driver lines the open fingers up with the brim: the wrist camera's feed on the UI
-(ramms_ui_tools' overlay feed), with a title and the next move in words. Nothing is measured from it."""
+"""Manual Pick From Microwave, while the driver lines the open fingers up with the brim: the wrist camera's feed on the
+UI (ramms_ui_tools' overlay feed), with a title and the next move in words. Nothing is measured from it."""
 
 from contextlib import contextmanager
 

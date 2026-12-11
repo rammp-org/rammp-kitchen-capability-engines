@@ -140,11 +140,12 @@ def test_inside_planner_refusal_reaches_panel_without_chair_advice():
     take = Mock()
     take.plan_take_out.side_effect = refused("take-out approach: cuRobo refused: IK_FAIL")
     cls = load_node(
-        {"_take_out", "_clear_stopped_grasp"},
+        {"_take_out", "_take_out_run", "_grasp_view", "_clear_stopped_grasp"},
         take_out=take,
         place_motion=SimpleNamespace(Refused=refused),
         ArmRefused=type("ArmRefused", (Exception,), {}),
         rim_detection=SimpleNamespace(WristCamera=Mock(), detect_container=Mock(return_value={"point": [0, 0, 0]})),
+        BRIM_DETECTOR="brim_yolo",
     )
     node = dock_node(cls, fit_at(0.89, -0.25, 0))
     node.cfg.update(
@@ -243,3 +244,51 @@ def dock_node(cls, fit, enabled=True):
             InvalidGeometry=world.InvalidGeometry,
         )
     return node
+
+
+@pytest.mark.parametrize(
+    "ui_line_up, line_up_s, ui_attached, live",
+    [
+        (True, 0.0, True, True),  # the floor box under a UI press
+        (True, 0.0, False, False),  # a direct goal with the deployment's 0 s: one fit, refused with the advice
+        (True, 20.0, False, True),  # ... with a text-guide budget: the text guide
+        (False, 0.0, True, False),
+        (False, 20.0, True, True),
+    ],
+)
+def test_the_floor_box_counts_only_with_a_ui(ui_line_up, line_up_s, ui_attached, live):
+    cls = load_node({"_live_dock"})
+    node = cls()
+    node.cfg = dict(cavity_model=True, dock_check=True, ui_line_up=ui_line_up, dock_line_up_s=line_up_s)
+    assert bool(node._live_dock(ui_attached)) == live
+
+
+def test_a_direct_goal_outside_the_zone_refuses_once_with_the_advice():
+    cls = load_node({"_grab_collision_world", "_check_dock", "_live_dock", "_line_up_dock"})
+    node = dock_node(cls, fit_at(1.05, -0.25, 0))
+    node.cfg.update(cavity_model=True, ui_line_up=True, dock_line_up_s=0.0)
+    node._line_up_dock = Mock(side_effect=AssertionError("no guide for a direct goal"))
+    ctx = SimpleNamespace(checkpoint=Mock(), progress=Mock())  # no dock_ui: a direct goal
+    with pytest.raises(Exception, match="Move the chair"), node._grab_collision_world(ctx, Mock(), check_dock=True):
+        pass
+    node._line_up_dock.assert_not_called()
+
+
+def test_the_joystick_hand_back_logs_a_base_error_but_a_stop_cancels():
+    from capability_engine import BaseError
+
+    cls = load_node({"_drive_by_hand"}, BaseError=BaseError)
+    node = cls()
+    node.mock = False
+    node.base = Mock()
+    log = Mock()
+    node.base.request_mode.side_effect = BaseError("no MibStatus")
+    node._drive_by_hand(log)
+    assert "could not hand the chair" in log.call_args.args[0]
+    cancelled = type("Cancelled", (Exception,), {})
+    node.base.request_mode.side_effect = cancelled("stop")
+    with pytest.raises(cancelled):
+        node._drive_by_hand(log)
+    node.base.request_mode.side_effect = None
+    node._drive_by_hand(log)
+    node.base.request_mode.assert_called_with("manual")
