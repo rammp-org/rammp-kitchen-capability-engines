@@ -60,7 +60,7 @@ def reason(raw, where="microwave"):
             r"from the microwave ready pose: run",
             lambda m: (
                 "The arm isn't in position for the microwave, so it didn't move.",
-                "Start Place in Microwave again.",
+                "Start Manual Place again.",
             ),
         ),
         (
@@ -74,19 +74,19 @@ def reason(raw, where="microwave"):
             r"without it standing on anything",
             lambda m: (
                 "The arm didn't feel anything under the container, so it didn't let go.",
-                "Check that it is inside the microwave, then start Place in Microwave again.",
+                "Check that it is inside the microwave, then start Manual Place again.",
             ),
         ),
         (
             r"microwave ready pose",
             lambda m: (
                 "The arm couldn't get into position for the microwave.",
-                "Start Place in Microwave again.",
+                "Start Manual Place again.",
             ),
         ),
         (
             r"can't go straight down",
-            lambda m: ("The arm can't lower the container from here.", "Start Place in Microwave again."),
+            lambda m: ("The arm can't lower the container from here.", "Start Manual Place again."),
         ),
         (
             r"force [\d.]+ N off its start",

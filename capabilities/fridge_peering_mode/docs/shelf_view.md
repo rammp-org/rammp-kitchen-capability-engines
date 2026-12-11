@@ -6,7 +6,7 @@ scan, row, selected item, grab, exit); use them in code, logs and UI text. Demo:
 ## What the user experiences
 
 1. The fridge door is already open (opened by `fridge_hook` or by hand). The user selects the fridge on the scene
-   camera view and taps **Look Inside Fridge**.
+   camera view and taps **Look Inside**.
 1. The joystick stops driving the chair (base in SHARED). The arm moves the wrist camera in front of the fridge and
    **scans**: the feed shows the wrist camera with a simple "scanning the fridge" animation. SAM 3 finds every item
    (food containers, cups, cans), each is placed in 3D, and the items are sorted into **rows**.

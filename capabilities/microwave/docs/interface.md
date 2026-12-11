@@ -155,7 +155,7 @@ Failures: `refused` (a check failed; the message says which and the arm holds), 
 (a motion stopped short), `bad_params`. On an executed success it marks the object `opened`
 (true after `open`, false after `close`). Nothing measures whether the door latched: watch it.
 
-`open_door` and `close_door` are the UI actions **Open Microwave Door** and **Close Microwave Door**.
+`open_door` and `close_door` are the UI actions **Open** and **Close**.
 Each runs the whole `open` or `close` from one press, with no params and no intermediate prompts: `open` with
 `execute` and `push_open` (set explicitly: the direct `open` defaults it off; the open ends at the view pose); `close`
 with `execute` (the node's `UI_ACTIONS`), starting from where the arm is (home, after an open; `from_view_pose`

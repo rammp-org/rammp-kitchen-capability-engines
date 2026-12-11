@@ -68,9 +68,9 @@ def test_open_says_when_no_wheelchair_move_helps():
 
 def test_the_retry_prompt_names_the_button_once():
     raw = OPEN_REFUSED + PLACEMENT + TAIL
-    text = T.retry_prompt("open", Err("refused", raw), "Open Fridge")
-    assert text.endswith("Then press Open Fridge to try again.")
-    assert text.count("Open Fridge") == 1
+    text = T.retry_prompt("open", Err("refused", raw), "Open")
+    assert text.endswith("Then press Open to try again.")
+    assert text.count("Open") == 1
 
 
 def test_a_handle_out_of_reach_says_which_way_to_move():

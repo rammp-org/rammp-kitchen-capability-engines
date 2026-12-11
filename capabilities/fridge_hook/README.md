@@ -7,10 +7,10 @@ it open. The hook package uses the same `fridge` engine id.
 
 The touchscreen has two buttons, one press each:
 
-| Button id    | Label             | What it runs                                                         |
-| ------------ | ----------------- | -------------------------------------------------------------------- |
-| `open_door`  | Open Fridge       | `go_to_start` at speed 1, then `open`, in the one press              |
-| `close_door` | Close Fridge Door | `close_base`: empty hand, or holding the container (its level close) |
+| Button id    | Label | What it runs                                                         |
+| ------------ | ----- | -------------------------------------------------------------------- |
+| `open_door`  | Open  | `go_to_start` at speed 1, then `open`, in the one press              |
+| `close_door` | Close | `close_base`: empty hand, or holding the container (its level close) |
 
 The hook open keeps the wheelchair still, so it has one button and no driving
 variant. A direct `open` with `drive_base` true is still accepted.
@@ -245,7 +245,7 @@ planned 50, and 5 cm planned 14, its push at 0.725 m, 1 cm under the door's
 top. At 3 cm the push starts at z 0.70–0.71 m. If the handle or the chair's
 height changes, update both constants.
 
-**Close Fridge Door** is the one close button, and it moves the arm and the
+**Close** is the one close button, and it moves the arm and the
 wheelchair base together. It runs `close_base`, always as the empty-hand close
 (the 12-02 close), and the line-up guides to the empty hand's target. Neither
 the gripper nor the orchestrator's world state is read: on 12-10 an open ended
@@ -329,7 +329,7 @@ The deployments profile `gen_1_5_fridge_hook` selects it with the touchscreen.
 Start one fridge engine per ROS domain. The image uses `allow_execute: false`
 by default. For an attended run with someone at the e-stop, enable
 `allow_execute` in Sheppy's parameter panel. Send `open` with no goal
-options with the arm at the start pose, or press **Open Fridge**.
+options with the arm at the start pose, or press **Open**.
 
 The fragment's defaults are the gen_1_5 chair's: the 30° mount
 (`mount_tilt_deg`), its start pose (`start_joints_deg`) and the kitchenette
@@ -380,7 +380,7 @@ and a planned straight withdrawal from the settled arm pose.
 | `detect_fork_fit`                                | `true`. Each look's handle fit in a forked child, clear of the node's other threads.                                                    |
 | `record_bag`                                     | `false`. `true` records a rosbag of the cameras and TF into each run's folder under `data_dir/runs`.                                    |
 | `ui_planning_view`                               | `true`. The open and `close_base` from the UI show their routes on the camera until the arm moves.                                      |
-| `ui_close_line_up`                               | `true`. **Close Fridge Door** first guides the chair to where the close plans (floor box). `false`: none.                               |
+| `ui_close_line_up`                               | `true`. **Close** first guides the chair to where the close plans (floor box). `false`: none.                                           |
 | `close_line_up_tolerance_empty` / `_holding`     | `[0.10, 0.12, 8.0]` / `[0.08, 0.10, 8.0]`. The box round the target (along m, across m, yaw deg); parked is wherever the bench planned. |
 | `debug_files`                                    | `false`. `true` writes each run's log, console, frames and `close_base` plan. Off: only state files.                                    |
 | `open_execute` / `allow_execute`                 | `true` / `false`. A default goal requests motion. The deployment gate makes it a dry run until enabled.                                 |

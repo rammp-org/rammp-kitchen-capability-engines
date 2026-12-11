@@ -1613,7 +1613,7 @@ class Capability(CapabilityEngine):
     actions = [
         Action(
             "open_box",
-            "Open the container",
+            "Open",
             params_schema={"type": "object", "properties": {}, "additionalProperties": False},
         ),
     ]

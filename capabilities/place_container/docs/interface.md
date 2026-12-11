@@ -79,7 +79,7 @@ impedance, before it in position control.
 ## On the user's UI
 
 The UI offers this engine when the user taps a **table** (`perception_classes`), with one action:
-**Place Container on Table** (`place_here`; `availability()` hides the others, which with the UI's
+**Place Container** (`place_here`; `availability()` hides the others, which with the UI's
 empty params would only dry-run). It is tap-to-place, on the shared `capability_ui.RunUI` (Stop on
 every panel, but not for the first 1.5 s of a look at the table, the arm still: a second tap on the button
 that started the look would land on it; Stop cancels the engine's own run, as the orchestrator's cancel does):

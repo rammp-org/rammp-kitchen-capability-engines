@@ -651,7 +651,7 @@ def test_an_e_stop_is_reported_as_one_without_retry(scope):
         (
             "set_down",
             "refused",
-            "the arm is 32 deg from the microwave ready pose: run Manual Place in Microwave again -- nothing moved",
+            "the arm is 32 deg from the microwave ready pose: run Manual Place again -- nothing moved",
             "The arm isn't in position for the microwave, so it didn't move.",
         ),
         (
@@ -712,8 +712,8 @@ def test_direct_actions_stay_declared_and_the_tupperware_activates_the_engine(sc
     assert ids == {"place", "get_ready", "set_down", "take_out", *ui}
     assert set(cap.perception_classes) == {"microwave", "food_container", "food container"}
     labels = {a.action_id: a.label for a in cap.actions}
-    assert labels["retrieve"] == "Grab Container from Microwave"
-    assert labels["manual_place_in_microwave"] == "Place in Microwave"
+    assert labels["retrieve"] == "Grab Container"
+    assert labels["manual_place_in_microwave"] == "Manual Place"
     assert scope["UI_RETRY"]["retrieve"] == "Grab Container"
 
 

@@ -273,9 +273,9 @@ def test_each_button_runs_its_action_with_the_tested_settings(_fridge_node):
     # the start pose: the node's start_joints_deg (constants.START_JOINTS_DEG, or a profile's)
     assert constants.START_JOINTS_DEG == (103.04, -30.7, -169.63, -123.05, 101.64, 110.04, 2.5)
     assert ui["open_door"][2] == {"execute": True, "speed": 0.7}
-    assert ui["open_door"][:2] == ("open", "Open Fridge")  # one open: the wheelchair stays still
+    assert ui["open_door"][:2] == ("open", "Open")  # one open: the wheelchair stays still
     # one close button: close_base, empty or holding (it reads the gripper: its level close)
-    assert ui["close_door"] == ("close_base", "Close Fridge Door", {"execute": True})
+    assert ui["close_door"] == ("close_base", "Close", {"execute": True})
     declared = {a.action_id: a.label for a in fridge_node.Capability.actions}
     for ui_id, (action_id, label, _) in ui.items():
         assert declared[ui_id] == label and action_id in declared
@@ -358,8 +358,8 @@ def test_a_refusal_offers_the_same_button_again(clock):
     assert press(cap, "open_door", ctx) == OK
     retry = ctx.panels[1]
     assert retry["title"] == "Couldn't open the fridge"
-    assert "press Open Fridge to try again" in retry["message"]
-    assert retry["buttons"] == [{"button_id": "retry", "label": "Open Fridge"}, STOP]
+    assert "press Open to try again" in retry["message"]
+    assert retry["buttons"] == [{"button_id": "retry", "label": "Open"}, STOP]
     assert "NO DETECTION" not in retry["message"]  # the log has it, not the UI
     assert cap.calls == [START_CALL, OPEN_CALL, START_CALL, OPEN_CALL]
 

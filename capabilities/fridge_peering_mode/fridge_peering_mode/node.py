@@ -1,6 +1,6 @@
 """The fridge_peering_mode capability: shelf view of an open fridge (docs/shelf_view.md).
 
-One action, `look_inside_fridge` ("Look Inside Fridge" on the UI, offered on a selected fridge,
+One action, `look_inside_fridge` ("Look Inside" on the UI, offered on a selected fridge,
 fixed params): the joystick stops driving the chair (the base in SHARED), the arm takes the wrist
 camera in front of the fridge and scans it (SAM 3), the items are sorted into rows, and the user
 steps between them with the joystick (by default a digital pan within the scan's image: the arm
@@ -81,7 +81,8 @@ from .strategies import container as container_strategy
 
 ENGINE_ID = "fridge_peering_mode"  # = the package, its image and /<id>/... (make action CAP=)
 LOOK = "look_inside_fridge"
-TITLE = "Look Inside Fridge"
+TITLE = "Look Inside Fridge"  # the panel's title
+LABEL = "Look Inside"  # the button, on a tapped fridge
 SCAN_MODES = ("lookat", "views")
 LOOKAT_TARGETS = ("ahead", "auto", "front", "orchestrator")
 DISABLED_REASON = "arm motion is off: fridge_peering_mode was started with allow_execute false"
@@ -826,7 +827,7 @@ class Capability(UiGoalRetry, CapabilityEngine):
         # after it (the drinking task's grab follows a Grab)
         Action(
             LOOK,
-            TITLE,
+            LABEL,
             params_schema={"type": "object", "properties": {}},
             sticky_followup=True,
             perception_classes=["fridge"],

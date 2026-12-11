@@ -37,7 +37,7 @@ PARAMS = {
 CLEAR = {"button_id": "clear", "label": "Path is clear"}
 CLOSED = {"button_id": "closed", "label": "Closed"}
 STILL_OUT = (
-    "The arm is out in front of the chair. To bring it home, back away from the door, run Close Door Manually again, "
+    "The arm is out in front of the chair. To bring it home, back away from the door, run Manual Close again, "
     "tap Path is clear, then Closed."
 )
 BEAT_S = 20.0  # ctx.progress while waiting on the user: the orchestrator cancels a run silent for 120 s
@@ -53,8 +53,7 @@ class Capability(CapabilityEngine):
     perception_classes = ["microwave", "fridge"]
     required_resources = ["arm"]  # not the base: the user drives the chair during the action
     actions = [
-        Action(action_id, "Close Door Manually", perception_classes=[appliance])
-        for action_id, (appliance, _) in DOORS.items()
+        Action(action_id, "Manual Close", perception_classes=[appliance]) for action_id, (appliance, _) in DOORS.items()
     ]
 
     def __init__(self):

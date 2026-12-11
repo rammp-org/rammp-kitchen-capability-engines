@@ -362,9 +362,9 @@ MICROWAVE_CLASSES = ["microwave"]
 BRIM_DETECTOR = "brim_yolo"  # the wrist's container detector, whatever container_detector says (PARAMS)
 
 UI_ACTIONS = {
-    "pick_from_microwave": ("take_out", "Pick From Microwave", {"execute": True}, MICROWAVE_CLASSES),
+    "pick_from_microwave": ("take_out", "Grab", {"execute": True}, MICROWAVE_CLASSES),
     # the driver lines the open hand up with the brim (manual_pick.py): pick_ready, then pick_close
-    "manual_pick_from_microwave": ("pick_close", "Manual Pick From Microwave", {"execute": True}, MICROWAVE_CLASSES),
+    "manual_pick_from_microwave": ("pick_close", "Manual Grab", {"execute": True}, MICROWAVE_CLASSES),
 }
 UI_TITLE = {
     "pick_from_microwave": "Microwave",

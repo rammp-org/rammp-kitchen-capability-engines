@@ -92,7 +92,7 @@ WORDS = {
     "not_lined_up": (
         "The container wasn't where the arm can open it in time.",
         "Nothing was pressed.",
-        "Line up again, then press Open the container.",
+        "Line up again, then press Open.",
     ),
     "line_up_unavailable": ("Lining up couldn't start.", "Nothing was pressed.", None),
 }

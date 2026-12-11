@@ -317,7 +317,7 @@ view of the container and enough locally consistent depth samples inside its mas
 The UI is offered one action, running the whole grab with fixed params (details in
 [docs/interface.md](docs/interface.md), "Orchestrator interface"):
 
-- `pick_from_microwave`, **Pick From Microwave** (on a tap of the microwave, class `microwave`):
+- `pick_from_microwave`, **Grab** (on a tap of the microwave, class `microwave`):
   `take_out` from `take_home_joints`, executing.
 
 A microwave or fridge tap offers nothing from this capability. `take_out` with `"site": "fridge"` (the fridge's viewing pose,

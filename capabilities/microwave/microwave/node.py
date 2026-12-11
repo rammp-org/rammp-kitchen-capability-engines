@@ -200,8 +200,8 @@ def home_joints(path):
 UI_ACTIONS = {
     # the push-open on explicitly: off by default on this branch (d7b1b43), and without it the open ends holding the
     # handle, so the close couldn't follow
-    "open_door": ("open", "Open Microwave Door", {"execute": True, "push_open": True}),
-    "close_door": ("close", "Close Microwave Door", {"execute": True}),
+    "open_door": ("open", "Open", {"execute": True, "push_open": True}),
+    "close_door": ("close", "Close", {"execute": True}),
 }
 UI_TITLE = {"open": "Open microwave", "close": "Close microwave"}
 UI_DONE = {"open": "Microwave door opened.", "close": "Microwave door closed."}

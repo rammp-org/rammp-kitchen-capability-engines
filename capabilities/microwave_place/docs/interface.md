@@ -68,10 +68,10 @@ The planner deployment supplies the robot collision scene.
 The UI is offered two one-press actions (`availability()` returns only these; the orchestrator sends no
 params). Each runs a whole action with fixed params under `capability_ui.RunUI` (`shared/capability_ui`):
 
-| Action id                   | Button                          | Offered on a tap of                                 | Runs                                                   |
-| --------------------------- | ------------------------------- | --------------------------------------------------- | ------------------------------------------------------ |
-| `retrieve`                  | "Grab Container from Microwave" | the tupperware: `food_container` / `food container` | `take_out` `{"execute": true}`                         |
-| `manual_place_in_microwave` | "Place in Microwave"            | `microwave`                                         | `get_ready`, then `set_down`, each `{"execute": true}` |
+| Action id                   | Button           | Offered on a tap of                                 | Runs                                                   |
+| --------------------------- | ---------------- | --------------------------------------------------- | ------------------------------------------------------ |
+| `retrieve`                  | "Grab Container" | the tupperware: `food_container` / `food container` | `take_out` `{"execute": true}`                         |
+| `manual_place_in_microwave` | "Manual Place"   | `microwave`                                         | `get_ready`, then `set_down`, each `{"execute": true}` |
 
 The manual place asks "Path is clear?" before `get_ready`, then waits for the user to drive the container into the
 microwave and tap **Place** before `set_down`. Each question has Stop (a Stop on the second says the arm is out in front,

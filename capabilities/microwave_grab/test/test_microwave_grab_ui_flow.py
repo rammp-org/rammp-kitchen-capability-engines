@@ -484,8 +484,8 @@ def test_direct_actions_stay_declared_and_the_microwave_activates_the_engine(sco
     assert set(scope["UI_ACTIONS"]) == {"pick_from_microwave", "manual_pick_from_microwave"}
     assert set(cap.perception_classes) == {"microwave"}
     labels = {a.action_id: a.label for a in cap.actions}
-    assert labels["pick_from_microwave"] == "Pick From Microwave"
-    assert labels["manual_pick_from_microwave"] == "Manual Pick From Microwave"
+    assert labels["pick_from_microwave"] == "Grab"
+    assert labels["manual_pick_from_microwave"] == "Manual Grab"
     assert "Place Tupperware in Microwave" not in labels.values()
     assert scope["UI_RETRY"]["pick_from_microwave"] == "Try Again"
 
