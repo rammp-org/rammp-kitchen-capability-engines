@@ -88,8 +88,9 @@ TARGETS = {
 RELOOK = False
 FACE_DEPTH_M = 0.6  # the fridge drawn this deep behind its front on the map
 # Parked: where close_base planned. REGION_FILE: one row per 12-10 bench chair position (the line-up sweeps, 703 empty
-# and 717 holding, the twin's door at the robot's height, 3 cm handle clearance holding): the fridge as close_base's
-# look saw it (FridgeAt's x, y, yaw_deg) and whether it planned. The chair is in once every bench position within
+# and 614 holding, the twin's door at the robot's height; holding with the robot's handle band and 3 cm clearance): the
+# fridge as close_base's look saw it (FridgeAt's x, y, yaw_deg) and whether it planned. The chair is in once every bench
+# position within
 # REGION_MARGIN of the fridge as it sees it now planned, with positions on both sides of it on every axis within
 # REGION_HULL (nothing past the sweep's edge). Once in, it stays in while a point REGION_STAY nearer the target is.
 REGION_FILE = Path(__file__).with_name("close_line_up_region.jsonl")

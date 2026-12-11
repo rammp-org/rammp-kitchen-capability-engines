@@ -267,8 +267,10 @@ wherever `close_base` planned on the bench, not only inside the box: every
 bench position within 5 cm and 4° of the fridge as the chair sees it must have
 planned, with bench positions on both sides of it on every axis
 (`close_line_up.PlannedRegion`, the sweeps in `close_line_up_region.jsonl`).
-That accepts about 3.5 times as many places as the box empty-handed and 2.5
-times holding. Once parked, the chair stays parked while a point 2 cm and 2°
+That accepts about 3.3 times as many places as the box empty-handed. Holding
+it accepts 0.8 times as many, because the box reaches turns the bench never
+checked and the region doesn't. None of the region's places is a refused bench
+position. Once parked, the chair stays parked while a point 2 cm and 2°
 nearer the target still is. The person presses **Close the door**, or **Close
 anyway** at any time; `close_base` then looks and plans from wherever the chair
 is. After 3 looks that found no open door, the panel says the camera can't see
@@ -292,11 +294,13 @@ The targets put the hinge 0.96 m ahead and 0.05 m left of `arm_mount` with the
 cabinet front square (empty hand), and 1.06 m ahead, 0.07 m right, with the
 front turned 4° (holding). Each is the middle of the region where `close_base`
 planned on the bench, on the 12-09 door with the merged code: 462 of 703 chair
-positions planned empty-handed, 331 of 717 holding. The tolerance is one per
+positions planned empty-handed, 219 of 605 holding. The tolerance is one per
 hand (`close_line_up_tolerance_empty` and `_holding`: along, across, yaw). Every
 bench position inside it planned: 80 of 80 inside ±10 cm, ±12 cm, ±8° empty,
-and 42 of 42 inside ±8 cm, ±10 cm, ±8° holding. All of them planned out to
-±14 cm, ±20 cm, ±12° empty and ±12 cm, ±13 cm, ±12° holding. The three 12-10
+and 30 of 30 inside ±8 cm, ±10 cm, ±8° holding. The holding sweep only reaches
+about 3° past the holding target's turn on one side, so the holding box goes
+past the data there, and the parked region stops at the data's edge. The three
+12-10
 hardware `close_base` runs that reached the door had the chair within 10 cm and
 8° of the empty target; the two that refused had it 25 cm too close.
 
