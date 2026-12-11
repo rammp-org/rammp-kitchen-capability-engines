@@ -393,6 +393,13 @@ driver's contact stop with the door near 30° and two at 0.5 completed.
 On December 8, on the fragment's defaults, two opens completed with the door
 at 94° and 93°, one stopped on a gripper reading of zero taken as a lost
 grip (the grip check now skips it) and two were refused in planning.
+
+The hook pull watches its grip only until the door, judged from the hand, is
+70° open (`HOOK_GRIP_CHECK_UNTIL_DEG` in `open_door.py`). A loose bar after that
+is logged and doesn't stop the pull or fail the open: on December 9 and 10 the
+jaws loosened at 82°, 84° and 94°, with the door most of the way open. A grasp
+that misses the bar backs out through the line-up to the start pose before the
+open refuses, so the arm is ready for another try.
 In the earlier tilt comparison, 25° completed 4 of 5 pulls at 0.05 and 0
 of 3 at 0.02. At 5° and 0.02, one pull was attempted and completed. These
 are small samples.
