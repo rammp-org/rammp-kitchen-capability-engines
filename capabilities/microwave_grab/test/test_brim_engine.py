@@ -61,13 +61,15 @@ def test_build_leaves_only_the_engine_the_loader_then_takes(stack):
     model = brim_engine.load(stack.weights, stack.engines, log)
     assert (model.path, model.task) == (str(built), "segment")
     assert brim_engine.load(stack.weights, stack.engines, log) is model  # kept: one load for the node's life
+    brim_engine.forget(built)
+    assert brim_engine.load(stack.weights, stack.engines, log) is not model  # forgotten: loaded again
 
 
 def test_without_an_engine_the_weights_run_on_torch_and_the_log_says_so(stack):
     log = Mock()
     model = brim_engine.load(stack.weights, stack.engines, log)
     assert model.path == str(stack.weights)
-    assert "build_brim_engine" in log.call_args.args[0]
+    assert "no engine" in log.call_args.args[0]
     stack.weights.write_bytes(b"weights v3")  # retrained weights never load the old engine
     brim_engine.build(Path(str(stack.weights)), stack.engines, Mock())
     stack.weights.write_bytes(b"weights v4")

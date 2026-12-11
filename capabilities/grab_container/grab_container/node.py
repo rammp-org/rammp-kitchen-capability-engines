@@ -42,8 +42,9 @@ progress panel with Stop that names each step, then Done, failed or Stopped (wha
 """
 
 import os
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from types import SimpleNamespace
 
 import numpy as np
@@ -97,6 +98,9 @@ PARAMS = {
     "line_up_yaw_deg": 8.0,
     "line_up_timeout_s": 300.0,
     "model_path": "/module_ws/install/grab_container/share/grab_container/models/food_container_brim_seg.pt",
+    # the ring detector runs the TensorRT engine built from model_path into this directory (brim_engine.py: by
+    # the node the first time it starts on a robot, torch meanwhile), else the weights on torch; "" = torch
+    "model_engine_dir": "",
     "color_topic": "/wrist_camera/color/image_raw",
     "camera_info_topic": "/wrist_camera/color/camera_info",
     "depth_topic": "/wrist_camera/depth/image_rect_raw",
@@ -252,6 +256,7 @@ class Capability(CapabilityEngine):
             raise ValueError(f"ui_line_up_style {self.cfg['ui_line_up_style']!r}: one of {LINE_UP_STYLES}")
         # the detector's loading (a Future): from startup, so the first grab finds it warm; a grab
         # starts it again after a failed load
+        self._engine_building = False  # one engine build for the node's life (_build_engine)
         self.model = None if self.mock else ThreadPoolExecutor(1).submit(self._load_model)
         # mock_fail_repeat's per-action_id attempt count (mock only); see _mock_outcome
         self._mock_attempts = {}
@@ -942,14 +947,46 @@ class Capability(CapabilityEngine):
             raise
 
     def _load_model(self):
-        """The detector, run once on each image shape it will see (turned or not): the first inference
-        initialises CUDA and takes seconds."""
-        from ultralytics import YOLO
+        """The detector (its TensorRT engine from model_engine_dir when this robot has one, else the weights on
+        torch), run once on each image shape it will see (turned or not): the first inference initialises CUDA
+        and takes seconds. A robot with no engine yet gets one built behind it (_build_engine)."""
+        from . import brim_engine
 
-        model = YOLO(self.cfg["model_path"])
+        weights, engine_dir, log = self.cfg["model_path"], self.cfg["model_engine_dir"], self.get_logger().info
+        try:
+            model = self._warmed(brim_engine.load(weights, engine_dir, log))
+        except Exception as e:  # noqa: BLE001 -- an engine that does not load here must not cost the grab
+            if not engine_dir:
+                raise
+            log(f"ring detector: the engine did not load ({e}), running the weights on torch")
+            return self._warmed(brim_engine.load(weights, "", log))
+        if brim_engine.missing(weights, engine_dir) and not self._engine_building:
+            self._engine_building = True
+            threading.Thread(target=self._build_engine, name="ring-engine", daemon=True).start()
+        return model
+
+    def _warmed(self, model):
         for shape in ((400, 640, 3), (640, 400, 3)):
             model.predict(np.zeros(shape, np.uint8), conf=grasp.CONF, retina_masks=True, verbose=False)
         return model
+
+    def _build_engine(self):
+        """Build this robot's engine (once: about 6 minutes on an AGX Orin) and switch the detector to it. Grabs
+        meanwhile, and after a failed build, run the weights on torch."""
+        from . import brim_engine
+
+        log = self.get_logger().info
+        try:
+            brim_engine.build(self.cfg["model_path"], self.cfg["model_engine_dir"], log)
+            switched = Future()
+            switched.set_result(
+                self._warmed(brim_engine.load(self.cfg["model_path"], self.cfg["model_engine_dir"], log))
+            )
+        except Exception as e:  # noqa: BLE001 -- no GPU, a full disk, ...: the weights on torch keep working
+            log(f"ring detector: building the engine failed, staying on torch: {e}")
+            return
+        self.model = switched
+        log("ring detector: switched to the engine")
 
 
 def main():

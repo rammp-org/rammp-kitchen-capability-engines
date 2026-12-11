@@ -43,6 +43,9 @@ params:
   world: world_flatbot.yaml
   # where runs keep their logs, captures and videos (the volume above)
   state_dir: /state
+  # The look's lid net runs the TensorRT engine built into this directory (in the volume above; by the node on
+  # its first start there, about 6 minutes, torch meanwhile), else its weights on torch. "" = torch.
+  lid_engine_dir: /state/engines
   # a video of both cameras from the grip to the set-down, written after each
   # run (the newest 20 kept): on for attended data collection only
   video: false

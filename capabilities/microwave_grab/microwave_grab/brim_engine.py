@@ -6,7 +6,8 @@ the perception nodes do (rammp-perception, rammp_yoloe/engine.py). The file name
 input size and the TensorRT and Ultralytics versions: new weights or a new image never load a stale engine, they
 run on torch until the engine is rebuilt.
 
-Build it ahead of a run, in the capability's container:
+The node builds it itself the first time it starts on a robot with brim_yolo (rim_detection.start_brim_model);
+to build it ahead, in the capability's container:
     ros2 run microwave_grab build_brim_engine
 """
 
@@ -74,10 +75,16 @@ def load(weights, engine_dir, log=print):
                 if engine.is_file():
                     path = engine
                 else:
-                    log(f"brim YOLO: no engine {engine}, running the weights on torch (build_brim_engine builds it)")
+                    log(f"brim YOLO: no engine {engine} yet, running the weights on torch")
         if path not in _MODELS:
             _MODELS[path] = YOLO(str(path), task="segment")  # an engine file does not say what its task is
         return _MODELS[path]
+
+
+def forget(path):
+    """Drop the loaded model of file `path` (the weights, once the engine built from them is the one that runs)."""
+    with LOCK:
+        _MODELS.pop(Path(path), None)
 
 
 def packaged_weights():

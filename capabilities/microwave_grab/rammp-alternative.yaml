@@ -11,7 +11,9 @@ id: microwave_grab_real
 tier: experimental
 kind: docker
 container:
-  gpus: all  # used by the optional brim YOLO detector
+  # The GPU for the optional brim YOLO detector, through JetPack's NVIDIA runtime, not --gpus (on snorlax
+  # `gpus: all` fails at start: "invoking the NVIDIA Container Runtime Hook directly ... is not supported").
+  runtime: nvidia
   # :dev is mutable and overwritten on every merge to dev. A demo profile needs
   # a release tag or digest; `tier: demo-ready` is rejected without one.
   image: ghcr.io/rammp-org/rammp-kitchen-capability-engines/microwave_grab:dev
@@ -45,7 +47,7 @@ params:
   dock_yaw_deg: [-5.0, 5.0]
   container_detector: sam3
   brim_model_path: ""  # empty: packaged weights
-  brim_engine_dir: /config/microwave_grab/engines  # TensorRT engine built once per robot; empty: torch
+  brim_engine_dir: /config/microwave_grab/engines  # TensorRT engine, built by the node once per robot; empty: torch
   cavity_height_offset_m: -0.021  # lower the fitted oven by 21 mm
   take_clear_min: 0.005  # 5 mm for local insertion, lift and withdrawal checks
   door_geometry_file: /microwave_data/door.json
