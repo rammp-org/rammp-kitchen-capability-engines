@@ -32,6 +32,11 @@ params:
   # false: every goal is a dry run (grab: detect and plan; park: report), whatever it asks.
   # true only for attended runs, someone on the e-stop.
   allow_execute: false
+  # A run from the UI first shows a line-up guide (shared/table_line_up): the person drives the chair, guided on the
+  # UI by the scene camera, until the container sits where the grab has worked, then they press Grab.
+  ui_line_up: false
+  # floor_box (a box on the floor and a map from above) or ghost_top
+  ui_line_up_style: floor_box
   # The YOLO segmentation weights with the ring's `grabber` class (in the image: models/README.md).
   model_path: /module_ws/install/grab_container/share/grab_container/models/food_container_brim_seg.pt
   # Wrist camera (the flatbot's OAK-D); depth must be aligned to colour. camera_frame "" = the
@@ -168,3 +173,5 @@ subscribes:
   - /scene_camera/depth/image_rect_raw
   - /perception/object_detections_raw
   - /perception/table_clear
+  # the line-up guide (ui_line_up): odom3d's tracked objects, for the table's box and the container
+  - /perception/object_detections

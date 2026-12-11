@@ -145,8 +145,10 @@ def test_a_parallel_search_that_loses_its_workers_is_refused(door_sim, monkeypat
 def test_chair_boxes_are_the_planners_with_its_padding():
     boxes = {name: (centre, half) for name, centre, half in dc.load_chair_boxes()}
     # gen_1_5's (11-18, from its 3D scan; 11-19: the occupant's thighs and legs 14 in wide):
-    # 16 platform, 17 seat, 4 person (hips, lap, legs, torso)
-    assert len(boxes) == 37
+    # 16 platform, 17 seat, 4 person (hips, lap, legs, torso); rammp-deployments d69e54a:
+    # the seat's scan_05 replaced by the armrest and its bracket (18 seat)
+    assert len(boxes) == 38
+    assert {"seat/armrest", "seat/armrest_bracket"} <= boxes.keys() and "seat/scan_05" not in boxes
     centre, half = boxes["person/torso"]
     # 11-07: 0.2032 m back, the arm moved 8 in forward on the chair
     assert centre == (-0.31900, -0.35075, 0.70485)

@@ -3,6 +3,7 @@ the joined motions), what the arm is sent (one trajectory per motion, impedance,
 before and after the pull) and what the door file says after. Collisions are cuRobo's concern
 (data/curobo_sim's GPU harness does)."""
 
+import contextlib
 import json
 import time
 import types
@@ -31,6 +32,14 @@ from scipy.spatial.transform import Rotation as R
 from capability_engine import sim
 
 IMPEDANCE = planning.IMPEDANCE
+
+
+@pytest.fixture(autouse=True)
+def _search_in_process(monkeypatch):
+    """The close's push-start search in this process (not forked, close_door.SEARCH_APART): tests
+    here wrap search_starts to count its calls, which a forked worker's calls never reach. The
+    forked search has its own tests (test_the_forked_*)."""
+    monkeypatch.setattr(close_door, "SEARCH_APART", False)
 
 
 def _closed_door(tmp_path):
@@ -520,6 +529,309 @@ def test_the_close_runs_as_one_trajectory_and_leaves_the_door_to_swing_shut(frid
     assert close_door.LAST_CHAIR_BACK == 0.0
 
 
+def _library_at_moves(door, verdicts, strategy="push"):
+    """A close plan library with two recorded doors (1 cm apart) where each wheelchair move in
+    `verdicts` ({move: planned}) puts the door."""
+    from fridge_hook import close_library
+    from fridge_hook.motion import opened, shifted_by
+
+    deg = float(door["door_open_deg"])
+    entries = []
+    for move, ok in verdicts.items():
+        moved = shifted_by(opened(door, deg), np.asarray(F.CHAIR_BACK_DIR, float) * move)
+        x, y, yaw, d = close_library.door_key(moved, deg)
+        for dy in (0.0, 0.01):
+            entries.append(
+                dict(
+                    h=[x, y + dy], yaw=yaw, deg=d, strategy=strategy, ok=ok, pick=None, retreat=None
+                )
+            )
+    return close_library.CloseLibrary(entries)
+
+
+def test_the_library_orders_the_wheelchair_moves_and_leaves_out_those_it_saw_refuse(
+    fridge, monkeypatch
+):
+    """The moves whose door the library saw plan nearby are tried first, then those it has no
+    record near, smallest first; a move where every door it recorded near refused is left out."""
+    arm, planner, _ = fridge
+    assert open_door.run(arm, planner, False, save_door=True)
+    door = json.loads(dc.DOOR_FILE.read_text())
+    moves = F.CLOSE_CHAIR_MOVES_M
+    lib = _library_at_moves(door, {0.0: False, 0.10: True})
+    monkeypatch.setattr(close_door, "CLOSE_LIBRARY", lib)
+    order, skipped = close_door.library_moves(
+        door, door["door_open_deg"], moves, F.CHAIR_BACK_DIR, False
+    )
+    assert order[0] == 0.10 and 0.0 not in order
+    assert order[1:] == [m for m in moves if m not in (0.0, 0.10)]
+    assert skipped == [(0.0, 0, 2)]
+    # the next row (5 cm on) is not near enough to say anything about a move
+    assert not close_door.library_moves(door, door["door_open_deg"], moves, F.CHAIR_BACK_DIR, True)[
+        1
+    ]  # holding: the flick's record, none here
+    # with the library planned: the close plans that move first, without trying no move
+    tried = []
+    plan_close = close_door.plan_close
+    monkeypatch.setattr(
+        close_door,
+        "plan_close",
+        lambda *a, **kw: tried.append(kw.get("move")) or plan_close(*a, **kw),
+    )
+    close_door.run(arm, planner, False)
+    # +10 cm planned first; the plan after it (the door where the move put it, no further move) is
+    # the after-move check, not the no-move search
+    assert tried[:2] == [0.10, 0.0]
+    assert close_door.LAST_CHAIR_BACK == 0.10
+
+
+def test_a_close_the_library_saw_refuse_at_every_move_refuses_before_planning(fridge, monkeypatch):
+    arm, planner, _ = fridge
+    assert open_door.run(arm, planner, False, save_door=True)
+    door = json.loads(dc.DOOR_FILE.read_text())
+    lib = _library_at_moves(door, {m: False for m in F.CLOSE_CHAIR_MOVES_M})
+    monkeypatch.setattr(close_door, "CLOSE_LIBRARY", lib)
+    asked = len(arm.pose_goals)
+    with pytest.raises(dc.Refused, match="each door the close plan library recorded near refused"):
+        close_door.run(arm, planner, False)
+    assert len(arm.pose_goals) == asked and not close_door.TRIED  # nothing planned
+    # a goal with its own chair_back plans that move as asked: the library leaves it alone
+    assert close_door.run(arm, planner, False, chair_back=0.0)
+
+
+@pytest.mark.parametrize("legs_forked", [False, True])
+def test_the_forked_push_start_search_plans_what_the_nodes_own_would(
+    fridge, monkeypatch, legs_forked
+):
+    """search_starts forked (SEARCH_APART): the same push starts in the same order, so the same
+    close; the push geometry it worked out is kept for the next move; the action's checkpoint (the
+    ROS goal handle) is never called in the forked worker. `legs_forked`: the deployment's
+    planner_fork_local_legs, each leg along the door solved in a child forked again from the
+    search's worker (forked.run, os.fork: a daemonic pool worker may still fork)."""
+    import os
+
+    monkeypatch.setattr(planning, "LOCAL_LEGS_FORKED", legs_forked)
+    arm, planner, _ = fridge
+    assert open_door.run(arm, planner, False, save_door=True)
+    assert close_door.run(arm, planner, False, chair_back=0.0)
+    here = (dict(close_door.LAST_INFO), list(close_door.TRIED))
+    node = os.getpid()
+
+    def checkpoint():
+        assert os.getpid() == node, "the action's checkpoint was called in the forked worker"
+
+    monkeypatch.setattr(planner, "checkpoint", checkpoint)
+    monkeypatch.setattr(close_door, "SEARCH_APART", True)
+    kept = []
+    apart = close_door.search_starts_apart
+
+    def watched(*a, **k):
+        out = apart(*a, **k)
+        kept.append(len(close_door.GEOMETRY_CACHE))
+        return out
+
+    monkeypatch.setattr(close_door, "search_starts_apart", watched)
+    assert close_door.run(arm, planner, False, chair_back=0.0)
+    assert kept and kept[0] > 0  # the worker's push geometry, kept here
+    assert close_door.LAST_INFO == here[0]
+    assert close_door.TRIED == here[1]
+
+
+def test_the_forked_search_stops_at_a_cancel_and_leaves_no_worker(fridge, monkeypatch):
+    """A cancel while the forked search runs (the node polls the action's checkpoint) ends it at
+    once: the worker is killed, not left searching."""
+    import multiprocessing
+
+    arm, planner, _ = fridge
+    monkeypatch.setattr(close_door, "SEARCH_APART", True)
+    monkeypatch.setattr(close_door, "search_starts", lambda *a: time.sleep(60.0))
+
+    class Cancelled(Exception):
+        pass
+
+    t_cancel = time.monotonic() + 0.5
+
+    def checkpoint():
+        if time.monotonic() > t_cancel:
+            raise Cancelled()
+
+    monkeypatch.setattr(planner, "checkpoint", checkpoint)
+    t0 = time.monotonic()
+    with pytest.raises(Cancelled):
+        close_door.search_starts_apart(planner, {}, [], [], {}, [], np.zeros(3), [])
+    assert time.monotonic() - t0 < 3.0
+    assert not multiprocessing.active_children()
+    assert close_door._APART is None
+
+
+def test_a_refusal_in_the_forked_search_reaches_the_node(fridge, monkeypatch):
+    """The search's own time limit (OverBudget, raised in the worker) is the node's refusal."""
+    arm, planner, _ = fridge
+    monkeypatch.setattr(close_door, "SEARCH_APART", True)
+
+    def over(*a):
+        raise planning.OverBudget("planning took longer than its 240 s budget (0 plans)")
+
+    monkeypatch.setattr(close_door, "search_starts", over)
+    with pytest.raises(planning.OverBudget, match="240 s budget"):
+        close_door.search_starts_apart(planner, {}, [], [], {}, [], np.zeros(3), [])
+
+
+def test_an_executed_close_logs_how_long_the_user_waited_still(fridge, capsys):
+    """From the goal to the close's first motion, with where the time went."""
+    arm, planner, _ = fridge
+    assert open_door.run(arm, planner, True)
+    # a dry run: no motion, nothing logged
+    assert close_door.run(arm, planner, False, chair_back=0.0)
+    assert close_door.LAST_STILL_S is None
+    capsys.readouterr()
+    t0 = time.monotonic() - 2.0  # the goal came 2 s before the close began
+    assert close_door.run(arm, planner, True, goal_t0=t0)
+    assert close_door.LAST_STILL_S >= 2.0
+    out = capsys.readouterr().out
+    assert "s from the goal until the arm moves: scene look" in out and "plan search" in out
+
+
+@pytest.mark.parametrize("where", ["route", "push", "back-out"])
+def test_a_close_that_stops_short_says_where_it_left_the_arm_and_the_door(
+    fridge, monkeypatch, where
+):
+    """A stop part way (a driver error, a force limit): the close says whether the hand was on its
+    way, at the door, or backing out after the push -- and after the push, the door file has the
+    door pushed (a close sent again has nothing left to push)."""
+    arm, planner, _ = fridge
+    assert open_door.run(arm, planner, True)
+    deg0 = json.loads(dc.DOOR_FILE.read_text())["door_open_deg"]
+    execute = arm.execute_joint_trajectory
+
+    def stop_part_way(names, points, **kw):
+        points = list(points)
+        qd = np.array([np.max(np.abs(p[2])) for p in points])
+        # the push's end: the one stop inside the trajectory (the back-out starts there)
+        i_end = 1 + int(np.argmin(qd[1:-1]))
+        k = {"route": 1, "push": i_end - 2, "back-out": len(points) - 2}[where]
+        execute(names, points[: k + 1], **kw)
+        return types.SimpleNamespace(error_code=3, error_string="stopped", final_error=np.zeros(7))
+
+    monkeypatch.setattr(arm, "execute_joint_trajectory", stop_part_way)
+    assert not close_door.run(arm, planner, True)
+    assert close_door.LAST_STOP["phase"] == where
+    saved = json.loads(dc.DOOR_FILE.read_text())["door_open_deg"]
+    assert saved == (F.CLOSE_TO_DEG if where == "back-out" else deg0)
+
+
+def test_the_close_search_refuses_at_its_time_limit_with_the_moves_it_tried(fridge, monkeypatch):
+    """The close's search (every wheelchair move) runs under close_plan_s: every planner request
+    is cut off there, and the close refuses naming the moves it tried, nothing moved, instead of
+    searching on to the planner's whole budget (past the orchestrator's action limit)."""
+    arm, planner, _ = fridge
+    assert open_door.run(arm, planner, False, save_door=True)
+    monkeypatch.setattr(close_door, "CLOSE_PLAN_S", 30.0)
+    deadlines, calls = [], []
+
+    def slow(*a, **kw):  # two moves search to the end; the third runs out of time
+        deadlines.append(planner.deadline)
+        calls.append(1)
+        if len(calls) == 3:
+            raise planning.OverBudget("deadline reached")
+        return None, "no push start clears the door"
+
+    monkeypatch.setattr(close_door, "plan_close", slow)
+    q0 = np.array(arm.q)
+    with pytest.raises(
+        planning.OverBudget,
+        match=r"30 s limit \(close_plan_s\): wheelchair moves tried: \+0 cm, \+5 cm;",
+    ):
+        close_door.run(arm, planner, False)
+    assert all(d is not None for d in deadlines)  # every move's planning ran under the limit
+    assert planner.deadline is None  # and it is lifted after
+    assert np.allclose(arm.q, q0)
+    monkeypatch.setattr(close_door, "CLOSE_PLAN_S", 0.0)  # 0: no limit of its own
+    deadlines.clear()
+    calls.clear()
+    monkeypatch.setattr(
+        close_door, "plan_close", lambda *a, **kw: deadlines.append(planner.deadline) or (None, "x")
+    )
+    with pytest.raises(dc.Refused, match="no wheelchair move from"):
+        close_door.run(arm, planner, False)
+    assert deadlines and all(d is None for d in deadlines)
+
+
+def test_a_close_whose_door_is_already_at_its_close_to_angle_refuses_before_planning(fridge):
+    """12-08 on the chair: an open that lost the bar near 92 deg left the door file at the 8 deg
+    its seal pull had saved, and the close searched every push start at every wheelchair move
+    (49 s) before refusing. Now it refuses at once and names the door_deg goal setting; with
+    door_deg the close plans."""
+    arm, planner, _ = fridge
+    assert open_door.run(arm, planner, False, save_door=True)
+    door = json.loads(dc.DOOR_FILE.read_text())
+    dc.DOOR_FILE.write_text(json.dumps({**door, "door_open_deg": 8.0}))
+    asked = len(arm.pose_goals) + len(arm.blends)
+    with pytest.raises(dc.Refused, match=r"open only ~8 deg .*nothing to close.*door_deg"):
+        close_door.run(arm, planner, False)
+    assert len(arm.pose_goals) + len(arm.blends) == asked  # nothing planned
+    assert not close_door.LAST_MOVE_WHY  # nor searched
+    with pytest.raises(dc.Refused, match=r"~45 deg \(the goal's door_deg\)"):
+        close_door.run(arm, planner, False, door_deg=F.CLOSE_TO_DEG)
+    assert close_door.run(arm, planner, False, door_deg=float(door["door_open_deg"]))
+
+
+def test_a_close_from_a_start_inside_the_chairs_layers_refuses_before_searching(fridge):
+    """The arm's start collides with what moves with the wheelchair (12-08: the hand holding the
+    container 13 mm into the user's torso layer): no push start or wheelchair move can plan, so
+    the close refuses before searching them."""
+    arm, planner, _ = fridge
+    assert open_door.run(arm, planner, False, save_door=True)
+    arm.start_blocked = True
+    with pytest.raises(planning.StartNotClear, match="even without the fridge") as refused:
+        close_door.run(arm, planner, False)
+    assert "go_to_start action" in str(refused.value)  # an empty hand may take the joint move out
+    assert not close_door.LAST_MOVE_WHY and not close_door.TRIED  # no move, no push start tried
+    arm.gripper_pos = 0.965  # holding the container: go_to_start's joint move would tip it
+    with pytest.raises(planning.StartNotClear, match="keeping the container upright") as refused:
+        close_door.run(arm, planner, False)
+    assert "go_to_start action" not in str(refused.value)
+    arm.gripper_pos = 0.0
+    arm.start_blocked = False
+    assert close_door.run(arm, planner, False)
+
+
+def test_the_flick_runs_only_the_push_leg_faster(fridge, monkeypatch):
+    """The flick is the same close with its push leg at CLOSE_FLICK_SCALE (at CLOSE_SPEED) instead
+    of the contact cap: every other leg's speed, and every leg, the same. (The fake planner's scene
+    has no holding route, so the flick is forced on the empty hand's plan.)"""
+    arm, planner, _ = fridge
+    scales = []
+    for flick in (False, True):
+        assert open_door.run(arm, planner, True)
+        if flick:
+            monkeypatch.setattr(close_door, "strategy", lambda container: close_door.FLICK)
+        assert close_door.run(arm, planner, True, chair_back=0.0, speed=F.CLOSE_SPEED)
+        assert close_door.LAST_STRATEGY == (close_door.FLICK if flick else close_door.PUSH)
+        scales.append(list(arm.blends[-1][2]))
+    push, flick = scales
+    changed = [k for k in range(len(push)) if push[k] != pytest.approx(flick[k])]
+    assert len(push) == len(flick) and len(changed) == 1  # the push leg only
+    assert flick[changed[0]] == pytest.approx(F.CLOSE_FLICK_SCALE)
+    assert flick[changed[0]] > push[changed[0]]
+
+
+def test_the_gripper_picks_the_strategy():
+    assert close_door.strategy(True) == close_door.FLICK  # holding the container
+    assert close_door.strategy(False) == close_door.PUSH
+    assert close_door.gripper_holds({"gripper_pos": 0.965})  # holding (11-11)
+    assert not close_door.gripper_holds({"gripper_pos": 0.004})  # an open, empty hand
+
+
+def test_the_flicks_speed_follows_the_goals_speed():
+    assert close_door.flick_scale(F.CLOSE_SPEED) == pytest.approx(min(1.0, F.CLOSE_FLICK_SCALE))
+    assert close_door.flick_scale(F.CLOSE_SPEED / 2) == pytest.approx(F.CLOSE_FLICK_SCALE / 2)
+    assert close_door.flick_scale(1.0) == 1.0  # never beyond the planner's full speed
+    goals = [types.SimpleNamespace(path=p, speed=None) for p in ("free", "through", "line")]
+    assert close_door.set_flick(types.SimpleNamespace(goals=goals), 0.9) == 1
+    assert [g.speed for g in goals] == [None, 0.9, None]  # the push only
+
+
 def test_the_container_is_carried_with_the_hand_and_the_fridge_is_never_shifted(fridge):
     """11-11: the close stood the container in by planning the whole fridge 17.8 cm nearer the arm,
     which put the push-open's end pose inside the door. Now every world the close plans in has the
@@ -631,17 +943,94 @@ def test_the_container_pushes_too_and_its_route_is_checked(fridge, monkeypatch):
     assert len(pts) == len(close_door._hand_points(pos, quat)) + len(close_door._DIRS)
     c = close_door.container_centre(pos, quat)
     assert np.linalg.norm(c - pos) == pytest.approx(F.CONTAINER_CENTRE_TOOL_M)
-    # cuRobo doesn't see the container: a route that would carry it into the door is refused here
-    checked = []
-    monkeypatch.setattr(close_door, "container_route_gap", lambda *a: checked.append(1) or 0.0)
+    # cuRobo doesn't see the container: a route that would carry it into the door is refused
+    # here. The handle check (test_a_push_that_would_press_the_container_on_the_handle_is_refused)
+    # is off: it would refuse most of these starts before any route
+    monkeypatch.setattr(close_door.CloseGeometry, "container_meets_handle", lambda self, points: "")
+    checked, paths = [], []
+    monkeypatch.setattr(close_door, "container_leg_gap", lambda *a: checked.append(1) or 0.0)
+    leg = planner.leg
+    monkeypatch.setattr(
+        planner, "leg", lambda goal, *a, **kw: paths.append(goal.path) or leg(goal, *a, **kw)
+    )
     arm.gripper_pos = 0.8  # the gripper closed: it holds the container
-    with pytest.raises(dc.Refused):
+    with pytest.raises(dc.Refused, match="the container would pass"):
         close_door.run(arm, planner, False, chair_back=0.0)  # every route refused for the container
     assert checked  # cuRobo's routes were checked for the container
+    # each route stopped at its first leg the container fails: no push leg was planned after it
+    assert "free" in paths and "through" not in paths
+    assert {t[4] for t in close_door.TRIED} == {
+        False,
+        True,
+    }  # the route round still tried after a container miss
     checked.clear()
     arm.gripper_pos = 0.0  # open: an empty hand
     assert close_door.run(arm, planner, False, chair_back=0.0)  # no container: the same plans
     assert not checked
+
+
+def test_a_push_that_would_press_the_container_on_the_handle_is_refused(fridge):
+    """Holding: the container is kept out of the handle's ring round the hinge (its span along the
+    door) at the handle's height for the whole push -- 12-09 on the chair, a container pushing the
+    handle bar's side shut the door on the bar and came out of the hand. Above the handle it may
+    push; with an empty hand nothing changes."""
+    from fridge_hook import world
+
+    arm, planner, _ = fridge
+    geo = _close_geometries(arm, planner, container=True)[0]
+    (lo, hi), (z_lo, z_hi) = geo.handle_ring()
+    box = geo.model.handle_length + world.HANDLE_MOUNTS_M  # the bar and its mounts
+    # 40 cm with the deployed 33 cm bar
+    assert world.HANDLE_MOUNTS_M + 0.3302 == pytest.approx(0.40)
+    assert z_hi - z_lo == pytest.approx(box)
+    assert geo.model.handle(90.0)[0]["dims"][2] == pytest.approx(box)
+    assert lo < geo.df.u_handle < hi
+    zero = R.from_quat(geo.quat).apply([0.0, 0.0, F.CONTAINER_CENTRE_TOOL_M])  # tool -> container
+
+    def tool_for(rho, z):  # the tool position that puts the container `rho` from the hinge at z
+        out = geo.h + np.r_[geo.df.e * rho, 0.0] - zero
+        out[2] = z - zero[2]
+        return out
+
+    mid_z = (z_lo + z_hi) / 2
+    assert "push the handle" in geo.container_meets_handle([tool_for((lo + hi) / 2, mid_z)])
+    clear = F.CONTAINER_M / 2 + F.CONTAINER_CLEARANCE_M
+    assert geo.container_meets_handle([tool_for((lo + hi) / 2, z_hi + clear + 0.01)]) == ""
+    assert geo.container_meets_handle([tool_for(hi + clear + 0.01, mid_z)]) == ""
+    assert geo.container_meets_handle([tool_for(lo - clear - 0.01, mid_z)]) == ""
+    empty = _close_geometries(arm, planner, container=False)[0]
+    assert empty.container_meets_handle([tool_for((lo + hi) / 2, mid_z)]) == ""
+    # every push start the holding search hands on keeps the container off the handle
+    for geo in _close_geometries(arm, planner, container=True):
+        for radius in geo.radii():
+            deg0, sweep = geo.push(radius)
+            if deg0 is None:
+                continue
+            pts = [geo.at(radius, deg0)] + [p for _, p in sweep]
+            assert geo.container_meets_handle(pts) == ""
+    assert world.HANDLE_MOUNTS_M + 0.3302 == pytest.approx(0.40)
+
+
+def test_a_straight_route_failure_the_route_round_never_fixed_skips_it(fridge, monkeypatch):
+    """cuRobo's graph search finding no route to the push start (and a push with a joint near its
+    limit, or a route it can't retime) never planned by the route round the free edge in any
+    recorded sweep: that start's route round isn't asked for."""
+    arm, planner, _ = fridge
+    assert open_door.run(arm, planner, False, save_door=True)
+    for failure, via_tried in (
+        ("to the push start: cuRobo found no plan (MotionGenStatus.GRAPH_FAIL: no path)", False),
+        (
+            "push 40 deg round the hinge: point 15/42: J4 at -142 deg, within 6 deg of its limit",
+            False,
+        ),
+        ("to the push start: cuRobo found no plan (CONSTRAINT_VIOLATED: the 'level' hold)", True),
+    ):
+        assert close_door.via_cannot_fix(failure) == (not via_tried)
+        monkeypatch.setattr(planner, "motion", lambda *a, failure=failure, **kw: (None, failure))
+        with pytest.raises(dc.Refused):
+            close_door.run(arm, planner, False, chair_back=0.0)
+        assert close_door.TRIED
+        assert ({t[4] for t in close_door.TRIED} == {False, True}) == via_tried
 
 
 def test_push_starts_out_of_the_arms_reach_are_not_tried(fridge, monkeypatch):
@@ -701,6 +1090,33 @@ def test_the_close_asks_for_the_smallest_move_and_an_executed_close_uses_it(frid
     arm.unreachable = lambda *a: False
     assert close_door.run(arm, planner, True, chair_moved=True)  # made: closes
     assert len(arm.sent) == 1
+
+
+def test_a_close_after_the_move_plans_the_push_start_its_dry_run_took_first(fridge, monkeypatch):
+    """The dry run's push start (close_pick in the door file) is what the chair_moved goal plans
+    first -- even where the search would try it last (its candidates reversed here)."""
+    arm, planner, _ = fridge
+    assert open_door.run(arm, planner, True)
+    assert close_door.run(arm, planner, False, chair_back=0.0)
+    pick = json.loads(dc.DOOR_FILE.read_text())["close_pick"]
+    took = close_door.LAST_INFO
+    assert (pick["radius"], pick["z"], pick["yaw"]) == (took["radius"], took["z"], took["yaw"])
+    assert pick["move"] == 0.0 and pick["strategy"] == close_door.PUSH
+    search = close_door.search_starts
+
+    def reversed_search(*args, **kwargs):
+        cands, why = search(*args, **kwargs)
+        return cands[::-1], why
+
+    monkeypatch.setattr(close_door, "search_starts", reversed_search)
+    key = (pick["radius"], pick["z"], pick["yaw"], pick["via"])
+    assert close_door.run(arm, planner, False, chair_back=0.0, chair_moved=True)
+    assert tuple(close_door.TRIED[0][1:5]) == pytest.approx(key)  # the pick, first
+    assert close_door.LAST_INFO["radius"] == pytest.approx(pick["radius"])
+    dc.save_door_geometry(close_pick={})  # no pick: the reversed order's own first
+    with contextlib.suppress(dc.Refused):
+        close_door.run(arm, planner, False, chair_back=0.0, chair_moved=True)
+    assert tuple(close_door.TRIED[0][1:5]) != pytest.approx(key)
 
 
 def test_holding_the_container_the_close_only_turns_the_hand_about_vertical(fridge, monkeypatch):
@@ -1223,3 +1639,152 @@ def test_real_arm_event_thread_records_opt_in_trace():
     assert not thread.is_alive()
     assert called == ["jaw"]
     assert [span["name"] for span in trace.spans] == ["arm_timed_events"]
+
+
+# --- the close's geometry checks, batched: the same values as one box, one point at a time ---
+
+
+def test_the_packed_box_gaps_equal_the_box_by_box_ones():
+    rng = np.random.default_rng(3)
+    boxes = [
+        dict(
+            position=list(rng.uniform(-0.5, 0.5, 3)),
+            dims=list(rng.uniform(0.02, 0.6, 3)),
+            rpy_deg=[0, 0, a],
+        )
+        for a in (0.0, 17.3, -88.0, 135.0)
+    ]
+    pts = rng.uniform(-0.8, 0.8, (50, 30, 3))
+    expect = np.min([close_door._box_gaps(pts, b) for b in boxes], axis=0)
+    assert np.array_equal(close_door._packed_gaps(pts, close_door._pack(boxes)), expect)
+
+
+@pytest.mark.parametrize(
+    "f", [lambda x: 1.37 - x, lambda x: np.cos(9.0 * x) - 0.2]
+)  # one crossing, and several
+def test_the_grid_bisection_lands_where_halving_one_at_a_time_does(f):
+    lo, hi = 1.0, 2.0
+    for _ in range(12):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if f(np.array([mid]))[0] > 0.0 else (lo, mid)
+    assert close_door._bisect_grid(f, 1.0, 2.0, 12) == (lo, hi)
+
+
+# --- the close plan library and the stationary start check ---
+
+
+def _library_of(info, strategy, **pick):
+    from fridge_hook.close_library import CloseLibrary
+
+    x, y, yaw, deg = info["door_key"]
+    p = {k: info[k] for k in ("edge", "z_rel", "yaw", "pitch", "via")}
+    p.update(pick)
+    return CloseLibrary(
+        [
+            dict(
+                h=[x, y],
+                yaw=yaw,
+                deg=deg,
+                strategy=strategy,
+                ok=True,
+                pick=p,
+                retreat=info["retreat"],
+            )
+        ]
+    )
+
+
+def test_the_close_librarys_push_start_is_planned_first_and_the_search_skipped(fridge, monkeypatch):
+    arm, planner, _ = fridge
+    assert open_door.run(arm, planner, True)
+    assert close_door.run(arm, planner, False, chair_back=0.0)  # the search's own plan
+    took = dict(close_door.LAST_INFO)
+    monkeypatch.setattr(close_door, "CLOSE_LIBRARY", _library_of(took, close_door.PUSH))
+    searched = []
+    search = close_door.search_starts
+    monkeypatch.setattr(
+        close_door, "search_starts", lambda *a, **k: searched.append(1) or search(*a, **k)
+    )
+    assert close_door.run(arm, planner, False, chair_back=0.0)
+    assert searched == []  # the library's start planned: no search
+    for k in ("radius", "z", "yaw", "via", "retreat"):
+        assert close_door.LAST_INFO[k] == pytest.approx(took[k])
+
+
+def test_a_library_push_start_that_isnt_one_here_leaves_the_search_as_it_was(fridge, monkeypatch):
+    arm, planner, _ = fridge
+    assert open_door.run(arm, planner, True)
+    assert close_door.run(arm, planner, False, chair_back=0.0)
+    took = dict(close_door.LAST_INFO)
+    tried = list(close_door.TRIED)
+    lib = _library_of(took, close_door.PUSH, edge=0.33)  # no push start that far from the edge
+    monkeypatch.setattr(close_door, "CLOSE_LIBRARY", lib)
+    assert close_door.run(arm, planner, False, chair_back=0.0)
+    assert close_door.TRIED == tried
+    assert close_door.LAST_INFO["radius"] == pytest.approx(took["radius"])
+
+
+def test_the_route_rounds_waypoint_unreachable_still_tries_the_straight_route(fridge, monkeypatch):
+    """The library prefers the route round the free edge; its waypoint can't be reached: the same
+    push start is still planned by the straight route (the search isn't needed)."""
+    arm, planner, _ = fridge
+    assert open_door.run(arm, planner, True)
+    assert close_door.run(arm, planner, False, chair_back=0.0)
+    took = dict(close_door.LAST_INFO)
+    assert not took["via"]  # the straight route planned here
+    monkeypatch.setattr(close_door, "CLOSE_LIBRARY", _library_of(took, close_door.PUSH, via=True))
+    motion = planner.motion
+
+    def waypoint_unreachable(goals, *a, **k):
+        if goals and goals[0].label == "back in front of the free edge":
+            return None, (
+                f"{goals[0].label}: cuRobo found no plan (MotionGenStatus.IK_FAIL: no "
+                "collision-free joint solution AT the goal)"
+            )
+        return motion(goals, *a, **k)
+
+    monkeypatch.setattr(planner, "motion", waypoint_unreachable)
+    searched = []
+    search = close_door.search_starts
+    monkeypatch.setattr(
+        close_door, "search_starts", lambda *a, **k: searched.append(1) or search(*a, **k)
+    )
+    assert close_door.run(arm, planner, False, chair_back=0.0)
+    assert searched == []
+    assert not close_door.LAST_INFO["via"]
+    assert close_door.LAST_INFO["radius"] == pytest.approx(took["radius"])
+
+
+def test_a_move_whose_start_fails_the_stationary_check_is_out_before_any_search(
+    fridge, monkeypatch
+):
+    arm, planner, _ = fridge
+    assert open_door.run(arm, planner, False, save_door=True)
+    monkeypatch.setattr(F, "CLOSE_CHAIR_MOVES_M", (0.0, 0.05, -0.05))
+    arm.unreachable = lambda *a: True  # nothing plans without a move
+    blocked = types.SimpleNamespace(
+        success=False,
+        message="INVALID_START_STATE_WORLD_COLLISION [start collides with m1_door (4 mm)]",
+    )
+    monkeypatch.setattr(planner, "_stationary", lambda q, label: blocked)
+    searched = []
+    search = close_door.search_starts
+    monkeypatch.setattr(
+        close_door, "search_starts", lambda *a, **k: searched.append(1) or search(*a, **k)
+    )
+    with pytest.raises(dc.Refused, match="no wheelchair move"):
+        close_door.run(arm, planner, False)
+    assert len(searched) == 1  # move 0 only
+    moves = dict(close_door.LAST_MOVE_WHY)
+    assert "start pose is blocked" in moves[0.05] and "start pose is blocked" in moves[-0.05]
+
+
+def test_the_back_out_the_library_names_is_tried_first(fridge):
+    arm, planner, _ = fridge
+    assert open_door.run(arm, planner, False, save_door=True)
+    door = json.loads(dc.DOOR_FILE.read_text())
+    quat = arm.get_state()["ee_pos"][3:7]
+    geo = close_door.CloseGeometry(door, 94.0, quat, 0.42, close_door.GOAL_SETTINGS, 45.0)
+    assert [d for _, d in geo.retreat_goals(np.zeros(3))] == list(F.CLOSE_RETREAT_M)
+    assert [d for _, d in geo.retreat_goals(np.zeros(3), first=0.10)] == [0.10, 0.20, 0.15]
+    assert [d for _, d in geo.retreat_goals(np.zeros(3), first=0.12)] == list(F.CLOSE_RETREAT_M)

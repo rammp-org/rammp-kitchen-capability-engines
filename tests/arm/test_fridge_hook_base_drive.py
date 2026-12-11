@@ -10,7 +10,7 @@ import types
 from functools import partial
 
 import pytest
-from fridge_hook import base_drive, close_door, constants, open_door, push_open
+from fridge_hook import base_drive, close_door, constants, open_door, planning, push_open
 from fridge_hook._door import common as dc
 from fridge_hook_fake import (  # noqa: F401 -- fridge: the fixture
     door_where_it_stands,
@@ -365,6 +365,43 @@ def test_the_close_drives_the_base_then_closes(fridge, clock):
     assert -base.x == pytest.approx(planned, abs=TOL)
     assert len(arm.sent) == 1
     assert json.loads(dc.DOOR_FILE.read_text())["door_open_deg"] == constants.CLOSE_TO_DEG
+
+
+def test_the_close_re_plan_after_the_drive_runs_under_close_plan_s(fridge, clock, monkeypatch):
+    """The re-plan after drive_base's drive has the same time limit as the search before it: a
+    re-plan that runs out refuses (the arm holds), it doesn't search on to the planner's budget."""
+    arm, planner, _ = fridge
+    assert open_door.run(arm, planner, False, save_door=True)
+    arm.unreachable = _needs_a_close_move
+    base, move_base = _driver(clock, arm)
+
+    def drive(move):
+        moved = move_base(move)
+        arm.unreachable = lambda *a: False
+        return moved
+
+    deadlines = []
+
+    def out_of_time(planner_, *a, **k):
+        deadlines.append(planner_.deadline)
+        raise planning.OverBudget("deadline reached")
+
+    plan_after = close_door._plan_after_move
+    monkeypatch.setattr(close_door, "CLOSE_PLAN_S", 30.0)
+    calls = []
+
+    # the dry run's own after-move check plans; the re-plan after the drive runs out
+    def after_move(*a, **k):
+        calls.append(1)
+        return plan_after(*a, **k) if base.sent == [] else out_of_time(*a, **k)
+
+    monkeypatch.setattr(close_door, "_plan_after_move", after_move)
+    with pytest.raises(dc.Refused, match=r"didn't re-plan within the 30 s limit"):
+        close_door.run(arm, planner, True, drive_chair=drive)
+    assert base.sent  # it drove, then refused
+    assert deadlines and deadlines[0] is not None
+    assert planner.deadline is None  # lifted after
+    assert len(arm.sent) == 0
 
 
 def test_the_close_with_chair_moved_never_drives(fridge, clock):

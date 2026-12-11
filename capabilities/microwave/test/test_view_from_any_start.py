@@ -185,7 +185,7 @@ def door_file(monkeypatch):
     dc.DOOR_FILE.write_text(json.dumps(DOOR))
 
 
-DOOR_IN_WORLD = ["door_model_door", "door_model_microwave_body"]
+DOOR_IN_WORLD = ["door_model_door", "door_model_microwave_body", "door_model_wall"]
 
 
 @pytest.mark.parametrize("reached", [True, False])

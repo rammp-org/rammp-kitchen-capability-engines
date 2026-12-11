@@ -626,13 +626,17 @@ class Planner:
         return ""
 
     @timing.timed("motion_plan")
-    def motion(self, goals, q0, start_pose=None, from_arm=False):
+    def motion(self, goals, q0, start_pose=None, from_arm=False, check=None):
         """Plan every goal in turn, each from where the last ends. Returns (Motion, None) or (None, why). `from_arm`:
-        `q0` is where the arm is (leg's)."""
+        `q0` is where the arm is (leg's). `check(k, leg)`: called on each leg as it is planned; a reason it returns
+        stops there, (None, reason), before the later legs are planned."""
         legs, done, q, pose = [], [], np.asarray(q0, float), start_pose
-        for goal in goals:
+        for k, goal in enumerate(goals):
             plan, why = self.leg(goal, q, pose, from_arm=from_arm and not done)
             if plan is None:
+                return None, why
+            why = check(k, plan) if check is not None else ""
+            if why:
                 return None, why
             legs.append(plan)
             done.append(goal)

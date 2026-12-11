@@ -313,6 +313,8 @@ class Capability(CapabilityEngine):
                     # by default (12-08, the user: skip it): the close plans from where the open left the arm, home
                     "from_view_pose": {"type": "boolean", "default": False},
                     **{k: _schema(v) for k, v in close_door.CLOSE_DEFAULTS.items()},
+                    # holding a container: true / false, or unset (close_door.holding_now decides)
+                    "holding": {"type": ["boolean", "null"], "default": None},
                 },
             },
         ),
@@ -432,7 +434,7 @@ class Capability(CapabilityEngine):
             arm_error_before = getattr(getattr(self, "arm", None), "last_error", "")
             line_up = action_id == "open" and self.cfg.get("ui_line_up") and not self.mock
             close_box = action_id == "close" and self.cfg.get("ui_close_line_up") and not self.mock
-            mode = self.cfg["ui_line_up_mode"]
+            mode = self.cfg.get("ui_line_up_mode")  # read only with ui_line_up on
             if line_up and mode != "floor_box_scene":
                 open_door.LINE_UP = lambda mode=mode: self._line_up(ctx, ui, label, mode)
             # the line-up runs before the open's looks, the planning view's feed from the first look: one at a time
@@ -800,9 +802,16 @@ class Capability(CapabilityEngine):
                 returned_home = open_door.RETURNED_HOME
             else:
                 settings = {k: v for k, v in params.items() if k in close_door.CLOSE_DEFAULTS}
+                # holding a container (the goal's `holding`, the world state's gripper, or microwave_grab's level
+                # carry): the close keeps it level and plans from where the arm is -- the view pose would turn the
+                # container on its side
+                settings["holding"], why = close_door.holding_now(
+                    settings.get("holding"), self.world_state_snapshot, self.arm.get_state()
+                )
+                self._say(f"close: {'holding a container' if settings['holding'] else 'an empty hand'} ({why})")
                 # no camera dependency (dc.DOOR_FILE, a prior open's geometry; the view pose's joints with
                 # from_view_pose): runs the same in mock as for real, exactly where a real close would
-                at_view = bool(params.get("from_view_pose", False))
+                at_view = bool(params.get("from_view_pose", False)) and not settings["holding"]
                 stop = open_door.close_view_step(self.arm, execute) if at_view else ""
                 if stop:  # a dry run away from the view pose: nothing planned or commanded
                     ok, note = True, stop
