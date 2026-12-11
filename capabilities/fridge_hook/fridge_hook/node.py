@@ -202,7 +202,12 @@ PARAMS = {
     # with a box on the floor where the chair has to be and a map (floor_box.py, the microwave's #173 view), the same
     # measurement and words
     "ui_line_up_style": "ghost_top",
-    # lined up: the chair within these of where the 2026-12-09 20:08 open stood (line_up.REF). Provisional and loose:
+    # lined up (line_up_region): wherever the hook plan library (the packaged file, whatever the open's own settings)
+    # hooked the handle round where the 2026-12-09 20:08 open stood (line_up.REF), the guide steering there. False:
+    # within the tolerance below of that spot, which asked for 5 cm where the open allows 8 behind and 3.5 in front
+    "line_up_region": True,
+    # without line_up_region: the chair within these of where the 2026-12-09 20:08 open stood (line_up.REF); with it,
+    # the words' tolerance until the library's region is known. Provisional and loose:
     # the 12-08 19:49 open opened the door 6.4 cm further out; one 12 cm further left failed (the hook pull didn't
     # plan). Loose as the microwave's guide found on the chair (12-09: 3-4 cm / 4 deg made the chair hard to line up,
     # its opens worked 8 cm to the side): a tight box costs more than the open's own checks refusing a bad parking
@@ -943,6 +948,7 @@ class Capability(CapabilityEngine):
                 cfg["line_up_timeout_s"],
                 self.get_logger().info,
                 scene_topics=(cfg["scene_color_topic"], cfg["scene_camera_info_topic"]),
+                library=self._line_up_library() if cfg.get("line_up_region", True) else None,
             )
         except (TimeoutError, RuntimeError) as error:  # not lined up in time; no TF for the camera: nothing moved
             raise EngineError("refused", f"{error} -- nothing moved since the start pose.", recoverable=True) from None
@@ -1941,6 +1947,18 @@ class Capability(CapabilityEngine):
             return None
         logger = self.get_logger()
         return plan_library.PlanLibrary.load(path, expected, log=logger.info, warn=logger.warning)
+
+    def _line_up_library(self):
+        """The line-up's handles (line_up_region): the packaged hook plan library's, read whatever the open's own
+        settings: the deployment's hook lags (65, 60, 55, 45 deg) turn it down for planning, but include the 55 and 45
+        it was built with, so a handle it hooked is one the open can hook. None when it can't be read: the line-up
+        then counts lined up within its tolerance."""
+        path = Path(__file__).with_name("hook_library.jsonl")
+        try:
+            return plan_library.read(path)["entries"]
+        except (OSError, ValueError) as error:
+            self.get_logger().warning(f"line-up: the hook plan library {path} can't be read ({error}): a fixed box")
+            return None
 
     def _close_library(self):
         """close_library, if it was built with this configuration; None otherwise (the close plans unordered)."""
