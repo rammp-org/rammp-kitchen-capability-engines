@@ -446,3 +446,195 @@ def drive(target_m: float, now_m: float, **kw) -> DriveGuide:
 def backoff(remaining_m: float, fridge_m: float | None = None, **kw) -> DriveGuide:
     """Guides().backoff(...): one guide with no history."""
     return Guides(**kw).backoff(remaining_m, fridge_m)
+
+
+# ------------------------------------------------------------ drive-up lateral alignment guide
+
+ALIGN_TOL_M = 0.08  # +/-8 cm: aligned with target (arm centered on fridge)
+ALIGN_EXIT_FACTOR = 1.25  # leave aligned past tol * 1.25 (10 cm) to avoid flicker
+ALIGN_SPAN_M = 0.45  # gauge half-span (+/-45 cm)
+
+
+@dataclass(frozen=True)
+class LateralAlignCue:
+    """Drive-up lateral alignment card at the bottom of the live wrist feed.
+
+    `offset_m = lat_m - target_m` where `lat_m = front_origin @ axes[1]` (+ = fridge left of
+    target -> user moves left; - = fridge right of target -> user moves right). The marker dot
+    sits on the LEFT when the arm is too far left (`offset_m < 0`) and glides RIGHTWARD into the
+    green center zone as the user steers right (and vice versa).
+    """
+
+    offset_m: float
+    tol_m: float = ALIGN_TOL_M
+    span_m: float = ALIGN_SPAN_M
+    aligned: bool = False
+    direction: str = ""  # "left", "right", or ""
+    cm: int = 0
+    z: float = Z_LAYER + 1
+
+    @property
+    def words(self) -> str:
+        if self.aligned:
+            return "Aligned"
+        side = "Left" if self.direction == "left" else "Right"
+        return f"{side} {max(1, self.cm)} cm"
+
+    def draw(self, canvas, layout) -> None:
+        ax0, _, ax1, ay1 = layout.area
+        m = canvas.px(16)
+        icon, gap = canvas.px(44), canvas.px(14)
+        padx, pady = canvas.px(24), canvas.px(12)
+        bar_gap, bar_h = canvas.px(12), canvas.px(14)
+        max_w = max(canvas.px(220), (ax1 - ax0) - 2 * m)
+        px = canvas.fit_px(self.words, canvas.px(44), max_w - icon - gap - 2 * padx)
+        tw, th = canvas.text_size(self.words, px)
+        row_h = max(icon, th)
+        content_w = icon + gap + tw
+        card_w = min(max_w, max(content_w + 2 * padx, canvas.px(340)))
+        card_h = pady + row_h + bar_gap + bar_h + canvas.px(8) + pady
+        x0 = (ax0 + ax1 - card_w) / 2.0
+        y0 = ay1 - canvas.px(18) - card_h
+
+        fill = style.SUCCESS if self.aligned else style.ROLE_SURFACE
+        ink = style.ROLE_TEXT_ON_ACCENT if self.aligned else style.ROLE_TEXT
+        canvas.round_rect(x0, y0, x0 + card_w, y0 + card_h, canvas.px(20), fill)
+
+        # Top row: crisp arrow/tick + concise words, centred in the card
+        rx = x0 + (card_w - content_w) / 2.0
+        rym = y0 + pady + row_h / 2.0
+        if self.aligned:
+            _tick(canvas, rx + icon / 2.0, rym, icon * 0.78, ink)
+            canvas.text(self.words, rx + icon + gap, rym - th / 2.0, px, ink)
+        elif self.direction == "left":
+            canvas.arrow("<", rx, rym, icon, ink)
+            canvas.text(self.words, rx + icon + gap, rym - th / 2.0, px, ink)
+        else:
+            canvas.text(self.words, rx, rym - th / 2.0, px, ink)
+            canvas.arrow(">", rx + tw + gap, rym, icon, ink)
+
+        # Bottom row: horizontal alignment track with green target zone + live arm marker
+        tx0 = x0 + padx
+        tx1 = x0 + card_w - padx
+        ty = y0 + pady + row_h + bar_gap + bar_h / 2.0
+        r_bar = max(2, int(bar_h // 2))
+        track_col = style.ROLE_SURFACE if self.aligned else style.ROLE_PROGRESS_TRACK
+        canvas.round_rect(tx0, ty - bar_h / 2.0, tx1, ty + bar_h / 2.0, r_bar, track_col)
+
+        span = max(float(self.span_m), 1e-3)
+        tw_frac = min(0.45, max(0.06, float(self.tol_m) / (2.0 * span)))
+        mid = 0.5 * (tx0 + tx1)
+        half_zone = (tx1 - tx0) * tw_frac
+        zone_col = style.ROLE_TEXT_ON_ACCENT if self.aligned else style.SUCCESS
+        canvas.round_rect(
+            mid - half_zone,
+            ty - bar_h / 2.0,
+            mid + half_zone,
+            ty + bar_h / 2.0,
+            r_bar,
+            zone_col,
+        )
+        # Subtle center tick
+        cv2.line(
+            canvas.img,
+            (int(round(mid)), int(round(ty - bar_h * 0.75))),
+            (int(round(mid)), int(round(ty + bar_h * 0.75))),
+            canvas.c(ink),
+            max(2, canvas.px(2)),
+            cv2.LINE_AA,
+        )
+        # Arm position dot: offset_m < 0 -> left of center (steer right -> glides rightward)
+        frac = 0.5 + float(np.clip(self.offset_m / (2.0 * span), -0.5, 0.5))
+        xd = tx0 + (tx1 - tx0) * frac
+        dot_r = canvas.px(11)
+        dot_col = style.ROLE_TEXT if self.aligned else style.ROLE_SELECTED
+        cv2.circle(
+            canvas.img,
+            (int(round(xd)), int(round(ty))),
+            dot_r,
+            canvas.c(dot_col),
+            -1,
+            cv2.LINE_AA,
+        )
+        cv2.circle(
+            canvas.img,
+            (int(round(xd)), int(round(ty))),
+            dot_r,
+            canvas.c(style.ROLE_TEXT_ON_ACCENT),
+            max(1, canvas.px(2)),
+            cv2.LINE_AA,
+        )
+
+
+@dataclass(frozen=True)
+class LateralAlignGuide:
+    """One moment of the drive-up lateral alignment guide (compatible with ShelfFeed.set_guide)."""
+
+    offset_m: float
+    tol_m: float
+    aligned: bool
+    direction: str  # "left", "right", or ""
+    cm: int
+    dist_m: float | None = None
+    title: str = "Fridge"
+
+    @property
+    def panel_text(self) -> str:
+        dist = "" if self.dist_m is None else f" ({self.dist_m:.2f} m)"
+        if self.aligned:
+            return f"Aligned{dist}"
+        side = "Left" if self.direction == "left" else "Right"
+        return f"{side} {max(1, self.cm)} cm{dist}"
+
+    def apply(self, overlay: Overlay | None = None) -> Overlay:
+        ov = overlay or Overlay()
+        cue = LateralAlignCue(
+            offset_m=self.offset_m,
+            tol_m=self.tol_m,
+            aligned=self.aligned,
+            direction=self.direction,
+            cm=self.cm,
+        )
+        return replace(
+            ov,
+            title=self.title or ov.title,
+            message="",
+            layers=ov.layers + (cue,),
+        )
+
+
+class LateralTracker:
+    """Sticky drive-up lateral alignment state (hysteresis + whole-cm rounding, zero flicker)."""
+
+    def __init__(
+        self,
+        target_m: float = 0.0,
+        tol_m: float = ALIGN_TOL_M,
+        exit_factor: float = ALIGN_EXIT_FACTOR,
+    ) -> None:
+        self.target_m = float(target_m)
+        self.tol_m = max(0.01, float(tol_m))
+        self.exit_factor = max(1.0, float(exit_factor))
+        self._aligned = False
+        self._cm = _StickyCm()
+
+    def update(
+        self, lat_m: float, dist_m: float | None = None, title: str = "Fridge"
+    ) -> LateralAlignGuide:
+        offset_m = float(lat_m) - self.target_m
+        err = abs(offset_m)
+        if self._aligned:
+            if err > self.tol_m * self.exit_factor:
+                self._aligned = False
+        elif err <= self.tol_m:
+            self._aligned = True
+        direction = "" if self._aligned else ("left" if offset_m > 0.0 else "right")
+        return LateralAlignGuide(
+            offset_m=offset_m,
+            tol_m=self.tol_m,
+            aligned=self._aligned,
+            direction=direction,
+            cm=self._cm(err),
+            dist_m=dist_m,
+            title=title,
+        )

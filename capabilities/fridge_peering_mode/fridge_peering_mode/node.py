@@ -179,6 +179,10 @@ PARAMS = {
     "front_max_lateral_disagreement_m": 0.15,
     "fridge_width_m": 0.4477,
     "fridge_height_m": 0.8262,
+    # Drive-up lateral alignment guide: target fridge-center offset in arm_mount (+y = left;
+    # 0.0 centers the left-mounted arm on the fridge, chair ~34 cm / 1.1 ft right of center)
+    "drive_lateral_target_m": 0.0,
+    "drive_lateral_tol_m": 0.08,
     # the wrist camera (depth ALIGNED TO COLOUR) and SAM 3 (sam3_service, Detect). The feed: the
     # wrist colour image with everything drawn on it, on the UI at ui_overlay_hz (0: none), as
     # frames ui_overlay_height_px tall (0: the camera's) of aspect ui_overlay_aspect (width /
@@ -508,7 +512,7 @@ PARAMS = {
     "grab_mode": "grasp",
     "grab_reach_min_m": 0.70,
     "grab_reach_max_m": 1.15,
-    "grab_can_depth_m": 0.045,
+    "grab_can_depth_m": 0.025,
     "grab_can_direct_stream": True,
     # snorlax 12-09 run 16 (Alex floated the gripper to the right grasp): 2.3 cm right of and
     # 2.1 cm under #142's push end, the depth right (+0.1 cm), the approach within 0.4 deg
@@ -1253,6 +1257,8 @@ class Capability(UiGoalRetry, CapabilityEngine):
             log=log,
             prior_front=prior.front,
             ui_button_poll=poll_btn,
+            lateral_target_m=float(cfg.get("drive_lateral_target_m", 0.0)),
+            lateral_tol_m=float(cfg.get("drive_lateral_tol_m", 0.08)),
         )
         if front is None:
             return None, "", {}

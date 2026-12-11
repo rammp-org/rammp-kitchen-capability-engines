@@ -990,3 +990,61 @@ def test_lookat_attempts_exits_early_on_first_roomy_5cm_candidate():
     assert len(goals) == 1 and goals[0].roomy
     # Only candidate 0 and candidate 4 were evaluated (not all 13!)
     assert evaluated == [0, 4]
+
+
+def test_ensure_can_grasp_populates_dev_grasp_without_pr142(monkeypatch):
+    """When grab_container.grasp is dev's (no CAN_DEPTH_M / can_targets from PR #142),
+    shelf_grab._ensure_can_grasp fills in the exact PR #142 can constants and can_targets so
+    can_pre_pose and direct can streaming succeed without AttributeError."""
+    from fridge_peering_mode import shelf_grab as sg
+
+    dev_grasp = types.SimpleNamespace(
+        APPROACH_TILT_DEG=80.0,
+        STANDOFF_M=0.10,
+        RAISE_M=0.06,
+        HYBRID_STANDOFFS_M=(0.08, 0.06, 0.04),
+    )
+    sg._ensure_can_grasp(dev_grasp)
+    assert dev_grasp.CAN_DEPTH_M == 0.061
+    assert dev_grasp.CAN_LATERAL_M == -0.021
+    assert dev_grasp.CAN_FINGER_ROLL_DEG == 0.0
+    assert dev_grasp.CAN_GRIP_OPEN == 0.0
+    assert dev_grasp.CAN_GRIP_FORCE == 0.0
+    assert dev_grasp.CAN_GRIP_SPEED == 0.2
+
+    centre = np.array([0.85, -0.05, 0.42])
+    with sg.constants(dev_grasp, CAN_DEPTH_M=0.045, CAN_LATERAL_M=0.0):
+        pre, p_grasp, p_raise, R = dev_grasp.can_targets(centre, 0.0)
+    assert np.isclose(np.linalg.det(R), 1.0)
+    assert np.allclose(R.T @ R, np.eye(3), atol=1e-9)
+    # Tool Z points 10 deg nose-down along +X; tool Y (finger separation) stays horizontal (roll=0)
+    tilt = np.radians(80.0)
+    assert np.allclose(R[:, 2], [np.sin(tilt), 0.0, -np.cos(tilt)], atol=1e-9)
+    assert np.allclose(p_grasp, centre + 0.045 * R[:, 2], atol=1e-9)
+    assert np.allclose(pre, p_grasp - 0.10 * R[:, 2], atol=1e-9)
+    assert np.allclose(p_raise, p_grasp + np.array([0.0, 0.0, 0.06]), atol=1e-9)
+
+    # can_pre_pose works end-to-end against dev_grasp
+    monkeypatch.setattr(sg, "_libs", lambda: (dev_grasp, None, None, None))
+    item = types.SimpleNamespace(
+        item_id="can_1",
+        cls="can",
+        center=(0.85, -0.05, 0.42),
+        size=(0.066, 0.066, 0.12),
+        bottom=0.36,
+        height=0.48,
+    )
+    front = {
+        "origin": np.array([0.70, 0.0, 0.30]),
+        "normal": np.array([1.0, 0.0, 0.0]),
+        "R": np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]]),
+    }
+    pre_pos, pre_R = sg.can_pre_pose(item, front, sg.PARAMS)
+    assert pre_pos.shape == (3,) and pre_R.shape == (3, 3)
+
+    # Existing PR #142 attributes are preserved untouched
+    sentinel = object()
+    existing = types.SimpleNamespace(CAN_DEPTH_M=0.123, can_targets=sentinel)
+    sg._ensure_can_grasp(existing)
+    assert existing.CAN_DEPTH_M == 0.123
+    assert existing.can_targets is sentinel

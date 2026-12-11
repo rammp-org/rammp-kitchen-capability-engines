@@ -174,6 +174,8 @@ def run_drive_confirm(
     T_S_base=None,
     stop_ev: threading.Event | None = None,
     ui_button_poll=lambda: None,
+    lateral_target_m: float = 0.0,
+    lateral_tol_m: float = 0.08,
     clock=time.monotonic,
     sleep=time.sleep,
 ) -> tuple[dict | None, dict | None]:
@@ -184,9 +186,11 @@ def run_drive_confirm(
     `enter_base()` puts the wheelchair into SHARED once the user taps "Model looks good".
     Returns `(front, report)` on confirmation, or `(None, None)` if the user pressed Cancel.
     """
+    from .drive_guide import LateralTracker
     from .shelf_io import MODEL_TITLE
 
     ui.quiet()
+    align = LateralTracker(target_m=lateral_target_m, tol_m=lateral_tol_m)
     lock = threading.Lock()
     measure_lock = threading.Lock()
     state = {
@@ -271,14 +275,27 @@ def run_drive_confirm(
             if live_front is not None:
                 if feed is not None:
                     feed.set_front(live_front)
-                d_m = float(np.asarray(live_front["origin"], dtype=float) @ axes[0])
-                if o_now is not None and o_now.moving:
-                    feed_msg = f"{d_m:.2f} m"
-                    panel_msg = f"{d_m:.2f} m"
-                else:
+                origin = np.asarray(live_front["origin"], dtype=float)
+                d_m = float(origin @ axes[0])
+                lat_axis = axes[1]
+                if "R" in live_front and "normal" in live_front:
+                    try:
+                        from .obstacles import front_axes
+
+                        _, lat_axis, _ = front_axes(live_front)
+                    except Exception:  # noqa: BLE001 -- fall back to chair left axis
+                        lat_axis = axes[1]
+                lat_m = float(origin @ lat_axis)
+                guide = align.update(lat_m, dist_m=d_m, title=MODEL_TITLE)
+                if feed is not None and hasattr(feed, "set_guide"):
+                    feed.set_guide(guide)
                     feed_msg = ""
-                    panel_msg = f"Ready ({d_m:.2f} m)"
+                else:
+                    feed_msg = guide.panel_text
+                panel_msg = guide.panel_text
             else:
+                if feed is not None and hasattr(feed, "set_guide"):
+                    feed.set_guide(None)
                 feed_msg = "Drive closer"
                 panel_msg = "Drive up to fridge"
 
@@ -316,6 +333,8 @@ def run_drive_confirm(
             sleep(LOOP_DT_S)
     finally:
         stop_ev.set()
+        if feed is not None and hasattr(feed, "set_guide"):
+            feed.set_guide(None)
         th.join(timeout=2.0)
 
     assert confirmed

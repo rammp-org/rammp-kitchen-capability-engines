@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import inspect
 import math
+import threading
 import time
 from dataclasses import dataclass, replace
 
@@ -78,6 +79,9 @@ CARRY_KNOT_M, CARRY_KNOT_DEG = 0.005, 1.0  # a knot at least every 5 mm and 1 de
 CARRY_KNOT_JUMP_DEG = 5.0  # a joint turning more than this between knots: not this path
 CARRY_SPEED_MPS = 0.20  # the level path's tool speed (matches carry_speed_mps)
 CARRY_JOINT_SPEED_RAD_S = 0.65  # the carry's joint line: consistent with pickup pace
+CARRY_JOINT_ACCEL_RAD_S2 = 1.50  # max joint accel across carry corners / reversals (no jolts)
+REVERSE_HOME_JOINT_RAD = math.radians(45.0)  # reversed route must start near home on J1-J4
+REVERSE_HOME_TOOL_M = 0.25  # ... and within this of home's tool point
 # Cans and food containers (closed) carry home slightly brisker; cups stay gentler.
 CARRY_JOINT_SPEED_CLOSED_RAD_S = 0.75
 CARRY_YAW_TRIES = 5  # each of the carry's level searches tries this many turns, nearest first
@@ -632,15 +636,35 @@ def carry_path(knots, q_start, speed: float, joint_speed: float, accel: float):
     q = np.array([k[1] for k in knots], dtype=float)
     q[0] = np.asarray(q_start, dtype=float)
     q = body_layers.unwrap(q)
+    dq = np.diff(q, axis=0)
     ds = np.diff(s)
     dt_tool = ds / max(speed, 1e-3)
-    dt_joint = np.max(np.abs(np.diff(q, axis=0)), axis=1) / max(joint_speed, 1e-3)
+    dt_joint = np.max(np.abs(dq), axis=1) / max(joint_speed, 1e-3)
     dt_lim = np.maximum(dt_tool, dt_joint)
     v_lim = np.where(dt_lim > 0.0, ds / np.maximum(dt_lim, 1e-9), speed)  # each stretch's own
     n = len(s)
     v = np.empty(n)
     v[1:-1] = np.minimum(v_lim[:-1], v_lim[1:])
     v[0] = v[-1] = 0.0
+    # Smoothly slow down at joint-space corners and come to rest before direction reversals
+    # (prevents velocity-reversal jolts where lead-in meets reversed route or wrist re-solves).
+    dq_norm = np.linalg.norm(dq, axis=1)
+    for i in range(1, n - 1):
+        n0, n1 = float(dq_norm[i - 1]), float(dq_norm[i])
+        if n0 <= 1e-9 or n1 <= 1e-9:
+            continue
+        cos_a = float(np.clip(np.dot(dq[i - 1], dq[i]) / (n0 * n1), -1.0, 1.0))
+        if cos_a <= 0.0:
+            v[i] = 0.0
+        elif cos_a < 0.985:
+            g0 = dq[i - 1] / max(float(ds[i - 1]), 1e-9)
+            g1 = dq[i] / max(float(ds[i]), 1e-9)
+            dg = float(np.max(np.abs(g1 - g0)))
+            if dg > 1e-9:
+                ds_mid = 0.5 * (float(ds[i - 1]) + float(ds[i]))
+                v_corner = math.sqrt(CARRY_JOINT_ACCEL_RAD_S2 * max(ds_mid, 1e-6) / dg)
+                v[i] = min(v[i], v_corner)
+            v[i] = min(v[i], v[i] * (cos_a**2))
     a = max(accel, 1e-3)
     for i in range(1, n):  # from rest, at most `accel`
         v[i] = min(v[i], math.sqrt(v[i - 1] ** 2 + 2.0 * a * ds[i - 1]))
@@ -2431,9 +2455,28 @@ class ApproachViews:
 
         # First choice (Alex 12-09): retrace the exact move-out trajectory in reverse with a
         # level wrist — fast (<0.1 s), familiar, and guaranteed clear of the user/chair.
+        # Only use route_path when its start is actually near home (e.g., an overshoot trim that
+        # started from an already-unfolded pose must never stop mid-air claiming to be home).
         # Reject if the held item tilts more than 20 deg (prevents dumping containers/cups;
         # falls through to level_home which strictly enforces level wrist at every knot).
+        use_rev = False
         if route_path is not None and not stop():
+            q_r = np.asarray(getattr(route_path, "q", None), dtype=float)
+            if q_r.ndim == 2 and len(q_r) >= 2:
+                q_r0 = q_r[0]
+                j_off = float(np.max(np.abs(_wrapped(q_r0 - np.asarray(home, dtype=float))[:4])))
+                p_r0 = (lv.cameras(q_r0[None])[0] @ T_cam_G)[:3, 3]
+                t_off = float(np.linalg.norm(p_r0 - p_home))
+                if j_off <= REVERSE_HOME_JOINT_RAD and t_off <= REVERSE_HOME_TOOL_M:
+                    use_rev = True
+                else:
+                    msg = (
+                        f"reversed move-out skipped: route start is {math.degrees(j_off):.0f} deg"
+                        f" / {t_off * 100:.0f} cm from home"
+                    )
+                    log.info(f"carry: {msg}; falling through to level_home")
+                    whys.append(msg)
+        if use_rev:
             knots_rev, why_rev = level_reverse_route(lv, T_cam_G, q_now, route_path)
             if knots_rev is not None:
                 path_rev = paced(knots_rev)
@@ -3080,6 +3123,32 @@ class ApproachViews:
             if unfolding
             else nullcontext()
         )
+        # During velocity-coupled unfold, arm.stream("joint_velocity") has a 100 ms watchdog:
+        # offload synchronous UI/DDS calls (io.show + show_drive) to a coalescing worker thread so
+        # a slow UI bridge tick can never stall arm_stream.send() and trigger StreamClosed.
+        ui_stop = threading.Event() if unfolding else None
+        ui_pending: list = [None]
+        ui_lock = threading.Lock()
+        ui_th = None
+        if unfolding:
+
+            def _ui_worker():
+                while not ui_stop.is_set():
+                    with ui_lock:
+                        job = ui_pending[0]
+                        ui_pending[0] = None
+                    if job is not None:
+                        screen_obj, drive_args = job
+                        try:
+                            io.show(screen_obj)
+                            if drive_args is not None:
+                                self._ui("show_drive", *drive_args, panel=False)
+                        except Exception:  # noqa: BLE001 -- UI must never stall/break unfold
+                            pass
+                    ui_stop.wait(0.08)
+
+            ui_th = threading.Thread(target=_ui_worker, name="unfold_ui", daemon=True)
+            ui_th.start()
         try:
             with stream_ctx:
                 with arm.stream("joint_velocity") if unfolding else nullcontext() as arm_stream:
@@ -3108,10 +3177,13 @@ class ApproachViews:
                         sample = io.stick()
                         tk = d.tick(step_dt, sample, base.profile(), *got)
                         last = now
-                        base.drive(tk.v)
+                        v_cmd = tk.v
+                        if unfolding and v_cmd > 0.0:
+                            v_cmd = min(v_cmd, ap.UNFOLD_DRIVE_MAX_MPS)
+                        base.drive(v_cmd)
                         utk = None
                         if unfold is not None and arm_stream is not None:
-                            utk = unfold.tick(step_dt, got[0], tk.v, q)
+                            utk = unfold.tick(step_dt, got[0], v_cmd, q)
                             self._last_unfold_u = utk.u
                             if utk.why:
                                 arm_stream.send(np.zeros(len(q), dtype=float))
@@ -3156,14 +3228,19 @@ class ApproachViews:
                             + (", exit countdown" if hold.countdown(now) is not None else ""),
                         )
                         if k % ui_every == 0:
-                            io.show(self._drive_screen(item, tk, hold, now))
-                            if d_front is not None:  # b counts in: base_link's distance falls by it
-                                self._ui(
-                                    "show_drive",
-                                    d_front - (d.b_ready - d.b0),
-                                    d_front - (tk.b - d.b0),
-                                    panel=False,
-                                )
+                            scr = self._drive_screen(item, tk, hold, now)
+                            drv_args = (
+                                (d_front - (d.b_ready - d.b0), d_front - (tk.b - d.b0))
+                                if d_front is not None
+                                else None
+                            )
+                            if ui_th is not None:
+                                with ui_lock:
+                                    ui_pending[0] = (scr, drv_args)
+                            else:
+                                io.show(scr)
+                                if drv_args is not None:
+                                    self._ui("show_drive", *drv_args, panel=False)
                         if k % log_every == 0 and (
                             tk.v != 0.0
                             or abs(d.v_meas) > ap.STILL_MPS
@@ -3177,13 +3254,17 @@ class ApproachViews:
                             )
                             log.info(
                                 f"approach: the drive-in: chair {tk.b * 100:.1f} cm in (stop "
-                                f"{d.b_ready * 100:.1f}), commanded {tk.v:.3f} m/s, measured "
+                                f"{d.b_ready * 100:.1f}), commanded {v_cmd:.3f} m/s, measured "
                                 f"{d.v_meas:.3f} m/s, odometry {got[1] * 1000:.0f} ms old"
                                 f"{unfold_msg}"
                             )
                         k += 1
                         time.sleep(max(0.0, dt - (time.monotonic() - now)))
         finally:
+            if ui_stop is not None:
+                ui_stop.set()
+            if ui_th is not None:
+                ui_th.join(timeout=0.5)
             base.stop()
             self._ui("clear_guide")
             log.info(

@@ -119,7 +119,7 @@ PARAMS = {
     "grab_mode": "grasp",
     "grab_reach_min_m": 0.70,
     "grab_reach_max_m": 1.15,
-    "grab_can_depth_m": 0.045,
+    "grab_can_depth_m": 0.025,
     "grab_can_lateral_m": 0.0,
     "grab_can_direct_stream": True,
     "grab_min_raise_m": 0.01,
@@ -353,6 +353,7 @@ def gripper_ahead(grasp, arm, item, front, cfg) -> tuple:
     the tool point along the fridge's normal, the tool turned as #142 grasps this can; or
     GRIPPER_AHEAD_M and why not, when there is no robot model or #142 to ask."""
     try:
+        _ensure_can_grasp(grasp)
         n = heading(front)
         yaw = math.degrees(math.atan2(float(n[1]), float(n[0])))
         _, _, _, R = grasp.can_targets(can_centre(item, front, cfg), yaw)
@@ -964,11 +965,70 @@ def miss_check(take_out, place_motion, empty_grip, grip_open, log):
         yield
 
 
+# PR #142 can-grasp constants/helpers when running against dev's grab_container.grasp (which only
+# defines brim grasp constants). Applied lazily by _ensure_can_grasp() and no-ops when PR #142 is
+# present.
+_CAN_GRASP_DEFAULTS = {
+    "CAN_DEPTH_M": 0.061,
+    "CAN_LATERAL_M": -0.021,
+    "CAN_FINGER_ROLL_DEG": 0.0,
+    "CAN_GRIP_OPEN": 0.0,
+    "CAN_GRIP_CLOSE": 0.3,
+    "CAN_GRIP_FORCE": 0.0,
+    "CAN_GRIP_SPEED": 0.2,
+}
+
+
+def _can_orientation(grasp, yaw_deg: float, roll_deg: float) -> np.ndarray:
+    """Side-pinch orientation along `yaw_deg` rolled `roll_deg` about the approach axis."""
+    tilt_deg = float(getattr(grasp, "APPROACH_TILT_DEG", CAN_TILT_DEG))
+    yaw, tilt, roll = np.radians([yaw_deg, tilt_deg, roll_deg])
+    a = np.array(
+        [np.sin(tilt) * np.cos(yaw), np.sin(tilt) * np.sin(yaw), -np.cos(tilt)],
+        dtype=float,
+    )
+    a /= np.linalg.norm(a)
+    up = np.array([0.0, 0.0, 1.0])
+    s0 = up - np.dot(up, a) * a
+    if np.linalg.norm(s0) < 1e-6:
+        s0 = np.array([1.0, 0.0, 0.0])
+    s0 /= np.linalg.norm(s0)
+    s = np.cos(roll) * s0 + np.sin(roll) * np.cross(a, s0)
+    s /= np.linalg.norm(s)
+    t = np.cross(s, a)
+    return np.column_stack([t, s, a])
+
+
+def _ensure_can_grasp(grasp):
+    """Ensure `grasp` exposes PR #142's can constants and `can_targets` (dev's grab_container.grasp
+    omits them, which crashed can pre-look route caching with AttributeError). No-op if present."""
+    for name, value in _CAN_GRASP_DEFAULTS.items():
+        if not hasattr(grasp, name):
+            setattr(grasp, name, value)
+    if not hasattr(grasp, "can_targets"):
+
+        def can_targets(centre, yaw_deg):
+            R = _can_orientation(grasp, yaw_deg, float(grasp.CAN_FINGER_ROLL_DEG))
+            a_h = np.array([R[0, 2], R[1, 2], 0.0]) / np.linalg.norm(R[:2, 2])
+            left = np.array([-a_h[1], a_h[0], 0.0])
+            p = (
+                np.asarray(centre, dtype=float)
+                + float(grasp.CAN_DEPTH_M) * R[:, 2]
+                + float(grasp.CAN_LATERAL_M) * left
+            )
+            standoff = float(getattr(grasp, "STANDOFF_M", 0.10))
+            raise_m = float(getattr(grasp, "RAISE_M", 0.06))
+            return p - standoff * R[:, 2], p, p + np.array([0.0, 0.0, raise_m]), R
+
+        grasp.can_targets = can_targets
+    return grasp
+
+
 def _libs():
     from grab_container import grasp
     from microwave_grab import collision_world, place_motion, take_out
 
-    return grasp, take_out, place_motion, collision_world
+    return _ensure_can_grasp(grasp), take_out, place_motion, collision_world
 
 
 def grab_selected(
@@ -1405,6 +1465,7 @@ def _direct_can_stream(
 
 def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve=None,
               held=None) -> dict:  # fmt: skip
+    _ensure_can_grasp(grasp)
     n = heading(front)
     yaw = math.degrees(math.atan2(float(n[1]), float(n[0])))
     lift = can_raise(item, front, cfg, above)
@@ -1758,7 +1819,7 @@ def can_pre_pose(item, front, cfg):
     """(pre-grasp position, tool rotation) in arm.frame where #142's can grab starts its push:
     its first (longest) stand-off from the grasp point at grab_can_height_frac, the scene moved
     by grab_can_scene_offset_m as grab_selected moves it. The direct route ends here."""
-    grasp = _libs()[0]
+    grasp = _ensure_can_grasp(_libs()[0])
     d = scene_offset(item, front, cfg)
     if d is not None:
         from dataclasses import replace as _replace

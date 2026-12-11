@@ -217,3 +217,92 @@ def test_drive_confirm_cancel_never_enters_base():
     )
     assert front is None and report is None
     assert base_entered == []
+
+
+def test_drive_confirm_updates_and_clears_lateral_align_guide():
+    odom = _FakeOdom(fl.OdomPose(100, x=0.0, y=0.0, yaw=0.0))
+    ui, feed, log = _FakeUI(), _FakeFeed(), _FakeLog()
+    guides = []
+    feed.set_guide = guides.append
+    events = []
+    orig_send = ui.send
+
+    def send_and_confirm(msg, buttons=(), title=None, **kw):
+        orig_send(msg, buttons=buttons, title=title, **kw)
+        if any(b["button_id"] == "confirm" for b in buttons) and not events:
+            events.append({"type": "button", "button_id": "confirm"})
+
+    ui.send = send_and_confirm
+    ctx = types.SimpleNamespace(
+        checkpoint=lambda: None,
+        cancelled=lambda: False,
+        poll_ui_event=lambda: events.pop(0) if events else None,
+    )
+    front, _ = fl.run_drive_confirm(
+        ctx=ctx,
+        ui=ui,
+        feed=feed,
+        axes=_axes(),
+        odom=odom,
+        measure_once=lambda moving=False: (_front((1.12, -0.17, 0.30)), {}, 100),
+        enter_base=lambda: None,
+        log=log,
+        sleep=lambda _dt: time.sleep(0.01),
+    )
+    assert front is not None
+    non_none = [g for g in guides if g is not None]
+    assert non_none and non_none[-1].direction == "right" and not non_none[-1].aligned
+    assert guides[-1] is None  # always cleared on exit
+    assert any("Right 17 cm" in m for _, m, _ in ui.panels)
+
+
+def test_drive_confirm_lateral_align_stays_centered_when_chair_is_angled():
+    """Turning the chair 25 deg CW while keeping arm_mount on the fridge centerline must still
+    read Aligned (projects onto fridge lateral axis, not chair-left)."""
+    th = math.radians(25.0)
+    c, s = math.cos(th), math.sin(th)
+    Rz = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+    o = Rz @ np.array([0.85, 0.0, 0.30])
+    n = Rz @ np.array([1.0, 0.0, 0.0])
+    a = Rz @ np.array([0.0, 1.0, 0.0])
+    up = np.array([0.0, 0.0, 1.0])
+    f_angled = {
+        "origin": o,
+        "normal": n,
+        "R": np.column_stack([-a, -up, n]),
+        "width": 0.45,
+        "height": 0.83,
+    }
+    odom = _FakeOdom(fl.OdomPose(100, x=0.0, y=0.0, yaw=0.0))
+    ui, feed, log = _FakeUI(), _FakeFeed(), _FakeLog()
+    guides = []
+    feed.set_guide = guides.append
+    events = []
+    orig_send = ui.send
+
+    def send_and_confirm(msg, buttons=(), title=None, **kw):
+        orig_send(msg, buttons=buttons, title=title, **kw)
+        if any(b["button_id"] == "confirm" for b in buttons) and not events:
+            events.append({"type": "button", "button_id": "confirm"})
+
+    ui.send = send_and_confirm
+    ctx = types.SimpleNamespace(
+        checkpoint=lambda: None,
+        cancelled=lambda: False,
+        poll_ui_event=lambda: events.pop(0) if events else None,
+    )
+    front, _ = fl.run_drive_confirm(
+        ctx=ctx,
+        ui=ui,
+        feed=feed,
+        axes=_axes(),
+        odom=odom,
+        measure_once=lambda moving=False: (f_angled, {}, 100),
+        enter_base=lambda: None,
+        log=log,
+        sleep=lambda _dt: time.sleep(0.01),
+    )
+    assert front is not None
+    non_none = [g for g in guides if g is not None]
+    assert non_none and non_none[-1].aligned is True
+    assert abs(non_none[-1].offset_m) < 1e-6
