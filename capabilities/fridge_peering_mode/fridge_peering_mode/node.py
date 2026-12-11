@@ -240,10 +240,10 @@ PARAMS = {
     "lookat_ahead_offset_m": 0.0,
     "lookat_max_shift_m": 0.10,
     "lookat_speed": 0.9,
-    # Every free cuRobo move of this capability runs at this fraction of its planned speed (~1.5x).
-    "curobo_speed_scale": 0.9,
+    # Every free cuRobo move of this capability runs at this fraction of its planned speed.
+    "curobo_speed_scale": 0.65,
     # The look-at move timed so its largest joint peaks at this (rad/s); 0 keeps lookat_speed's pace
-    "lookat_joint_speed_rad_s": 1.0,
+    "lookat_joint_speed_rad_s": 0.75,
     "lookat_max_joint_deg": 90.0,
     "lookat_home_tol_deg": 3.0,
     "lookat_backoff_m": 0.10,
@@ -426,7 +426,7 @@ PARAMS = {
     "approach_blend_m": 0.05,
     "approach_base_speed_mps": 0.15,
     "approach_base_accel_mps2": 0.08,
-    "approach_base_max_m": 0.40,
+    "approach_base_max_m": 1.20,
     "approach_trim_margin_m": 0.03,
     "approach_chair_margin_m": 0.08,
     # gen_1_5's chair (approach.CHAIR_BOXES_GEN_1_5, from fridge's base_close.py)
@@ -461,8 +461,8 @@ PARAMS = {
     # the move out's tool speed (m/s) where the arm is 25 cm or more from the person and the
     # forearm (routes.Pace: linear from routes.DIRECT_SPEED_MPS, 0.12, at 15 cm; the last 15 cm
     # onto the item at most 0.10 whatever this is). Alex 12-09: 0.16, the microwave's
-    "approach_route_fast_mps": 0.28,
-    "approach_route_fast_joint_rad_s": 1.15,
+    "approach_route_fast_mps": 0.18,
+    "approach_route_fast_joint_rad_s": 0.75,
     "approach_max_yaw_deg": 15.0,
     "approach_track_stop_m": 0.03,
     "approach_force_stop_n": 12.0,
@@ -477,9 +477,9 @@ PARAMS = {
     # trapezoid ramps: ~2 deg of liquid tilt); a can's and a food container's joints at most 0.65
     # rad/s, a cup's 0.4 (base_follow.CARRY_JOINT_SPEED_*). Logged with each carry, with the limit
     # that binds
-    "carry_speed_mps": 0.32,
-    "carry_speed_cup_mps": 0.24,
-    "carry_accel_mps2": 0.60,
+    "carry_speed_mps": 0.20,
+    "carry_speed_cup_mps": 0.16,
+    "carry_accel_mps2": 0.35,
     "approach_base_frame": "base_link",
     "approach_odom_topic": "/base/odom",
     # Grab (shelf_grab.py), grab_mode "grasp": a can by grab_container's grab_can (#142), a cup by

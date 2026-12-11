@@ -142,8 +142,8 @@ params:
   lookat_ahead_offset_m: 0.0
   lookat_max_shift_m: 0.1
   lookat_speed: 0.9
-  lookat_joint_speed_rad_s: 1.0
-  curobo_speed_scale: 0.9
+  lookat_joint_speed_rad_s: 0.75
+  curobo_speed_scale: 0.65
   lookat_max_joint_deg: 90.0
   lookat_home_tol_deg: 3.0
   lookat_backoff_m: 0.1
@@ -229,7 +229,7 @@ params:
   approach_drive_limits: false
   approach_auto_grab: true
   approach_grab_range_m: 0.08
-  approach_base_max_m: 0.40
+  approach_base_max_m: 1.20
   approach_trim_margin_m: 0.03
   approach_chair_margin_m: 0.08
   approach_chair_boxes_m: [-0.97, 0.09, -0.64, 0.06, -0.51, 1.1, 0.09, 0.27, -0.64, -0.04, -0.51, -0.33, 0.09, 0.27, -0.64, -0.17, -0.52, 0.41]
@@ -240,13 +240,13 @@ params:
   approach_corridor_clear_m: 0.02
   approach_exit_speed_mps: 0.10
   approach_retreat_clear_m: 0.1
-  carry_speed_mps: 0.32
-  carry_speed_cup_mps: 0.24
-  carry_accel_mps2: 0.60
+  carry_speed_mps: 0.20
+  carry_speed_cup_mps: 0.16
+  carry_accel_mps2: 0.35
   approach_forearm_box_m: [-0.327, -0.0175, 0.388, 0.37, 0.09, 0.08]
   approach_forearm_goal_min_m: 0.045
-  approach_route_fast_mps: 0.28
-  approach_route_fast_joint_rad_s: 1.15
+  approach_route_fast_mps: 0.18
+  approach_route_fast_joint_rad_s: 0.75
   approach_base_frame: "base_link"
   approach_odom_topic: "/base/odom"
   grab_mode: grasp

@@ -118,9 +118,9 @@ def test_chair_turned_from_the_front():
 
 
 def test_chair_room_at_the_measured_fridge():
+    room, why = ap.chair_room(front(), CFG, (1.0, 0.0, 0.0), ap.ApproachParams(base_max=0.4))
+    assert room == pytest.approx(0.4) and why == "approach_base_max_m"
     room, why = ap.chair_room(front(), CFG, (1.0, 0.0, 0.0), P)
-    assert room == pytest.approx(P.base_max) and why == "approach_base_max_m"
-    room, why = ap.chair_room(front(), CFG, (1.0, 0.0, 0.0), ap.ApproachParams(base_max=0.6))
     # footrest at x 0.27 + 0.08 margin; the cabinet's face frame 0.0545 in front of 0.835
     assert room == pytest.approx(0.835 - 0.0545 - 0.27 - 0.08, abs=0.011)
     assert why.startswith("the cabinet")
@@ -387,8 +387,13 @@ def test_chair_window_from_the_grabs_reach():
     # never past the chair's room
     assert ap.chair_window(lambda b: (True, ""), 0.03, P)[1] == pytest.approx(0.03)
     # out of reach within the chair's room (or approach_base_max_m): refused, with the reason
-    need, most, why = ap.chair_window(lambda b: (b >= 0.45, "1.30 m from the arm"), 0.5, P)
+    need, most, why = ap.chair_window(
+        lambda b: (b >= 0.45, "1.30 m from the arm"), 0.5, ap.ApproachParams(base_max=0.4)
+    )
     assert need is None and "1.30 m" in why
+    # default base_max (1.20 m) allows driving 43+ cm in when physical room permits
+    need, most, why = ap.chair_window(lambda b: (b >= 0.43, "1.30 m from the arm"), 0.6, P)
+    assert need == pytest.approx(0.43) and most == pytest.approx(0.6) and why == ""
     need, _, why = ap.chair_window(window, 0.4, ap.ApproachParams(base_enabled=False))
     assert need is None and "may not follow" in why
 
@@ -898,3 +903,114 @@ def test_drive_in_node_dies_at_the_worst_tick_with_stale_odometry(b_stop, b_read
         worst = max(worst, x)
     assert worst < hard, f"{(worst - hard) * 1000:.1f} mm past {hard}"
     assert worst - fence < hard - fence
+
+
+def test_unfold_follower_hall_sensor_low_speed_steps_and_smooth_stop():
+    """Hall-sensor quantized steps (1.5 cm pulses at 0.04 m/s) produce smooth, bounded joint
+    velocities that finish unfolding over the first 75% of a 47 cm drive, hold cleanly at rest,
+    and rewind smoothly on reverse."""
+    q0 = np.array([0.4, -2.0, 3.1, -2.2, 0.0, -1.1, 1.3])
+    q1 = np.array([0.9, -1.1, 2.5, -1.5, -0.4, -0.5, 1.6])
+    q_path = np.linspace(q0, q1, 30)
+    b_goal = 0.47
+    b_unfold = ap.UNFOLD_FRAC * b_goal  # 35.25 cm (first 75%)
+    uf = ap.UnfoldFollower(q_path, b_unfold, (0.0, 0.0, 0.0))
+
+    dt = 0.02
+    q_sim = q0.copy()
+    b_true = 0.0
+    max_qd = 0.0
+    max_qdd = 0.0
+    prev_qd = np.zeros(7)
+
+    # Phase 1: drive forward 47 cm at low speed (0.04 m/s) with coarse 1.5 cm Hall quantization
+    for _ in range(int(13.0 / dt)):
+        v_cmd = 0.04 if b_true < b_goal else 0.0
+        b_true += v_cmd * dt
+        b_hall = math.floor(b_true / 0.015) * 0.015
+        tk = uf.tick(dt, (b_hall, 0.0, 0.0), v_cmd, q_sim)
+        assert tk.why == ""
+        max_qd = max(max_qd, float(np.max(np.abs(tk.qd))))
+        max_qdd = max(max_qdd, float(np.max(np.abs(tk.qd - prev_qd))) / dt)
+        prev_qd = tk.qd.copy()
+        q_sim = q_sim + tk.qd * dt
+
+    assert uf.u >= 0.99
+    assert float(np.max(np.abs(q_sim - q1))) < 0.02
+    assert max_qd <= ap.UNFOLD_JOINT_VEL_RAD_S + 1e-6
+    # Hall pulses must never spike joint acceleration wildly past the slew cap
+    assert max_qdd <= ap.UNFOLD_JOINT_ACC_RAD_S2 * 2.5
+
+    # Phase 2: sit still at b_goal -> zero velocity output
+    for _ in range(20):
+        tk = uf.tick(dt, (b_hall, 0.0, 0.0), 0.0, q_sim)
+        q_sim = q_sim + tk.qd * dt
+    assert float(np.max(np.abs(tk.qd))) < 1e-3
+
+    # Phase 3: reverse back to 0 -> arm rewinds smoothly back to stowed q0
+    for _ in range(int(8.0 / dt)):
+        v_cmd = -0.08 if b_true > 0.0 else 0.0
+        b_true = max(0.0, b_true + v_cmd * dt)
+        b_hall = math.floor(b_true / 0.015) * 0.015
+        tk = uf.tick(dt, (b_hall, 0.0, 0.0), v_cmd, q_sim)
+        assert tk.why == ""
+        q_sim = q_sim + tk.qd * dt
+    assert uf.u <= 0.02
+    assert float(np.max(np.abs(q_sim - q0))) < 0.04
+
+
+def test_unfold_follower_heading_jitter_vs_real_veering():
+    """Small Hall-sensor yaw jitter with no lateral drift is ignored; sustained heading veering
+    with lateral drift stops the stream with zero velocity."""
+    q_path = np.linspace(np.zeros(7), np.full(7, 0.6), 20)
+    uf = ap.UnfoldFollower(q_path, 0.35, (0.0, 0.0, 0.0), max_yaw_deg=15.0)
+    q_sim = np.zeros(7)
+    dt = 0.02
+
+    # ±4 deg Hall yaw oscillation with 0 lateral drift: never trips
+    for k in range(50):
+        yaw = math.radians(4.0 if k % 2 == 0 else -4.0)
+        tk = uf.tick(dt, (0.004 * k, 0.0, yaw), 0.10, q_sim)
+        assert tk.why == ""
+        q_sim = q_sim + tk.qd * dt
+
+    # Sustained 18 deg heading drift + 12 cm lateral shift: stops cleanly with zero qd
+    stopped_tk = None
+    for k in range(80):
+        tk = uf.tick(dt, (0.20 + 0.002 * k, 0.12, math.radians(18.0)), 0.10, q_sim)
+        q_sim = q_sim + tk.qd * dt
+        if tk.why:
+            stopped_tk = tk
+            break
+    assert stopped_tk is not None
+    assert "heading drifted" in stopped_tk.why
+    assert float(np.max(np.abs(stopped_tk.qd))) == 0.0
+
+
+def test_coupled_unfold_check_checks_lag_band_and_final_25_percent():
+    """coupled_unfold_check verifies (u ± lag_band) on [0, b_unfold] and u=1 on [b_unfold, b]."""
+    q_path = np.linspace(np.zeros(7), np.ones(7), 21)
+
+    # Clear everywhere
+    ok = ap.coupled_unfold_check(q_path, 0.50, 0.375, lambda q, b: (0.08, "wall"), 0.02)
+    assert ok.ok and ok.b_max == pytest.approx(0.50) and ok.why == ""
+
+    # Collision inside the lag band during unfold (u=0.6 at b=0.20)
+    bad_mid = ap.coupled_unfold_check(
+        q_path,
+        0.50,
+        0.375,
+        lambda q, b: (0.005, "door") if (b >= 0.19 and q[0] >= 0.58) else (0.10, "door"),
+        0.02,
+    )
+    assert bad_mid.ok and bad_mid.b_max < 0.25 and "door" in bad_mid.why
+
+    # Collision during final 25% glide while unfolded (u=1.0 at b=0.44)
+    bad_end = ap.coupled_unfold_check(
+        q_path,
+        0.50,
+        0.375,
+        lambda q, b: (0.005, "shelf") if (b >= 0.44 and q[0] >= 0.99) else (0.10, "shelf"),
+        0.02,
+    )
+    assert bad_end.ok and bad_end.b_max < 0.45 and "shelf" in bad_end.why

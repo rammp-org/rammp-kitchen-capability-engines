@@ -1324,10 +1324,10 @@ def _direct_can_stream(
             arm,
             stream.FilletPath(p_now, None, p_level),
             quat_grasp,
-            0.05,
+            0.09,
             "level",
             log,
-            rot_speed=0.25,
+            rot_speed=0.35,
         )
     ctx.checkpoint()
     p_cur, _, _ = stream.tool_state(arm)
@@ -1339,10 +1339,10 @@ def _direct_can_stream(
         arm,
         stream.FilletPath(p_cur, None, p_grasp),
         quat_grasp,
-        0.045,
+        0.055,
         "push",
         log,
-        rot_speed=0.25,
+        rot_speed=0.30,
     )
     if guard:
         out["push_end"] = dict(guard)
@@ -1370,10 +1370,10 @@ def _direct_can_stream(
             arm,
             stream.FilletPath(p_cur, None, p_cur + np.array([0.0, 0.0, float(lift)])),
             quat_grasp,
-            0.045,
+            0.06,
             "raise",
             log,
-            rot_speed=0.25,
+            rot_speed=0.30,
         )
     return out
 

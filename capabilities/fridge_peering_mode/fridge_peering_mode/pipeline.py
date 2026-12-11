@@ -456,12 +456,59 @@ class Pipeline(Recovering):
             return None
         _, fwd = self._frames or self.frames()
         front, it, b, f2 = v._front, item, 0.0, None
+        already_unfolded = False
         if route.path is None and route.excess_m > routes.DIRECT_DRIVE_MIN_M:
             if a._base is None or not a.p.base_enabled:
                 why = route.why + " (no chair: approach_chair off or the base not ours)"
                 self._refuse(item, why, "1 out", route=route)
                 return None
-            f2, out = a._direct_drive(item, fwd, q_now, route.excess_m)
+            # Pre-plan the open-space unfold trajectory for the target drive-in distance so the
+            # arm smoothly unfolds out of stowed tied to chair velocity over the first 75% of the
+            # drive-in, arriving jaw-aligned for an immediate straight-line final solve.
+            b_goal = float(route.excess_m) + routes.DIRECT_DRIVE_EXTRA_M
+            d_goal = -b_goal * np.asarray(fwd, dtype=float)
+            front_goal = ap.shifted_front(v._front, d_goal)
+            item_goal = replace(item, center=tuple(np.asarray(item.center, dtype=float) + d_goal))
+            unfold_route = None
+            try:
+                a._ui("grab_doing", PLOTTING)
+                unfold_route = self._compute(item_goal, front_goal, q0=q_now, chair_b=b_goal)
+                if (
+                    cfg.get("use_curobo_move_out", True)
+                    and unfold_route is not None
+                    and unfold_route.path is not None
+                    and unfold_route.variant != "cuRobo"
+                ):
+                    T_B_S, fwd_u = self._frames or self.frames()
+                    T_pre_u = strat.pre_look(
+                        item_goal, front_goal, cfg, self.env(item_goal, front_goal, b_goal)
+                    )
+                    cu_unfold = self._plan_curobo_route(
+                        item_goal,
+                        q_now,
+                        T_B_S,
+                        T_pre_u,
+                        fwd_u,
+                        routes.Pace.of(cfg, a.guard),
+                        v._ctx.checkpoint,
+                        front=front_goal,
+                    )
+                    if cu_unfold is not None and cu_unfold.path is not None:
+                        unfold_route = cu_unfold
+            except Exception as exc:  # noqa: BLE001 -- fall back to stowed drive-in
+                v._ctx.checkpoint()
+                log.warning(
+                    f"pipeline: unfold pre-plan failed ({exc!r}); holding look-at during drive-in"
+                )
+                unfold_route = None
+            unfold_path = (
+                unfold_route.path
+                if unfold_route is not None and unfold_route.path is not None
+                else None
+            )
+            f2, out = a._direct_drive(
+                item, fwd, q_now, route.excess_m, unfold_path=unfold_path
+            )
             v._ctx.checkpoint()
             if f2 is None:
                 self._refuse(item, out, "1 out: the drive-in", route=route)
@@ -472,19 +519,45 @@ class Pipeline(Recovering):
             d = -b * np.asarray(fwd, dtype=float)
             front = ap.shifted_front(v._front, d)
             it = replace(item, center=tuple(np.asarray(item.center, dtype=float) + d))
-            if out == "overshot":
-                lo, hi = f2.grab_window()
-                log.warning(
-                    f"pipeline: the chair overshot the grab's window "
-                    f"({lo * 100:.1f}-{hi * 100:.1f} cm) to {b * 100:.1f} cm in: "
-                    f"re-checking the move out from here"
+            if (
+                bool(getattr(a, "_unfold_done", False))
+                and unfold_route is not None
+                and unfold_route.path is not None
+                and abs(b - b_goal) <= 0.15
+            ):
+                already_unfolded = True
+                route = unfold_route
+                how = (
+                    "unfolded during drive-in (overshot)"
+                    if out == "overshot"
+                    else "unfolded during drive-in"
+                )
+                log.info(
+                    f"pipeline: the chair drove {b * 100:.1f} cm in and the arm is already "
+                    "unfolded at pre-look: starting final solve immediately"
                 )
             else:
-                log.info(f"pipeline: the chair drove {b * 100:.1f} cm in: the move out from here")
-            a._ui("grab_doing", PLOTTING)
-            route = self._compute(it, front, q0=np.asarray(v._arm.raw_joints(), float), chair_b=b)
-            v._ctx.checkpoint()
-            how = "planned after overshoot" if out == "overshot" else "planned after the drive-in"
+                if out == "overshot":
+                    lo, hi = f2.grab_window()
+                    log.warning(
+                        f"pipeline: the chair overshot the grab's window "
+                        f"({lo * 100:.1f}-{hi * 100:.1f} cm) to {b * 100:.1f} cm in: "
+                        f"re-checking the move out from here"
+                    )
+                else:
+                    log.info(
+                        f"pipeline: the chair drove {b * 100:.1f} cm in: the move out from here"
+                    )
+                a._ui("grab_doing", PLOTTING)
+                route = self._compute(
+                    it, front, q0=np.asarray(v._arm.raw_joints(), float), chair_b=b
+                )
+                v._ctx.checkpoint()
+                how = (
+                    "planned after overshoot"
+                    if out == "overshot"
+                    else "planned after the drive-in"
+                )
         if route.path is None:
             log.warning(f"pipeline: {item.item_id} refused, nothing moved: {route.why}")
             self._refuse(item, route.why, "1 out", route=route)
@@ -512,33 +585,39 @@ class Pipeline(Recovering):
         self.last = {
             "route": how,
             "press_to_motion_s": round(t_send - t_press, 3),
-            "route_s": round(float(route.path.t[-1]), 2),
+            "route_s": 0.0 if already_unfolded else round(float(route.path.t[-1]), 2),
             "at_pre_look": route.at_pre_look,
             "chair_in_m": round(b, 3),
         }
         if how.startswith("cached"):  # planned before the press: its rail on the feed at once
             self._preview(it, self._tool_points(route.path.q), RAIL)
         log.info(
-            f"pipeline: Grab {item.item_id}: the move out ({how}) sent "
-            f"{(t_send - t_press) * 1000:.0f} ms after the press, {route.path.t[-1]:.1f} s long"
+            f"pipeline: Grab {item.item_id}: the move out ({how}) "
+            + (
+                "already complete at pre-look"
+                if already_unfolded
+                else f"sent {(t_send - t_press) * 1000:.0f} ms after the press, "
+                f"{route.path.t[-1]:.1f} s long"
+            )
         )
         move_grip = getattr(strat, "move_out_gripper", None)
         try:
-            try:
-                out = a._run_in(route.path, it, "grab: the move out", "line", gripper=move_grip)
-            except EngineError:
-                if not a.guard.last_refused:
-                    raise
-                log.warning(f"pipeline: refused, nothing moved: {a.guard.last_refused}")
-                self._refuse(item, a.guard.last_refused, "1 out: the body check", route=route)
-                self._chair_back(f2, item)
-                return None
-            if out == "exit":
-                self._back(route.path, "grab: back along the move out (Exit)")
-                self._chair_back(f2, item)
-                return {"ended": "exit", "why": "approach_exit"}
-            if getattr(strat, "settle", True):  # a strategy that reads the camera first (can: no)
-                a._settle(getattr(strat, "settle_s", None))
+            if not already_unfolded:
+                try:
+                    out = a._run_in(route.path, it, "grab: the move out", "line", gripper=move_grip)
+                except EngineError:
+                    if not a.guard.last_refused:
+                        raise
+                    log.warning(f"pipeline: refused, nothing moved: {a.guard.last_refused}")
+                    self._refuse(item, a.guard.last_refused, "1 out: the body check", route=route)
+                    self._chair_back(f2, item)
+                    return None
+                if out == "exit":
+                    self._back(route.path, "grab: back along the move out (Exit)")
+                    self._chair_back(f2, item)
+                    return {"ended": "exit", "why": "approach_exit"}
+                if getattr(strat, "settle", True):
+                    a._settle(getattr(strat, "settle_s", None))
             while th.is_alive():
                 v._ctx.checkpoint()
                 th.join(WARM_WAIT_S)

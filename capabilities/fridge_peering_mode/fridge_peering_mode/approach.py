@@ -94,7 +94,7 @@ class ApproachParams:
     drive_limits: bool = False
     base_speed: float = 0.15  # m/s, the chair's at most (chair_fence caps it near a fence)
     base_accel: float = 0.08  # m/s^2, its commanded ramp
-    base_max: float = 0.40  # m, the chair never drives further than this from where it started
+    base_max: float = 1.20  # m, the chair never drives further than this from where it started
     trim_margin: float = 0.03  # m, the chair this far past where the grab first reaches the item
     base_home_tol: float = 0.01  # m: the chair is back where it started
     chair_margin: float = 0.08
@@ -128,8 +128,8 @@ class ApproachParams:
             out.append(f"approach_speed_mps must be in (0, 0.25], got {self.speed}")
         if not 0.0 < self.base_speed <= 0.15:
             out.append(f"approach_base_speed_mps must be in (0, 0.15], got {self.base_speed}")
-        if not 0.0 <= self.base_max <= 0.4:
-            out.append(f"approach_base_max_m must be in [0, 0.4], got {self.base_max}")
+        if not 0.0 <= self.base_max <= 1.5:
+            out.append(f"approach_base_max_m must be in [0, 1.5], got {self.base_max}")
         if not 0.0 <= self.trim_margin <= 0.1:
             out.append(f"approach_trim_margin_m must be in [0, 0.1], got {self.trim_margin}")
         if not 0.3 <= self.reach_handoff < self.reach_max <= 0.85:
@@ -530,6 +530,274 @@ def ride_check(
     if b_ok is None:
         return Corridor(False, f"already {stop}", 0.0, 0.0, 0.0, best, where, k)
     return Corridor(True, stop, 0.0, b_ok, 0.0, best, where, k)
+
+
+UNFOLD_FRAC = 0.75  # finish unfolding over the first 75% of the drive-in (while in open space)
+UNFOLD_MIN_SPAN_M = 0.12  # minimum chair travel span (m) mapped to full unfold
+UNFOLD_LAG_BAND = 0.15  # safety band (±u) checked around nominal u(b) for filter lag/lead
+UNFOLD_JOINT_VEL_RAD_S = 0.65  # uniform joint speed ceiling during velocity-coupled unfold
+UNFOLD_JOINT_ACC_RAD_S2 = 1.20  # smooth joint acceleration limit (shields arm from Hall pulses)
+UNFOLD_KP = 3.0  # 1/s proportional tracking gain on joint error
+UNFOLD_STOP_ERR_RAD = 0.14  # ~8 deg max tracking error before stopping stream
+UNFOLD_B_TAU_S = 0.14  # EMA time constant on Hall-sensor displacement b (s)
+UNFOLD_V_WIN_S = 0.35  # sliding window (s) for Hall-sensor velocity estimate (avoids pulse spikes)
+UNFOLD_V_TAU_S = 0.25  # EMA time constant on windowed velocity (s)
+UNFOLD_YAW_TAU_S = 0.35  # EMA time constant on Hall-sensor heading delta (s)
+UNFOLD_LAT_GUARD_M = 0.08  # lateral drift (m) required with yaw drift before heading stop
+
+
+def _unfold_arc(q_path: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+    """Parameterize unwrapped joint path `q_path` (N, 7) on u in [0, 1] by max-joint arc length."""
+    q = np.asarray(q_path, dtype=float)
+    if q.ndim != 2 or len(q) < 2:
+        raise ValueError("unfold path needs at least 2 joint rows")
+    # Unwrap sequentially so interpolation never jumps 2*pi across continuous joints.
+    out = q.copy()
+    for i in range(1, len(out)):
+        dq = (out[i] - out[i - 1] + math.pi) % (2.0 * math.pi) - math.pi
+        out[i] = out[i - 1] + dq
+    steps = np.max(np.abs(np.diff(out, axis=0)), axis=1)
+    s = np.r_[0.0, np.cumsum(steps)]
+    total = float(s[-1])
+    if total <= 1e-6:
+        u = np.linspace(0.0, 1.0, len(out))
+        return out, u, 1e-6
+    keep = np.r_[True, steps > 1e-6]
+    out = out[keep]
+    s = s[keep]
+    return out, s / float(s[-1]), float(s[-1])
+
+
+def _sample_unfold(q_u: np.ndarray, u_grid: np.ndarray, u: float) -> tuple[np.ndarray, np.ndarray]:
+    """(q, dq/du) along the piecewise-linear joint curve at u in [0, 1]."""
+    u = min(max(float(u), 0.0), 1.0)
+    idx = int(np.searchsorted(u_grid, u, side="right")) - 1
+    idx = min(max(idx, 0), len(u_grid) - 2)
+    du = float(u_grid[idx + 1] - u_grid[idx])
+    if du <= 1e-9:
+        return q_u[idx].copy(), np.zeros(q_u.shape[1], dtype=float)
+    alpha = (u - float(u_grid[idx])) / du
+    dq = q_u[idx + 1] - q_u[idx]
+    return q_u[idx] + alpha * dq, dq / du
+
+
+def coupled_unfold_check(
+    q_path,
+    b_goal: float,
+    b_unfold: float,
+    clearance,
+    min_clear: float,
+    lag_band: float = UNFOLD_LAG_BAND,
+    step: float = 0.02,
+    checkpoint=lambda: None,
+) -> Corridor:
+    """Collision-check the arm unfolding along `q_path` over b in [0, b_unfold] (including a
+    `lag_band` safety envelope around u = b / b_unfold for filter lag/lead), and riding unfolded
+    at q_path[-1] over b in [b_unfold, b_goal]. `clearance(q, b) -> (m, what)` checks the arm at
+    joints `q` with the fridge shifted b toward the chair."""
+    q_u, u_grid, _ = _unfold_arc(q_path)
+    b_goal = max(float(b_goal), 0.0)
+    b_unfold = max(float(b_unfold), 1e-3)
+    best, where, k, b, b_ok = math.inf, "", 0, 0.0, None
+    stop = ""
+    while True:
+        checkpoint()
+        u_nom = min(max(b / b_unfold, 0.0), 1.0)
+        if b < b_unfold:
+            us = sorted({u_nom, max(0.0, u_nom - lag_band), min(1.0, u_nom + lag_band)})
+        else:
+            us = [1.0]
+        failed = False
+        for u in us:
+            q_chk, _ = _sample_unfold(q_u, u_grid, u)
+            c, what = clearance(q_chk, b)
+            k += 1
+            if c < min_clear:
+                stop = f"{what} {c * 100:.1f} cm at unfold {u:.0%}, chair {b * 100:.0f} cm in"
+                failed = True
+                break
+            if c < best:
+                best, where = c, f"{what} at unfold {u:.0%}, chair {b * 100:.0f} cm in"
+        if failed:
+            break
+        b_ok = b
+        if b >= b_goal - 1e-9:
+            break
+        b = min(b + step, b_goal)
+    if b_ok is None:
+        return Corridor(False, f"already {stop}", 0.0, 0.0, 0.0, best, where, k)
+    return Corridor(True, stop, 0.0, b_ok, 0.0, best, where, k)
+
+
+@dataclass
+class UnfoldTick:
+    """One tick of the velocity-coupled unfold controller."""
+
+    qd: np.ndarray  # commanded joint velocity (7, rad/s)
+    u: float  # current unfold progress in [0, 1]
+    u_target: float  # filtered chair-mapped target in [0, 1]
+    u_dot: float  # current phase velocity (1/s)
+    v_filt: float  # Hall-safe filtered chair speed (m/s)
+    yaw_deg: float  # filtered heading drift since drive start (deg)
+    why: str = ""  # non-empty: stop now
+
+
+class UnfoldFollower:
+    """Velocity-coupled arm unfold along a pre-checked joint curve `q_path` while the user drives
+    in. Built for Hall-effect wheel odometry:
+    - Uses fixed initial heading `odom0[2]` for forward projection `b` (never rotates the arm
+      frame by noisy Hall yaw ticks).
+    - Smooths quantized Hall steps via EMA on `b` + sliding-window velocity (0.35 s) blended with
+      commanded base velocity `v_cmd`, then runs an acceleration-limited phase tracker on (u, u_dot)
+      so Hall pulses cannot jerk the arm.
+    - Guards against real heading veering via filtered yaw + lateral displacement."""
+
+    def __init__(
+        self,
+        q_path,
+        b_unfold: float,
+        odom0: tuple,
+        b0: float = 0.0,
+        max_joint_vel: float = UNFOLD_JOINT_VEL_RAD_S,
+        max_joint_acc: float = UNFOLD_JOINT_ACC_RAD_S2,
+        max_yaw_deg: float = 15.0,
+    ):
+        self.q_u, self.u_grid, self.arc_rad = _unfold_arc(q_path)
+        self.b_unfold = max(float(b_unfold), UNFOLD_MIN_SPAN_M)
+        self.odom0 = tuple(float(v) for v in odom0)
+        self.b0 = float(b0)
+        self.fwd0 = np.array([math.cos(self.odom0[2]), math.sin(self.odom0[2])], dtype=float)
+        self.left0 = np.array([-math.sin(self.odom0[2]), math.cos(self.odom0[2])], dtype=float)
+        self.max_joint_vel = float(max_joint_vel)
+        self.max_joint_acc = float(max_joint_acc)
+        self.max_yaw_deg = float(max_yaw_deg)
+
+        self.t = 0.0
+        self.u = 0.0
+        self.u_dot = 0.0
+        self.b_filt = float(b0)
+        self.v_filt = 0.0
+        self.dh_filt = 0.0
+        self._qd_prev = np.zeros(self.q_u.shape[1], dtype=float)
+        self._hist: list[tuple[float, float]] = [(0.0, float(b0))]
+
+    def sample(self, u: float) -> tuple[np.ndarray, np.ndarray]:
+        return _sample_unfold(self.q_u, self.u_grid, u)
+
+    def tick(self, dt: float, odom: tuple, v_cmd: float, q_meas) -> UnfoldTick:
+        dt = min(max(float(dt), 1e-3), 0.2)
+        self.t += dt
+        dx = float(odom[0]) - self.odom0[0]
+        dy = float(odom[1]) - self.odom0[1]
+        dxy = np.array([dx, dy], dtype=float)
+        b_raw = self.b0 + float(dxy @ self.fwd0)
+        y_lat = float(dxy @ self.left0)
+
+        # Low-pass heading delta (Hall yaw quantization is noisy by 2-4 deg at low speed).
+        dh_raw = math.remainder(float(odom[2]) - self.odom0[2], 2.0 * math.pi)
+        self.dh_filt += (dh_raw - self.dh_filt) * (dt / (UNFOLD_YAW_TAU_S + dt))
+        yaw_deg = math.degrees(self.dh_filt)
+
+        # Smooth Hall displacement steps and estimate velocity over a 0.35 s sliding window.
+        self.b_filt += (b_raw - self.b_filt) * (dt / (UNFOLD_B_TAU_S + dt))
+        self._hist.append((self.t, b_raw))
+        cutoff = self.t - UNFOLD_V_WIN_S
+        while len(self._hist) > 2 and self._hist[1][0] <= cutoff:
+            self._hist.pop(0)
+        span_t = self.t - self._hist[0][0]
+        v_win = (b_raw - self._hist[0][1]) / span_t if span_t >= 0.08 else 0.0
+        # At very low Hall speeds (< 1 pulse/window), suppress isolated quantization jumps by
+        # clamping windowed speed near the commanded envelope when stick is pushed.
+        if abs(v_cmd) > 0.01:
+            v_cap = max(1.5 * abs(v_cmd), 0.05)
+            v_win = max(-v_cap, min(v_cap, v_win))
+        self.v_filt += (v_win - self.v_filt) * (dt / (UNFOLD_V_TAU_S + dt))
+
+        # Heading safety check: ignore Hall yaw jitter when chair hasn't shifted laterally.
+        why = ""
+        if (abs(yaw_deg) > self.max_yaw_deg and abs(y_lat) > UNFOLD_LAT_GUARD_M) or (
+            abs(yaw_deg) > self.max_yaw_deg + 8.0
+        ):
+            why = (
+                f"chair heading drifted {yaw_deg:+.1f} deg "
+                f"(lateral {y_lat * 100:+.0f} cm) while unfolding"
+            )
+
+        u_target = min(max((self.b_filt - self.b0) / self.b_unfold, 0.0), 1.0)
+        moving = abs(float(v_cmd)) > 0.01 or abs(self.v_filt) > 0.015
+
+        q_ref, dq_du = self.sample(self.u)
+        q_prime_max = max(float(np.max(np.abs(dq_du))), 1e-3)
+        u_vel_joint_cap = self.max_joint_vel / q_prime_max
+        u_acc_cap = self.max_joint_acc / q_prime_max
+
+        if why:
+            u_dot_des = 0.0
+        elif moving:
+            u_dot_ff = self.v_filt / self.b_unfold
+            u_dot_err = 1.8 * (u_target - self.u)
+            v_env = max(abs(self.v_filt), 0.70 * abs(float(v_cmd)), 0.03)
+            u_vel_chair_cap = 1.35 * v_env / self.b_unfold
+            cap = min(u_vel_joint_cap, u_vel_chair_cap)
+            u_dot_des = max(-cap, min(cap, u_dot_ff + u_dot_err))
+        else:
+            # Chair stopped: deadband tiny Hall residuals; gently settle larger lag, then stop.
+            if abs(u_target - self.u) <= 0.015:
+                u_dot_des = 0.0
+            else:
+                settle_cap = min(u_vel_joint_cap, 0.06 / self.b_unfold)
+                u_dot_des = max(-settle_cap, min(settle_cap, 1.5 * (u_target - self.u)))
+
+        # Smooth braking envelope approaching u=1 or u=0 so endpoint arrival has zero jolt.
+        if u_dot_des > 0.0:
+            u_brake = math.sqrt(2.0 * u_acc_cap * max(1.0 - self.u, 0.0))
+            u_dot_des = min(u_dot_des, u_brake)
+        elif u_dot_des < 0.0:
+            u_brake = math.sqrt(2.0 * u_acc_cap * max(self.u, 0.0))
+            u_dot_des = max(u_dot_des, -u_brake)
+
+        self.u_dot = _toward(self.u_dot, u_dot_des, u_acc_cap * dt)
+        u_next = min(max(self.u + self.u_dot * dt, 0.0), 1.0)
+        if u_next in (0.0, 1.0) and (
+            (u_next == 0.0 and self.u_dot < 0.0) or (u_next == 1.0 and self.u_dot > 0.0)
+        ):
+            self.u_dot = 0.0
+        self.u = u_next
+
+        q_ref, dq_du = self.sample(self.u)
+        q_meas = np.asarray(q_meas, dtype=float)
+        err = (q_ref - q_meas + math.pi) % (2.0 * math.pi) - math.pi
+        max_err = float(np.max(np.abs(err)))
+        if not why and max_err > UNFOLD_STOP_ERR_RAD:
+            why = f"unfold joint tracking error {math.degrees(max_err):.1f} deg"
+
+        if why:
+            qd = np.zeros(len(q_meas), dtype=float)
+            self._qd_prev = qd.copy()
+        else:
+            if not moving and abs(self.u_dot) < 1e-4 and max_err < 0.015:
+                qd_raw = np.zeros(len(q_meas), dtype=float)
+            else:
+                qd_raw = np.clip(
+                    dq_du * self.u_dot + UNFOLD_KP * err,
+                    -self.max_joint_vel,
+                    self.max_joint_vel,
+                )
+            # Slew-rate limit joint velocity output so neither Hall steps nor endpoint braking can
+            # ever command a joint acceleration spike above max_joint_acc.
+            max_step = self.max_joint_acc * dt
+            qd = self._qd_prev + np.clip(qd_raw - self._qd_prev, -max_step, max_step)
+            self._qd_prev = qd.copy()
+
+        return UnfoldTick(
+            qd=qd,
+            u=self.u,
+            u_target=u_target,
+            u_dot=self.u_dot,
+            v_filt=self.v_filt,
+            yaw_deg=yaw_deg,
+            why=why,
+        )
 
 
 def pregrasp_b(front, p_tool, target, forward, pregrasp: float) -> float:

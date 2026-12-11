@@ -1676,10 +1676,10 @@ class ContainerStrategy:
                 arm,
                 stream.FilletPath(p_now, None, p_level),
                 quat_grasp,
-                0.04,
+                0.09,
                 "brim: level",
                 log,
-                rot_speed=0.25,
+                rot_speed=0.35,
             )
         ctx.checkpoint()
         p_cur, _, _ = stream.tool_state(arm)
@@ -1689,10 +1689,10 @@ class ContainerStrategy:
             arm,
             stream.FilletPath(p_cur, None, p_grasp),
             quat_grasp,
-            0.025,
+            0.045,
             "brim: push in",
             log,
-            rot_speed=0.25,
+            rot_speed=0.30,
         )
         ctx.checkpoint()
         ctx.progress("grasp", 75.0, f"{cls}: closing on brim")
@@ -1713,10 +1713,10 @@ class ContainerStrategy:
                 arm,
                 stream.FilletPath(p_cur, None, p_cur + np.array([0.0, 0.0, float(lift)])),
                 quat_grasp,
-                0.045,
+                0.06,
                 "brim: raise",
                 log,
-                rot_speed=0.25,
+                rot_speed=0.30,
             )
         return out
 

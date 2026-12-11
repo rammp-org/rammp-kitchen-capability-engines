@@ -137,8 +137,8 @@ KNOT_M = 0.005  # a knot (the chain's local IK) at least every 5 mm (the leg ont
 # on run 27's five items the largest joint step a knot 2.0-4.6 deg at 5 mm, 2.0-4.5 at 1 cm, the
 # same routes within 0.1 s; DIRECT_KNOT_JUMP_DEG is 10)
 FREE_KNOT_M = 0.01
-DIRECT_SPEED_MPS = 0.22  # ~2x tool cruise along the route (smooth min-jerk)
-JOINT_SPEED_RAD_S = 0.80  # ~2x largest joint's pace (Kinova Gen3 limit is 1.39 rad/s)
+DIRECT_SPEED_MPS = 0.16  # consistent tool cruise along the route (smooth min-jerk)
+JOINT_SPEED_RAD_S = 0.65  # consistent joint pace across pickup moves (Kinova limit 1.39 rad/s)
 # Keep the final NEAR_ITEM_M smoother/steadier so continuous YOLO gets crisp frames while moving in
 NEAR_ITEM_M, NEAR_ITEM_MPS = 0.16, 0.12
 CLEAR_FROM_M, CLEAR_RAMP_M = 0.15, 0.10

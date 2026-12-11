@@ -76,22 +76,23 @@ CARRY_TILT_DEG = 10.0  # the carry's joint line: the held item tilts at most thi
 CARRY_YAWS_DEG = tuple(sorted(range(-180, 180, 15), key=lambda y: (abs(y), y)))
 CARRY_KNOT_M, CARRY_KNOT_DEG = 0.005, 1.0  # a knot at least every 5 mm and 1 deg of turn
 CARRY_KNOT_JUMP_DEG = 5.0  # a joint turning more than this between knots: not this path
-CARRY_SPEED_MPS = 0.20  # the level path's tool speed (~2x)
-CARRY_JOINT_SPEED_RAD_S = 0.75  # the carry's joint line (no cuRobo plan): its largest joint's pace
-# Cans and food containers (closed) carry home faster; a cup stays gentler.
-CARRY_JOINT_SPEED_CLOSED_RAD_S = 1.10
+CARRY_SPEED_MPS = 0.20  # the level path's tool speed (matches carry_speed_mps)
+CARRY_JOINT_SPEED_RAD_S = 0.65  # the carry's joint line: consistent with pickup pace
+# Cans and food containers (closed) carry home slightly brisker; cups stay gentler.
+CARRY_JOINT_SPEED_CLOSED_RAD_S = 0.75
 CARRY_YAW_TRIES = 5  # each of the carry's level searches tries this many turns, nearest first
 CARRY_CENTRED_S = (
     0.25  # the stick centred this long, the arm at its carry pose: driving handed back
 )
 BACK_RATE_HZ = 20.0  # the wheels-first back-out's and the carry's loop
+UNFOLD_RATE_HZ = 50.0  # 50 Hz loop when velocity-coupled arm streaming runs during drive-in
 DEEPER_LOOKAT_M = (
     0.01  # a tied look-at is gone back to when the chair goes this much deeper from it
 )
 PROGRESS_S = 5.0  # a loop that waits on the stick sends progress at least this often (R6)
 REFINE_HEIGHT_MIN = 0.7  # the last look's height under this x the scan's: the scan's kept
 # the grab pipeline's move out is routes.py's (DIRECT_PATH_Q, Alex's guided route of 12-09)
-DIRECT_IN_SPEED_MPS = 0.12  # the straight way out without the chair (min-jerk mean)
+DIRECT_IN_SPEED_MPS = 0.15  # the straight way out without the chair (consistent with move-out)
 GRIP_HOLDING = 0.15  # the gripper closed past this (0 open .. 1): it holds the item
 AIM_TOL_DEG = 2.0  # the camera this close to the item's direction already: no aim move
 AIM_MAX_DEG = 10.0  # the aim is a small local turn only: an item further off is looked at as it is
@@ -1136,50 +1137,134 @@ class ApproachViews:
                 return self.pipeline.run(item, strat)
         return self._session(item)
 
-    def _direct_drive(self, item, fwd, q0, need, goal=None):
+    def _finish_unfold(self, unfold_path: JointPath, q_now: np.ndarray) -> bool:
+        """Smoothly finish any remaining tail of `unfold_path` from `q_now` to its end."""
+        q_end = np.asarray(unfold_path.q[-1], dtype=float)
+        rem_rad = float(np.max(np.abs(_wrapped(q_end - q_now))))
+        if rem_rad <= math.radians(2.0):
+            return True
+        idx = nearest_point(unfold_path.q, q_now)
+        tail = np.asarray(unfold_path.q[idx:], dtype=float).copy()
+        if len(tail) < 2:
+            tail = np.vstack([q_now, q_end])
+        else:
+            tail[0] = q_now
+            tail[-1] = q_end
+        tail = body_layers.unwrap(tail)
+        step_dt = np.maximum(
+            np.max(np.abs(np.diff(tail, axis=0)), axis=1) / ap.UNFOLD_JOINT_VEL_RAD_S,
+            1e-3,
+        )
+        path = paced_path(tail, np.r_[0.0, np.cumsum(step_dt)])
+        if path is None:
+            return False
+        with self._labelled("line", "drive-in: finish unfold"):
+            self._v._execute(path, "drive-in: finish unfold", speed_scale=1.0)
+        return True
+
+    def _rewind_unfold(self, unfold_path: JointPath, why: str) -> None:
+        """Rewind a partially unfolded arm back to the look-at pose along `unfold_path`."""
+        q_now = np.asarray(self._v._arm.raw_joints(), dtype=float)
+        q_start = np.asarray(unfold_path.q[0], dtype=float)
+        if float(np.max(np.abs(_wrapped(q_now - q_start)))) <= math.radians(2.0):
+            return
+        rev = back_along(unfold_path, q_now, joint_speed=ap.UNFOLD_JOINT_VEL_RAD_S)
+        if rev is not None:
+            with self._labelled("line", why):
+                self._v._execute(rev, why, speed_scale=1.0)
+
+    def _direct_drive(self, item, fwd, q0, need, goal=None, unfold_path=None):
         """(the drive-in's ChairDrive, how it ended) for the direct route: the chair in by `need`
-        (+ routes.DIRECT_DRIVE_EXTRA_M), the arm held at the look-at (q0) and riding with it,
-        fenced as the session's drive-in (chair_room's margin, the ride check's contact). (None,
-        why) when the chair can't go far enough, nothing moved. `goal`: the stop (m in) when not
-        need's (the pipeline's Adjust: need 0, the stop the suggested drive)."""
+        (+ routes.DIRECT_DRIVE_EXTRA_M). When `unfold_path` is provided and passes the coupled
+        (arm, chair) collision check, the arm smoothly unfolds along it tied to filtered chair
+        driving velocity over the first 75% of the drive-in; otherwise the arm holds q0 and rides
+        with the chair. (None, why) when the chair can't go far enough, nothing moved."""
         v, log = self._v, self._log
+        self._unfold_done = False
+        self._last_unfold_u = 0.0
         v._ctx.checkpoint()
         room, room_why = ap.chair_room(v._front, self._cfg, fwd, self.p)
         b_goal = need + routes.DIRECT_DRIVE_EXTRA_M if goal is None else float(goal)
+        b_unfold = max(ap.UNFOLD_MIN_SPAN_M, ap.UNFOLD_FRAC * b_goal)
+        use_unfold = unfold_path is not None and hasattr(v._arm, "stream")
         check = SimCorridor(
             v._front, self._cfg, fwd, q0, self.min_clear, self.forearm,
             forearm_goal_m=self.guard.forearm_goal_m,
         )  # fmt: skip
         try:
-            ride = ap.ride_check(
-                q0,
-                b_goal + cf.MARGIN_COLLISION_M,
-                check.clearance,
-                self.min_clear,
-                checkpoint=v._ctx.checkpoint,
-            )
+            ride = None
+            if use_unfold:
+                body_ok = self.guard.measure(unfold_path.q, checkpoint=v._ctx.checkpoint)
+                if not body_ok.ok:
+                    log.info(
+                        f"direct: velocity-coupled unfold skipped (body check: {body_ok.why}); "
+                        "holding look-at during drive-in"
+                    )
+                    use_unfold = False
+                else:
+                    ride = ap.coupled_unfold_check(
+                        unfold_path.q,
+                        b_goal + cf.MARGIN_COLLISION_M,
+                        b_unfold,
+                        check.clearance,
+                        self.min_clear,
+                        checkpoint=v._ctx.checkpoint,
+                    )
+                    if not ride.ok or ride.b_max < need + cf.MARGIN_COLLISION_M:
+                        log.info(
+                            f"direct: velocity-coupled unfold clear only to "
+                            f"{ride.b_max * 100:.0f} cm ({ride.why}); holding look-at during "
+                            "drive-in"
+                        )
+                        use_unfold = False
+                        ride = None
+            if ride is None:
+                ride = ap.ride_check(
+                    q0,
+                    b_goal + cf.MARGIN_COLLISION_M,
+                    check.clearance,
+                    self.min_clear,
+                    checkpoint=v._ctx.checkpoint,
+                )
         finally:
             check.close()
         v._ctx.checkpoint()
         b_contact = ride.b_max if ride.why else math.inf
         stop = min(b_goal, room, b_contact - cf.MARGIN_COLLISION_M)
+        b_unfold = max(ap.UNFOLD_MIN_SPAN_M, ap.UNFOLD_FRAC * stop)
         log.info(
-            f"direct: the can is {need * 100:.0f} cm past the guided route's reach: the chair "
-            f"drives in, stopping at {stop * 100:.0f} cm (room {room * 100:.0f} cm"
-            f"{': ' + room_why if room_why else ''}; the held arm clear to "
-            f"{ride.b_max * 100:.0f} cm{': ' + ride.why if ride.why else ''})"
+            f"direct: the {item.cls} is {need * 100:.0f} cm past the guided route's reach: the "
+            f"chair drives in, stopping at {stop * 100:.0f} cm (room {room * 100:.0f} cm"
+            f"{': ' + room_why if room_why else ''}; "
+            f"{'unfolding over first ' + f'{b_unfold * 100:.0f} cm, ' if use_unfold else ''}"
+            f"arm clear to {ride.b_max * 100:.0f} cm{': ' + ride.why if ride.why else ''})"
         )
         if stop < need:
             why = room_why if stop == room else (ride.why or "the grab window")
             return None, (
-                f"direct: the can is {need * 100:.0f} cm past the guided reach and the chair can "
-                f"drive only {max(stop, 0.0) * 100:.0f} cm in ({why})"
+                f"direct: the {item.cls} is {need * 100:.0f} cm past the guided reach and "
+                f"the chair can drive only {max(stop, 0.0) * 100:.0f} cm in ({why})"
             )
         d = ap.ChairDrive(
             self._odom_now()[0], b_contact, stop, self.p.grab_ready, b_need=need,
             limits=self.p.drive_limits, auto_grab=self.p.auto_grab, grab_range=self.p.grab_range,
         )  # fmt: skip
-        return d, self.drive_in(d, item, allow_overshoot=(goal is None))
+        active_unfold = unfold_path if use_unfold else None
+        out = self.drive_in(
+            d,
+            item,
+            allow_overshoot=(goal is None),
+            unfold_path=active_unfold,
+            b_unfold=b_unfold if use_unfold else None,
+        )
+        if active_unfold is not None:
+            if out in (GRAB, "overshot"):
+                q_now = np.asarray(v._arm.raw_joints(), dtype=float)
+                if self._last_unfold_u >= 0.995 or self._finish_unfold(active_unfold, q_now):
+                    self._unfold_done = True
+            else:
+                self._rewind_unfold(active_unfold, "drive-in: rewind unfold")
+        return d, out
 
     def _straight_out(self, item) -> None:
         """Without the chair (the grab pipeline): straight back along the arm's x to where the
@@ -2937,35 +3022,69 @@ class ApproachViews:
             panel=f"Moving the gripper toward the {item.cls}.",
         )
 
-    def drive_in(self, d: ap.ChairDrive, item, allow_overshoot: bool = False) -> str:
-        """The drive-in (`d`, approach.ChairDrive), at BACK_RATE_HZ: the arm holds its joints (no
-        stream: the driver holds them) and rides with the chair; the stick drives the chair as in
-        ENABLED up to the pre-grasp distance, stopping short of contact by itself. GRAB (Grab
+    def drive_in(
+        self,
+        d: ap.ChairDrive,
+        item,
+        allow_overshoot: bool = False,
+        unfold_path: JointPath | None = None,
+        b_unfold: float | None = None,
+    ) -> str:
+        """The drive-in (`d`, approach.ChairDrive): by default at BACK_RATE_HZ with the arm holding
+        its joints and riding with the chair. When `unfold_path` is provided, runs at
+        UNFOLD_RATE_HZ on `joint_velocity` streaming so the arm smoothly unfolds out of stowed
+        over the first `b_unfold` m tied to filtered Hall-sensor chair velocity. GRAB (Grab
         pressed, ready), EXIT (Exit, or held sideways) or "out" (pulled back with the chair home).
         Stops (the chair zeroed, EngineError): stale odometry, losing SHARED, a force on the gripper
-        past approach_force_stop_n (it met something), a joint moving (the arm must hold), a
-        cancel."""
+        past approach_force_stop_n, heading/tracking guard, or a cancel."""
+        from contextlib import nullcontext
+
         v, io, base, log = self._v, self._io, self._base, self._log
         arm = v._arm
         hold = ap.SideHold(self.p)
-        dt = 1.0 / BACK_RATE_HZ
+        unfolding = unfold_path is not None
+        rate_hz = UNFOLD_RATE_HZ if unfolding else BACK_RATE_HZ
+        dt = 1.0 / rate_hz
+        ui_every = 5 if unfolding else 2
+        log_every = 25 if unfolding else 10
         beat = _Beat(io)
         q0 = np.asarray(arm.raw_joints(), dtype=float)
         f0 = np.asarray(arm.ee_state().force, dtype=float)[:3]
-        log.info(
-            f"approach: the drive-in: the arm holds {move_joints_text(q0)} rad and rides with the "
-            + (
-                f"chair; it stops by itself with the chair {d.b_ready * 100:.0f} cm in"
-                + (f", and short of {d.b_stop * 100:.0f} cm" if math.isfinite(d.b_stop) else "")
-                if d.limits
-                else (
-                    "chair; the user drives and stops the chair "
-                    f"(no braking, target {d.b_ready * 100:.0f} cm in)"
+        unfold = None
+        if unfolding:
+            span = (
+                float(b_unfold)
+                if b_unfold is not None
+                else max(ap.UNFOLD_MIN_SPAN_M, ap.UNFOLD_FRAC * max(d.b_ready - d.b0, 0.1))
+            )
+            unfold = ap.UnfoldFollower(
+                unfold_path.q,
+                span,
+                d.odom0,
+                b0=d.b0,
+                max_yaw_deg=self.p.max_yaw_deg,
+            )
+            self.guard.check(unfold_path.q, "drive-in: velocity-coupled unfold", "stream")
+            log.info(
+                f"approach: the drive-in (velocity-coupled unfold over first {span * 100:.0f} cm): "
+                f"starting at {move_joints_text(q0)} rad, target chair {d.b_ready * 100:.0f} cm in"
+            )
+        else:
+            log.info(
+                f"approach: the drive-in: the arm holds {move_joints_text(q0)} rad and rides with "
+                + (
+                    f"the chair; it stops by itself with the chair {d.b_ready * 100:.0f} cm in"
+                    + (f", and short of {d.b_stop * 100:.0f} cm" if math.isfinite(d.b_stop) else "")
+                    if d.limits
+                    else (
+                        "the chair; the user drives and stops the chair "
+                        f"(no braking, target {d.b_ready * 100:.0f} cm in)"
+                    )
                 )
             )
-        )
         last, k = time.monotonic(), 0
         self._drive_b0 = d.chair_progress()
+        self._last_unfold_u = 0.0
         d_front = self._front_m()  # base_link from the fridge front at d.b0 (the guide's frame)
         if self.p.auto_grab:
             lo, hi = d.grab_window()
@@ -2973,84 +3092,124 @@ class ApproachViews:
                 f"approach: the drive-in: the grab starts by itself with the chair stopped "
                 f"{lo * 100:.0f}-{hi * 100:.0f} cm in"
             )
+        stream_ctx = (
+            self._labelled("stream", "drive-in: velocity-coupled unfold")
+            if unfolding
+            else nullcontext()
+        )
         try:
-            while True:
-                v._ctx.checkpoint()
-                now = time.monotonic()
-                got = base.odometry()
-                if got is None or got[1] > ODOM_STALE_S:
-                    raise stopped("the chair's odometry stopped")
-                why = self._lost()
-                if why:
-                    raise stopped(why)
-                ee = arm.ee_state()
-                df = float(np.linalg.norm(np.asarray(ee.force, dtype=float)[:3] - f0))
-                if df > self.p.force_stop:
-                    raise stopped(f"a force of {df:.0f} N on the gripper as the chair drove in")
-                q = np.asarray(arm.raw_joints(), dtype=float)
-                if float(np.max(np.abs(_wrapped(q - q0)))) > MOVED_TOL_RAD:
-                    raise stopped("the arm moved while it should hold")
-                sample = io.stick()
-                tk = d.tick(min(max(now - last, 1e-3), 0.2), sample, base.profile(), *got)
-                last = now
-                base.drive(tk.v)
-                button = io.button()
-                if button == GRAB and tk.ready:
-                    v._ctx.checkpoint()
-                    return GRAB
-                if tk.grab_now:
-                    v._ctx.checkpoint()
-                    log.info(
-                        f"approach: the chair stopped {tk.b * 100:.1f} cm in, in the grab's window "
-                        f"({tk.lo * 100:.1f}-{tk.hi * 100:.1f} cm): grabbing"
-                    )
-                    return GRAB
-                if tk.overshot and allow_overshoot:
-                    v._ctx.checkpoint()
-                    log.warning(
-                        f"approach: the chair overshot the grab's window "
-                        f"({tk.lo * 100:.1f}-{tk.hi * 100:.1f} cm), stopping {tk.b * 100:.1f} cm "
-                        f"in: re-checking from here"
-                    )
-                    return "overshot"
-                if button == EXIT or hold.update(sample, now):
-                    v._ctx.checkpoint()
-                    return EXIT
-                sy = 0.0 if sample is None else float(sample[1])
-                if sy < -self.p.deadzone and tk.b <= self.p.base_home_tol and tk.v == 0.0:
-                    v._ctx.checkpoint()
-                    return "out"  # pulled back with the chair home: choosing again
-                beat(
-                    ap.APPROACHING,
-                    0.0,
-                    f"{ap.APPROACHING} {item.item_id}: the chair {tk.b * 100:.0f} cm in, the "
-                    f"gripper {max(tk.to_go, 0.0) * 100:.0f} cm from the pre-grasp distance"
-                    + (", grab ready" if tk.ready else "")
-                    + (", exit countdown" if hold.countdown(now) is not None else ""),
-                )
-                if k % 2 == 0:
-                    io.show(self._drive_screen(item, tk, hold, now))
-                    if d_front is not None:  # b counts in: base_link's distance falls by it
-                        self._ui("show_drive", d_front - (d.b_ready - d.b0),
-                                 d_front - (tk.b - d.b0), panel=False)  # fmt: skip
-                if k % 10 == 0 and (tk.v != 0.0 or abs(d.v_meas) > ap.STILL_MPS):
-                    # the chair's own record (chair 12-08: 21 cm driven against a 15 cm limit, and
-                    # no trace to say why): odometry's b, the command, the measured speed, age
-                    log.info(
-                        f"approach: the drive-in: chair {tk.b * 100:.1f} cm in (stop "
-                        f"{d.b_ready * 100:.1f}), commanded {tk.v:.3f} m/s, measured "
-                        f"{d.v_meas:.3f} m/s, odometry {got[1] * 1000:.0f} ms old"
-                    )
-                k += 1
-                time.sleep(max(0.0, dt - (time.monotonic() - now)))
+            with stream_ctx:
+                with arm.stream("joint_velocity") if unfolding else nullcontext() as arm_stream:
+                    while True:
+                        v._ctx.checkpoint()
+                        now = time.monotonic()
+                        step_dt = min(max(now - last, 1e-3), 0.2)
+                        got = base.odometry()
+                        if got is None or got[1] > ODOM_STALE_S:
+                            raise stopped("the chair's odometry stopped")
+                        why = self._lost()
+                        if why:
+                            raise stopped(why)
+                        ee = arm.ee_state()
+                        df = float(np.linalg.norm(np.asarray(ee.force, dtype=float)[:3] - f0))
+                        if df > self.p.force_stop:
+                            raise stopped(
+                                f"a force of {df:.0f} N on the gripper as the chair drove in"
+                            )
+                        q = np.asarray(arm.raw_joints(), dtype=float)
+                        if not unfolding and float(np.max(np.abs(_wrapped(q - q0)))) > MOVED_TOL_RAD:
+                            raise stopped("the arm moved while it should hold")
+                        sample = io.stick()
+                        tk = d.tick(step_dt, sample, base.profile(), *got)
+                        last = now
+                        base.drive(tk.v)
+                        utk = None
+                        if unfold is not None and arm_stream is not None:
+                            utk = unfold.tick(step_dt, got[0], tk.v, q)
+                            self._last_unfold_u = utk.u
+                            if utk.why:
+                                arm_stream.send(np.zeros(len(q), dtype=float))
+                                raise stopped(utk.why)
+                            arm_stream.send(utk.qd)
+                        button = io.button()
+                        if button == GRAB and tk.ready:
+                            v._ctx.checkpoint()
+                            return GRAB
+                        if tk.grab_now:
+                            v._ctx.checkpoint()
+                            log.info(
+                                f"approach: the chair stopped {tk.b * 100:.1f} cm in, in the "
+                                f"grab's window ({tk.lo * 100:.1f}-{tk.hi * 100:.1f} cm)"
+                                + (
+                                    f" (unfold {utk.u:.0%})"
+                                    if utk is not None
+                                    else ""
+                                )
+                                + ": grabbing"
+                            )
+                            return GRAB
+                        if tk.overshot and allow_overshoot:
+                            v._ctx.checkpoint()
+                            log.warning(
+                                f"approach: the chair overshot the grab's window "
+                                f"({tk.lo * 100:.1f}-{tk.hi * 100:.1f} cm), stopping "
+                                f"{tk.b * 100:.1f} cm in: re-checking from here"
+                            )
+                            return "overshot"
+                        if button == EXIT or hold.update(sample, now):
+                            v._ctx.checkpoint()
+                            return EXIT
+                        sy = 0.0 if sample is None else float(sample[1])
+                        if sy < -self.p.deadzone and tk.b <= self.p.base_home_tol and tk.v == 0.0:
+                            v._ctx.checkpoint()
+                            return "out"  # pulled back with the chair home: choosing again
+                        beat(
+                            ap.APPROACHING,
+                            0.0,
+                            f"{ap.APPROACHING} {item.item_id}: the chair {tk.b * 100:.0f} cm in, "
+                            f"the gripper {max(tk.to_go, 0.0) * 100:.0f} cm from the pre-grasp "
+                            "distance"
+                            + (f", unfold {utk.u:.0%}" if utk is not None else "")
+                            + (", grab ready" if tk.ready else "")
+                            + (", exit countdown" if hold.countdown(now) is not None else ""),
+                        )
+                        if k % ui_every == 0:
+                            io.show(self._drive_screen(item, tk, hold, now))
+                            if d_front is not None:  # b counts in: base_link's distance falls by it
+                                self._ui(
+                                    "show_drive",
+                                    d_front - (d.b_ready - d.b0),
+                                    d_front - (tk.b - d.b0),
+                                    panel=False,
+                                )
+                        if k % log_every == 0 and (
+                            tk.v != 0.0
+                            or abs(d.v_meas) > ap.STILL_MPS
+                            or (utk is not None and abs(utk.u_dot) > 1e-3)
+                        ):
+                            unfold_msg = (
+                                f", unfold {utk.u:.0%} (tgt {utk.u_target:.0%}, "
+                                f"v_filt {utk.v_filt:.3f} m/s, yaw {utk.yaw_deg:+.1f} deg)"
+                                if utk is not None
+                                else ""
+                            )
+                            log.info(
+                                f"approach: the drive-in: chair {tk.b * 100:.1f} cm in (stop "
+                                f"{d.b_ready * 100:.1f}), commanded {tk.v:.3f} m/s, measured "
+                                f"{d.v_meas:.3f} m/s, odometry {got[1] * 1000:.0f} ms old"
+                                f"{unfold_msg}"
+                            )
+                        k += 1
+                        time.sleep(max(0.0, dt - (time.monotonic() - now)))
         finally:
             base.stop()
             self._ui("clear_guide")
             log.info(
                 f"approach: the drive-in ended with the chair {d.chair_progress() * 100:.1f} cm in "
                 f"(at most {max((r[1] for r in d.trace), default=0.0) * 100:.1f}; the stop "
-                f"{d.b_ready * 100:.1f}) "
-                f"({len(d.trace)} ticks)"
+                f"{d.b_ready * 100:.1f})"
+                + (f", unfold {self._last_unfold_u:.0%}" if unfolding else "")
+                + f" ({len(d.trace)} ticks)"
             )
 
     def _drive_screen(self, item, tk, hold, now):
