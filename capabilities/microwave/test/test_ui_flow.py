@@ -87,6 +87,19 @@ def load_ui_text():
 
 UI_TEXT = load_ui_text()
 
+# the node's methods for a close planned from the kept door file, on DOORS' choice; the flow fixture gives them to
+# its node
+KEPT_DOOR = load(
+    NODE,
+    set(),
+    {"_confirm_kept_door", "_close_door"},
+    EngineError=EngineError,
+    Cancelled=Cancelled,
+    ui_text=UI_TEXT,
+    dc=DC,
+    close_door=SimpleNamespace(door_for_close=lambda door_file, default_door="": DOORS.pick(door_file, default_door)),
+)["Capability"]
+
 
 class FakeCtx:
     """The engine's ctx as the UI sees it. `answers`: each panel with a button other than Stop takes the next one (a
@@ -162,12 +175,8 @@ def flow():
     scope = load(
         NODE,
         {"UI_ACTIONS", "UI_TITLE", "UI_DONE", "UI_NOT_HOME", "_PanelCtx"},
-        {"_ui_run", "_ui_stopped_note", "_confirm_kept_door", "_close_door", "_floor_box"},
+        {"_ui_run", "_ui_stopped_note"},
         EngineError=EngineError,
-        dc=DC,
-        close_door=SimpleNamespace(
-            door_for_close=lambda door_file, default_door="": DOORS.pick(door_file, default_door)
-        ),
         Cancelled=Cancelled,
         ui_text=UI_TEXT,
         RunUI=UI,
@@ -177,6 +186,8 @@ def flow():
     node.mock = False
     node.cfg = {"allow_execute": True}
     node.orchestrated = True
+    for name in ("_confirm_kept_door", "_close_door"):  # the close's kept door file (KEPT_DOOR)
+        setattr(type(node), name, getattr(KEPT_DOOR, name))
     DOORS.live, DOORS.kept = {"door_open_deg": 90.0, "who": "live"}, None
     node.get_logger = Mock(return_value=Mock())
     node.execute = Mock(return_value={"executed": True})
@@ -629,28 +640,17 @@ def test_no_door_file_at_all_asks_nothing_and_lets_the_close_refuse(flow):
     assert not questions(ctx)
 
 
-def test_the_close_line_up_uses_the_door_the_close_plans_from(flow, monkeypatch):
-    """The floor box before the close parks the chair where the picked file's open had it: the kept file's when the
-    close plans from the kept file, never an older open's left in the open's file."""
-    node, ctx, scope, _ = flow
+def test_a_kept_file_close_runs_no_line_up_and_the_opens_file_still_does(flow):
+    """The floor box before the close is placed from the open's door file and the chair's odometry pose in it; the
+    kept file's is another run's, so a kept-file close goes without the box."""
+    node, ctx, _, _ = flow
+    node.cfg.update(ui_close_line_up=True, close_default_door="/data/door_default.json")
+    node._floor_box = Mock()
+    node._ui_run("close_door", ctx)  # the open's file has the door
+    node._floor_box.assert_called_once()
     kept_file(node)
-    seen = []
-    floor_box = SimpleNamespace(
-        close_target=lambda door, *a: seen.append(door) or "target",
-        run=lambda *a, **k: seen.append(a[8]),
-        BUTTON_CLOSE="close",
-        BUTTON_CLOSE_ANYWAY="anyway",
-    )
-    line_up = SimpleNamespace(
-        Tolerance=lambda *a: a,
-        tf_fns=lambda buffer: (lambda a, b: "T", None),
-        start_front=lambda: SimpleNamespace(door_span=lambda: (0.0, 0.3)),
-    )
-    monkeypatch.setitem(sys.modules, "mw_pkg", SimpleNamespace(floor_box=floor_box, line_up=line_up, __path__=[]))
-    scope["__package__"] = "mw_pkg"
-    node.cfg.update(line_up_along_m=0.1, line_up_across_m=0.1, line_up_yaw_deg=5.0, line_up_timeout_s=1.0)
-    node._floor_box_scope = lambda: Mock()
-    ui = Mock()
-    node._floor_box(ctx, ui, close=True)
-    assert seen == [DOORS.kept, "target"]
-    ui.hide_overlay.assert_called_once()
+    node._floor_box.reset_mock()
+    ctx.answers = ["door_open", "done"]
+    node._ui_run("close_door", ctx)
+    node._floor_box.assert_not_called()
+    assert node.execute.call_count == 2

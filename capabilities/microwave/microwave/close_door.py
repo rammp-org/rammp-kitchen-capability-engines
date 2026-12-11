@@ -1036,6 +1036,9 @@ def return_home(ai, df):
 
 
 OPEN_FROM_DEG = 30.0  # a door open less than this has nothing to push from
+# a kept door file run() plans from when the open's holds no open door (door_for_close); "": none. The node sets it
+# from its close_default_door
+DEFAULT_DOOR = ""
 
 
 def door_for_close(door_file, default_door="", door_deg=None):
@@ -1071,16 +1074,7 @@ def door_for_close(door_file, default_door="", door_deg=None):
 
 
 def run(
-    ai,
-    fk,
-    execute,
-    speed=1.0,
-    log_args=None,
-    mock=False,
-    pushing=contextlib.nullcontext,
-    plan_from=None,
-    default_door="",
-    **settings,
+    ai, fk, execute, speed=1.0, log_args=None, mock=False, pushing=contextlib.nullcontext, plan_from=None, **settings
 ):
     """The close as the node runs it (CLOSE_DEFAULTS' settings), logged to RUNS_DIR/<time>_close (RunLog). `speed`
     scales the free moves (cuRobo's). `plan_from`: the joints the way above the door is planned from (default: where
@@ -1097,7 +1091,7 @@ def run(
         log.frame("close_start")
         if not s["push_force_n"] > 0.0:
             raise Refused(f"need push_force_n > 0, not {s['push_force_n']}")
-        door, source = door_for_close(dc.DOOR_FILE, default_door, s["door_deg"])
+        door, source = door_for_close(dc.DOOR_FILE, DEFAULT_DOOR, s["door_deg"])
         if source != str(dc.DOOR_FILE):
             say(f"close: {dc.DOOR_FILE} has no open door -- planning from the kept door file {source}")
         try:

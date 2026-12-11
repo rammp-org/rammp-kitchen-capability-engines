@@ -16,6 +16,7 @@ result says so. Someone stands at the e-stop whenever allow_execute is on.
     make action CAP=microwave ACTION=close PARAMS='{"execute": false}'
 """
 
+import json
 import math
 import sys
 import threading
@@ -338,6 +339,7 @@ class Capability(CapabilityEngine):
         dc.set_debug_files(self.cfg["debug_files"])
         dc.enable_chair_collision()  # the moves PyBullet plans stay out of the chair and user, as cuRobo's do
         open_door.VIEW_DISTS = tuple(float(v) for v in self.cfg["view_dists"])
+        close_door.DEFAULT_DOOR = str(self.cfg["close_default_door"] or "")
         open_door.VIEW_HEIGHTS = tuple(float(v) for v in self.cfg["view_heights"])
         open_door.VIEW_SIDES = tuple(float(v) for v in self.cfg["view_sides"])
         dc.MAX_REACH_M = float(self.cfg["max_reach_m"])  # check_curobo_goal reads it at call time
@@ -434,6 +436,8 @@ class Capability(CapabilityEngine):
             arm_error_before = getattr(getattr(self, "arm", None), "last_error", "")
             line_up = action_id == "open" and self.cfg.get("ui_line_up") and not self.mock
             close_box = action_id == "close" and self.cfg.get("ui_close_line_up") and not self.mock
+            if action_id == "close" and self._confirm_kept_door(ui):
+                close_box = False  # the kept file's chair pose is another run's odometry: no box to drive back into
             mode = self.cfg.get("ui_line_up_mode")  # read only with ui_line_up on
             if line_up and mode != "floor_box_scene":
                 open_door.LINE_UP = lambda mode=mode: self._line_up(ctx, ui, label, mode)
@@ -443,9 +447,7 @@ class Capability(CapabilityEngine):
                 try:
                     if line_up and mode == "floor_box_scene":
                         self._floor_box(ctx, ui)
-                    if action_id == "close":
-                        self._confirm_kept_door(ui)
-                    if close_box:
+                    elif close_box:
                         self._floor_box(ctx, ui, close=True)
                     result = ui.motion(
                         f"{label}: the arm is moving.",
@@ -508,6 +510,42 @@ class Capability(CapabilityEngine):
         if view is not None:
             view.say(text)
 
+    def _close_door(self):
+        """(door, its file) the close will plan from (close_door.door_for_close: the open's door file, or the kept one
+        of close_default_door); ({}, "") where the close would refuse for want of one."""
+        try:
+            return close_door.door_for_close(dc.DOOR_FILE, self.cfg.get("close_default_door", ""))
+        except dc.Refused:
+            return {}, ""
+
+    def _confirm_kept_door(self, ui):
+        """True when the close will plan from the kept door file (close_default_door) and not from the open's. Before
+        such a UI close the user says the door is fully open: that file's door angle is the one of the open it was
+        copied from, not the door's now, and nothing measures it; the close would run its whole push at a door that is
+        shut or half open. No answer is a refusal, Stop a cancel with its notice; nothing moves. A close planned from
+        the open's own file asks nothing.
+
+        The caller runs no floor box for a kept-file close: the box is placed from the open's door file and the chair's
+        odometry pose saved in it, and what follows the box belongs to that file alone. The kept file's chair pose is
+        from another run's odometry, so the chair is parked by eye where the open's line-up puts it."""
+        _, source = self._close_door()
+        if not source or source == str(dc.DOOR_FILE):
+            return False
+        if not getattr(self, "orchestrated", False):
+            return True
+        self.get_logger().info(f"close: planning from the kept door file {source} -- asking that the door is open")
+        try:
+            answer = ui.ask(ui_text.CONFIRM_DOOR_OPEN, [{"button_id": "door_open", "label": ui_text.BUTTON_DOOR_OPEN}])
+        except Cancelled:
+            if ui.user_stopped:
+                ui.notice("Stopped. The arm did not move.", title=f"{ui.title}: stopped", style="warning")
+            raise
+        if answer != "door_open":
+            raise EngineError(
+                "door_not_confirmed", "no answer that the door is fully open -- nothing moved.", recoverable=True
+            )
+        return True
+
     def _planning_view(self, ui):
         """The open's view on the UI (ui_view) while it looks and plans, begun on this thread and hooked to the looks
         and self.arm's plans. The caller ends it."""
@@ -525,34 +563,11 @@ class Capability(CapabilityEngine):
         view.begin(self, dc.camera)
         return view
 
-    def _close_door(self):
-        """(door, its file) the close will plan from (close_door.door_for_close: the open's door file, or the kept one
-        of close_default_door); ({}, "") where the close would refuse for want of one."""
-        try:
-            return close_door.door_for_close(dc.DOOR_FILE, self.cfg.get("close_default_door", ""))
-        except dc.Refused:
-            return {}, ""
-
-    def _confirm_kept_door(self, ui):
-        """Before a UI close that plans from the kept door file: the user says the door is fully open. That file's
-        door angle is the one of the open it was copied from, not the door's now, and nothing measures it; the close
-        would run its whole push at a door that is shut or half open. A close planned from the open's own file
-        asks nothing. No answer is a refusal the UI offers again; Stop a cancel."""
-        _, source = self._close_door()
-        if not source or source == str(dc.DOOR_FILE) or not getattr(self, "orchestrated", False):
-            return
-        self.get_logger().info(f"close: planning from the kept door file {source} -- asking that the door is open")
-        answer = ui.ask(ui_text.CONFIRM_DOOR_OPEN, [{"button_id": "door_open", "label": ui_text.BUTTON_DOOR_OPEN}])
-        if answer != "door_open":
-            raise EngineError(
-                "door_not_confirmed", "no answer that the door is fully open -- nothing moved.", recoverable=True
-            )
-
     def _floor_box(self, ctx, ui, close=False):
         """Before the arm moves: the chair driven to the microwave on the scene camera, the box placed from odom3d's
-        (the open's floor_box_scene) or, `close`, where the chair stood when the open took the handle (in the door file
-        the close plans from, _close_door; without it the close goes on as it would have). Nothing moves; a timeout
-        is a refusal the UI offers again, Stop a cancel with its notice."""
+        (the open's floor_box_scene) or, `close`, where the chair stood when the open took the handle (the door file's;
+        without it the close goes on as it would have). Nothing moves; a timeout is a refusal the UI offers again,
+        Stop a cancel with its notice."""
         from . import floor_box, line_up  # here: ramms_ui_tools is only needed with ui_line_up on
 
         cfg, log = self.cfg, self.get_logger().info
@@ -562,14 +577,16 @@ class Capability(CapabilityEngine):
             tf_buffer = scope.create_tf_buffer()
             target, words = None, {}
             if close:
-                door, source = self._close_door()  # the file the close plans from: one door for both
+                door = json.loads(dc.DOOR_FILE.read_text()) if dc.DOOR_FILE.exists() else {}
                 T_base_arm = line_up.tf_fns(tf_buffer)[0]("base_link", "arm_mount")
                 if T_base_arm is None:
                     T_base_arm = line_up._T(*line_up.T_BASE_ARM_GEN15)
                 width = line_up.start_front().door_span()[1]
                 target = floor_box.close_target(door, T_base_arm, width, tolerance)
                 if target is None:
-                    log(f"close floor box: no chair pose in {source or dc.DOOR_FILE} -- the close goes on without it")
+                    log(
+                        f"close floor box: no chair pose in {dc.DOOR_FILE} (the open's) -- the close goes on without it"
+                    )
                     return
                 words = dict(button=floor_box.BUTTON_CLOSE, anyway=floor_box.BUTTON_CLOSE_ANYWAY, action="close")
             floor_box.run(
@@ -852,7 +869,6 @@ class Capability(CapabilityEngine):
                         # planned from the view pose either way (from home the way above the door runs into joint
                         # limits), reached from where the arm is
                         plan_from=None if at_view or open_door.VIEW_JOINTS_DEG is None else open_door.view_joints(),
-                        default_door=self.cfg.get("close_default_door", ""),
                         **settings,
                     )
         except dc.Refused as e:

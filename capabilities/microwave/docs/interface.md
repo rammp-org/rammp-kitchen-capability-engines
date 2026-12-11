@@ -161,9 +161,13 @@ The kept file's door angle is the angle of the open it was copied from, not the 
 nothing measures the door before such a close. It assumes the door is fully open, and a door that
 is shut or part open still gets the whole push. So before the UI's close plans from the kept
 file it asks "Is the microwave door fully open?" (**Door Is Fully Open**, or Stop); with no
-answer it is refused (`door_not_confirmed`) and nothing moves. The line-up before the close
-(`ui_close_line_up`) uses the chair pose in the same file the close plans from. A direct `close`
-(no UI) asks nothing.
+answer it is refused (`door_not_confirmed`) and nothing moves. A direct `close` (no UI) asks
+nothing.
+
+A kept-file close runs no line-up (`ui_close_line_up`): the floor box is placed from the open's
+`door.json` and the chair's odometry pose saved in it, and the kept file's pose is from another
+run's odometry. Park the chair by eye where the open's line-up puts it. The kept file is only
+read, never written; everything that writes or moves a door file works on `door.json`.
 
 `open_door` and `close_door` are the UI actions **Open Microwave Door** and **Close Microwave Door**.
 Each runs the whole `open` or `close` from one press, with no params and no intermediate prompts: `open` with
