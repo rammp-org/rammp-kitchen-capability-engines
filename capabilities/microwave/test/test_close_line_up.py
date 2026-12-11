@@ -154,15 +154,16 @@ def test_the_door_file_round_trips_through_json():
     assert json.loads(json.dumps(moved)) == moved
 
 
-def _node(tmp_path, monkeypatch, holding, drive):
+def _node(tmp_path, monkeypatch, holding, drive, base_arm=lambda: T_BASE_ARM):
     """The node's _floor_box and _move_door_file (loaded alone, as test_ui_flow loads the node) over a door file in
-    `tmp_path`, odometry from `chair["pose"]`; floor_box.run replaced: `drive(target)` is where the person parks.
-    Returns (engine, door_file, chair, ran, said, closed)."""
+    `tmp_path`, odometry from `chair["pose"]`, base_link <- arm_mount from `base_arm()` (None: not in TF yet);
+    floor_box.run replaced: `drive(target)` is where the person parks. Returns (engine, door_file, chair, ran, said,
+    closed)."""
     import ast
     from pathlib import Path
     from types import SimpleNamespace
 
-    names = {"_floor_box", "_move_door_file"}
+    names = {"_floor_box", "_move_door_file", "_tf_within"}
     node = Path(__file__).resolve().parents[1] / "microwave" / "node.py"
     tree = ast.parse(node.read_text())
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Capability")
@@ -181,7 +182,7 @@ def _node(tmp_path, monkeypatch, holding, drive):
         "math": math,
         "time": __import__("time"),
         "np": np,
-        "ODOM_WAIT_S": 0.0,
+        "ODOM_WAIT_S": 0.5,
         "dc": SimpleNamespace(DOOR_FILE=door_file),
         "close_door": SimpleNamespace(holding_now=lambda setting, ws, state: (holding, "test")),
         "EngineError": EngineError,
@@ -195,14 +196,14 @@ def _node(tmp_path, monkeypatch, holding, drive):
     def tf_fns(_buffer):
         def tf(target, source, stamp=None):
             assert not closed, "TF read after the floor box's scope closed"
-            return T_BASE_ARM if target == "base_link" else chair["pose"].matrix()
+            return base_arm() if target == "base_link" else chair["pose"].matrix()
 
         return tf, lambda stamp=None: chair["pose"]
 
     ran = {}
 
     def run(engine, ctx, ui, buffer, cfg, tol, timeout_s, log, target, **words):
-        ran.update(words, tol=tol)
+        ran.update(words, tol=tol, goal=target.goal)
         chair["pose"] = drive(target)  # the person drives there and presses Close the door
         return True
 
@@ -245,6 +246,41 @@ def test_the_node_guides_this_hand_and_moves_the_door_file(tmp_path, monkeypatch
         assert moved == DOOR
     assert any("drove" in s for s in said) and any(C.mode(holding) in s for s in said)
     assert closed  # the floor box's subscriptions are off before the close plans
+
+
+@needs_ui
+def test_the_box_waits_for_the_arm_mount_in_tf(tmp_path, monkeypatch):
+    """The close's TF buffer is made just before the box: base_link <- arm_mount comes a few reads later. The goal and
+    the door file's move use that transform, not gen_1_5's numbers (here a chair whose arm sits 44 cm further
+    forward, as flatbot's config)."""
+    flat = L._T(L.T_BASE_ARM_GEN15[0] + 0.44, *L.T_BASE_ARM_GEN15[1:])
+    reads = []
+
+    def late():
+        reads.append(1)
+        return flat if len(reads) > 3 else None
+
+    engine, door_file, chair, ran, _, _ = _node(tmp_path, monkeypatch, False, lambda target: target.goal, late)
+    _press(engine)
+    goal = C.goal(DOOR, False, flat)
+    assert (ran["goal"].x, ran["goal"].y, ran["goal"].yaw) == pytest.approx((goal.x, goal.y, goal.yaw))
+    if C.drove(C.drive(DOOR, goal.matrix(), flat)):
+        moved = json.loads(door_file.read_text())
+        assert np.allclose(
+            moved["closed_handle"], C.after_drive(DOOR, chair["pose"].matrix(), flat)[0]["closed_handle"]
+        )
+
+
+@needs_ui
+def test_no_arm_mount_in_tf_means_no_box_and_the_door_file_kept(tmp_path, monkeypatch):
+    """No base_link <- arm_mount within the wait: no box (never gen_1_5's numbers on an unknown chair), the close goes
+    on with the door file as the open wrote it."""
+    engine, door_file, _, ran, said, closed = _node(
+        tmp_path, monkeypatch, True, lambda target: target.goal, lambda: None
+    )
+    _press(engine)
+    assert not ran and json.loads(door_file.read_text()) == DOOR
+    assert any("arm_mount" in s for s in said) and closed
 
 
 def _wander(pose, dx, dy, dyaw_deg):

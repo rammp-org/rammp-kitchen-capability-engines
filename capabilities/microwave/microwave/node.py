@@ -204,7 +204,7 @@ UI_DONE = {"open": "Microwave door opened.", "close": "Microwave door closed."}
 UI_NOT_HOME = " The arm didn't return home: it is holding where it stopped."
 # a close that found no plan from where the chair stands (close_line_up.plan_refused): its floor box comes again
 UI_CLOSE_BOX_NEXT = " Next, the box on the floor shows where to park the chair so the arm can close the door."
-ODOM_WAIT_S = 2.0  # the close's door-file move: odometry's pose, waited on at most this long
+ODOM_WAIT_S = 2.0  # the close's floor box: base_link <- arm_mount and odometry's pose, each waited on at most this long
 
 # mock_fail_repeat cycles through these, per action_id, in the order a real run would meet them: (holding, message).
 # "open"'s own failures are all real `raise Refused(message)`s, so execute() raises dc.Refused(message) for them too
@@ -573,9 +573,15 @@ class Capability(CapabilityEngine):
             target, words = None, {}
             if close:
                 door = json.loads(dc.DOOR_FILE.read_text()) if dc.DOOR_FILE.exists() else {}
-                T_base_arm = line_up.tf_fns(tf_buffer)[0]("base_link", "arm_mount")
+                # a TF buffer made just now: waited on (the goal and the door file's move both use it; gen_1_5's
+                # numbers on another chair would put the door centimetres off)
+                T_base_arm = self._tf_within(line_up.tf_fns(tf_buffer)[0], "base_link", "arm_mount", ODOM_WAIT_S)
                 if T_base_arm is None:
-                    T_base_arm = line_up._T(*line_up.T_BASE_ARM_GEN15)
+                    log(
+                        f"close floor box: no TF base_link <- arm_mount within {ODOM_WAIT_S:g} s -- the close goes on"
+                        " without it, on the door file as the open wrote it"
+                    )
+                    return
                 width = line_up.start_front().door_span()[1]
                 target = None
                 if door.get(floor_box.CHAIR_KEY) is not None and door.get("closed_handle") is not None:
@@ -619,10 +625,7 @@ class Capability(CapabilityEngine):
         from . import close_line_up
 
         log = self.get_logger().info
-        now, t0 = tf("odom", "base_link"), time.monotonic()
-        while now is None and time.monotonic() - t0 < wait_s:
-            time.sleep(0.05)
-            now = tf("odom", "base_link")
+        now = self._tf_within(tf, "odom", "base_link", wait_s)
         if now is None:
             raise EngineError(
                 "close_line_up_no_odom",
@@ -639,6 +642,16 @@ class Capability(CapabilityEngine):
             return
         dc.DOOR_FILE.write_text(json.dumps(moved, indent=1))
         log(f"close: {how}: the door file moved with it")
+
+    @staticmethod
+    def _tf_within(tf, target, source, wait_s):
+        """tf(target, source) (line_up.tf_fns'), waited on for up to `wait_s`: a TF buffer made moments ago has
+        nothing in it yet. None when there is still none."""
+        T, t0 = tf(target, source), time.monotonic()
+        while T is None and time.monotonic() - t0 < wait_s:
+            time.sleep(0.05)
+            T = tf(target, source)
+        return T
 
     def _floor_box_scope(self):
         """An ActionScope of the floor box's own: the engine's class and callback group, so its subscriptions are
