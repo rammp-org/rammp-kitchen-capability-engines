@@ -698,6 +698,7 @@ def test_an_empty_hand_closes_with_close_base():
 def test_holding_the_container_the_button_runs_close_bases_level_close():
     f = Flow()
     f.gripper = HOLDING
+    f.node.world_state_snapshot = {"gripper": {"holding": "tupperware_1"}}  # the world state decides
     result = {"executed": True, "why": "contact"}
     f.node._close_base = Mock(return_value=result)  # it reads the gripper itself: holding, its level close
     assert f.press("close_door") == result
@@ -763,14 +764,21 @@ def test_an_executed_open_keeps_its_reference_from_the_scene_camera():
     assert kept == [("scene camera", "/scene_camera/color/image_raw")]
 
 
-def test_the_gripper_decides_when_the_world_state_disagrees():
+def test_the_world_state_decides_when_the_gripper_disagrees():
+    # 12-10 10 pm: an open left the fingers shut on nothing (0.983) and the close took it for the container
     f = Flow()
     f.node._close_base = Mock(return_value={"executed": True, "why": "contact"})
-    f.node.world_state_snapshot = {"gripper": {"holding": "tupperware_1"}}  # stale: it was put down
+    f.gripper = HOLDING
+    f.node.world_state_snapshot = {"gripper": {"holding": None}}
     f.press("close_door")
-    assert "the gripper decides" in f.node.log.warning.call_args.args[0]
-    assert f.node._close_base.called and f.calls == []  # the gripper is open: close_base, as with an empty hand
+    assert "the world state decides" in f.node.log.warning.call_args.args[0]
     assert f.ctx.messages()[0] == "Closing the fridge door. The arm and the wheelchair are moving."
+    f = Flow()
+    f.node._close_base = Mock(return_value={"executed": True, "why": "contact"})
+    f.node.world_state_snapshot = {"gripper": {"holding": "tupperware_1"}}  # the fingers read open
+    f.press("close_door")
+    assert "the world state decides" in f.node.log.warning.call_args.args[0]
+    assert f.ctx.messages()[0] == HOLDING_MOVING
 
 
 def test_mock_takes_the_container_from_the_world_state():
@@ -783,15 +791,14 @@ def test_mock_takes_the_container_from_the_world_state():
     assert f.ctx.messages() == [HOLDING_MOVING, "Mock: fridge door closed. No arm or wheelchair motion."]
 
 
-def test_a_gripper_that_cant_be_read_stops_the_close_before_anything_moves():
+def test_a_gripper_that_cant_be_read_leaves_it_to_the_world_state():
     f = Flow()
     f.gripper = None
-    f.node._close_base = Mock()
-    with pytest.raises(EngineError) as raised:
-        f.press("close_door")
-    assert raised.value.error_code == "gripper_state_unavailable" and raised.value.recoverable
-    assert f.calls == [] and not f.node._close_base.called
-    assert f.ctx.sent[-1]["title"] == "Couldn't close the fridge" and f.ctx.sent[-1]["buttons"] == [DONE]
+    f.node._close_base = Mock(return_value={"executed": True, "why": "contact"})
+    f.press("close_door")
+    assert f.node._close_base.called and f.calls == []
+    assert "can't be read" in f.node.log.warning.call_args.args[0]
+    assert f.ctx.messages()[0] == "Closing the fridge door. The arm and the wheelchair are moving."
 
 
 def test_a_cancel_while_the_gripper_is_read_ends_the_close_cancelled():
@@ -1234,6 +1241,7 @@ def test_the_line_up_is_armed_only_for_a_ui_open_someone_can_answer(button, sess
 def test_the_close_line_up_runs_before_close_base_with_the_hands_target(session, on, gripper, parks):
     f = Flow(session=session)
     f.gripper = gripper
+    f.node.world_state_snapshot = {"gripper": {"holding": "tupperware_1" if gripper == HOLDING else None}}
     f.node.cfg["ui_close_line_up"] = on
     order = []
     f.node._close_line_up = Mock(
@@ -1253,6 +1261,7 @@ def test_a_lined_up_close_that_seats_the_door_ends_the_press_done(gripper, movin
     with Done, and the press returns close_base's result (the goal succeeds with it as its JSON payload)."""
     f = Flow()
     f.gripper = gripper
+    f.node.world_state_snapshot = {"gripper": {"holding": "tupperware_1" if gripper == HOLDING else None}}
     f.node.cfg["ui_close_line_up"] = True
     f.node._close_line_up = Mock()
     result = {"executed": True, "why": "contact 31.0 N", "base_travel_m": 0.26, "note": ""}

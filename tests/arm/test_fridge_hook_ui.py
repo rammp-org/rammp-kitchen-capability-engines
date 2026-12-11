@@ -326,7 +326,8 @@ def test_stop_while_the_arm_moves_cancels_the_run_and_says_stopped(clock):
 def test_holding_the_container_the_close_button_runs_close_bases_level_close(clock):
     cap, ctx = engine(SEATED), Ctx(clock, ["done"])
     cap.gripper = HOLDING
-    assert press(cap, "close_door", ctx) == SEATED  # close_base reads the same gripper
+    cap.world_state_snapshot = {"gripper": {"holding": "tupperware_1"}}  # the world state decides
+    assert press(cap, "close_door", ctx) == SEATED
     assert cap.calls == [CLOSE_CALL]  # never the flick (`close`): a direct goal only
     assert messages(ctx) == [fridge_node.UI_MOVING_HOLDING["close_base"], "Fridge door closed."]
 

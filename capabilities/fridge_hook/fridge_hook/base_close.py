@@ -500,19 +500,20 @@ HOLD_HANDLE_CLEAR_M = 0.03
 HOLD_HANDLE_RAISE_M = 0.01  # the raise goes this far past the clearance: the push starts at the IK's pose, mm off
 
 
-def shut_door_box(door, close=None):
+def shut_door_box(door, close=None, back_m=0.0):
     """The shut door with its handle as a box of cuRobo's world (arm_mount): along the cabinet front from the hinge to
     the free edge, from SHUT_BOX_IN_M behind the front plane to HANDLE_OUT_M in front of it, over the height the look
     saw. Wherever the handle is on the door, it is inside. `door` is the look's, in the mount where the push started;
     with the push's `close`, the box is moved into the mount where the base is now (it drove during the push: 13 cm at
-    the twin's park 039, which left a box built in the look's frame 13 cm behind the handle)."""
+    the twin's park 039, which left a box built in the look's frame 13 cm behind the handle). `back_m`: the box slid
+    this far into the fridge (the move home's retry, _go_home)."""
     shut = np.asarray(door["shut"], float)[:2]
     shut = shut / np.linalg.norm(shut)
     out = np.asarray(door["front_n"], float)[:2]
     out = out / np.linalg.norm(out)  # the cabinet front's outward normal, toward the chair
     hinge = np.asarray(door["hinge"], float)[:2]
     on_front = hinge - out * float((hinge - np.asarray(door["front_c"], float)[:2]) @ out)  # the hinge on the plane
-    centre = on_front + shut * DOOR_WIDTH_M / 2 + out * (HANDLE_OUT_M - SHUT_BOX_IN_M) / 2
+    centre = on_front + shut * DOOR_WIDTH_M / 2 + out * ((HANDLE_OUT_M - SHUT_BOX_IN_M) / 2 - back_m)
     z0, z1 = door["z"]
     c = np.array([centre[0], centre[1], (z0 + z1) / 2])
     yaw = math.atan2(shut[1], shut[0])
@@ -1268,9 +1269,46 @@ def _go_home(arm, fk, world, door, close, arm_speed):
     if not arm.go_to_ee_pose(clear, quat, speed_scale=arm_speed):
         # not swung home from beside the handle: the door is shut, the arm stays where it is
         return "not taken: the hand couldn't back clear of the handle; the arm stays"
+    from capability_engine import ArmError
+
     world.push([shut_door_box(door, close)], "close_base: home, round the shut door and its handle")
-    if not arm.go_to_preset("home", speed_scale=arm_speed):
+    try:
+        went = arm.go_to_preset("home", speed_scale=arm_speed)
+    except ArmError as e:
+        inside = start_inside_mm(str(e), "door_shut")
+        if inside is None or inside > SHUT_SLIDE_MAX_MM:
+            raise
+        # The arm just backed straight out to here without touching anything, so the box is the look's error, not the
+        # door: slid back into the fridge until the arm stands clear of it, the move home is planned once more.
+        back = inside / 1000.0 + SHUT_SLIDE_PAD_M
+        world.push(
+            [shut_door_box(door, close, back_m=back)],
+            f"close_base: home, the shut door's box {100 * back:.1f} cm further in (the arm stood {inside:.0f} mm "
+            "inside it)",
+        )
+        went = arm.go_to_preset("home", speed_scale=arm_speed)
+    if not went:
         raise dc.Refused("the arm stopped on the way home")
+    return None
+
+
+# The move home's start check (12-10 10 pm, robot): after a close that shut the door and the straight back-off, cuRobo
+# refused the home preset, "start collides with fridge_hook_door_shut (11 mm)" -- the box built from the scene look sat
+# 11 mm into an arm that had just moved there freely. Slid back by that much and SHUT_SLIDE_PAD_M more, it is planned
+# once more; a start deeper than SHUT_SLIDE_MAX_MM in the box is left a failure (the look is that far off).
+SHUT_SLIDE_PAD_M = 0.015
+SHUT_SLIDE_MAX_MM = 40.0
+
+
+def start_inside_mm(message, box):
+    """How deep (mm) the arm's start stands in world box `box` by a planner refusal's message, or None."""
+    import re
+
+    if "START_STATE_WORLD_COLLISION" not in message:
+        return None
+    for name, depth in re.findall(r"([^,\[\]]+) \(([0-9.]+) mm\)", message.partition("start collides with ")[2]):
+        if name.strip().endswith(box):
+            return float(depth)
     return None
 
 

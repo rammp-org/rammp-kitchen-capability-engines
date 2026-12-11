@@ -920,3 +920,67 @@ def test_reach_round_no_retry_once_the_arm_moved_or_for_other_errors():
     with pytest.raises(dc.Refused):
         bc.reach_round(aborted, [])
     assert aborted.calls == 1
+
+
+START_IN_SHUT = (
+    "RammpArm: go_to_preset home ended PLANNING_FAILED MotionGenStatus.INVALID_START_STATE_WORLD_COLLISION: the start "
+    "state collides with the world (or exceeds limits) -- check the world config against where the arm actually is. "
+    "[start collides with fridge_hook_door_shut ({mm} mm)] [world: 24 boxes: scene 1 | config layers: seat 18]"
+)
+
+
+def test_start_inside_reads_the_planners_refusal():
+    assert bc.start_inside_mm(START_IN_SHUT.format(mm=11), "door_shut") == 11.0
+    assert bc.start_inside_mm(START_IN_SHUT.format(mm=11), "door") is None  # the box named exactly, at the end
+    assert bc.start_inside_mm("go_to_preset home ended ABORTED", "door_shut") is None
+
+
+class _HomeArm(_Arm):
+    """go_to_preset answers from `answers` in turn (True/False, or an exception to raise)."""
+
+    def __init__(self, answers):
+        super().__init__()
+        self.answers = list(answers)
+
+    def go_to_preset(self, *args, **kwargs):
+        self.events.append("home")
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+def _shut_boxes(arm):
+    return [e for e in arm.events if isinstance(e, tuple) and e[1] == ["fridge_hook_door_shut"]]
+
+
+def test_home_from_inside_the_shut_doors_box_slides_it_back_and_goes(monkeypatch, tmp_path, door):
+    """12-10 10 pm robot: the door shut, then the home preset refused, the arm's start 11 mm inside the box."""
+    from capability_engine.driver_state import Refused as ArmRefused
+
+    arm = _HomeArm([ArmRefused(START_IN_SHUT.format(mm=11)), True])
+    pushed = []
+    monkeypatch.setattr(bc, "shut_door_box", lambda d, c=None, back_m=0.0: pushed.append(back_m) or _box(back_m))
+    report = _run(monkeypatch, tmp_path, door, arm, backed_off=True)
+    assert report["seated"] and report.get("home") is None and "arm_not_home" not in report
+    assert arm.events.count("home") == 2 and len(_shut_boxes(arm)) == 2
+    assert pushed == [0.0, pytest.approx(0.011 + bc.SHUT_SLIDE_PAD_M)]
+
+
+@pytest.mark.parametrize("first", ["deep", "other"])
+def test_home_is_not_retried_deep_in_the_box_or_for_other_refusals(monkeypatch, tmp_path, door, first):
+    from capability_engine.driver_state import Refused as ArmRefused
+
+    message = START_IN_SHUT.format(mm=55) if first == "deep" else "go_to_preset home ended ABORTED"
+    arm = _HomeArm([ArmRefused(message), True])
+    report = _run(monkeypatch, tmp_path, door, arm, backed_off=True)
+    assert arm.events.count("home") == 1 and report["arm_not_home"].startswith("the arm stopped on the way home")
+
+
+def _box(back_m):
+    return {
+        "name": "door_shut",
+        "position": [0.9, -0.1 - back_m, 0.5],
+        "rpy_deg": [0.0, 0.0, 0.0],
+        "dims": [0.5, 0.1, 0.8],
+    }

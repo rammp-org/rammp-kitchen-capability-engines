@@ -31,7 +31,11 @@ goal settings are `base_close.SETTINGS`). cuRobo plans the reach with the
 door, as that look saw it, in its world; the back-off and the move home are
 planned without it. When the planner rejects its own reach-round plan
 (`LIBRARY_VALIDATION_FAILED`) before the arm has moved, close_base plans it
-once more (`base_close.reach_round`). On its button, a close that doesn't end on the shut door
+once more (`base_close.reach_round`). After the push the hand backs straight
+out, then plans home round a box for the shut door and its handle, built from
+the look. If cuRobo refuses because the arm's start sits inside that box (12-10
+robot: 11 mm), the box is slid back by that depth plus 1.5 cm and home is
+planned once more; deeper than 4 cm stays a failure. On its button, a close that doesn't end on the shut door
 is shown as a failure. The push ends on the shut door when the hand meets it
 (contact), when its line runs out past the seat, or when a force stop or a
 stall comes with the hand's furthest point within 3 cm of the seat
@@ -190,7 +194,8 @@ it stopped, in its log and in the action's error (`close_stop` in the payload):
   The door file records that, so a close sent again has nothing to push and
   refuses at once.
 
-`close_base` reads the same gripper. Holding the container, it keeps the
+`close_base` takes holding from the orchestrator's world state instead (below).
+Holding the container, it keeps the
 hand's tilt all the way (`HOLD_LEVEL`), so the container stays upright. The
 hand is only turned about vertical, smallest turn first. Turns where the hand
 meets the door before the container are tried first; otherwise the container
@@ -235,8 +240,13 @@ top. At 3 cm the push starts at z 0.70–0.71 m. If the handle or the chair's
 height changes, update both constants.
 
 **Close Fridge Door** is the one close button, and it moves the arm and the
-wheelchair base together. It runs `close_base`, which reads the gripper: with
-an empty hand, the 12-02 close; with the container, its level close. Until
+wheelchair base together. It runs `close_base`: with an empty hand, the 12-02
+close; with the container, its level close. Whether the hand holds the
+container comes from the orchestrator's world state (`gripper.holding`, which
+grab_container and box_opening write and microwave_place and go_home clear).
+The gripper's reading is only logged against it: on 12-10 an open ended with
+the fingers shut on nothing, and the close, going by the gripper, planned a
+container that wasn't there and refused. Until
 12-09 the button ran the flick (`close`) while holding. Offline at the 12-09
 door's height, both with the 3 cm handle clearance and the chair not moved, the
 flick planned from 35 of 216 chair positions and 1 of 13 recorded parks;
@@ -244,12 +254,11 @@ flick planned from 35 of 216 chair positions and 1 of 13 recorded parks;
 the flick's 19.7 s and 35.8 s (wall time of the whole search). They cover different positions: 13 plan with
 both, and the flick reaches more of the far side, where `close_base` finds no
 push start (`data/close_speed/runs/close_robot`). The flick stays available as
-a direct goal. In mock,
-the world state's `gripper.holding` stands in for the gripper. The world
-state's
-`gripper.holding` is logged against the gripper reading, but the gripper
-decides. Nothing clears `gripper.holding` after a put-down, and the microwave
-and fridge grabs don't write it. A close's result has `close_strategy`
+a direct goal and still picks its strategy by the gripper. Two gaps in the
+world state matter for `close_base`: microwave_grab doesn't write
+`gripper.holding`, so a container taken from the microwave is closed on as an
+empty hand, and place_container doesn't clear it, so after a put-down there the
+close keeps the container's clearances. A close's result has `close_strategy`
 (`flick` or `push`). As before, a close writes nothing to the world state: the
 door's seal isn't measured, and the close never touches the gripper.
 

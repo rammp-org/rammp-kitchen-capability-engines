@@ -364,12 +364,13 @@ PARAMS = {
 # then GO_TO_SPEED_SCALE x 1 (0.3): ~26 s, then ~13 s from home. A wheelchair move the standard profile's push needs
 # is asked for on the UI (Continue, then the rest with chair_moved).
 # The one close button moves the arm and the wheelchair base together: close_base, at its own settings
-# (base_close.SETTINGS). It reads the gripper at its start (closed past CLOSE_HOLDING_GRIPPER: the hand holds the
-# container) and closes accordingly: empty, the 12-02 close; holding, its level close (base_close.holding_prepushes: the
-# hand turned only about vertical, the container kept clear of the door, the cabinet front and the handle). Until 12-09
+# (base_close.SETTINGS). The orchestrator's world state at its start (gripper.holding: _ui_holding; the gripper's
+# reading is only logged against it) says whether the hand holds the container, and it closes accordingly: empty,
+# the 12-02 close; holding, its level close (base_close.holding_prepushes: the hand turned only about vertical, the
+# container kept clear of the door, the cabinet front and the handle). Until 12-09
 # the button ran the flick (`close`, the base driving its move) while holding; offline at the 12-09 door's height it
 # planned from fewer chair positions than close_base's level close, and slower (data/close_speed). `close` stays
-# callable as a direct goal. _ui_holding reads the same gripper for the moving notice.
+# callable as a direct goal, and picks its own strategy by the gripper (close_door.run).
 UI_START_SPEED = 1.0
 UI_ACTIONS = {
     "open_door": ("open", "Open Fridge", {"execute": True, "speed": 0.7}),
@@ -928,33 +929,29 @@ class Capability(CapabilityEngine):
             return result
 
     def _ui_holding(self, action_id):
-        """For a close: whether the hand holds the container at the press -- the gripper closed past
-        CLOSE_HOLDING_GRIPPER (close_door.gripper_holds, the reading close_door.run then picks its strategy by), with
-        the world state's gripper.holding logged against it (grab_container writes it; nothing clears it, and the grabs
-        from the microwave and the fridge don't write it: the gripper decides). Mock: the world state's. An open: False.
-        Raises EngineError if the gripper can't be read."""
+        """For a close: whether the hand holds the container at the press -- the orchestrator's world state
+        (gripper.holding: grab_container and box_opening write it, microwave_place and go_home clear it). The gripper's
+        reading is only logged against it: an open that ends with the fingers still shut on nothing reads closed
+        (12-10 10 pm: "the gripper did not open", 0.983, and the close then planned a container that wasn't there and
+        refused). An open: False."""
         if action_id not in ("close", "close_base"):
             return False
         said = ((getattr(self, "world_state_snapshot", None) or {}).get("gripper") or {}).get("holding")
+        holds = bool(said)
         if self.mock:
-            return bool(said)
+            return holds
         try:
             position = float(self.arm.gripper_state().position)
         except Cancelled:  # the read waits for the gripper's state: a cancel meanwhile ends the goal cancelled
             raise
-        except Exception as e:
-            raise EngineError(
-                "gripper_state_unavailable",
-                f"the gripper's state can't be read ({e}), so the close can't tell whether it holds the container -- "
-                "nothing moved",
-                recoverable=True,
-            ) from e
-        holds = bool(close_door.gripper_holds({"gripper_pos": position}))
-        if bool(said) != holds:
+        except Exception as e:  # noqa: BLE001 -- only logged: the world state decides
+            self.get_logger().warning(f"the gripper's state can't be read ({e}); the world state decides")
+            return holds
+        if bool(close_door.gripper_holds({"gripper_pos": position})) != holds:
             self.get_logger().warning(
-                f"the gripper reads {position:.3f} ({'closed' if holds else 'open'}) but the world state "
+                f"the gripper reads {position:.3f} ({'open' if holds else 'closed'}) but the world state "
                 + (f"says it holds {said}" if said else "records nothing held")
-                + f": closing as {'holding' if holds else 'empty'} (the gripper decides)"
+                + f": closing as {'holding' if holds else 'empty'} (the world state decides)"
             )
         return holds
 
@@ -1479,7 +1476,7 @@ class Capability(CapabilityEngine):
         if self.mock:
             ctx.progress("close_base", 100.0, "mock: nothing detected or moved")
             return {"executed": False, "mock": True}
-        container = self._ui_holding("close_base")  # the gripper decides, as for the close
+        container = self._ui_holding("close_base")  # the world state decides
         execute = bool(params.get("execute", False)) and self.cfg["allow_execute"]
         note = "allow_execute is false: ran as a DRY RUN" if params.get("execute") and not execute else ""
         ctx.progress("close_base", 0.0, note or ("executing" if execute else "dry run"))
