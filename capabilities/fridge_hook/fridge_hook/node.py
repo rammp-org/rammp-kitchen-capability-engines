@@ -377,9 +377,9 @@ UI_ACTIONS = {
 }
 # Both buttons are always offered, whatever the orchestrator's record of the door says: the UI keeps no door state.
 # The open and close_base each look at the fridge themselves on every press (close_base refuses when it finds no
-# open door; the open says why when it can't see the handle). The record is still written for the orchestrator (an executed open that finished writes `opened` true;
-# an executed close that finished clears it, its seal unverified), but nothing here reads it. A dry run, a refusal,
-# a stop or an open still waiting on its push write nothing.
+# open door; the open says why when it can't see the handle). The record is still written for the orchestrator (an
+# executed open that finished writes `opened` true; an executed close that finished clears it, its seal unverified),
+# but nothing here reads it. A dry run, a refusal, a stop or an open still waiting on its push write nothing.
 UI_TITLE = {"open": "Open fridge", "close": "Close fridge", "close_base": "Close fridge"}
 UI_MOVING = {
     "open": "Opening the fridge door. The arm is moving.",
@@ -1932,11 +1932,11 @@ class Capability(CapabilityEngine):
                 recoverable=True,
                 payload=payload,
             )
-        # the record for the orchestrator (no button reads it): the door open after an open. An open that stopped for a wheelchair move
-        # left the door part way, the push still to come: not opened yet (the chair_moved goal that pushes it reports
-        # that). A close never writes the door closed: its trajectory finishing doesn't show the door shut (WS11-CLOSE:
-        # reported closed at 59 deg), and nothing here measures the seal. It clears the record instead. A recovery release
-        # only clears the hand.
+        # the record for the orchestrator (no button reads it): the door open after an open. An open that stopped for
+        # a wheelchair move left the door part way, the push still to come: not opened yet (the chair_moved goal that
+        # pushes it reports that). A close never writes the door closed: its trajectory finishing doesn't show the door
+        # shut (WS11-CLOSE: reported closed at 59 deg), and nothing here measures the seal. It clears the record
+        # instead. A recovery release only clears the hand.
         if execute and action_id == "open" and not release_only and not push_open.NEXT_STEP:
             ctx.update_object(self.instance_id, opened=True)
         elif execute and action_id == "close":
