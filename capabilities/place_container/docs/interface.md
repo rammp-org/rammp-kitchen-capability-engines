@@ -54,13 +54,13 @@ Served under `/place_container/`, types from `rammp_orchestrator_interfaces`:
 Every action is a dry run (plan and check, nothing moves) unless the node runs with
 `allow_execute: true` and the goal sets `execute: true`.
 
-| Action       | Params                                                                                                        | Result payload                                        |
-| ------------ | ------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| `place_here` | — (the UI's tap-to-place: pick a spot, then for real, back to the start); `x`, `y`, `table_z` skip the picker | `{"executed", "recording", "spot", "bag_path"}`       |
-| `place`      | `execute`; `x`, `y`, `table_z` (m, arm_mount; all or none = the marked spot); `allow_empty_gripper`           | `{"executed", "plan"}` or `{"executed", "recording"}` |
-| `mark`       | —                                                                                                             | `{"spot": [x, y], "table_z"}`                         |
-| `retreat`    | `execute`                                                                                                     | `{"executed", "to"}`                                  |
-| `reset`      | `execute`, `save` (save the current joints as the start), `empty` (no tilt check), `big_turn`                 | `{"executed", "plan"}` or `{"saved"}`                 |
+| Action       | Params                                                                                                                   | Result payload                                        |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------- |
+| `place_here` | — (the UI's tap-to-place: pick a spot, then for real, back to the start, then home); `x`, `y`, `table_z` skip the picker | `{"executed", "recording", "spot", "bag_path"}`       |
+| `place`      | `execute`; `x`, `y`, `table_z` (m, arm_mount; all or none = the marked spot); `allow_empty_gripper`                      | `{"executed", "plan"}` or `{"executed", "recording"}` |
+| `mark`       | —                                                                                                                        | `{"spot": [x, y], "table_z"}`                         |
+| `retreat`    | `execute`                                                                                                                | `{"executed", "to"}`                                  |
+| `reset`      | `execute`, `save` (save the current joints as the start), `empty` (no tilt check), `big_turn`                            | `{"executed", "plan"}` or `{"saved"}`                 |
 
 Progress phases of `place`: `carry` (`carry_targets` level, the default: however the start holds the
 container is the reference -- no squaring, no check of the start pose; straight to above the spot at
@@ -81,7 +81,8 @@ impedance, before it in position control.
 The UI offers this engine when the user taps a **table** (`perception_classes`), with one action:
 **Place Tupperware on Table** (`place_here`; `availability()` hides the others, which with the UI's
 empty params would only dry-run). It is tap-to-place, on the shared `capability_ui.RunUI` (Stop on
-every panel; Stop cancels the engine's own run, as the orchestrator's cancel does):
+every panel, but not for the first 1.5 s of a look at the table, the arm still: a second tap on the button
+that started the look would land on it; Stop cancels the engine's own run, as the orchestrator's cancel does):
 
 1. **Spots.** The scene camera's newest depth frame (`spots.py`, `scene.py`): every pixel into
    `arm_mount` (the colour optical frame's pose, from tf). The table is the scene segmenter's
@@ -116,9 +117,10 @@ every panel; Stop cancels the engine's own run, as the orchestrator's cancel doe
    and stops on contact; a table found several cm too high (the hand lags its command in impedance)
    ends with "went down ... without stopping on anything", nothing let go (`lower.py`). A table
    found too low is the dangerous way: it would be met during the fast approach or while contact is
-   still ignored. Then reset back to the start (`return_mode` legacy) as before. The panel shows each
+   still ignored. Then reset back to the start (`return_mode` legacy) as before, and from there to the driver's
+   `home` preset (cuRobo). The panel shows each
    phase with a progress bar and Stop.
-1. **End.** Done: "The container is on the table and the arm is back at its start." Stop: "Stopped.
+1. **End.** Done: "The container is on the table and the arm is home." (or that it found no way home). Stop: "Stopped.
    The arm is holding still where it was." and where the container was left (still in the hand
    before the gripper opened, on the table after). A refusal before anything moved goes back to the
    picker with the reason; a failure after the arm moved ("STOPPED ...") is shown with Done and ends
@@ -245,7 +247,8 @@ contact arming 2026-11-10).
 | `scene_wait_s`           | `3.0`                                        | `place_here`: wait this long for the camera's depth, camera_info and tf (s)                                                                                                                                                                                             |
 | `place_map`              | `""`                                         | `place_here`: the picker from a preplanned map (`place_map.py`, below): a directory (`map.npz`, `plans/`) by name in `<state_dir>/maps/` or a path (`counter_gen15` on gen_1_5). Refused if it can't be read; `""` = the picture picker (`picker_view`)                 |
 | `place_map_plan_tol_deg` | `0.1`                                        | map picker: the picked spot's stored plan runs as it is with every joint within this of the map's start (deg)                                                                                                                                                           |
-| `place_map_lineup_deg`   | `3.0`                                        | map picker: within this, a joint move to the map's start (its samples checked as the plan's) goes first; further, the spot is planned from where the arm is, the map's hand first (deg)                                                                                 |
+| `place_map_lineup_deg`   | `3.0`                                        | map picker: within this, a joint move to the map's start (its samples checked as the plan's) goes first; further, the arm goes to the map's start first (deg)                                                                                                           |
+| `place_map_start_speed`  | `0.3`                                        | map picker: the speed of going to the map's start, of cuRobo's speed                                                                                                                                                                                                    |
 | `place_map_hz`           | `3.0`                                        | map picker: the live picture's frames a second                                                                                                                                                                                                                          |
 | `place_map_frames`       | `5`                                          | map picker: the table is measured from this many frames together, once, and held while the user picks; again at Place here                                                                                                                                              |
 | `place_map_max_tilt_deg` | `5.0`                                        | map picker: a table seen more tilted than this can't be picked on (deg)                                                                                                                                                                                                 |
@@ -376,9 +379,15 @@ the counter.
   driver's URDF, compared by `urdf_id`) and `tip_past_tool`, `pitch_deg`, `lower_from`, `back_out_back_m` and
   `back_out_up_m`; anything else, or a map from before the first three were recorded, is planned live (one from
   before the others: taken as planned with their defaults). So is a spot whose plan can't be read, one of a map
-  replaced on disk since the node loaded it, and any spot with a joint a full turn from the map's start.
+  replaced on disk since the node loaded it. A joint that reads whole turns from the map's start runs the plan that
+  many turns on.
   Within `place_map_lineup_deg`, a minimum-jerk joint move to the start, checked like the plan, goes
-  in front of it as one trajectory. Further, the spot is planned live from where the arm is, the map's hand first.
+  in front of it as one trajectory. Further, the arm goes to the map's start first: cuRobo plans the hand there with the
+  container held level (`HOLD_LEVEL`), the joints turn the last few degrees to the map's, and every sample is checked
+  before it moves (the container's tilt, the padded chair and user boxes, joint limits, and its height over the table:
+  no lower than it starts). Refused, nothing moved, if there is no such way, or if the container is low and far out
+  (it may be in the microwave). A container held at another angle than the map's start holds it is taken to the start's
+  pose and the spot planned live from there.
   cuRobo's end check runs as for any place; a stored plan that passed it once is not asked again for the rest of
   the node's life (nothing is kept across restarts: the planner's volumes may have changed). The descent onto the
   table

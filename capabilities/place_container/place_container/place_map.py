@@ -133,11 +133,6 @@ class PlaceMap:
         d = (np.asarray(q, float)[: len(self.q0)] - self.q0 + np.pi) % (2 * np.pi) - np.pi
         return float(np.degrees(np.max(np.abs(d))))
 
-    def turned(self, q):
-        """Whether a joint of q, as the driver reports it, is whole turns from the map's start: a stored plan's
-        joints, run as they are, would unwind it."""
-        return bool(np.max(np.abs(np.asarray(q, float)[: len(self.q0)] - self.q0)) > np.pi)
-
     def bounds(self, pad=0.0):
         return (self.x.min() - pad, self.y.min() - pad), (self.x.max() + pad, self.y.max() + pad)
 
@@ -193,6 +188,26 @@ def urdf_id(text):
         links.append([link.get("name"), shapes])
     blob = json.dumps([sorted(joints, key=lambda x: x[0]), sorted(links, key=lambda x: x[0])], sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+
+def whole_turns(q0, q):
+    """The whole turns (rad, per joint) from q0 that q's joints read, as the driver reports them: a continuous joint
+    at the same angle may read a turn or more away, and a stored plan run as it is would unwind it."""
+    q0 = np.asarray(q0, float)
+    return 2 * np.pi * np.round((np.asarray(q, float)[: len(q0)] - q0) / (2 * np.pi))
+
+
+def turned_by(p, turns):
+    """A stored plan (node._plan_level_sim's namespace) with `turns` (whole_turns) added to its joints: the same
+    places. Changes `p`, and returns it."""
+    p.knots = [np.asarray(q, float) + turns for q in p.knots]
+    p.line, p.descent = ((z, np.asarray(q, float) + turns) for z, q in (p.line, p.descent))
+    p.approach = [(name, np.asarray(q, float) + turns) for name, q in p.approach]
+    for name in ("carry", "appr", "back"):
+        if getattr(p, name) is not None:
+            t, q, qd = getattr(p, name)
+            setattr(p, name, (t, np.asarray(q, float) + turns, qd))
+    return p
 
 
 def encode(obj):
