@@ -1187,6 +1187,7 @@ def test_checked_paths_run_as_planned_unless_the_arm_stopped_somewhere_else(moti
         settle_s=0.2,
         impedance_speed=0.08,
         take_lift=0.01,
+        before_lift=Mock(),
     )
     legs = dict(
         approach_t=[0, 1],
@@ -1227,6 +1228,105 @@ def test_checked_paths_run_as_planned_unless_the_arm_stopped_somewhere_else(moti
     # the lift, then the withdrawal: the lift without a fixed wait after it
     assert [call.args[3] for call in lift_and_out.call_args_list] == ["the raise", "local withdrawal"]
     assert lift_and_out.call_args_list[0].kwargs["settle_s"] == 0.0
+    # before the lift, the planned withdrawal's end (e.g. for the carry home asked meanwhile), the joints continued
+    # from where the arm is
+    (end,) = cfg["before_lift"].call_args.args
+    np.testing.assert_allclose(end, out)
+
+
+def test_the_withdrawal_waits_for_the_arm_not_a_fixed_settle(motion, monkeypatch):
+    take, pm = motion
+    monkeypatch.setattr(pm, "SETTLE_AFTER_S", 5.0)
+    monkeypatch.setattr(pm, "plan_line", Mock(), raising=False)
+    start, end = np.zeros(7), np.full(7, 0.1)
+    arm, moves, stops = Mock(), Mock(), [end]
+    arm.raw_joints.side_effect = lambda: stops[0] if moves.called else start  # there when the move returns
+    monkeypatch.setattr(take, "move_timed", moves)
+    model = SimpleNamespace(fk=lambda q: np.r_[np.c_[np.eye(3), np.asarray(q)[:3]], [[0, 0, 0, 1]]])
+    route = dict(out=[start, end], out_target=end[:3])
+    t0 = time.monotonic()
+    assert take.execute_withdrawal(arm, model, end[:3], dict(insert_speed=0.08), Mock(), Mock(), route) is route
+    assert time.monotonic() - t0 < 1.0
+    assert moves.call_args.kwargs["settle_s"] == 0.0
+    stops[0], moves.called = end + 0.1, False  # stopped elsewhere: waited for at most the settle, then refused
+    monkeypatch.setattr(pm, "SETTLE_AFTER_S", 0.05)
+    with pytest.raises(pm.Refused, match="tracking error"):
+        take.execute_withdrawal(arm, model, end[:3], dict(insert_speed=0.08), Mock(), Mock(), route)
+
+
+def _forked_search(take, pm, monkeypatch, legs):
+    """plan_cavity_take_out with plan_apart and local_legs replaced by `legs`: (selected, legs, records reported,
+    log)."""
+    monkeypatch.setitem(sys.modules, take.__name__, take)  # the worker's job is sent by its module's name
+    monkeypatch.setattr(take, "local_legs", legs)
+    arm = Mock()
+    approach = np.ones((3, 7))
+    arm.plan_to_pose.return_value = SimpleNamespace(success=True, q=approach, t=np.arange(3.0), qd=0 * approach)
+    reported, log = [], Mock()
+
+    def check(phase, qs, report=None, checkpoint=None):  # the node's check_path: the worker passes its own report
+        checkpoint()
+        report({"phase": phase, "samples": len(qs)})
+
+    cfg = dict(
+        reach_in=0.30,
+        impedance_in=0.10,
+        straight_insertion=True,
+        plan_apart=True,
+        collision_check=check,
+        clearance_report=reported.append,
+        take_approach_speed_scale=0.3,
+        take_exit_speed_scale=0.3,
+    )
+    cand = dict(target=np.array([0.82, -0.25, 0.29]), heading=np.array([1.0, 0.0, 0.0]), quat=np.array([0, 0, 0, 1.0]))
+    selected, out = take.plan_cavity_take_out(arm, Mock(), np.zeros(7), cand, cfg, 0.28, Mock(), log)
+    return selected, out, reported, log
+
+
+def test_the_forked_search_returns_its_legs_its_refusals_and_its_clearance_records(motion, monkeypatch):
+    import os
+
+    take, pm = motion
+
+    def legs(model, approach_q, cand, cfg, arm):
+        cfg["collision_check"]("approach", approach_q)
+        with pytest.raises(pm.Refused, match="no planner"):
+            arm.plan_to_pose()
+        if cand["reach_m"] == 0.30:
+            raise pm.Refused("lift: forearm vs door")
+        return {"line": 2 * np.asarray(approach_q), "pid": os.getpid()}
+
+    selected, out, reported, log = _forked_search(take, pm, monkeypatch, legs)
+    assert out["pid"] != os.getpid()  # planned in the worker
+    assert selected["reach_m"] == 0.25
+    np.testing.assert_array_equal(out["line"], 2 * np.ones((3, 7)))
+    np.testing.assert_array_equal(out["approach"], np.ones((3, 7)))
+    assert reported == [{"phase": "approach", "samples": 3}] * 2  # logged here, in order
+    assert "30 cm stand-off: lift: forearm vs door" in [call.args[0] for call in log.call_args_list]
+
+
+def test_a_cancel_during_the_forked_search_ends_it(motion, monkeypatch):
+    take, pm = motion
+    cancelled = type("Cancelled", (Exception,), {})
+    monkeypatch.setitem(sys.modules, take.__name__, take)
+    monkeypatch.setattr(take, "local_legs", lambda *args: time.sleep(30))
+    arm = Mock()
+    approach = np.ones((3, 7))
+    arm.plan_to_pose.return_value = SimpleNamespace(success=True, q=approach, t=np.arange(3.0), qd=0 * approach)
+    calls = []
+
+    def checkpoint():
+        calls.append(1)
+        if len(calls) > 3:
+            raise cancelled()
+
+    cfg = dict(reach_in=0.30, impedance_in=0.10, straight_insertion=True, plan_apart=True, collision_check=Mock())
+    cfg.update(take_approach_speed_scale=0.3, take_exit_speed_scale=0.3)
+    cand = dict(target=np.array([0.82, -0.25, 0.29]), heading=np.array([1.0, 0.0, 0.0]), quat=np.array([0, 0, 0, 1.0]))
+    t0 = time.monotonic()
+    with pytest.raises(cancelled):
+        take.plan_cavity_take_out(arm, Mock(), np.zeros(7), cand, cfg, 0.28, checkpoint, Mock())
+    assert time.monotonic() - t0 < 5.0
 
 
 @pytest.mark.parametrize("initial", [0.0, 0.2, 1.0])

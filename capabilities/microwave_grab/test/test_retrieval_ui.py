@@ -236,6 +236,45 @@ def test_carry_uses_the_goal_solved_during_the_approach_for_the_same_tilt(tilted
     assert model.fk.call_args_list[-1].args[0] is used  # the carry's target pose is FK of the goal used
 
 
+@pytest.mark.parametrize("there", [True, False])
+def test_carry_asked_during_the_withdrawal_runs_when_the_arm_stands_where_it_starts(there):
+    from concurrent.futures import Future
+
+    import numpy as np
+    from scipy.spatial.transform import Rotation
+
+    goal, start = np.arange(7.0) / 10, np.zeros(7)
+    take = SimpleNamespace(near_home=Mock(), Rotation=Rotation, stopped_at=Mock(return_value=True), REUSE_TOL_DEG=0.1)
+    cls = load_class(
+        ROOT / "capabilities/microwave_grab/microwave_grab/microwave_grab_node.py",
+        "Capability",
+        {"_return_home"},
+        HOLD_LEVEL="hold level",
+        take_out=take,
+        place_motion=SimpleNamespace(wrap_deg=np.degrees, SUCCESSFUL=0),
+        np=np,
+        rammp_arm=SimpleNamespace(JOINTS=["joint"]),
+        EngineError=EngineError,
+    )
+    node = cls()
+    node.arm = Mock()
+    # where the arm stands: the planned withdrawal's end, or 0.6 deg off it (or a turn of a continuous joint off:
+    # the same pose, but not the joints the plan starts from)
+    node.arm.raw_joints.return_value = start if there else start + np.r_[0.01, 0, 0, 0, 0, 0, 2 * np.pi]
+    asked, again = (SimpleNamespace(success=True, q=[start, goal], t=[0.0, t], qd=[start] * 2) for t in (1.0, 2.0))
+    future = Future()
+    future.set_result(asked)
+    node.arm.plan_to_pose.return_value = again
+    node.arm.execute_joint_trajectory.return_value = SimpleNamespace(error_code=0)
+    model = Mock(fk=Mock(return_value=np.eye(4)))
+    ahead = {"end": start, "goal": goal, "carry": future, "carry_start": start}
+    assert node._return_home(model, [0.5] * 7, 0.3, Mock(), Mock(), ahead)
+    take.near_home.assert_not_called()
+    assert node.arm.plan_to_pose.called is not there
+    (_, points), _ = node.arm.execute_joint_trajectory.call_args
+    assert [t for t, _, _ in points] == (asked if there else again).t
+
+
 def test_fitted_mouth_selects_home_before_camera_detection():
     refused = type("Refused", (Exception,), {})
     shifted = [0.1] * 7

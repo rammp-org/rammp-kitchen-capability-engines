@@ -67,6 +67,7 @@ import contextlib
 import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from math import atan2
 from pathlib import Path
@@ -980,17 +981,24 @@ class Capability(CapabilityEngine):
                             # the finger states every in-cavity path is checked with (the cavity model sets the
                             # reach in's opening and the closed hand)
                             scene.setdefault("fingers", (False, True))
-                            scene["check_path"] = lambda phase, qs: collision_world.check_local_path(
-                                checker,
-                                qs,
-                                place_motion.dense,
-                                place_motion.LINE_STEP_DEG,
-                                self.cfg["take_clear_min"],
-                                ctx.checkpoint,
-                                phase,
-                                report_clearance,
-                                fingers=scene["fingers"],
-                            )
+                            bound = checker.motion_bound()
+
+                            def check_path(phase, qs, report=report_clearance, checkpoint=ctx.checkpoint):
+                                # report, checkpoint: take_out's forked search collects the records and has no ctx
+                                collision_world.check_local_path(
+                                    checker,
+                                    qs,
+                                    place_motion.dense,
+                                    place_motion.LINE_STEP_DEG,
+                                    self.cfg["take_clear_min"],
+                                    checkpoint,
+                                    phase,
+                                    report,
+                                    fingers=scene["fingers"],
+                                    motion_bound=bound,  # skips the samples it proves clear
+                                )
+
+                            scene["check_path"], scene["report_clearance"] = check_path, report_clearance
                             return {
                                 **self._take_out(
                                     model,
@@ -1534,7 +1542,9 @@ class Capability(CapabilityEngine):
                 message = f"The chair is in the zone; the planner refused: {message}"
             raise EngineError("home_failed", message, recoverable=True) from error
         if scene:
-            c = {**c, "collision_check": scene["check_path"]}
+            c = {**c, "collision_check": scene["check_path"], "clearance_report": scene.get("report_clearance")}
+            # the cavity search's local legs in a forked process (take_out._apart), off this node's callbacks
+            c["plan_apart"] = bool(cavity) and c["clearance_report"] is not None
         ctx.progress("detect", 0.0)
         wrist = _goal_camera(
             self,
@@ -1702,23 +1712,45 @@ class Capability(CapabilityEngine):
             log("DRY RUN -- planned, nothing commanded")
             return {"executed": False, "plan": summary}
         ahead = {}
-        if c["carry_home"]:
+        # the carry home asked ahead (before_lift) runs here; leaving the block waits for it, so no plan is left
+        # asking after the take-out, whatever happened
+        with ThreadPoolExecutor(1) as planner:
+            if c["carry_home"]:
 
-            def carry_goal():  # while the approach runs: the carry's goal for the hand's tilt at the planned end
-                try:
-                    ahead.update(end=legs["out"][-1], goal=take_out.near_home(model, legs["out"][-1], home_shape))
-                except Exception as error:  # noqa: BLE001 -- _return_home solves it from the measured joints
-                    log(f"carry goal not solved ahead ({type(error).__name__}: {error})")
+                def carry_goal():  # while the approach runs: the carry's goal for the hand's tilt at the planned end
+                    try:
+                        ahead.update(end=legs["out"][-1], goal=take_out.near_home(model, legs["out"][-1], home_shape))
+                    except Exception as error:  # noqa: BLE001 -- _return_home solves it from the measured joints
+                        log(f"carry goal not solved ahead ({type(error).__name__}: {error})")
 
-            home_shape = c["take_return_joints"]
-            c["during_approach"] = carry_goal
-        with _started("take-out", inside_dock):
-            result = take_out.run_take_out(self.arm, model, q0, cand, legs, c, ctx, log)
-        # the oven and its open door are still in the planner's world
-        if c["carry_home"]:
-            result["returned"] = self._return_home(
-                model, c["take_return_joints"], c["take_exit_speed_scale"], ctx, log, ahead
-            )
+                def carry_ahead(end):
+                    # before the lift: the carry home asked from the withdrawal's end (`end`, joints) while the arm
+                    # lifts and withdraws, so it is ready when the arm gets there (_return_home runs it if the arm
+                    # stopped there). Only with the goal solved during the approach for the same hand tilt: nothing
+                    # is solved here (the lift waits for this). The pose is worked out here, the sim being free;
+                    # the thread only asks the planner
+                    if ahead.get("goal") is None or not tilt_kept(end, ahead["end"]):
+                        return
+                    T = model.fk(ahead["goal"])
+                    quat = take_out.Rotation.from_matrix(T[:3, :3]).as_quat()
+                    ahead.update(
+                        carry=planner.submit(self.arm.plan_to_pose, T[:3, 3], quat, end, hold=HOLD_LEVEL),
+                        carry_start=np.asarray(end, dtype=float),
+                    )
+
+                def tilt_kept(q, end):  # as _return_home decides whether the goal solved for `end` holds at q
+                    return model.fk(q)[2, :3] @ model.fk(end)[2, :3] > np.cos(np.radians(1))
+
+                home_shape = c["take_return_joints"]
+                c["during_approach"] = carry_goal
+                c["before_lift"] = carry_ahead
+            with _started("take-out", inside_dock):
+                result = take_out.run_take_out(self.arm, model, q0, cand, legs, c, ctx, log)
+            # the oven and its open door are still in the planner's world
+            if c["carry_home"]:
+                result["returned"] = self._return_home(
+                    model, c["take_return_joints"], c["take_exit_speed_scale"], ctx, log, ahead
+                )
         ctx.progress("done", 1.0)
         return {**result, "plan": summary}
 
@@ -1728,7 +1760,9 @@ class Capability(CapabilityEngine):
         take_out.near_home. The preset itself is refused from here: the hand's tilt at it is not this one. True if
         the arm got there. No such pose, or the planner refuses: the arm holds the container where the withdrawal
         left it and the take-out still stands. `ahead`: {end, goal} solved during the approach for the planned
-        withdrawal's end joints, used when the hand's tilt now is that one's (else solved again, ~2.5 s on the Orin)."""
+        withdrawal's end joints, used when the hand's tilt now is that one's (else solved again, ~2.5 s on the Orin);
+        and {carry, carry_start}: the carry to that goal asked from carry_start while the arm withdrew (a future), run
+        when the arm's joints are within take_out.REUSE_TOL_DEG of carry_start (else asked again from here)."""
         ctx.checkpoint()
         q = self.arm.raw_joints()
         if ahead and "goal" in ahead and model.fk(q)[2, :3] @ model.fk(ahead["end"])[2, :3] > np.cos(np.radians(1)):
@@ -1747,7 +1781,15 @@ class Capability(CapabilityEngine):
         )
         quat = take_out.Rotation.from_matrix(T[:3, :3]).as_quat()
         start = np.asarray(self.arm.raw_joints(), dtype=float)
-        plan = self.arm.plan_to_pose(T[:3, 3], quat, start, hold=HOLD_LEVEL)
+        asked = (ahead or {}).get("carry")
+        if (  # the joints as reported, not wrapped: the plan asked ahead starts where the arm is, as it reports it
+            asked is not None
+            and goal is ahead["goal"]
+            and float(np.max(np.abs(np.degrees(start - ahead["carry_start"])))) <= take_out.REUSE_TOL_DEG
+        ):
+            plan = asked.result()  # asked during the withdrawal from where the arm now stands, to this goal
+        else:
+            plan = self.arm.plan_to_pose(T[:3, 3], quat, start, hold=HOLD_LEVEL)
         if not plan.success:
             log(f"return skipped ({plan.message}) -- holding the container in place")
             return False
