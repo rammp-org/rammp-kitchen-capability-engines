@@ -490,19 +490,19 @@ class Capability(CapabilityEngine):
                     waiting(ui_text.RETRY_LABEL)
                     message = f"{ui_text.retry(str(error))} Press {ui_text.RETRY_LABEL} to try again."
                     retry = [{"button_id": "retry", "label": ui_text.RETRY_LABEL}]
-                    title = f"{ui_text.TITLE}: not done"
+                    title = ui_text.FAILED_TITLE
                     # RunUI.retry's question, with a wait under the orchestrator's 120 s
                     if ui.ask(message, retry, UI_PROMPT_TIMEOUT_S, title=title, style="warning") == "retry":
                         continue
                     raise  # no UI session, no answer in time
                 waiting("Done")
-                ui.error(ui_text.failure(str(error), ui_text.hand(run_ctx.step)))
+                ui.error(ui_text.failure(str(error), ui_text.hand(run_ctx.step)), title=ui_text.FAILED_TITLE)
                 raise
             except Exception as error:  # Cancelled, an arm error (e-stop, control taken), the detector, a bug
                 self.get_logger().error(f"{UI_GRAB}: {error!r}")
                 if not (ui.user_stopped or ctx.cancelled()):
                     waiting("Done")
-                    ui.error(ui_text.unexpected(error, ui_text.hand(run_ctx.step)))
+                    ui.error(ui_text.unexpected(error, ui_text.hand(run_ctx.step)), title=ui_text.FAILED_TITLE)
                 raise
             waiting("Done")
             if not result.get("raised", True):
@@ -762,9 +762,7 @@ class Capability(CapabilityEngine):
                     raise grasp.Abort(f"view: no view in the grabbing shape (cuRobo's: {was}) -- move the container")
                 if found[1] > np.radians(grasp.PRE_MAX_CHANGE_DEG):  # it swung through the table (2026-12-09)
                     log(f"view re-solved in the grabbing shape turns {np.degrees(found[1]):.0f} deg: refused")
-                    raise grasp.Abort(
-                        "view: the tupperware is too far for the arm to look at safely: move closer to it"
-                    )
+                    raise grasp.Abort("view: the container is too far for the arm to look at safely: move closer to it")
                 q_view = found[0]
                 joints = np.round(np.degrees(q_view)).astype(int).tolist()
                 log(f"view re-solved in the grabbing shape (cuRobo's: {was}): {joints}")
@@ -844,7 +842,7 @@ class Capability(CapabilityEngine):
         except floor.TooLow as e:
             self.get_logger().info(f"floor: {e}")
             raise grasp.Abort(
-                f"{step_}: the hand would go too low, into the table: move closer to the tupperware"
+                f"{step_}: the hand would go too low, into the table: move closer to the container"
             ) from e
 
     def _view(self, q_view, pos, quat, c, log, motion):

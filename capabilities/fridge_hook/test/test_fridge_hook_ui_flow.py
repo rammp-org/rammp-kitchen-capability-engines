@@ -524,7 +524,7 @@ def test_start_stopped_shows_the_start_failure_without_a_handle_warning():
     moving, failed = f.ctx.sent
     assert moving["buttons"] == [STOP]
     assert failed["title"] == "Couldn't move to the fridge"
-    assert failed["buttons"] == [DONE]
+    assert failed["buttons"] == [panels.OK]
     assert "holding the handle" not in failed["message"]
 
 
@@ -553,7 +553,7 @@ def test_the_close_fails_without_retry_if_the_door_does_not_seat():
     f.node._close_base.assert_called_once_with({"execute": True}, f.ctx)
     moving, failed = f.ctx.sent
     assert moving["buttons"] == [STOP]
-    assert failed["title"] == "Couldn't close the fridge" and failed["buttons"] == [DONE]
+    assert failed["title"] == "Couldn't close the fridge" and failed["buttons"] == [panels.OK]
     assert failed["style"] == "error"
 
 
@@ -577,7 +577,7 @@ def test_the_close_retries_a_refusal_only_before_the_chair_moves(drove):
         f.node._close_base.assert_called_once_with({"execute": True}, f.ctx)
         moving, failed = f.ctx.sent
         assert moving["buttons"] == [STOP]
-        assert failed["buttons"] == [DONE]
+        assert failed["buttons"] == [panels.OK]
         assert "wheelchair has already moved" in failed["message"]
     else:
         assert f.press("close_door") == result
@@ -595,7 +595,7 @@ def test_a_failure_that_may_hold_the_handle_is_not_retried():
         f.press("open_door")
     assert raised.value is error and f.calls == [START_CALL, OPEN_CALL]
     failed = f.ctx.sent[-1]
-    assert failed["title"] == "Couldn't open the fridge" and failed["buttons"] == [DONE]
+    assert failed["title"] == "Couldn't open the fridge" and failed["buttons"] == [panels.OK]
     assert failed["message"].startswith("The arm stopped.")
     assert "still be holding the handle" in failed["message"] and "secure the door" in failed["message"]
 
@@ -617,7 +617,7 @@ def test_execution_off_says_so_and_runs_nothing():
         f.press("open_door")
     assert raised.value.error_code == "execution_disabled" and raised.value.recoverable and f.calls == []
     assert len(f.ctx.sent) == 1
-    assert "Arm motion is turned off" in f.ctx.sent[-1]["message"] and f.ctx.sent[-1]["buttons"] == [DONE]
+    assert "Arm motion is turned off" in f.ctx.sent[-1]["message"] and f.ctx.sent[-1]["buttons"] == [panels.OK]
     assert "holding the handle" not in f.ctx.sent[-1]["message"]  # nothing moved
 
 
@@ -747,7 +747,7 @@ def test_a_gripper_that_cant_be_read_stops_the_close_before_anything_moves():
         f.press("close_door")
     assert raised.value.error_code == "gripper_state_unavailable" and raised.value.recoverable
     assert f.calls == [] and not f.node._close_base.called
-    assert f.ctx.sent[-1]["title"] == "Couldn't close the fridge" and f.ctx.sent[-1]["buttons"] == [DONE]
+    assert f.ctx.sent[-1]["title"] == "Couldn't close the fridge" and f.ctx.sent[-1]["buttons"] == [panels.OK]
 
 
 def test_a_cancel_while_the_gripper_is_read_ends_the_close_cancelled():
@@ -857,7 +857,7 @@ def test_commissioning_refuses_the_close_button():
         f.press("close_door")
     assert raised.value.error_code == "commissioning_open_only" and raised.value.recoverable
     assert f.calls == []  # nothing planned or moved
-    assert "commissioning mode" in f.ctx.sent[-1]["message"] and f.ctx.sent[-1]["buttons"] == [DONE]
+    assert "commissioning mode" in f.ctx.sent[-1]["message"] and f.ctx.sent[-1]["buttons"] == [panels.OK]
 
 
 def test_commissioning_still_runs_the_stepped_open_button():

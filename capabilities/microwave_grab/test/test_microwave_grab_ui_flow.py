@@ -349,7 +349,7 @@ def test_stopped_failure_is_reported_never_retried(scope, ui_id, message, says):
     assert last["title"].endswith(": failed")
     assert unwrap(last["message"]).startswith(says)
     assert "STOPPED" not in last["message"]
-    assert last["buttons"] == [{"button_id": "done", "label": "Done"}]
+    assert last["buttons"] == [panels.OK]
 
 
 def test_unrecoverable_or_unexpected_errors_are_reported_without_retry(scope):

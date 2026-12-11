@@ -54,7 +54,7 @@ HOLDS = " -- the arm holds where it is"
             "push-open: 'over the door' stopped (swing: STOPPED (-11 halted: unexpected contact)) -- the arm holds "
             "where it is.",
             "unexpected push or pull",
-            "fault",
+            "reset it",
         ),
     ],
 )

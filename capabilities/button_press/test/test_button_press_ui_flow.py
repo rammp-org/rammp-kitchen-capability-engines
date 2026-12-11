@@ -305,7 +305,7 @@ def test_a_failure_at_the_panel_is_shown_and_never_retried(phase):
     assert error.value.error_code == f"{phase}_failed" and not error.value.recoverable
     assert len(node._press.calls) == 1
     last = ctx.sent[-1]
-    assert last["title"] == "Press Defrost: failed" and last["buttons"] == [panels.DONE]
+    assert last["title"] == "Press Defrost: failed" and last["buttons"] == [panels.OK]
     assert ui_text.AT_PANEL_STATE in last["message"] and last["message"].endswith(ui_text.AT_PANEL_TODO)
     assert not any(b["button_id"] == "retry" for p in ctx.sent for b in p["buttons"])
 
@@ -489,7 +489,7 @@ def test_execution_disabled_refuses_on_the_panel_and_never_runs():
     (refusal,) = ctx.sent  # no count asked
     assert refusal["title"] == "Press Start: not started" and refusal["message"] == ui_text.DISABLED
     assert "allow_execute" in str(error.value)  # the goal's own error keeps the log's words
-    assert refusal["buttons"] == [panels.DONE]
+    assert refusal["buttons"] == [panels.OK]
 
 
 def test_standalone_without_a_ui_session_uses_the_presses_param_and_waits_for_nothing():

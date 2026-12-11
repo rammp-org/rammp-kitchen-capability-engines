@@ -40,7 +40,7 @@ def test_home_leaves_the_gripper_alone():
 
 def test_a_failed_home_fails():
     arm = Arm(home=False)
-    with pytest.raises(HomeFailed, match="why") as error:
+    with pytest.raises(HomeFailed, match="Why") as error:
         go_home(arm, 0.2)
     assert error.value.code == "home_failed" and len(arm.calls) == 1
 
@@ -68,7 +68,7 @@ def test_closing_on_something_is_not_a_failure():
 
 @pytest.mark.parametrize("act", [open_gripper, close_gripper])
 def test_a_refused_gripper_fails(act):
-    with pytest.raises(HomeFailed, match="why"):
+    with pytest.raises(HomeFailed, match="Why"):
         act(Arm(grip=False))
 
 

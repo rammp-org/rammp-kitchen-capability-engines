@@ -275,7 +275,7 @@ def _auto_retract_on_reverse(arm, cfg, ctx, log, odom, anchor, retract_m, timeou
             log(f"auto-retract timed out after {timeout_s:g} s ({backed * 100:.1f} cm backed)")
             return {"retracted": False, "retract_skipped": "timeout", "backed_m": round(backed, 3)}
         cm = _remaining_cm(remaining, retract_m)
-        show(f"Tupperware placed. Pull the joystick back {cm} cm — the arm will retract automatically.")
+        show(f"The container is down. Drive straight back, slowly: {cm} cm to go. Then the arm goes home by itself.")
         if last_beat is None or cm != last_cm or now - last_beat >= PROGRESS_S:
             last_beat, last_cm = now, cm
             furthest = max(furthest, float(np.clip(backed / retract_m, 0.0, 1.0)))
@@ -289,7 +289,7 @@ def _auto_retract_on_reverse(arm, cfg, ctx, log, odom, anchor, retract_m, timeou
 
     ctx.checkpoint()
     ctx.progress("retract", RETRACT_PCT, f"retracting arm to '{HOME_PRESET}'", pausable=False)
-    show("Clear of the microwave. Retracting the arm home.")
+    show("Clear of the microwave. The arm is going home.")
     speed = float(cfg.get("take_exit_speed_scale", cfg["take_approach_speed_scale"]))
     if not arm.go_to_preset(HOME_PRESET, speed_scale=speed):
         why = getattr(arm, "last_error", "") or f"go_to_preset '{HOME_PRESET}' failed"

@@ -21,13 +21,12 @@ RULES = (
     (
         r"unexpected contact|CONTACT_STOP",
         "The arm felt an unexpected push or pull and stopped to be safe.",
-        "Check that nothing is blocking or holding the arm. The arm's fault has to be cleared before it can move "
-        "again.",
+        "Check that nothing is touching the arm, then ask the operator to reset it.",
     ),
     (
         r"START_STATE|start is inside an obstacle|start .{0,30}in collision",
-        "The arm is starting from a position the planner sees as touching something.",
-        "Move the arm a little clear (teleop), then try again.",
+        "The arm is too close to something to start.",
+        "Ask the operator to move it a little, then try again.",
     ),
     (
         r"IK_FAIL|no collision-free joint solution",
@@ -36,30 +35,35 @@ RULES = (
     ),
     (
         r"VALIDATION_FAILED|velocity [\d.]+ > limit",
-        "The planned motion was too fast for the arm's limits, so it wasn't run.",
-        "Try again: a new plan is usually different.",
+        "The move would have been too fast, so the arm didn't start it.",
+        "Try again.",
     ),
     (
         r"MotionGenStatus|PLANNING_FAILED|collision-free path|found no plan|no plan\b|could not plan|didn't plan|"
         r"does ?n[o']t plan",
-        "The planner couldn't find a safe path for the arm.",
-        None,
+        "The arm can't find a safe way to move.",
+        "Try again, or move the wheelchair a little.",
     ),
     (
         r"path.?tolerance|tracking error|off (its|the) path",
-        "The arm fell too far behind its planned path and stopped.",
-        "Check that nothing is holding the arm back, then try again.",
+        "The arm couldn't keep up with its planned move, so it stopped.",
+        "Check that nothing is holding it back, then try again.",
     ),
     (
         r"goal REJECTED|rejected the goal|not authorized|another (client|program) (owns|has)",
-        "The arm driver didn't accept the motion.",
-        "Check that no other program is controlling the arm and that it has no fault, then try again.",
+        "The arm wasn't ready to move.",
+        "Ask the operator to check it, then try again.",
     ),
     (
         r"does not answer|did not answer|didn't answer|no .{0,40}action server|is the arm driver up|no result in|"
         r"timed out|not available|no /\S+ in [\d.]+ s",
-        "Part of the robot's software didn't respond.",
-        "Check that the arm driver, planner and cameras are running, then try again.",
+        "Part of the robot didn't respond.",
+        "Ask the operator to check it, then try again.",
+    ),
+    (  # last: a bug, named by its exception
+        r"^\w*(Error|Exception)\b",
+        "Something went wrong in the robot's software.",
+        "Ask the operator for help.",
     ),
 )
 

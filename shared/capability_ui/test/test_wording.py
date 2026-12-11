@@ -12,17 +12,20 @@ from capability_ui import wording as X
         ("off the handle + round the door + push-open: STOPPED (HALTED halted: emergency stop)", "emergency stop"),
         ("swing: STOPPED (-11 halted: unexpected contact)", "unexpected push or pull"),
         ("plan_to_pose: MotionGenStatus.IK_FAIL: no collision-free joint solution AT the goal", "can't reach"),
-        ("MotionGenStatus.INVALID_START_STATE_WORLD_COLLISION", "starting from a position"),
+        ("MotionGenStatus.INVALID_START_STATE_WORLD_COLLISION", "too close to something to start"),
         (
             "blend: LIBRARY_VALIDATION_FAILED: plan rejected by post-validation: "
             "arm_joint_5 velocity 1.709 > limit 1.222",
             "too fast",
         ),
-        ("cuRobo found no collision-free path to the fridge start pose: MotionGenStatus.TRAJOPT_FAIL", "safe path"),
+        (
+            "cuRobo found no collision-free path to the fridge start pose: MotionGenStatus.TRAJOPT_FAIL",
+            "safe way to move",
+        ),
         ("/set_contact_thresholds does not answer", "didn't respond"),
         ("no /joint_states in 2 s -- is the arm driver up?", "didn't respond"),
-        ("approach: goal REJECTED -- nothing moved", "didn't accept"),
-        ("take-out home failed: PLANNING_FAILED", "safe path"),
+        ("approach: goal REJECTED -- nothing moved", "wasn't ready to move"),
+        ("take-out home failed: PLANNING_FAILED", "safe way to move"),
     ],
 )
 def test_the_drivers_and_the_planners_failures_in_plain_words(raw, words):

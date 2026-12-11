@@ -28,6 +28,7 @@ from fridge_peering_mode import food_pick, ui_flow, ui_text  # noqa: E402
 NODE = ROOT / "capabilities/fridge_peering_mode/fridge_peering_mode/node.py"
 STOP = {"button_id": "stop", "label": "Stop"}
 DONE = {"button_id": "done", "label": "Done"}
+OK = {**DONE, "label": "OK"}  # on a failure
 
 
 class Cancelled(Exception):
@@ -85,7 +86,7 @@ class FakeCtx:
 
     def update_user_panel(self, panel_json=None, objects=None, selected_instance_id=None):
         self.sent.append((panel_json, objects))
-        if DONE in panel_json.get("buttons", []):
+        if any(b["button_id"] == "done" for b in panel_json.get("buttons", [])):
             self.tap("done")
         return self.session
 
@@ -261,7 +262,7 @@ def test_one_look_ends_by_itself_before_the_orchestrator_timeout():
 
     def record(send):
         def wrapped(panel_json=None, **kwargs):
-            if DONE in panel_json.get("buttons", []):
+            if any(b["button_id"] == "done" for b in panel_json.get("buttons", [])):
                 progress_before_notice.append(ctx.phases[-1:])
             return send(panel_json=panel_json, **kwargs)
 
@@ -305,7 +306,7 @@ def test_disabled_refuses_before_anything_runs():
     engine.execute.assert_not_called()
     (panel,) = ctx.panels
     assert panel["title"].endswith(": not started")
-    assert panel["buttons"] == [DONE]
+    assert panel["buttons"] == [OK]
 
 
 def test_standalone_runs_without_waiting():
@@ -501,7 +502,7 @@ def test_the_stopped_notice_follows_a_progress():
     send = ctx.update_user_panel
 
     def record(panel_json=None, **kwargs):
-        if DONE in panel_json.get("buttons", []):
+        if any(b["button_id"] == "done" for b in panel_json.get("buttons", [])):
             progress_before_notice.append(ctx.phases[-1:])
         return send(panel_json=panel_json, **kwargs)
 
@@ -567,7 +568,7 @@ def test_failure_says_what_happened_in_plain_words(error, says):
         ui_flow.run(make(ctx, run), "look_in_fridge", ctx)
     last = ctx.panels[-1]
     assert last["title"].endswith(": failed")
-    assert last["buttons"] == [DONE]
+    assert last["buttons"] == [OK]
     assert says in unwrap(last["message"])
     assert "TF" not in unwrap(last["message"])
     assert "_" not in unwrap(last["message"])  # no parameter or frame names

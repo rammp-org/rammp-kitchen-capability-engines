@@ -708,7 +708,7 @@ def tap_xy(view, box, event, size=OUT_SIZE):
         tu, tv = (float(c) for c in event["tap_point"])
         wi, hi = (float(c) for c in event["image_size"])
     except (KeyError, TypeError, ValueError):
-        return None, "the tap came without a point on the picture"
+        return None, "that tap didn't register"
     stream = event.get("stream_id", OVERLAY_STREAM)
     if stream == OVERLAY_STREAM:
         u0, v0, u1, v1 = box
@@ -716,7 +716,7 @@ def tap_xy(view, box, event, size=OUT_SIZE):
     elif stream == SCENE_STREAM:
         u, v = tu / wi * view.size[0], tv / hi * view.size[1]
     else:
-        return None, f"a tap on {stream!r}, which the picker doesn't read: tap the table's picture"
+        return None, "the robot can't use a tap on that picture"
     x, y, s = _on_plane(view, np.array([u]), np.array([v]))
     if not np.isfinite(s[0]):
         return None, "that tap isn't on the table"

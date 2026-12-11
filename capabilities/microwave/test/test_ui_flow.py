@@ -19,7 +19,7 @@ NODE = ROOT / "capabilities/microwave/microwave/node.py"
 sys.path.insert(0, str(ROOT / "shared/capability_ui"))
 
 from capability_ui import panels  # noqa: E402
-from capability_ui.panels import DONE, PROMPT_TIMEOUT_S, STOP, STOPPED_MESSAGE, RunUI  # noqa: E402
+from capability_ui.panels import DONE, OK, PROMPT_TIMEOUT_S, STOP, STOPPED_MESSAGE, RunUI  # noqa: E402
 
 
 def load(path, names, methods=None, **scope):
@@ -324,7 +324,7 @@ def test_holding_the_handle_is_reported_and_never_retried(flow):
     assert last["title"] == "Open microwave: failed"
     assert "still holding the handle" in last["message"] and "open the gripper" in last["message"]
     assert "stopped before the door was open" in last["message"]
-    assert last["buttons"] == [DONE]
+    assert last["buttons"] == [OK]
 
 
 def test_unrecoverable_failure_is_reported_without_retry(flow):
@@ -362,7 +362,7 @@ def test_execution_disabled_never_moves(flow):
     node.execute.assert_not_called()
     assert ctx.sent[-1]["title"] == "Close microwave: not started"
     assert "arm motion off" in ctx.sent[-1]["message"] and "allow_execute" not in ctx.sent[-1]["message"]
-    assert ctx.sent[-1]["buttons"] == [DONE]
+    assert ctx.sent[-1]["buttons"] == [OK]
 
 
 def test_no_ui_session_returns_the_recoverable_error(flow):
@@ -455,7 +455,7 @@ def test_an_arm_error_that_isnt_an_engine_error_is_shown_then_raised(flow):
     with pytest.raises(EStopped):
         node._ui_run("close_door", ctx)
     last = ctx.sent[-1]
-    assert last["title"] == "Close microwave: failed" and last["buttons"] == [DONE]
+    assert last["title"] == "Close microwave: failed" and last["buttons"] == [OK]
     assert "Release the emergency stop" in last["message"].replace(f"</>\n<{panels.UI_TEXT_STYLE}>", " ")
 
 

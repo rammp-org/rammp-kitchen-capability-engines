@@ -18,7 +18,7 @@ Put the tupperware the gripper is already holding (after `grab_container`) into 
 
 ## The driver drives it in: `drive_in.py`
 
-No camera, and no model of the microwave. One button on a microwave tap, **Manual Place in Microwave**:
+No camera, and no model of the microwave. One button on a microwave tap, **Place in Microwave**:
 
 1. **Path is clear?** The user taps Path is clear (or Stop: nothing moves).
 1. `get_ready`: cuRobo takes the arm to `drive_in_joints`, the held container out in front of the chair at the height it
@@ -229,9 +229,9 @@ view of the container and enough locally consistent depth samples inside its mas
 The UI is offered two one-press actions, each running a whole action with fixed params (details in
 [docs/interface.md](docs/interface.md), "Orchestrator interface"):
 
-- `retrieve`, **Grab Tupperware** (on a tap of the tupperware, class `food_container` or `food container`):
+- `retrieve`, **Grab Container from Microwave** (on a tap of the tupperware, class `food_container` or `food container`):
   `take_out` from `take_home_joints`, executing;
-- `manual_place_in_microwave`, **Manual Place in Microwave** (on a microwave tap): asks Path is clear, `get_ready`,
+- `manual_place_in_microwave`, **Place in Microwave** (on a microwave tap): asks Path is clear, `get_ready`,
   waits for the user to drive in and tap Place, then `set_down`; each executing.
 
 A fridge tap offers nothing from this capability. `take_out` with `"site": "fridge"` (the fridge's viewing pose,
@@ -264,7 +264,7 @@ replace the counter launch with:
 ros2 launch microwave_place microwave_place.launch.py mock:=true state_dir:="$HOME/.microwave_place"
 ```
 
-Select **food_container_1 → Grab Tupperware** in Unreal. Mock mode
+Select **food_container_1 → Grab Container from Microwave** in Unreal. Mock mode
 shows completion without planning or moving the arm; it does not simulate HOME
 planning failure. Real retrieval requires the arm driver, cuRobo, wrist camera,
 TF and SAM3 stack in addition to these four demo terminals.

@@ -505,8 +505,9 @@ class _PanelContext:
     (ui.progress_panel). Everything else is ctx's own. `panel` False (standalone: no orchestrator,
     so no session token) skips the panel altogether instead of a logged no-op on every call."""
 
-    def __init__(self, ctx, action_id, panel=True):
+    def __init__(self, ctx, action_id, panel=True, item="container"):
         self._ctx, self._action_id, self._panel = ctx, action_id, panel
+        self._item = item  # what is placed, in the panels' words
         self.bag = None  # the run's RunBag while it records: each phase goes in it too
         self.ui_run = None  # place_here: its RunUI, which shows each phase with Stop
         self.phase = None  # the last phase reported
@@ -517,6 +518,8 @@ class _PanelContext:
         return getattr(self._ctx, name)
 
     def update_user_panel(self, **kwargs):
+        if isinstance(kwargs.get("panel_json"), dict):
+            kwargs["panel_json"] = ui.about(self._item, kwargs["panel_json"])
         return self._ctx.update_user_panel(**kwargs) if self._panel else False
 
     def progress(self, phase, pct, message="", pausable=False):
@@ -536,6 +539,7 @@ class _PanelContext:
 class Capability(CapabilityEngine):
     ENGINE_ID = "place_container"  # a subclass that places something else is its own engine
     display_name = "Place container"
+    ITEM = "container"  # what it places, as the panels say it
     # The UI offers this engine's actions when the user taps a table (perception's class name)
     perception_classes = ["table"]
     required_resources = ["arm", "gripper"]
@@ -609,7 +613,7 @@ class Capability(CapabilityEngine):
         a Done notice. A refusal before anything moved goes back to the picker with the reason; a failure after
         the arm moved ("STOPPED ...") is shown and ends the action; Stop shows what was left where. Goal params
         x, y, table_z (all three) skip the picker (driving it by CLI)."""
-        pctx = _PanelContext(ctx, "place_here", panel=self.orchestrated)
+        pctx = _PanelContext(ctx, "place_here", panel=self.orchestrated, item=self.ITEM)
         run_ui = RunUI(pctx, self._panel_title(), cancel=lambda: cancel_own_run(self), logger=self.get_logger())
         pctx.ui_run = run_ui
         if not self.mock and not self.cfg["allow_execute"]:
@@ -643,11 +647,11 @@ class Capability(CapabilityEngine):
                     self.get_logger().warning(f"place_here: {e} -- back to the spot picker")
                     note = ui.retry_note(str(e))
                     continue
-                run_ui.error(ui.failure_message("place_here", str(e)))
+                run_ui.error(ui.failure_message("place_here", str(e)), title=ui.FAILED_TITLES["place_here"])
                 raise
             except Exception:  # a bug: still say so on the UI, then let the engine report it
                 if not run_ui.user_stopped:
-                    run_ui.error(ui.bug_message("place_here"))
+                    run_ui.error(ui.bug_message("place_here"), title=ui.FAILED_TITLES["place_here"])
                 raise
         run_ui.done(ui.placed_message(result.get("not_back"), result.get("not_home")), mock=self.mock)
         return result
@@ -899,7 +903,7 @@ class Capability(CapabilityEngine):
             pmap = self._place_map()
         except place_map.UNREADABLE as e:
             msg = f"the place map {self._map_name()!r} can't be read ({e}) -- nothing moved"
-            run_ui.error(ui.failure_message("place_here", msg))
+            run_ui.error(ui.failure_message("place_here", msg), title=ui.FAILED_TITLES["place_here"])
             raise EngineError("refused", msg, recoverable=True) from e
         off = pmap.start_off_deg(self.arm.raw_joints())
         log.info(

@@ -49,8 +49,9 @@ class _AtPhase:
 
 class PlaceMug(Capability):
     ENGINE_ID = "place_mug"
-    display_name = "Place mug"
-    actions = [Action("place_mug", "Place Mug")]
+    display_name = "Place drink"
+    ITEM = "drink"
+    actions = [Action("place_mug", "Place Drink on Table")]
 
     def __init__(self, **node_kwargs):
         super().__init__(**node_kwargs)
@@ -83,9 +84,6 @@ class PlaceMug(Capability):
         )
 
     # -- the picker ---------------------------------------------------------------------------------
-
-    def _panel_title(self):
-        return "Placing the drink"
 
     def _map_name(self):
         return str(self.mug["mug_map"] or "")
@@ -162,7 +160,7 @@ class PlaceMug(Capability):
             return
         self._ready()
         ctx.checkpoint()
-        ctx.progress("level", 0.0, "Leveling the drink first.", pausable=False)
+        ctx.progress("level", 0.0, "Leveling the drink first. The arm is moving.", pausable=False)
         res = self.arm.execute_joint_trajectory(
             rammp_arm.JOINTS, list(zip(*samples, strict=True)), path_tolerance=rammp_arm.PATH_TOL_RAD
         )
@@ -196,7 +194,10 @@ class PlaceMug(Capability):
             self._map_spot, self._hand_first = k, str(pmap.hand[k])
             self._map_route = tuple(tuple(float(c) for c in p) for p in pmap.route(k))
             ctx.progress(
-                "nearest", 0.0, f"That spot doesn't work. Trying a clear one {off * 100:.0f} cm away.", pausable=False
+                "nearest",
+                0.0,
+                f"The arm can't place it there. Trying a clear spot {off * 100:.0f} cm away.",
+                pausable=False,
             )
             log(f"the spot doesn't plan: trying x={at[0]:.3f} y={at[1]:.3f}, {off * 100:.0f} cm from it")
             try:

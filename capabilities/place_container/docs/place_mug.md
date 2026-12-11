@@ -1,4 +1,4 @@
-# Place Mug: interface
+# Place Drink on Table: interface
 
 **Tier:** experimental
 

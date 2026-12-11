@@ -9,35 +9,32 @@ import re
 
 from capability_ui import wording as W
 
-TITLE = "Grab from table"
+TITLE = "Grab container from table"
 # The button on a tupperware tap: it picks it up off the table, by its brim (grab_container's ring detector).
-LABEL = "Grab from Table"
+LABEL = "Grab Container from Table"
+FAILED_TITLE = "Couldn't grab the container"
 RETRY_LABEL = "Grab"
-MOVING = "Grabbing the tupperware from the table by its brim: the arm is moving."
+MOVING = "Grabbing the container. The arm is moving. Press Stop to stop it."
 # grab doesn't check the grip after closing (grasp.grab: "confirm by eye"), so Done doesn't claim one
-DONE = (
-    "The gripper closed on the tupperware's brim, lifted it and brought it back to the start position. Check by eye "
-    "that it is holding it."
-)
-DONE_NOT_RAISED = "The gripper closed on the tupperware's brim, but the lift didn't run. Check the grip by eye."
+DONE = "Done. Check that the gripper is holding the container."
+DONE_NOT_RAISED = "The gripper closed, but the arm didn't lift. Check that it is holding the container."
 DONE_NOT_RETURNED = (
-    "The gripper closed on the tupperware's brim and lifted it, but the arm couldn't bring it back to the start "
-    "position: it is holding it where it lifted it. Check the grip by eye."
+    "The gripper closed and lifted, but the arm couldn't get home. Check that it is holding the container."
 )
 
 # (phase as execute() reports it, gripper closing?) -> the progress panel's words and bar (%). `grasp` is reported
 # twice: opening (10 %) and closing (70 %).
 PHASES = {
-    "home": ("Moving to the start position. The arm is moving.", 0.0),
-    "locate": ("Finding the tupperware with the scene camera.", 2.0),
-    "route": ("Checking a safe way for the arm to reach the tupperware.", 3.0),
-    "view": ("Moving the wrist camera above the tupperware. The arm is moving.", 5.0),
-    "detect": ("Finding the tupperware's brim with the wrist camera.", 8.0),
+    "home": ("Moving the arm home first.", 0.0),
+    "locate": ("Looking for the container.", 2.0),
+    "route": ("Checking the way to the container.", 3.0),
+    "view": ("Moving the arm above the container.", 5.0),
+    "detect": ("Looking at the container's rim.", 8.0),
     "open": ("Opening the gripper.", 10.0),
-    "approach": ("Reaching in to the brim. The arm is moving.", 30.0),
-    "close": ("Closing the gripper on the brim.", 70.0),
-    "raise": ("Lifting the tupperware a little. The arm is moving.", 85.0),
-    "return": ("Bringing the tupperware back to the start position. The arm is moving.", 95.0),
+    "approach": ("Reaching for the rim. The arm is moving.", 30.0),
+    "close": ("Closing the gripper on the rim.", 70.0),
+    "raise": ("Lifting the container. The arm is moving.", 85.0),
+    "return": ("Bringing the container home. The arm is moving.", 95.0),
 }
 
 
@@ -56,13 +53,13 @@ def progress(phase, pct=0.0, message=""):
 def hand(step_):
     """What the hand holds after a stop or failure in `step_` (step(): the run's last progress report)."""
     notes = {
-        "open": "The hand is above the tupperware; nothing is held.",
-        "approach": "The open hand is at or near the tupperware's brim; nothing is held.",
-        "close": "The gripper was closing on the brim: it may be holding the tupperware.",
-        "raise": "The gripper is closed on the brim: check by eye that it is holding the tupperware.",
-        "return": "The gripper is closed on the brim, on the way back: check by eye that it is holding the tupperware.",
+        "open": "The gripper is open above the container. It isn't holding anything.",
+        "approach": "The gripper is open near the rim. It isn't holding anything.",
+        "close": "The gripper was closing. It may be holding the container.",
+        "raise": "The gripper is closed on the rim. Check that it is holding the container.",
+        "return": "The gripper is closed and the arm was going home. Check that it is holding the container.",
     }
-    return notes.get(step_, "Nothing has been grasped.")
+    return notes.get(step_, "Nothing was picked up.")
 
 
 def _lower(text):
@@ -87,103 +84,127 @@ def reason(raw):
     rules = (
         (
             r"^home: (.*)",
-            lambda m: (f"The arm couldn't get to its start position: {why(m[1])}", todo(m[1])),
+            lambda m: (f"The arm couldn't get home: {why(m[1])}", todo(m[1])),
         ),
         (
             r"no /perception/object_detections",
             lambda m: (
-                "The scene camera's object detector isn't sending anything.",
-                "Check that the scene camera and its detector are running.",
+                "The wheelchair camera isn't finding objects.",
+                "Ask the operator to check it.",
             ),
         ),
         (
             r"no '[^']*' >= [\d.]+ in the scene camera",
             lambda m: (
-                "The scene camera can't see the tupperware.",
-                "Make sure the tupperware is in the scene camera's view, nothing in front of it.",
+                "The wheelchair camera can't see the container.",
+                "Make sure nothing is in front of it.",
             ),
         ),
         (
             r"no scene camera colour \+ depth",
-            lambda m: ("The scene camera isn't sending images.", "Check that the scene camera is running."),
+            lambda m: ("The wheelchair camera isn't sending images.", "Ask the operator to check it."),
         ),
         (
             r"(\d+) mask pixels with depth",
             lambda m: (
-                "The scene camera can't measure how far away the tupperware is.",
-                "Make sure the tupperware is in the scene camera's view, nothing in front of it.",
+                "The wheelchair camera can't see the container clearly.",
+                "Make sure nothing is in front of it.",
             ),
         ),
         (
             r"^No clear grab route at ([\d.]+) m from the arm mount",
             lambda m: (
-                f"The arm stayed at home because it found no safe way to reach the tupperware {m[1]} m away.",
-                "Move the wheelchair or the tupperware so it sits comfortably in front of the arm, then try again.",
+                "The arm can't find a safe way to the container, so it stayed home.",
+                "Move the wheelchair or the container so it is right in front of the arm, then try again.",
             ),
         ),
         (
             r"no /perception/table_clear",
             lambda m: (
-                "The map of what's free on the table isn't coming, so the arm can't choose a way in.",
-                "Check that the object tracker is running, or ask for help.",
+                "The robot can't tell what is on the table.",
+                "Ask the operator to check the camera.",
             ),
         ),
         (
             r"shows no clear table round the container",
             lambda m: (
-                "The camera can't see clear table around the tupperware.",
-                "Make sure the tupperware stands on the table, in the scene camera's view.",
+                "The camera can't see clear table around the container.",
+                "Make sure the container stands on the table, in the wheelchair camera's view.",
             ),
         ),
         (
             r"no clear approach on the table",
             lambda m: (
-                "Things on the table, or its edge, block every way for the hand to reach the tupperware's brim.",
-                "Move what is next to the tupperware, or move it toward the middle of the table.",
+                "Something on the table is in the way, or the container is too near the edge.",
+                "Move what is next to the container, or move it toward the middle of the table.",
             ),
         ),
         (
             r"route check: driver tool pose disagrees",
             lambda m: (
-                "The arm's position doesn't match its model, so the way in can't be checked.",
-                "Ask for help: the arm driver may need a restart.",
+                "The robot isn't sure where its arm is, so it didn't reach in.",
+                "Ask the operator for help.",
             ),
         ),
         (
             r"detected brim route refused at the view",
             lambda m: (
-                "From above the tupperware, the arm found no safe way in to the brim it saw.",
-                "Move the tupperware a little toward the middle of the table, then try again.",
+                "The arm can't find a safe way to the rim.",
+                "Move the container a little toward the middle of the table, then try again.",
             ),
         ),
         (
             r"^view: (.*)",
             lambda m: (
-                f"The arm couldn't move the wrist camera above the tupperware: {why(m[1])}",
-                todo(m[1]) or "Move the wheelchair so the tupperware is within reach.",
+                f"The arm couldn't get above the container: {why(m[1])}",
+                todo(m[1]) or "Move the wheelchair so the container is within reach.",
             ),
         ),
         (
             r"no camera_info|tf \S+ <- .* unavailable",
-            lambda m: ("The wrist camera isn't sending usable images.", "Check that the wrist camera is running."),
+            lambda m: ("The arm camera isn't sending images.", "Ask the operator to check it."),
         ),
         (
             r"ring not seen stably \((\d+)/(\d+) good frames",
             lambda m: (
-                f"The wrist camera couldn't find the tupperware's brim steadily ({m[1]} of {m[2]} frames).",
-                "Make sure the tupperware's brim is in view of the wrist camera, with nothing on top of it.",
+                "The arm camera couldn't see the container's rim clearly.",
+                "Make sure nothing is on top of it.",
             ),
         ),
         (
             r"frames disagree by (\d+) mm",
             lambda m: (
-                f"The wrist camera's views of the brim disagreed by {m[1]} mm, so the hand didn't reach in.",
-                "Keep the tupperware still.",
+                "The arm camera couldn't get a steady look at the rim.",
+                "Keep the container still.",
             ),
         ),
         (
+            r"can't reach the brim this close",
+            lambda m: (
+                "The arm can't reach the rim this close.",
+                "Move the container further away, then try again.",
+            ),
+        ),
+        (
+            r"no safe way to the brim from here",
+            lambda m: ("The arm can't find a safe way to the rim.", "Move the container a little, then try again."),
+        ),
+        (
+            r"force [\d.]+ N off its start",
+            lambda m: ("The arm felt something in its way and stopped.", "Check what it is touching."),
+        ),
+        (r"line-up: not lined up", lambda m: ("Lining up took too long.", "Try again.")),
+        (
+            r"line-up: no scene camera",
+            lambda m: ("The wheelchair camera isn't sending images.", "Ask the operator to check it."),
+        ),
+        (
+            r"line-up: (no TF|the place's spot needs odom|no odometry)",
+            lambda m: ("The robot can't tell where the wheelchair is.", "Ask the operator for help."),
+        ),
+        (
             r"^approach: (.*)",
-            lambda m: (f"The arm stopped on its way in to the brim: {why(m[1])}", todo(m[1])),
+            lambda m: (f"The arm stopped on its way to the rim: {why(m[1])}", todo(m[1])),
         ),
     )
     for pattern, make in rules:
@@ -202,7 +223,7 @@ def failure(raw, hand_note=""):
 def retry(raw):
     """The retry panel's message (RunUI.retry adds "Press <label> to try again.")."""
     what, todo = reason(raw)
-    return W.failure_text(what, "The arm is holding still. Nothing has been grasped", todo)
+    return W.failure_text(what, "The arm is holding still. Nothing was picked up", todo)
 
 
 def unexpected(error, hand_note=""):
@@ -212,7 +233,4 @@ def unexpected(error, hand_note=""):
 
 
 def disabled():
-    return (
-        f"{TITLE} is turned off: this robot's grab_container capability was started with arm motion off. An "
-        "operator has to restart it with arm motion on, for a supervised run."
-    )
+    return f"{TITLE} is turned off on this robot. Ask the operator to turn it on."
