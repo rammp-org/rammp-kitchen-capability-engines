@@ -407,19 +407,38 @@ def test_where_the_seat_found_the_shut_door(off, found):
     assert cd.door_found_m(tool, df, backed, near) == pytest.approx(found, abs=1e-9)
 
 
-def test_the_way_home_puts_the_shut_door_where_the_seat_found_it():
-    """12-11: the world state's microwave 3 cm in front of the real one took the empty hand's start (BACK_OFF_M off
-    the real door) into the padded model; cuRobo refused the way home (twin: INVALID_START_STATE_WORLD_COLLISION)."""
-    sent = []
-    arm = SimpleNamespace(
-        set_obstacles=lambda boxes, **kw: sent.append(boxes) or (True, ""), go_to_preset=lambda *a, **kw: True
-    )
+@pytest.mark.parametrize(
+    ("found", "first_error", "plans"),
+    [
+        (-0.03, "PLANNING_FAILED MotionGenStatus.INVALID_START_STATE_WORLD_COLLISION: the start collides", 2),
+        (-0.03, "PLANNING_FAILED MotionGenStatus.IK_FAIL", 1),  # not the start: not asked again
+        (0.02, "PLANNING_FAILED MotionGenStatus.INVALID_START_STATE_WORLD_COLLISION: the start collides", 1),
+        (0.0, "PLANNING_FAILED MotionGenStatus.INVALID_START_STATE_WORLD_COLLISION: the start collides", 1),
+    ],
+)
+def test_a_start_in_the_modelled_door_is_planned_again_with_the_door_where_the_seat_found_it(found, first_error, plans):
+    """The back-off ends BACK_OFF_M off the real door: the world state's microwave 3 cm in front of it took the
+    empty hand's start into the padded model (cuRobo, twin back-offs: INVALID_START_STATE_WORLD_COLLISION). Then the
+    door goes where the seat found it, only deeper, and the way home is planned again."""
+    sent, answers = [], [False, True]
+    arm = SimpleNamespace(set_obstacles=lambda boxes, **kw: sent.append(boxes) or (True, ""), last_error="")
+
+    def go(name, *a, **kw):
+        ok = answers.pop(0)
+        arm.last_error = "" if ok else f"RammpArm: go_to_preset {name} ended {first_error}"
+        return ok
+
+    arm.go_to_preset = go
     df = cd.door_frame(DOOR)
-    assert cd.return_home(arm, df) and cd.return_home(arm, df, -0.03)
-    at_model, found = sent[0], sent[2]  # (each followed by the world cleared)
-    for a, b in zip(at_model, found, strict=True):
-        np.testing.assert_allclose(np.subtract(b["position"], a["position"]), np.r_[df["n"], 0.0] * -0.03, atol=1e-4)
-        assert a["dims"] == b["dims"] and a["rpy_deg"] == b["rpy_deg"]
+    assert cd.return_home(arm, df, found) is (plans == 2)
+    worlds = [b for b in sent if b]  # (each followed by the world cleared)
+    assert len(worlds) == plans
+    if plans == 2:
+        for a, b in zip(*worlds, strict=True):
+            np.testing.assert_allclose(
+                np.subtract(b["position"], a["position"]), np.r_[df["n"], 0.0] * found, atol=1e-4
+            )
+            assert a["dims"] == b["dims"] and a["rpy_deg"] == b["rpy_deg"]
 
 
 def _shut_then(fk, tmp_path, monkeypatch, done=("down", "sweep", "seat", "back-off"), home=True):

@@ -1081,29 +1081,38 @@ def door_found_m(fk, df, q_backed, near):
 
 def return_home(ai, df, found_m=0.0):
     """After the back-off: to the driver's HOME_PRESET (go_to_preset), the shut door, its handle, the body and the
-    wall in cuRobo's world (the driver runs the plan unseen; without them the arm stays), moved `found_m` out along
-    the door's normal: where the seat found the door (door_found_m). The back-off ends BACK_OFF_M from the real door,
-    so a model a few cm in front of it took the arm's start to collide (twin: from 3 cm, the empty hand). Returns
-    whether it got there."""
-    from .open_door import HOME_PRESET  # (pybullet behind it: imported where it is used)
+    wall in cuRobo's world (the driver runs the plan unseen; without them the arm stays). Returns whether it got
+    there.
+
+    The back-off ends BACK_OFF_M out from where the seat met the real door, not the model: with the model a few cm in
+    front of the real door, the arm's start is in the padded model (cuRobo, 22 twin back-offs: from 3 cm, the empty
+    hand) and cuRobo refuses to plan. Then the model goes `found_m` out along the door's normal, where the seat found
+    the door (door_found_m), and it is planned again; only deeper (found_m < 0), never toward the arm. Not at first:
+    the seat presses ~2 cm into the door (twin), so the found door reads a little deep."""
+    from .open_door import HOME_PRESET, HOME_RETRIES, HOME_RETRY_WAIT_S  # (pybullet behind it: imported here)
 
     label = f"close: to '{HOME_PRESET}'"
-    out = np.r_[df["n"], 0.0] * float(found_m)
-    named = [(name, c + out, h, y) for name, (c, h, y) in zip(OBSTACLE_NAMES, boxes(df, 0.0), strict=True)]
-    if found_m:
-        say(f"{label}: the shut door where the seat found it, {100 * found_m:+.1f} cm out from the model")
-    from .open_door import HOME_RETRIES, HOME_RETRY_WAIT_S
 
-    with dc.door_in_curobo(ai, named, label) as inside:
-        home = bool(inside and ai.go_to_preset(HOME_PRESET))
-        # the driver may refuse a goal outright right after a move ("no joint state measured yet", 12-10 22:53 after
-        # the open's back-off): a refused goal moved nothing, so ask again (open_door.return_home's)
-        for _ in range(HOME_RETRIES if inside else 0):
-            if home or "goal REJECTED" not in (getattr(ai, "last_error", "") or ""):
-                break
-            say(f"{label}: the driver refused the goal; asking again in {HOME_RETRY_WAIT_S:g} s")
-            time.sleep(HOME_RETRY_WAIT_S)
-            home = bool(ai.go_to_preset(HOME_PRESET))
+    def go(out_m):
+        out = np.r_[df["n"], 0.0] * out_m
+        named = [(name, c + out, h, y) for name, (c, h, y) in zip(OBSTACLE_NAMES, boxes(df, 0.0), strict=True)]
+        with dc.door_in_curobo(ai, named, label) as inside:
+            home = bool(inside and ai.go_to_preset(HOME_PRESET))
+            # the driver may refuse a goal outright right after a move ("no joint state measured yet", 12-10 22:53
+            # after the open's back-off): a refused goal moved nothing, so ask again (open_door.return_home's)
+            for _ in range(HOME_RETRIES if inside else 0):
+                if home or "goal REJECTED" not in (getattr(ai, "last_error", "") or ""):
+                    break
+                say(f"{label}: the driver refused the goal; asking again in {HOME_RETRY_WAIT_S:g} s")
+                time.sleep(HOME_RETRY_WAIT_S)
+                home = bool(ai.go_to_preset(HOME_PRESET))
+        return home, inside
+
+    home, inside = go(0.0)
+    if not home and inside and found_m < 0 and "INVALID_START_STATE" in (getattr(ai, "last_error", "") or ""):
+        say(f"{label}: the arm starts in the modelled door -- again with the door where the seat found it, "
+            f"{-100 * found_m:.1f} cm deeper")  # fmt: skip
+        home, inside = go(float(found_m))
     if not home:
         why = getattr(ai, "last_error", "") if inside else "the door is not in cuRobo's world"
         say(f"{label}: did not get there ({why}) -- the door is shut, the arm holds")
