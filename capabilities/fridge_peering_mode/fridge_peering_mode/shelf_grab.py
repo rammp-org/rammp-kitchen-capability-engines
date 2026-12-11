@@ -1134,6 +1134,31 @@ def _measure_segments(arm, q_segs) -> tuple[bool, float, str]:
     return True, worst, ""
 
 
+# Open-air level-out move before straight-in push (can, plain cup, container brim).
+# At 0.09 m/s and 0.35 rad/s, Kinova's ee_twist lags the min-jerk peak by ~0.10 s: the 0.16 m
+# flange-to-tool lever arm turns ~5 deg of wrist pitch/yaw lag into >=15 mm tool-tip error,
+# tripping stream.py's 15 mm STOP_TRACK_M (8/8 failures on snorlax 2026-12-11). Slow the
+# simultaneous drop+turn and relax ONLY the mid-path tracking stop for this open-air pre-align;
+# endpoint convergence (1 mm / 0.5 deg), force stop (12 N), and push-in tracking (15 mm) stay
+# unchanged.
+LEVEL_STREAM_SPEED_MPS = 0.06
+LEVEL_STREAM_ROT_SPEED_RADPS = 0.20
+LEVEL_STOP_TRACK_M = 0.030
+LEVEL_STOP_TRACK_DEG = 15.0
+
+
+def level_track_overrides(stream) -> dict:
+    """Mid-path tracking overrides for the open-air level-out stream (keys `stream` defines)."""
+    return {
+        k: v
+        for k, v in (
+            ("STOP_TRACK_M", LEVEL_STOP_TRACK_M),
+            ("STOP_TRACK_DEG", LEVEL_STOP_TRACK_DEG),
+        )
+        if hasattr(stream, k)
+    }
+
+
 def _direct_can_stream(
     item, cfg, arm, ctx, log, execute, grasp, stream, centre, yaw, lift, held, front=None
 ):
@@ -1319,15 +1344,16 @@ def _direct_can_stream(
     if do_level:
         ctx.checkpoint()
         ctx.progress("approach", 30.0, f"{cls}: moving level with {item.cls}")
-        out["level"] = stream.stream_move(
-            arm,
-            stream.FilletPath(p_now, None, p_level),
-            quat_grasp,
-            0.09,
-            "level",
-            log,
-            rot_speed=0.35,
-        )
+        with constants(stream, **level_track_overrides(stream)):
+            out["level"] = stream.stream_move(
+                arm,
+                stream.FilletPath(p_now, None, p_level),
+                quat_grasp,
+                LEVEL_STREAM_SPEED_MPS,
+                "level",
+                log,
+                rot_speed=LEVEL_STREAM_ROT_SPEED_RADPS,
+            )
     ctx.checkpoint()
     p_cur, _, _ = stream.tool_state(arm)
     p_cur = np.asarray(p_cur, dtype=float)
