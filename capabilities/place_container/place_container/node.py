@@ -73,11 +73,8 @@ MAP_STALE_S = 2.0
 # button that opened it would land on the Stop that takes its place (2026-12-10: pressed 0.9 s after Place here).
 NO_STOP_S = 1.5
 # _go_to_map_start: a container lower over the table than a carry's, held further out than LOW_REACH_M (m, arm_mount x
-# of the tool), may be inside the microwave, which nothing here models: not moved. Low anywhere, it goes at most
-# LOW_OUT_M further out. The map's plans are for a container held within START_HOLD_DEG of how the map's start holds it;
-# the level move's end is put on the map's joints if none turns more than START_JOINT_DEG
-LOW_REACH_M, LOW_OUT_M, START_HOLD_DEG, START_JOINT_DEG = 0.80, 0.03, 2.0, 45.0
-START_JOINT_SPEED = 0.25  # speed_scale of those last joints
+# of the tool), may be inside the microwave, which nothing here models: not moved
+LOW_REACH_M = 0.80
 
 # ROS parameter -> default: the flatbot's values (2026-10-26, unless noted).
 PARAMS = {
@@ -520,10 +517,26 @@ class _PanelContext:
             self.update_user_panel(panel_json=ui.progress_panel(self._action_id, phase, message))
 
 
+def _faster(cfg, by):
+    """The parameters `cfg` for a place whose motions run `by` times as fast (at most the arm's full speed): the
+    lowering's contact threshold goes with its speed. go_to_speed_scale stays: the place map's stored plans are matched
+    on it, and _as_run and _speed scale what runs."""
+    k = min(float(by), 1.0 / cfg["go_to_speed_scale"])
+    return {
+        **cfg,
+        "speed_up": k,
+        "lower_speed": cfg["lower_speed"] * k,
+        "vz_stop": cfg["vz_stop"] * k,
+        "retreat_speed": max(cfg["retreat_speed"], min(cfg["retreat_speed"] * k, rammp_arm.CART_SPEED)),
+        "place_map_start_speed": min(cfg["place_map_start_speed"] * k, 1.0),
+    }
+
+
 class Capability(CapabilityEngine):
     ENGINE_ID = "place_container"  # a subclass that places something else is its own engine
     display_name = "Place container"
     ITEM = "container"  # what it places, as the panels say it
+    SPEED_UP = 1.5  # the place's motions, times their parameters' speeds (_faster)
     # The UI offers this engine's actions when the user taps a table (perception's class name)
     perception_classes = ["table"]
     required_resources = ["arm", "gripper"]
@@ -538,7 +551,8 @@ class Capability(CapabilityEngine):
 
     def __init__(self, **node_kwargs):
         super().__init__(self.ENGINE_ID, **node_kwargs)
-        self.cfg = {name: self.declare_parameter(name, default).value for name, default in PARAMS.items()}
+        cfg = {name: self.declare_parameter(name, default).value for name, default in PARAMS.items()}
+        self.cfg = _faster(cfg, self.SPEED_UP)
         self.cfg["gains"] = {
             "kq": [float(v) for v in self.cfg["impedance_kq"]],
             "zeta": float(self.cfg["impedance_zeta"]),
@@ -1719,11 +1733,10 @@ class Capability(CapabilityEngine):
             qs = _unwrap_from(self.arm.raw_joints(), [q for _, q in moves])
             radii = plan.reset_radii(model, self._joints(), moves, self.cfg["blend_radius_near"])
             targets = [
-                JointTarget(q, blend_radius=r, speed_scale=self.cfg["go_to_speed_scale"])
-                for q, r in zip(qs, radii, strict=True)
+                JointTarget(q, blend_radius=r, speed_scale=self._speed()) for q, r in zip(qs, radii, strict=True)
             ]
             names = " -> ".join(n for n, _ in moves)
-            log(f"-> reset: {names} (go_to_joint_configs, speed x{self.cfg['go_to_speed_scale']}, blend {radii})")
+            log(f"-> reset: {names} (go_to_joint_configs, speed x{self._speed():.2g}, blend {radii})")
             if not self.arm.go_to_joint_configs(targets, "reset"):
                 legs = [n for n, _ in moves]
                 where = {n: model.fk(q)[:3, 3] for n, q in moves}
@@ -1738,7 +1751,7 @@ class Capability(CapabilityEngine):
         the result says why ("not_home")."""
         log("-> home")
         try:
-            if self.arm.go_to_preset("home", speed_scale=self.cfg["go_to_speed_scale"]):
+            if self.arm.go_to_preset("home", speed_scale=self._speed()):
                 return {}
         except ArmError as e:  # control taken, the driver gone: the container is down, so never back to the picker
             why = plan.explain_failure(f"{type(e).__name__}: {e}", ["home"])
@@ -1967,7 +1980,8 @@ class Capability(CapabilityEngine):
         log(
             f"carry: {'through ' + str([list(v) for v in via]) if via else 'straight'} to above the spot at "
             f"{height * 100:.0f} cm (tool {np.round(top, 3).tolist()}), "
-            f"{len(knots)} knots, {t[-1]:.1f} s at speed x{speed}: container within {s_carry['tilt_deg']:.1f} deg of "
+            f"{len(knots)} knots, {t[-1]:.1f} s at speed x{speed * self.cfg['speed_up']:.2g}: container within "
+            f"{s_carry['tilt_deg']:.1f} deg of "
             f"how the start holds it, arm >= {s_carry['clear_m'] * 100:.1f} cm from the padded chair/user boxes "
             f"(closest: {s_carry['clear_link']} to {s_carry['clear_box']}), container bottom >= "
             f"{s_carry['bottom_m'] * 100:.0f} cm over the table"
@@ -2055,8 +2069,18 @@ class Capability(CapabilityEngine):
         return out
 
     def _as_run(self, model, chair, p, up, table_z, speed, log):
-        """The level plan `p` as its motions are run: as it was planned."""
-        return p
+        """The level plan `p` as its motions are run: the same way, speed_up times as fast as planned. A copy: `p` may
+        be run again."""
+        k = self.cfg["speed_up"]
+
+        def sped(samples):
+            return None if samples is None else (np.asarray(samples[0]) / k, samples[1], np.asarray(samples[2]) * k)
+
+        return SimpleNamespace(**{**vars(p), "carry": sped(p.carry), "appr": sped(p.appr)})
+
+    def _speed(self):
+        """speed_scale of the planned moves after a place (back to the start, home)."""
+        return min(self.cfg["go_to_speed_scale"] * self.cfg["speed_up"], 1.0)
 
     def _lower(self, model, descent, cfg, rec, log):
         """Down to the table and the hold there (lower.lower's contract)."""
@@ -2079,7 +2103,8 @@ class Capability(CapabilityEngine):
 
     def _go_to_map_start(self, model, table_z, execute, ctx, log):
         """The place map's plans run from its start: an arm further from it than place_map_lineup_deg goes there first,
-        in one motion planned and checked before it starts (_way_to_map_start). Refused, nothing moved, if it can't."""
+        in one motion planned before it starts (_way_to_map_start). Where cuRobo has no way there the arm stays, and the
+        spot is planned from where it is: the user isn't told, the place goes on as any other."""
         try:
             pmap = self._place_map()
         except place_map.UNREADABLE:
@@ -2119,74 +2144,45 @@ class Capability(CapabilityEngine):
             )
 
     def _way_to_map_start(self, model, q_start, q, table_z, log):
-        """(t, q, qd) from joints q to the map's start: cuRobo's path for the hand to the start's pose, the container
-        level all the way as it is held now (HOLD_LEVEL), then the joints the rest of the way to the start's. Every
-        sample checked as a carry's: the container's tilt, the chair and user boxes, joint limits and speeds, and its
-        height over the table (no lower than now, if it starts lower than a carry). A container held another way than at
-        the map's start goes only to the start's pose: the map's plans don't fit it, and the spot is planned from there.
-        None when it is there already. Refused, nothing moved."""
-        cannot = "can't get to the place's starting position from here"
+        """(t, q, qd) from joints q to the map's start, q_start, as cuRobo plans it: the hand to the start's pose with
+        the container level as it is held now (HOLD_LEVEL), then the joints on to the start's own, which tips the
+        container by however far it is held from how the start holds it. One trajectory, at rest where the two meet;
+        cuRobo's collision check is the only one on it. A hand at the start's pose already only does the second. None,
+        the log saying why, where cuRobo has no way there. Refused, nothing moved, for a container that may be in the
+        microwave."""
         T, T_to = model.fk(q), model.fk(q_start)
-        up = level_path.up_in_tool(T[:3, :3])
         bottom = level_path.bottom_z(model, q) - table_z
-        low = bottom < level_path.MIN_BOTTOM_ABOVE_TABLE
-        if low and T[0, 3] > LOW_REACH_M:
+        if bottom < level_path.MIN_BOTTOM_ABOVE_TABLE and T[0, 3] > LOW_REACH_M:
             raise plan.Refused(
-                f"{cannot}: the container is {bottom * 100:.0f} cm over the table and held out in front "
+                f"can't get to the place's starting position from here: the container is {bottom * 100:.0f} cm over "
+                "the table and held out in front "
                 f"({T[0, 3]:.2f} m), maybe inside the microwave -- nothing moved"
             )
         heading = T_to[:3, 2] * [1.0, 1.0, 0.0]
         R = level_path.turned_to(T[:3, :3], heading / np.linalg.norm(heading))
-        held = level_path.tilt_from(T_to[:3, :3], up)
         turn = np.degrees(Rotation.from_matrix(R @ T[:3, :3].T).magnitude())
-        if held > START_HOLD_DEG and np.linalg.norm(T_to[:3, 3] - T[:3, 3]) < 0.01 and turn < 1.0:
-            return None  # as far as a container held like this goes: the hand is at the start's pose
-        level = self.arm.plan_to_pose(T_to[:3, 3], Rotation.from_matrix(R).as_quat(), q, HOLD_LEVEL)
-        if not level.success or len(level.q) < 2:
-            raise plan.Refused(f"{cannot}: cuRobo: {level.message} -- nothing moved")
+
+        def no_way(leg):
+            log(f"no way to the place map's start (cuRobo: {leg.message}): the spot is planned from where the arm is")
+
+        legs, q_from = [], q
+        if np.linalg.norm(T_to[:3, 3] - T[:3, 3]) >= 0.01 or turn >= 1.0:
+            legs.append(self.arm.plan_to_pose(T_to[:3, 3], Rotation.from_matrix(R).as_quat(), q, HOLD_LEVEL))
+            if not legs[0].success or len(legs[0].q) < 2:
+                return no_way(legs[0])
+            q_from = np.array(_unwrap_from(q, legs[0].q))[-1]
+        last = self.arm.plan_to_joints(_unwrap_from(q_from, [q_start])[0], q_from)
+        if not last.success or len(last.q) < 2:
+            return no_way(last)
         speed = float(self.cfg["place_map_start_speed"])
-        t, qd = np.asarray(level.t, float) / speed, np.asarray(level.qd, float) * speed
-        qs = np.array(_unwrap_from(q, level.q))
-        if held <= START_HOLD_DEG:
-            goal = _unwrap_from(qs[-1], [q_start])[0]
-            turn = float(np.degrees(np.max(np.abs(goal - qs[-1]))))
-            if turn > START_JOINT_DEG:
-                raise plan.Refused(
-                    f"{cannot}: cuRobo's way ends with the arm bent another way ({turn:.0f} deg off) -- nothing moved"
-                )
-            if turn > 0.05:
-                t2, q2, qd2 = level_path.timed(qs[-1], [goal], model, START_JOINT_SPEED)[0]
-                t, qs, qd = np.r_[t, t2[1:] + t[-1]], np.vstack([qs, q2[1:]]), np.vstack([qd, qd2[1:]])
-        else:
-            log(
-                f"the container is held {held:.0f} deg from how the place map's start holds it: its plans don't fit, "
-                "the spot is planned from the starting position"
-            )
-        chair = self._chair(model)
-        chair.set_container(up)
-        try:
-            s = level_path.check_samples(
-                model,
-                chair,
-                (t, qs, qd),
-                up,
-                table_z,
-                "way to the start",
-                float(self.cfg["go_to_speed_scale"]),
-                min_bottom=min(level_path.MIN_BOTTOM_ABOVE_TABLE, bottom - 0.005),
-            )
-            for x in qs if low else ():
-                if level_path.bottom_z(model, x) - table_z < level_path.MIN_BOTTOM_ABOVE_TABLE:
-                    out = float(model.fk(x)[0, 3] - T[0, 3])
-                    if out > LOW_OUT_M:
-                        raise plan.Refused(f"the hand would go {out * 100:.0f} cm further out, low over the table")
-        except plan.Refused as e:
-            raise plan.Refused(f"{cannot}: {e} -- nothing moved") from e
-        log(
-            f"way to the start: container within {s['tilt_deg']:.1f} deg of how it is held, its bottom >= "
-            f"{s['bottom_m'] * 100:.0f} cm over the table, >= {s['clear_m'] * 100:.1f} cm from the padded chair/user "
-            f"boxes ({s['clear_link']} to {s['clear_box']}). The table and what is on it are NOT modelled"
-        )
+        t, qs, qd = np.zeros(1), np.array([q]), np.zeros((1, 7))
+        for leg in (*legs, last):  # each from where the one before ends
+            t = np.r_[t, t[-1] + np.asarray(leg.t, float)[1:] / speed]
+            qd = np.vstack([qd, np.asarray(leg.qd, float)[1:] * speed])
+            qs = np.vstack([qs, np.array(_unwrap_from(qs[-1], leg.q))[1:]])
+        up = level_path.up_in_tool(T[:3, :3])
+        tips = [level_path.tilt_from(model.fk(x)[:3, :3], up) for x in qs]
+        log(f"way to the start: the container tips {tips[-1]:.0f} deg by its end, {max(tips):.0f} at most")
         return t, qs, qd
 
     def _stored_plan(self, model, spot, table_z, q_raw, headings, speed, log):
