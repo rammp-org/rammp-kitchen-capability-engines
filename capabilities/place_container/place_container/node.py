@@ -56,7 +56,7 @@ from capability_ui import RunUI, cancel_own_run
 from rammp_arm import _unwrap_from
 from scipy.spatial.transform import Rotation
 
-from . import level_path, lower, plan, spots, table_view, ui
+from . import forked, level_path, lower, place_map, plan, spots, table_view, ui
 from .scene import NoTableMask, Sam3, SceneCamera
 
 # The arm moved 8 in (0.2032 m) forward on the flatbot's chair (rammp-deployments #156, merged
@@ -67,16 +67,44 @@ ARM_MOVED = 1794074180.0  # 2026-11-07T17:56:20Z
 # deg: after the carry, the planned line down is used if the arm is within this of its first joints
 # (lower() starts the line from the measured joints, so this much is a smooth start, not a jump)
 REPLAN_DEG = 1.0
+# place_here's map picker: no new picture for this long (s) and nothing can be picked until one comes
+MAP_STALE_S = 2.0
+# place_here, while it looks at the table (the arm still): no Stop on the panel for this long (s). A second tap on the
+# button that opened it would land on the Stop that takes its place (2026-12-10: pressed 0.9 s after Place here).
+NO_STOP_S = 1.5
+# _go_to_map_start: a container lower over the table than a carry's, held further out than LOW_REACH_M (m, arm_mount x
+# of the tool), may be inside the microwave, which nothing here models: not moved. Low anywhere, it goes at most
+# LOW_OUT_M further out. The map's plans are for a container held within START_HOLD_DEG of how the map's start holds it;
+# the level move's end is put on the map's joints if none turns more than START_JOINT_DEG
+LOW_REACH_M, LOW_OUT_M, START_HOLD_DEG, START_JOINT_DEG = 0.80, 0.03, 2.0, 45.0
+START_JOINT_SPEED = 0.25  # speed_scale of those last joints
 
 # ROS parameter -> default: the flatbot's values (2026-10-26, unless noted).
+LINE_UP_STYLES = ("floor_box", "ghost_top")  # table_line_up.run.STYLES (checked at start-up: no ramms_ui_tools needed)
 PARAMS = {
     "allow_execute": False,
+    # The UI's run first shows a line-up guide on the camera overlay (shared/table_line_up): the person drives the chair
+    # until the tapped spot sits where the place has worked, guided by the scene camera, then presses Place (or Place
+    # anyway).
+    # Off by default; needs ramms_ui_tools in the image. Targets: provisional, from one success; tolerances loose, as
+    # the microwave's guide found on the chair (12-09)
+    # (gen_1_5, 2026-12-08 dry run); the chair's outline is ramms_ui_tools' Gen1.5 stand-in
+    "ui_line_up": False,
+    # its picture (table_line_up.run.STYLES): floor_box, a box on the floor where the chair has to be with a map from
+    # above (as the microwave's and the fridge's line-ups), or ghost_top, the table's edge and the item where they
+    # have to be with a card from above
+    "ui_line_up_style": "floor_box",
+    "line_up_along_m": 0.06,
+    "line_up_across_m": 0.08,
+    "line_up_yaw_deg": 8.0,
+    "line_up_timeout_s": 300.0,
     # flange face to the closed fingertips (m): sets where the container centre lands
     "tip_past_tool": plan.TIP_PAST_TOOL,
     # the hand points this many deg down while placing, so the container touches first
     "pitch_deg": plan.PLACE_PITCH_DEG,
-    # contact: vz (m/s, + up) back up to this after moving down; 0.0 came 4.5 s late on the flatbot
-    "vz_stop": -0.01,
+    # contact: vz (m/s, + up) back up to this after moving down; 0.0 came 4.5 s late on the flatbot. -0.5 x
+    # lower_speed: -0.01 at the 0.02 the contact test was tuned at, scaled with it (as plan.check_lowering says)
+    "vz_stop": -0.0125,
     # the hold after contact, this far (m) below the contact point, while the gripper opens
     "hold_press": 0.003,
     # after the gripper opens, the hand goes this far (m) straight down before the retreat, which then
@@ -109,9 +137,10 @@ PARAMS = {
     # the carrying motion takes the hand straight down to there first (position mode, fast). 0.0 = the
     # whole way down from the carrying height slow, as before (~14 s at the flatbot's spot, 2026-11-10)
     "lower_from": 0.06,
-    # speeds. The lowering stays at the 2 cm/s its contact test was tuned at; the rest is 2x RAMMP-table's
-    # (2026-10-29): the hand's speed where the table should be (m/s)
-    "lower_speed": 0.02,
+    # speeds. The hand's speed where the table should be (m/s): 1.25x the 2 cm/s the contact test was tuned at
+    # (RAMMP-table's steady 2 cm/s), the 12 cm lowering 9 s instead of 11; every speed threshold of the contact test
+    # scales with it (the gate, VzContact's "moving", vz_stop). The rest is 2x RAMMP-table's (2026-10-29)
+    "lower_speed": 0.025,
     # speed_scale of the carrying moves (go_to_ee_pose; was 0.2)
     "go_to_speed_scale": 0.8,  # 80% (flatbot 2026-11-12, the level place; was 0.6, 0.4 on 2026-11-10)
     # speed_scale of the squaring turn with blend false (move_joints; was 0.5)
@@ -144,6 +173,10 @@ PARAMS = {
     # out sideways, not toward the base (gen_1_5 offline model, 2026-11-19: 77 -> ~174 of 195 spots on the table
     # 0.50-0.92 m out, 10 cm right to 50 cm left of the arm). [] = only straight out, as before
     "hand_angles_deg": [-30.0, -15.0, -45.0, 0.0, -60.0, -75.0, -90.0, 15.0],
+    # the level place searches its hand directions in this many forked processes at once (forked.py; each a copy of
+    # the model, none with ROS callbacks to compete with) and asks cuRobo about each in the listed order: the hand
+    # picked is the one a search one direction after another picks. 0 = in the node's own process, one after another
+    "plan_workers": 2,
     "back_out_back_m": 0.03,
     "back_out_up_m": 0.05,
     "retreat_speed": 0.128,  # 80% of arm.cart_speed (flatbot 2026-11-12; was 0.10, 0.06 on 2026-11-10)
@@ -188,7 +221,10 @@ PARAMS = {
     # over to the start goes at go_to_speed_scale
     "return_speed_scale": 0.3,
     # a rosbag + run.json for every action run, in <state_dir>/runs/ (bag.py); false = none
-    "record_bag": True,
+    "record_bag": False,
+    # debug files: each place's descent CSV in <state_dir>/descents/ (for plot_descent.py); false = none.
+    # The spot and the start position are kept either way (later actions read them back)
+    "debug_files": False,
     # arm state / scene camera frames per second in the bag
     "bag_state_hz": 25.0,
     "bag_frame_hz": 1.0,
@@ -259,6 +295,28 @@ PARAMS = {
     "sam3_score_min": 0.5,
     # wait this long (s) for the scene camera's depth, camera_info and tf
     "scene_wait_s": 3.0,
+    # place_here's picker from a preplanned map (place_map.py): the spots where the place plans from the grab's end
+    # pose at the counter's height, worked out offline by tools/preplan.py; the user picks among them on the scene
+    # camera's live image, nothing is planned while they pick. A map directory (map.npz, plans/): a name in
+    # <state_dir>/maps/ or a path (counter_gen15 on gen_1_5's stack); "" = the picture picker (picker_view) that looks
+    # for free space and plans while the user waits
+    "place_map": "",
+    # the picked spot's stored plan runs as it is (no planning) with the arm within this (deg, any joint) of the map's
+    # start; within place_map_lineup_deg a short joint move to the map's start (its samples checked like the plan's:
+    # the chair and user boxes, the container's tilt, limits) goes first; further, the arm goes to the map's start
+    # first (_go_to_map_start), at place_map_start_speed of cuRobo's speed
+    "place_map_plan_tol_deg": 0.1,
+    "place_map_lineup_deg": 3.0,
+    "place_map_start_speed": 0.3,
+    # the live picture's refresh rate (Hz)
+    "place_map_hz": 3.0,
+    # the table is measured once, from this many frames together, when the picker opens, and held while the user picks
+    # (one frame's plane wandered 1.4-4 deg on a table that stood still, 2026-12-10: every spot blinked); measured
+    # again at Place here
+    "place_map_frames": 5,
+    # ... and a table that looks more tilted than this (deg) to the scene camera can't be picked on. Each spot's height
+    # is checked by itself too (place_map.look's z_tol)
+    "place_map_max_tilt_deg": 5.0,
     # the offered spots: this far apart (m); the table must reach this far past the container's footprint (m),
     # and nothing on it may be closer to the footprint than this (m)
     "spot_step": 0.09,
@@ -402,6 +460,46 @@ class _Overlay:
         self._ui.hide_overlay()
 
 
+# A place_here plans again from the directions it already planned for a spot if the arm is within this of where they
+# started (the joints the driver reports drift a few thousandths of a degree while it holds still)
+MEMO_REUSE_DEG = 0.1
+
+
+class _LevelMemo:
+    """The level place's hand search for one spot from one arm position, as far as it got: `results`, forked.in_order's
+    (ok, plan or Refused) for the first len(results) of `headings`, in order. A later search of the same spot, table
+    height, directions and speed from the same joints (within MEMO_REUSE_DEG) takes them, and plans only the rest."""
+
+    def __init__(self, spot, table_z, q0, up, headings, speed):
+        self.spot, self.table_z = np.asarray(spot, dtype=float), float(table_z)
+        self.q0, self.up = np.asarray(q0, dtype=float), up
+        self.names, self.speed = [name for name, _ in headings], speed
+        self.results = []
+
+    def matches(self, spot, table_z, q, headings, speed):
+        moved = float(np.degrees(np.max(np.abs(plan.wrap(np.asarray(q, dtype=float) - self.q0)))))
+        return (
+            np.allclose(self.spot, np.asarray(spot, dtype=float), rtol=0.0, atol=1e-9)
+            and abs(self.table_z - float(table_z)) <= 1e-9
+            and [name for name, _ in headings] == self.names
+            and speed == self.speed
+            and moved <= MEMO_REUSE_DEG
+        )
+
+    def results_then(self, sim_plan, workers, checkpoint):
+        """The results so far, then the rest of the directions planned (forked.in_order), each kept as it comes.
+        Only a plan or a refusal is kept: any other error ends the search where it is. Close it to end the workers."""
+        yield from list(self.results)
+        start, n = len(self.results), len(self.names)
+        if start >= n:
+            return
+        with forked.in_order(lambda i: sim_plan(start + i), n - start, workers, checkpoint, plan.Refused) as rest:
+            for ok, got in rest:
+                if ok or isinstance(got, plan.Refused):
+                    self.results.append((ok, got))
+                yield ok, got
+
+
 class _PanelContext:
     """The action's ctx, with every progress() also put on the user's UI panel in words
     (ui.progress_panel). Everything else is ctx's own. `panel` False (standalone: no orchestrator,
@@ -421,7 +519,9 @@ class _PanelContext:
     def update_user_panel(self, **kwargs):
         return self._ctx.update_user_panel(**kwargs) if self._panel else False
 
-    def progress(self, phase, pct, message="", pausable=True):
+    def progress(self, phase, pct, message="", pausable=False):
+        """No phase can be paused: a pause is only taken between motions, so one pressed during a carry or the
+        lowering would do nothing until it ended."""
         self._ctx.progress(phase, pct, message, pausable)
         self.phase = phase
         if self.bag is not None:
@@ -434,6 +534,7 @@ class _PanelContext:
 
 
 class Capability(CapabilityEngine):
+    ENGINE_ID = "place_container"  # a subclass that places something else is its own engine
     display_name = "Place container"
     # The UI offers this engine's actions when the user taps a table (perception's class name)
     perception_classes = ["table"]
@@ -448,8 +549,10 @@ class Capability(CapabilityEngine):
     ]
 
     def __init__(self, **node_kwargs):
-        super().__init__("place_container", **node_kwargs)
+        super().__init__(self.ENGINE_ID, **node_kwargs)
         self.cfg = {name: self.declare_parameter(name, default).value for name, default in PARAMS.items()}
+        if self.cfg["ui_line_up_style"] not in LINE_UP_STYLES:
+            raise ValueError(f"ui_line_up_style {self.cfg['ui_line_up_style']!r}: one of {LINE_UP_STYLES}")
         self.cfg["gains"] = {
             "kq": [float(v) for v in self.cfg["impedance_kq"]],
             "zeta": float(self.cfg["impedance_zeta"]),
@@ -467,8 +570,12 @@ class Capability(CapabilityEngine):
         (with an OK button, waited for up to ui_error_wait_s) before the action ends with it.
         Standalone (no orchestrator, no session token) every panel call is a logged no-op.
         place_here is the UI's tap-to-place (_place_here)."""
+        self._level_memo = None  # the level place's plans are kept within one action only (_place_level)
         if action_id == "place_here":
-            return self._place_here(params, ctx)
+            try:
+                return self._place_here(params, ctx)
+            finally:
+                self._map_view = None  # the map picker's last view, and the pictures in it
         ctx = _PanelContext(ctx, action_id, panel=self.orchestrated)
         first = {"place": "plan", "reset": "reset", "retreat": "retreat"}
         first = first.get(action_id, action_id)
@@ -503,7 +610,7 @@ class Capability(CapabilityEngine):
         the arm moved ("STOPPED ...") is shown and ends the action; Stop shows what was left where. Goal params
         x, y, table_z (all three) skip the picker (driving it by CLI)."""
         pctx = _PanelContext(ctx, "place_here", panel=self.orchestrated)
-        run_ui = RunUI(pctx, ui.title("place_here"), cancel=lambda: cancel_own_run(self), logger=self.get_logger())
+        run_ui = RunUI(pctx, self._panel_title(), cancel=lambda: cancel_own_run(self), logger=self.get_logger())
         pctx.ui_run = run_ui
         if not self.mock and not self.cfg["allow_execute"]:
             run_ui.refuse(ui.REFUSED_OFF_UI)
@@ -513,6 +620,13 @@ class Capability(CapabilityEngine):
         while True:
             choice = given or self._pick_spot(pctx, run_ui, note)
             try:
+                if self.cfg.get("ui_line_up", False) and not self.mock and not given and choice:
+                    # the tapped spot stays where it is on the table; the line-up says where it is after the drive.
+                    # The plain ctx: its progress beat must not put up pctx's Stop-only panel over Place. Inside
+                    # the try: a timeout or missing TF goes back to the picker with its reason, as any refusal
+                    spot = self._table_line_up(ctx, run_ui, (choice["x"], choice["y"], choice["table_z"]))
+                    if spot is not None:
+                        choice = {**choice, "x": float(spot[0]), "y": float(spot[1])}
                 result = run_ui.motion(
                     ui.MOVING,
                     lambda choice=choice: self._place_here_run(pctx, choice),
@@ -535,8 +649,48 @@ class Capability(CapabilityEngine):
                 if not run_ui.user_stopped:
                     run_ui.error(ui.bug_message("place_here"))
                 raise
-        run_ui.done(ui.placed_message(result.get("not_back")), mock=self.mock)
+        run_ui.done(ui.placed_message(result.get("not_back"), result.get("not_home")), mock=self.mock)
         return result
+
+    def _line_up_scope(self):
+        """An ActionScope of the line-up's own: the engine's class and callback group, so its subscriptions and tf
+        buffer are made and destroyed as safely as the action's, but closed as soon as the line-up ends (the
+        caller's finally) instead of with the action: none of them runs while the arm plans and moves, and a retry
+        opens no second set (as microwave's _floor_box_scope)."""
+        from capability_engine.action_scope import ActionScope
+
+        return ActionScope(self, self._group, default_callbacks=self._action_subscription_default_callbacks)
+
+    def _table_line_up(self, ctx, ui, spot_arm=None):
+        """The line-up guide before the place (ui_line_up): until the person presses Place or Place anyway. Returns the
+        spot in arm_mount now (the place's, moved by the chair's drive) or None. Refused, nothing moved, if no one
+        lines up within line_up_timeout_s."""
+        from table_line_up import guide as line_up_guide
+        from table_line_up import run as line_up_run
+
+        c = self.cfg
+        tolerance = line_up_guide.Tolerance(c["line_up_along_m"], c["line_up_across_m"], c["line_up_yaw_deg"])
+        scope = self._line_up_scope()
+        try:
+            _, spot = line_up_run.run(
+                self,
+                ctx,
+                ui,
+                line_up_guide.PLACE,
+                (c["scene_color_topic"], c["scene_depth_topic"], c["scene_info_topic"]),
+                self.get_logger().info,
+                spot_arm=spot_arm,
+                timeout_s=c["line_up_timeout_s"],
+                tolerance=tolerance,
+                style=c["ui_line_up_style"],
+                scope=scope,
+            )
+        except TimeoutError as error:
+            raise EngineError("refused", f"{error} -- nothing moved", recoverable=True) from None
+        finally:
+            ui.hide_overlay()
+            scope.close()  # the scene camera, odom3d's objects and TF off before the arm plans
+        return spot
 
     def _place_here_run(self, pctx, choice):
         """The place itself (recorded): at `choice` (x, y, table_z), or {} for the marked spot."""
@@ -551,11 +705,46 @@ class Capability(CapabilityEngine):
             result = {**result, "bag_path": str(bag.path), "recording_errors": list(bag.errors)}
         return result
 
+    @contextlib.contextmanager
+    def _looking(self, pctx, run_ui, message):
+        """The panel while place_here looks at the table, the arm still: `message` alone for NO_STOP_S, then with Stop.
+        It lasts at least that long, so what follows doesn't put its Stop under that tap either. Yields
+        `say(message)`, which changes the message."""
+        t0 = time.monotonic()
+        lock, now = threading.Lock(), dict(text=message, stop=False)
+
+        def with_stop():
+            with lock:
+                now["stop"] = True
+                run_ui.moving(now["text"])
+
+        def say(text):
+            with lock:
+                now["text"] = text
+                (run_ui.moving if now["stop"] else run_ui.send)(text)
+
+        run_ui.send(message)
+        show_stop = threading.Timer(NO_STOP_S, with_stop)
+        show_stop.daemon = True
+        show_stop.start()
+
+        try:
+            yield say
+            while run_ui.connected and time.monotonic() - t0 < NO_STOP_S:
+                pctx.checkpoint()
+                time.sleep(0.05)
+        finally:
+            show_stop.cancel()
+            show_stop.join()
+            run_ui.quiet()
+
     def _pick_spot(self, pctx, run_ui, note=""):
         """Ask the user where to put the container: the free spots on the scene camera's view of the table as
         tappable boxes, Place here (after a tap), Use marked spot (if a valid one is saved). Returns the place's
         params: {x, y, table_z} of the tapped spot, or {} for the marked spot. Without a UI (standalone): the
         marked spot (mock: the first free spot), else refused."""
+        if self._map_name() and not self.mock:
+            return self._pick_spot_map(pctx, run_ui, note)
         if self.cfg["picker_view"]:
             return self._pick_spot_view(pctx, run_ui, note)
         marked = self._marked_spot()
@@ -660,6 +849,292 @@ class Capability(CapabilityEngine):
         )
         return search, scene
 
+    def _map_name(self):
+        """The preplanned map's name ("": none)."""
+        return str(self.cfg.get("place_map") or "")
+
+    def _panel_title(self):
+        """The title of place_here's panels."""
+        return ui.title("place_here")
+
+    def _spot_for_tap(self, pmap, view, box, event):
+        """The map picker's spot for a tap: place_map.tapped's (map index, "") or (None, why for the user)."""
+        return place_map.tapped(pmap, view, box, event)
+
+    def _map_look(self):
+        """The map picker's place_map.look arguments: what is held (`footprint_r`, m) and what table will do."""
+        return dict(
+            footprint_r=plan.BOWL_RADIUS + plan.LIP_WIDTH,
+            table_bias=float(self.cfg["table_z_bias"]),
+            edge_margin=float(self.cfg["spot_edge_margin"]),
+            max_tilt_deg=float(self.cfg["place_map_max_tilt_deg"]),
+            whole=True,
+        )
+
+    def _place_map(self):
+        """The preplanned map (_map_name: a directory in place_container/maps/, or a path), loaded once."""
+        name = self._map_name()
+        path = Path(name) if "/" in name else self.state_dir / "maps" / name
+        cached = getattr(self, "_map_cache", None)
+        if cached is None or cached.path != str(path):
+            self._map_cache = place_map.load(path)
+            m = self._map_cache
+            self.get_logger().info(
+                f"place map {path}: {int(m.ok.sum())} of {len(m.x)} spots plan, table_z {m.table_z:.3f}, "
+                f"step {m.step * 100:.0f} cm, start (deg) {np.round(np.degrees(m.q0), 1).tolist()}"
+            )
+        return self._map_cache
+
+    def _pick_spot_map(self, pctx, run_ui, note=""):
+        """The picker from the preplanned map (place_map.py): the scene camera's live image, refreshed place_map_hz
+        times a second, with the table where the place is known to plan in full colour and the rest dimmed (what
+        stands on the table is not checked: the user picks). The table is measured once, from place_map_frames frames
+        together, and those spots are held while the user picks: only the image is live. A tap snaps to the nearest
+        such spot and shows the container's outline there; Place here measures the table again and, if it hasn't moved,
+        places there, its stored plan run as _stored_plan allows. A tap is refused, loudly, while the camera's table
+        isn't the counter the map was planned for. Returns the place's params {x, y, table_z, hand} (or {} for Use
+        marked spot)."""
+        log = self.get_logger()
+        try:
+            pmap = self._place_map()
+        except place_map.UNREADABLE as e:
+            msg = f"the place map {self._map_name()!r} can't be read ({e}) -- nothing moved"
+            run_ui.error(ui.failure_message("place_here", msg))
+            raise EngineError("refused", msg, recoverable=True) from e
+        off = pmap.start_off_deg(self.arm.raw_joints())
+        log.info(
+            f"place_here: map picker: the arm is {off:.2f} deg from the map's start: at Place here "
+            + (
+                "the stored plan runs as it is"
+                if off <= float(self.cfg["place_map_plan_tol_deg"])
+                else "a short line-up to the map's start, then the stored plan"
+                if off <= float(self.cfg["place_map_lineup_deg"])
+                else "the arm goes to the map's start first"
+            )
+        )
+        marked = self._marked_spot()
+        kw = self._map_look()
+        radius = kw["footprint_r"]
+        if getattr(pctx, "map_camera", None) is None:
+            pctx.map_camera = SceneCamera(
+                self,
+                rammp_arm.FRAME,
+                self.cfg["scene_depth_topic"],
+                self.cfg["scene_info_topic"],
+                "",
+                self.cfg["scene_color_topic"],
+            )
+        camera = pctx.map_camera
+        lock = threading.Lock()
+        # view: the held measurement of the table (a problem in it: none yet, so it is measured again)
+        st = dict(view=None, box=None, k=None, bad=None, problem=None)
+        n_frames = max(1, int(self.cfg["place_map_frames"]))
+        overlay = _Overlay(run_ui, log)
+        quit_ = threading.Event()
+        checking = threading.Event()  # Place here is measuring: the panel is its, not the live picture's
+
+        def show():  # with the lock held
+            v = st["view"]
+            if v is None or st["box"] is None:
+                return
+            ring = (pmap.x[st["k"]], pmap.y[st["k"]]) if st["k"] is not None else st["bad"]
+            overlay.show(place_map.render(pmap, v, st["box"], radius, ring=ring, ring_ok=st["k"] is not None))
+
+        def take(view):  # a new measurement, held from now on; with the lock held
+            st["view"], st["k"], st["bad"] = view, None, None
+            self._map_view = view
+            if view.plane is not None and (st["box"] is None or not view.problem):
+                st["box"] = place_map.crop_box(pmap, view, radius)
+            elif st["box"] is None:
+                st["box"] = (0.0, 0.0, float(view.size[0]), float(view.size[1]))
+            show()
+
+        def trouble(problem):  # why nothing can be picked ("": something can); with the lock held
+            changed = problem != st["problem"]
+            st["problem"] = problem
+            if changed and problem:
+                log.info(f"place_here: map picker: {problem}")
+            return changed
+
+        def measure(wait, newer_than=None, checkpoint=lambda: None):  # the table, from the next n_frames frames
+            scenes, t0 = [], time.monotonic()
+            while len(scenes) < n_frames:  # each waited for up to `wait` s
+                last = scenes[-1].stamp if scenes else newer_than
+                scenes.append(camera.grab(wait, checkpoint, newer_than=last))
+            t1 = time.monotonic()
+            view = place_map.look(place_map.fused(scenes), pmap, **kw)
+            view.ms = (time.monotonic() - t0) * 1000
+            view.look_ms = (time.monotonic() - t1) * 1000
+            return view
+
+        def measured(view):
+            return (
+                f"table z {view.table_z if view.table_z is None else round(view.table_z, 3)}, "
+                f"tilt {view.tilt_deg if view.tilt_deg is None else round(view.tilt_deg, 1)} deg, "
+                f"{int(view.pick.sum())} of {int(pmap.ok.sum())} planned spots on the table ({n_frames} frames, "
+                f"{view.ms:.0f} ms, {view.look_ms:.0f} ms of it finding them)"
+                + (f"; {view.problem}" if view.problem else "")
+            )
+
+        def message():
+            if st["problem"]:
+                return ui.no_map_spot_message(st["problem"], marked is not None)
+            return ui.MAP_TAPPED if st["k"] is not None else ui.MAP_PICK
+
+        def going():  # stops the live picture's waits for frames when the picker ends
+            if quit_.is_set():
+                raise RuntimeError("the picker has ended")
+
+        def tell():  # the panel, from the live picture
+            if not quit_.is_set() and not checking.is_set():
+                run_ui.select_object(None, message=message())
+
+        def refresh():  # the live picture, until the picker ends
+            last, period = None, 1.0 / max(float(self.cfg["place_map_hz"]), 0.1)
+            seen = time.monotonic()  # the newest frame's arrival
+            while not quit_.is_set():
+                t0, changed = time.monotonic(), False
+                if checking.is_set():  # the camera's frames are Place here's
+                    quit_.wait(period)
+                    seen = time.monotonic()
+                    continue
+                try:
+                    with lock:
+                        unmeasured = st["view"] is None or bool(st["view"].problem)
+                    if unmeasured:  # no table to pick on yet: look again
+                        view = measure(1.0, last, going)
+                        last, seen = view.stamp, time.monotonic()
+                        with lock:
+                            if st["view"] is None or st["view"].problem:  # still: Place here measures too
+                                take(view)
+                            changed = trouble(st["view"].problem)
+                        if not view.problem:
+                            log.info(f"place_here: map picker: {measured(view)}")
+                    else:  # the held spots on the newest picture
+                        scene = camera.grab(1.0, going, newer_than=last)
+                        last, seen = scene.stamp, time.monotonic()
+                        with lock:
+                            st["view"].rgb = scene.rgb
+                            changed = trouble(st["view"].problem)
+                            show()
+                except RuntimeError as e:  # no newer frame in time: keep showing the last
+                    if quit_.is_set():
+                        return
+                    log.warning(f"place_here: map picker: no new frame ({e})", throttle_duration_sec=5.0)
+                    if time.monotonic() - seen > MAP_STALE_S:
+                        with lock:  # nothing can be picked on a picture this old, until a frame comes
+                            changed = trouble("the scene camera isn't ready (no new picture)")
+                except Exception as e:  # the picture can't be made: nothing can be picked until the next action
+                    log.error(f"place_here: map picker: the live picture stopped ({type(e).__name__}: {e})")
+                    with lock:
+                        trouble(f"the live picture stopped ({type(e).__name__}: {e})")
+                    tell()
+                    return
+                if changed:
+                    tell()
+                quit_.wait(max(0.0, period - (time.monotonic() - t0)))
+
+        t0 = time.monotonic()
+        with self._looking(pctx, run_ui, ui.LOOKING_MAP):
+            try:
+                first = measure(float(self.cfg["scene_wait_s"]), checkpoint=pctx.checkpoint)
+            except RuntimeError as e:
+                with lock:
+                    trouble(f"the scene camera isn't ready ({e})")
+            else:
+                with lock:
+                    take(first)
+                    trouble(first.problem)
+                log.info(
+                    f"place_here: map picker: first picture in {(time.monotonic() - t0) * 1000:.0f} ms: "
+                    f"{measured(first)}"
+                )
+        thread = threading.Thread(target=refresh, daemon=True)
+        thread.start()
+
+        def on_image_tap(event):
+            with lock:
+                v, box = st["view"], st["box"]
+                if v is None or v.plane is None or box is None:
+                    return
+                k, why = self._spot_for_tap(pmap, v, box, event)
+                where = f"{event.get('stream_id')} at {event.get('tap_point')} of {event.get('image_size')}"
+                if st["problem"]:  # nothing can be picked: the panel says why, not that the tap was off the table
+                    log.info(f"place_here: tap on {where}: {st['problem']}")
+                    text = message()
+                elif k is None:
+                    xy, _ = place_map.tap_xy(v, box, event)
+                    st["k"], st["bad"] = None, xy
+                    show()
+                    log.info(f"place_here: tap on {where}: {why}")
+                    text = ui.map_tap_refused(why)
+                else:
+                    st["k"], st["bad"] = k, None
+                    show()
+                    log.info(f"place_here: tap on {where} -> map spot x={pmap.x[k]:.3f} y={pmap.y[k]:.3f}")
+                    text = ui.MAP_TAPPED
+            run_ui.select_object(None, message=text)
+
+        try:
+            while True:
+                buttons = [ui.PLACE] + ([ui.MARKED] if marked is not None else [])
+                answer = run_ui.ask(f"{note}{message()}", buttons, on_image_tap=on_image_tap)
+                note = ""
+                if answer is None:
+                    if run_ui.connected:
+                        raise EngineError("no_answer", "no spot was chosen on the UI in time", recoverable=True)
+                    if marked is not None:
+                        return {}
+                    raise EngineError(
+                        "refused",
+                        "place_here without the UI needs x, y and table_z, or a marked spot (run mark)",
+                        recoverable=True,
+                    )
+                if answer == ui.MARKED["button_id"]:
+                    return {}
+                with lock:
+                    k, v = st["k"], st["view"]
+                if k is None:
+                    note = ui.TAP_FIRST
+                    continue
+                checking.set()
+                try:
+                    with self._looking(pctx, run_ui, ui.MAP_CHECK):
+                        # newer than the picture the user pressed on: the next frames, from now
+                        now = measure(float(self.cfg["scene_wait_s"]), camera.newest_stamp(), pctx.checkpoint)
+                except RuntimeError as e:
+                    with lock:
+                        trouble(f"the scene camera isn't ready ({e})")
+                    continue
+                finally:
+                    checking.clear()
+                why = place_map.moved(pmap, v, now, k)
+                log.info(f"place_here: map picker: at Place here: {measured(now)}{'; ' + why if why else ''}")
+                if why:  # what the user picked isn't there any more: the new measurement, to pick on again
+                    with lock:
+                        take(now)
+                        trouble(now.problem)
+                    note = "" if now.problem else ui.MAP_GONE
+                    continue
+                self._map_view = now  # what a nearby spot (place_mug) must be clear in: not what was there on opening
+                log.info(
+                    f"place_here: map spot x={pmap.x[k]:.3f} y={pmap.y[k]:.3f} (hand {pmap.hand[k]}), table z "
+                    f"{pmap.table_z:.3f} as planned (the camera's {now.table_z:.3f} + "
+                    f"{self.cfg['table_z_bias']:.3f} bias)"
+                )
+                return dict(
+                    x=float(pmap.x[k]),
+                    y=float(pmap.y[k]),
+                    table_z=pmap.table_z,
+                    hand=str(pmap.hand[k]),
+                    map_spot=int(k),
+                    map_route=pmap.route(k),
+                )
+        finally:
+            quit_.set()
+            thread.join(2.0)
+            overlay.close()
+
     def _pick_spot_view(self, pctx, run_ui, note=""):
         """The picker as a picture (table_view.py) on the UI's overlay feed: the table, where the container fits
         (green), its outline at the free spot with the most room. A tap on the picture (or on the scene camera's
@@ -671,11 +1146,8 @@ class Capability(CapabilityEngine):
         overlay = _Overlay(run_ui, self.get_logger())
         try:
             while True:
-                run_ui.moving(ui.LOOKING)  # a panel with Stop while it looks: a look can take seconds (SAM3)
-                try:
-                    view = self._look(pctx, marked, run_ui.moving)
-                finally:
-                    run_ui.quiet()
+                with self._looking(pctx, run_ui, ui.LOOKING) as say:  # a look can take seconds (SAM3)
+                    view = self._look(pctx, marked, say)
                 spot = None if view.problem else view.spot
                 radius = plan.BOWL_RADIUS + plan.LIP_WIDTH
                 if view.image is not None:
@@ -1037,7 +1509,8 @@ class Capability(CapabilityEngine):
                         "place_container with allow_execute:=true, with someone at the e-stop"
                     )
                 result = self._place(model, params, True, ctx, log)
-                if self.cfg["return_mode"] != "blended":  # legacy: the separate reset brings it back
+                # legacy: the separate reset brings it back (the level carry has no blended return)
+                if self.cfg["return_mode"] != "blended" or self.cfg["carry_targets"] == "level":
                     ctx.progress("reset", 0.0)
                     try:
                         self._reset(model, {"execute": True, "empty": True}, True, log)
@@ -1047,6 +1520,9 @@ class Capability(CapabilityEngine):
                         # refused before it moved: the container is down, say so, don't go back to the picker
                         self.get_logger().warning(f"place_here: placed, but not back at the start: {e}")
                         result = {**result, "not_back": str(e)}
+                if "not_back" not in result:
+                    ctx.progress("home", 0.0)
+                    result = {**result, **self._home(log)}
                 return result
             if action_id == "place":
                 return {**self._place(model, params, execute, ctx, log), "note": note}
@@ -1080,6 +1556,16 @@ class Capability(CapabilityEngine):
 
     def _place(self, model, params, execute, ctx, log):
         spot, table_z = self._spot(params, log)
+        # the hand direction that planned there before (the place map's): tried first (_hand_headings)
+        self._hand_first = str(params.get("hand") or "")
+        # the place map's spot (place_here's map picker): its stored plan runs as it is (_place_level)
+        self._map_spot = int(params["map_spot"]) if params.get("map_spot") is not None else None
+        try:
+            self._map_route = tuple(
+                (float(x), float(y), float(z), float(t)) for x, y, z, t in params.get("map_route") or ()
+            )
+        except (TypeError, ValueError) as e:
+            raise EngineError("bad_params", f"map_route: a list of [x, y, z, turn] numbers ({e})") from e
         q_now = self._joints()
         self._check_tool_frame(model, q_now, log)
         gripper = float(self.arm.gripper_state().position)
@@ -1098,6 +1584,9 @@ class Capability(CapabilityEngine):
                 "(measured without the chair volumes); the plan decides"
             )
         if self.cfg["blend"] and self.cfg["carry_targets"] == "level":
+            if self._map_spot is not None and self._map_name():
+                self._go_to_map_start(model, table_z, execute, ctx, log)
+                q_now = self._joints()
             return self._place_level(model, spot, table_z, q_now, execute, ctx, log)
         moves, descent, info = plan.plan_place(
             model,
@@ -1233,11 +1722,16 @@ class Capability(CapabilityEngine):
                 lower.back_out(self.arm, model, hold_q, cfg, rec, log, release=release)
                 where = "The arm is still in impedance mode, by the container."
         finally:
-            path = rec.write(self.state_dir / "descents")
-            if path is not None:
-                log(f"recorded {len(rec.rows)} /ee_state messages -> {path} (plot: plot_descent.py)")
+            path = None
+            if self.cfg["debug_files"]:
+                try:  # a debug file: a failed write is logged, never the place's outcome
+                    path = rec.write(self.state_dir / "descents")
+                except OSError as e:
+                    log(f"the descent recording was not written: {e}")
+                if path is not None:
+                    log(f"recorded {len(rec.rows)} /ee_state messages -> {path} (plot: plot_descent.py)")
         log(f"Done: container placed, hand clear. {where}")
-        return {"executed": True, "recording": str(path)}
+        return {"executed": True, "recording": "" if path is None else str(path)}
 
     def _retreat(self, model, execute, log):
         gripper = float(self.arm.gripper_state().position)
@@ -1298,6 +1792,23 @@ class Capability(CapabilityEngine):
         self.arm.gripper(1.0)  # ready for the next run, up here clear of the container
         log("Back at the start position.")
         return {"executed": True, "plan": steps}
+
+    def _home(self, log):
+        """After a place, back at its start with the hand empty: the driver's `home` preset, planned by cuRobo. From
+        the start and not from over the table, which cuRobo doesn't know. No plan: the arm stays at the start, and
+        the result says why ("not_home")."""
+        log("-> home")
+        try:
+            if self.arm.go_to_preset("home", speed_scale=self.cfg["go_to_speed_scale"]):
+                return {}
+        except ArmError as e:  # control taken, the driver gone: the container is down, so never back to the picker
+            why = plan.explain_failure(f"{type(e).__name__}: {e}", ["home"])
+            raise plan.Refused(f"STOPPED on the way home: {why}") from e
+        why = self.arm.last_error or "no reason given"
+        if "PLANNING_FAILED" not in why:
+            raise plan.Refused("STOPPED on the way home: " + plan.explain_failure(why, ["home"]))
+        self.get_logger().warning(f"place_here: placed, but not home: {why}")
+        return {"not_home": why}
 
     # -- helpers -------------------------------------------------------------------------------
 
@@ -1404,8 +1915,10 @@ class Capability(CapabilityEngine):
         back_out_back_m along the hand's horizontal heading, then straight up back_out_up_m, orientation kept, each
         leg searched like the carry, the two timed as one trajectory (retreat_speed peak) and every sample checked
         against the chair and user boxes and the driver's joint limits (the hand is empty: no container).
-        ((t, q, qd), summary)."""
+        ((t, q, qd), summary). The chair's container check is put back as it was (a level plan's next hand direction
+        is checked with the container)."""
         chair = self._chair(model)
+        held = chair.up_tool
         chair.set_container(None)
         try:
             T = model.fk(q)
@@ -1436,7 +1949,7 @@ class Capability(CapabilityEngine):
                 model, chair, samples, level_path.up_in_tool(T[:3, :3]), table_z, "back-out", scale, min_bottom=None
             )
         finally:
-            chair.set_container(None)
+            chair.set_container(held)
         return samples, summary
 
     def _chair(self, model):
@@ -1454,36 +1967,66 @@ class Capability(CapabilityEngine):
         Every timed sample of the carry, the approach and the line down is checked before anything moves,
         and exactly those trajectories run."""
         chair = self._chair(model)
-        q0 = np.asarray(self.arm.raw_joints(), dtype=float)  # as the driver reports them: the plan starts here
-        T0 = model.fk(q0)
-        up = level_path.up_in_tool(T0[:3, :3])
-        chair.set_container(up)  # the held container is checked against the chair and user too
         speed = self.cfg["go_to_speed_scale"]
         t_plan = time.monotonic()
+        headings = self._hand_headings(spot)
+        q_raw = np.asarray(self.arm.raw_joints(), dtype=float)  # as the driver reports them: the plan starts here
+        # The directions this place_here already planned for this spot from here (the reach filter's dry run plans
+        # the spot the picture offers): taken in order, the rest planned now
+        memo = getattr(self, "_level_memo", None)
+        stored = None
+        if getattr(self, "_map_spot", None) is not None:  # place_here's map picker: the spot's stored plan
+            stored = self._stored_plan(model, spot, table_z, q_raw, headings, speed, log)
+        if stored is not None:
+            memo = stored
+        elif memo is not None and memo.matches(spot, table_z, q_raw, headings, speed):
+            log(f"hand search: {len(memo.results)} direction(s) already planned for this spot from here")
+        else:
+            T0 = model.fk(q_raw)
+            memo = _LevelMemo(spot, table_z, q_raw, level_path.up_in_tool(T0[:3, :3]), headings, speed)
+        self._level_memo = memo
+        q0, up = memo.q0, memo.up
+        chair.set_container(up)  # the held container is checked against the chair and user too
         # The hand's direction over the spot (about vertical; the container is round, so any works): each of
         # hand_angles_deg in turn, then straight out from the arm's base (as before), the first whose whole
         # place plans. Coming in from the arm's side, angled toward its right, backs out sideways instead of
         # toward the base, which folds the elbow far less (gen_1_5 offline model, 2026-11-19: 77 -> ~174 of 195
         # spots on the table 0.50-0.92 m out, 10 cm right to 50 cm left of the arm).
+        # The hand directions are searched in plan_workers forked processes at once (forked.py), cuRobo's check of
+        # each in this one, in the listed order: the same hand as one after another, without the ROS callbacks of
+        # this process slowing the search.
+        route = getattr(self, "_map_route", ())
+
+        def sim_plan(i):
+            # the map's route to the spot goes with the map's hand, listed first (_hand_headings)
+            via = route if headings[i][0] == getattr(self, "_hand_first", "") else ()
+            return self._plan_level_sim(model, chair, q0, up, spot, table_z, headings[i][1], speed, via)
+
         tried = []
-        for name, heading in self._hand_headings(spot):
-            ctx.checkpoint()
-            try:
-                p = self._plan_level_at(model, chair, q0, up, spot, table_z, heading, speed, log)
-            except plan.Refused as e:
-                tried.append(f"{name}: {e}")
-                log(f"hand {name}: refused ({e})")
-                continue
-            break
-        else:
-            raise plan.Refused("no hand angle plans -- " + " | ".join(tried))
+        workers = int(self.cfg["plan_workers"])
+        with contextlib.closing(memo.results_then(sim_plan, workers, ctx.checkpoint)) as results:
+            for (name, _), (ok, got) in zip(headings, results, strict=True):
+                try:
+                    if not ok:
+                        raise got
+                    p = got
+                    self._check_level_contact_zone(model, p, log)
+                except plan.Refused as e:
+                    tried.append(f"{name}: {e}")
+                    log(f"hand {name}: refused ({e})")
+                    continue
+                break
+            else:
+                raise plan.Refused("no hand angle plans -- " + " | ".join(tried))
         log(f"hand {name}: plans" + (f" (after {len(tried)} other angle(s) refused)" if tried else ""))
         height, knots, (t, q, qd), s_carry = p.height, p.knots, p.carry, p.s_carry
         table_tool, floor_z, line, approach, descent = p.table_tool, p.floor_z, p.line, p.approach, p.descent
         appr, s_appr, s_line, back, s_back = p.appr, p.s_appr, p.s_line, p.back, p.s_back
         top = model.fk(knots[-1])[:3, 3]
+        via = route if name == getattr(self, "_hand_first", "") else ()
         log(
-            f"carry: straight to above the spot at {height * 100:.0f} cm (tool {np.round(top, 3).tolist()}), "
+            f"carry: {'through ' + str([list(v) for v in via]) if via else 'straight'} to above the spot at "
+            f"{height * 100:.0f} cm (tool {np.round(top, 3).tolist()}), "
             f"{len(knots)} knots, {t[-1]:.1f} s at speed x{speed}: container within {s_carry['tilt_deg']:.1f} deg of "
             f"how the start holds it, arm >= {s_carry['clear_m'] * 100:.1f} cm from the padded chair/user boxes "
             f"(closest: {s_carry['clear_link']} to {s_carry['clear_box']}), container bottom >= "
@@ -1566,14 +2109,238 @@ class Capability(CapabilityEngine):
             out.append((f"{a:+.0f} deg", np.array([np.cos(np.radians(a)), np.sin(np.radians(a)), 0.0])))
         if all(abs(plan.wrap_deg(np.radians(float(a) - radial_deg))) > 5.0 for a in self.cfg["hand_angles_deg"]):
             out.append((f"{radial_deg:+.0f} deg (straight out from the base)", radial))
+        first = getattr(self, "_hand_first", "")
+        if first:
+            out.sort(key=lambda h: h[0] != first)  # stable: the rest keep their order
         return out
 
-    def _plan_level_at(self, model, chair, q0, up, spot, table_z, heading, speed, log):
-        """The level place's whole plan with the hand pointing `heading` over the spot: the carry, the line down,
-        the approach, the back-out, every sample checked, and cuRobo's check of the contact zone. Refused with the
-        reason if any part doesn't plan. A namespace of the pieces _place_level logs and runs."""
-        height, knots = level_path.carry(model, chair, q0, spot, table_z, heading)
-        carry = level_path.timed(q0, knots, model, speed)[0]
+    def _check_level_contact_zone(self, model, p, log):
+        """cuRobo's check of a level plan's contact zone (_check_contact_zone), in this process: only it asks the
+        planner. A place map's stored plan that passed it earlier in this node's life is not asked again (the
+        planner's volumes are only known to be the same within it: nothing is kept across restarts)."""
+        key = getattr(p, "map_key", None)
+        passed = self.__dict__.setdefault("_curobo_ok", set())
+        if key is not None and self.cfg["curobo_check"] and key in passed:
+            log("cuRobo check: this stored plan's ends passed it earlier in this node's life: not asked again")
+            return
+        self._check_contact_zone(
+            model, p.descent, p.table_tool, log, q_approach=p.knots[-1] if p.approach else None, q_retreat=p.back[1][-1]
+        )
+        if key is not None and self.cfg["curobo_check"]:
+            passed.add(key)
+
+    def _go_to_map_start(self, model, table_z, execute, ctx, log):
+        """The place map's plans run from its start: an arm further from it than place_map_lineup_deg goes there first,
+        in one motion planned and checked before it starts (_way_to_map_start). Refused, nothing moved, if it can't."""
+        try:
+            pmap = self._place_map()
+        except place_map.UNREADABLE:
+            return  # _stored_plan says so, and the spot is planned from here
+        q = np.asarray(self.arm.raw_joints(), dtype=float)
+        off = pmap.start_off_deg(q)
+        if off <= float(self.cfg["place_map_lineup_deg"]):
+            return
+        ctx.progress("to_start", 0.0)
+        way = self._way_to_map_start(model, pmap.q0, q, table_z, log)
+        if way is None:
+            return
+        t, qs, qd = way
+        log(f"the arm is {off:.0f} deg from the place map's start: going there first ({t[-1]:.1f} s)")
+        if not execute:
+            return
+        self._ready()
+        ctx.checkpoint()
+        moved = float(np.degrees(np.max(np.abs(plan.wrap(np.asarray(self.arm.raw_joints()) - q)))))
+        if moved > 0.5:
+            raise plan.Refused(
+                f"the arm moved {moved:.1f} deg while its way was planned -- nothing moved; run it again"
+            )
+        try:
+            res = self.arm.execute_joint_trajectory(
+                rammp_arm.JOINTS, list(zip(t, qs, qd, strict=True)), path_tolerance=rammp_arm.PATH_TOL_RAD
+            )
+        except ArmError as e:  # control taken, the driver gone: it may have moved
+            raise plan.Refused(
+                "STOPPED on the way to the place's starting position, nothing let go: "
+                + plan.explain_failure(f"{type(e).__name__}: {e}", ["to_start"])
+            ) from e
+        if res.error_code != SUCCESSFUL:
+            raise plan.Refused(
+                "STOPPED on the way to the place's starting position, nothing let go: "
+                + plan.explain_failure(f"to_start ended {res.error_code} {res.error_string}", ["to_start"])
+            )
+
+    def _way_to_map_start(self, model, q_start, q, table_z, log):
+        """(t, q, qd) from joints q to the map's start: cuRobo's path for the hand to the start's pose, the container
+        level all the way as it is held now (HOLD_LEVEL), then the joints the rest of the way to the start's. Every
+        sample checked as a carry's: the container's tilt, the chair and user boxes, joint limits and speeds, and its
+        height over the table (no lower than now, if it starts lower than a carry). A container held another way than at
+        the map's start goes only to the start's pose: the map's plans don't fit it, and the spot is planned from there.
+        None when it is there already. Refused, nothing moved."""
+        cannot = "can't get to the place's starting position from here"
+        T, T_to = model.fk(q), model.fk(q_start)
+        up = level_path.up_in_tool(T[:3, :3])
+        bottom = level_path.bottom_z(model, q) - table_z
+        low = bottom < level_path.MIN_BOTTOM_ABOVE_TABLE
+        if low and T[0, 3] > LOW_REACH_M:
+            raise plan.Refused(
+                f"{cannot}: the container is {bottom * 100:.0f} cm over the table and held out in front "
+                f"({T[0, 3]:.2f} m), maybe inside the microwave -- nothing moved"
+            )
+        heading = T_to[:3, 2] * [1.0, 1.0, 0.0]
+        R = level_path.turned_to(T[:3, :3], heading / np.linalg.norm(heading))
+        held = level_path.tilt_from(T_to[:3, :3], up)
+        turn = np.degrees(Rotation.from_matrix(R @ T[:3, :3].T).magnitude())
+        if held > START_HOLD_DEG and np.linalg.norm(T_to[:3, 3] - T[:3, 3]) < 0.01 and turn < 1.0:
+            return None  # as far as a container held like this goes: the hand is at the start's pose
+        level = self.arm.plan_to_pose(T_to[:3, 3], Rotation.from_matrix(R).as_quat(), q, HOLD_LEVEL)
+        if not level.success or len(level.q) < 2:
+            raise plan.Refused(f"{cannot}: cuRobo: {level.message} -- nothing moved")
+        speed = float(self.cfg["place_map_start_speed"])
+        t, qd = np.asarray(level.t, float) / speed, np.asarray(level.qd, float) * speed
+        qs = np.array(_unwrap_from(q, level.q))
+        if held <= START_HOLD_DEG:
+            goal = _unwrap_from(qs[-1], [q_start])[0]
+            turn = float(np.degrees(np.max(np.abs(goal - qs[-1]))))
+            if turn > START_JOINT_DEG:
+                raise plan.Refused(
+                    f"{cannot}: cuRobo's way ends with the arm bent another way ({turn:.0f} deg off) -- nothing moved"
+                )
+            if turn > 0.05:
+                t2, q2, qd2 = level_path.timed(qs[-1], [goal], model, START_JOINT_SPEED)[0]
+                t, qs, qd = np.r_[t, t2[1:] + t[-1]], np.vstack([qs, q2[1:]]), np.vstack([qd, qd2[1:]])
+        else:
+            log(
+                f"the container is held {held:.0f} deg from how the place map's start holds it: its plans don't fit, "
+                "the spot is planned from the starting position"
+            )
+        chair = self._chair(model)
+        chair.set_container(up)
+        try:
+            s = level_path.check_samples(
+                model,
+                chair,
+                (t, qs, qd),
+                up,
+                table_z,
+                "way to the start",
+                float(self.cfg["go_to_speed_scale"]),
+                min_bottom=min(level_path.MIN_BOTTOM_ABOVE_TABLE, bottom - 0.005),
+            )
+            for x in qs if low else ():
+                if level_path.bottom_z(model, x) - table_z < level_path.MIN_BOTTOM_ABOVE_TABLE:
+                    out = float(model.fk(x)[0, 3] - T[0, 3])
+                    if out > LOW_OUT_M:
+                        raise plan.Refused(f"the hand would go {out * 100:.0f} cm further out, low over the table")
+        except plan.Refused as e:
+            raise plan.Refused(f"{cannot}: {e} -- nothing moved") from e
+        log(
+            f"way to the start: container within {s['tilt_deg']:.1f} deg of how it is held, its bottom >= "
+            f"{s['bottom_m'] * 100:.0f} cm over the table, >= {s['clear_m'] * 100:.1f} cm from the padded chair/user "
+            f"boxes ({s['clear_link']} to {s['clear_box']}). The table and what is on it are NOT modelled"
+        )
+        return t, qs, qd
+
+    def _stored_plan(self, model, spot, table_z, q_raw, headings, speed, log):
+        """A _LevelMemo holding the place map's stored plan for the picked spot (place_here's map picker), when the
+        spot, table height, hand and speed are the map's and the arm is within place_map_plan_tol_deg of the map's
+        start; else None (the place plans as usual, the map's hand first), saying why."""
+        k = getattr(self, "_map_spot", None)
+        if k is None or not self._map_name():
+            return None
+        try:
+            pmap = self._place_map()
+        except place_map.UNREADABLE as e:
+            log(f"place map: can't be read ({e}): planning the spot now")
+            return None
+        off = pmap.start_off_deg(q_raw)
+        why = ""
+        if not (0 <= k < len(pmap.x)) or abs(pmap.x[k] - spot[0]) > 1e-9 or abs(pmap.y[k] - spot[1]) > 1e-9:
+            why = "the spot isn't the map's"
+        elif abs(pmap.table_z - float(table_z)) > 1e-9:
+            why = f"table_z {table_z:.3f} isn't the map's {pmap.table_z:.3f}"
+        elif pmap.speed is None or abs(pmap.speed - float(speed)) > 1e-9:
+            why = f"the map's plans run at speed {pmap.speed}, the place at {speed}"
+        elif pmap.chair_id != place_map.chair_id(level_path.CHAIR_DIR, level_path.CHAIR_LAYERS):
+            why = "the map was planned against other chair and user boxes"
+        elif pmap.urdf_id != self._urdf_id():
+            why = "the map was planned on another arm model (URDF)"
+        elif not headings or headings[0][0] != pmap.hand[k]:
+            why = "the hand isn't the map's"
+        elif other := [n for n in place_map.PLAN_PARAMS if self.cfg[n] != pmap.params.get(n, PARAMS[n])]:
+            why = f"the map was planned with another {', '.join(other)}"
+        elif off > float(self.cfg["place_map_lineup_deg"]):
+            why = (
+                f"the arm is {off:.2f} deg from the map's start, past place_map_lineup_deg "
+                f"({self.cfg['place_map_lineup_deg']})"
+            )
+        if why:
+            log(f"place map: spot {k}'s stored plan not used ({why}): planning it now, the map's hand first")
+            return None
+        t0 = time.monotonic()
+        try:
+            p = pmap.plan(k)
+        except place_map.UNREADABLE as e:
+            log(f"place map: spot {k}'s stored plan can't be read ({e}): planning it now, the map's hand first")
+            return None
+        if p is None:
+            log(f"place map: no stored plan for spot {k} in {pmap.path}/plans: planning it now, the map's hand first")
+            return None
+        p.map_key = f"{pmap.id}:{k}"
+        # the container's up as the map's start holds it: the stored plan was checked with it, and any other hand
+        # planned after it (cuRobo refusing this one) is checked with it too
+        up = level_path.up_in_tool(model.fk(pmap.q0)[:3, :3])
+        turns = place_map.whole_turns(pmap.q0, q_raw)
+        if turns.any():  # a joint reads whole turns from the map's start: the same plan, that many turns on
+            p = place_map.turned_by(p, turns)
+        start, how = pmap.q0 + turns, "as it is"
+        if off > float(self.cfg["place_map_plan_tol_deg"]):
+            try:
+                p.carry = self._line_up(model, q_raw, start, p.carry, up, table_z, speed)
+            except plan.Refused as e:
+                log(f"place map: spot {k}'s stored plan not used (the line-up to its start: {e}): planning it now")
+                return None
+            start, how = q_raw, f"after a {off:.2f} deg line-up to its start ({p.carry[0][-1]:.1f} s carry in all)"
+        memo = _LevelMemo(spot, table_z, start, up, headings, speed)
+        memo.results = [(True, p)]
+        log(
+            f"place map: spot {k}'s stored plan (hand {pmap.hand[k]}), loaded in "
+            f"{(time.monotonic() - t0) * 1000:.0f} ms, "
+            f"runs {how}: no planning"
+        )
+        return memo
+
+    def _urdf_id(self):
+        """place_map.urdf_id of the driver's URDF (the model the arm runs), once per node."""
+        if getattr(self, "_urdf_id_cache", None) is None:
+            self._urdf_id_cache = place_map.urdf_id(self.arm.robot_description())
+        return self._urdf_id_cache
+
+    def _line_up(self, model, q_from, q_to, carry, up, table_z, speed):
+        """The stored carry (t, q, qd) from q_to, with a short joint move q_from -> q_to (minimum jerk, timed as the
+        driver runs it, every sample checked as the plan's: the padded chair and user boxes, the container's tilt,
+        limits, speed) put in front: one trajectory, at rest where they meet. Refused if a check fails or a joint is
+        a turn away (the stored plan's joints would jump)."""
+        chair = self._chair(model)
+        chair.set_container(up)
+        samples = level_path.timed(q_from, [q_to], model, speed)[0]
+        t1, q1, qd1 = (np.asarray(a, dtype=float) for a in samples)
+        if not np.allclose(q1[-1], q_to, atol=1e-6):
+            raise plan.Refused("a joint is a full turn from the map's start")
+        level_path.check_samples(model, chair, (t1, q1, qd1), up, table_z, "line-up", speed, min_bottom=None)
+        t2, q2, qd2 = (np.asarray(a, dtype=float) for a in carry)
+        return np.r_[t1, t2[1:] + t1[-1]], np.vstack([q1, q2[1:]]), np.vstack([qd1, qd2[1:]])
+
+    def _plan_level_sim(self, model, chair, q0, up, spot, table_z, heading, speed, route=()):
+        """The level place's plan with the hand pointing `heading` over the spot, on the model alone (it runs in a
+        forked worker too: no ROS): the carry (through `route`'s points first, level_path.through), the line down, the
+        approach, the back-out, every sample checked.
+        Refused with the reason if any part doesn't plan. A namespace of the pieces _place_level logs and runs."""
+        legs = level_path.through(model, chair, q0, route)
+        height, knots = level_path.carry(model, chair, legs[-1][-1] if legs else q0, spot, table_z, heading)
+        legs.append(knots)
+        knots = [q for leg in legs for q in leg]
+        carry = level_path.timed_legs(q0, legs, model, speed)
         s_carry = level_path.check_samples(model, chair, carry, up, table_z, "carry", speed)
         # The lip is at the fingertips, below the tool frame by the hand's pitch: the tool-frame heights the
         # line down and the lowering use (table_z + BOWL_DEPTH where the bottom meets the table) move up by it
@@ -1598,9 +2365,6 @@ class Capability(CapabilityEngine):
         q_meet = plan.hold_point(descent[1], descent[0], table_tool + plan.BOWL_DEPTH)
         q_meet = np.asarray(descent[1][-1] if q_meet is None else q_meet, dtype=float)
         back, s_back = self._plan_back_out(model, q_meet, table_z)
-        self._check_contact_zone(
-            model, descent, table_tool, log, q_approach=knots[-1] if approach else None, q_retreat=back[1][-1]
-        )
         return SimpleNamespace(
             height=height,
             knots=knots,
@@ -1764,7 +2528,7 @@ class Capability(CapabilityEngine):
             )
         zs = descent[0]
         log(
-            f"lower      one move (~{self.cfg['lower_speed'] * 100:.0f} cm/s at the table) from z={zs[0]:.3f} "
+            f"lower      one move (~{self.cfg['lower_speed'] * 100:g} cm/s at the table) from z={zs[0]:.3f} "
             f"down to at most {zs[-1]:.3f} "
             f"({(zs[0] - zs[-1]) * 100:.0f} cm), stopping when it feels the table"
         )

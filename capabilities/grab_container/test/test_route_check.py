@@ -255,6 +255,7 @@ def test_a_refused_checked_view_is_a_view_refusal(monkeypatch, description):
         arm=arm,
         cfg={"check_streamed_route": True, "grasp_around_deg": -45.0, "approach_free_space": False},
         get_parameter=lambda name: SimpleNamespace(value=0.8),
+        _check_floor=lambda *a: 0.3,
     )
     with pytest.raises(grasp.Abort, match=r"^view: e-stop engaged"):
         Capability._grab(node, None, None, None, True, Mock(), Mock(), {}, "streamed", 0.10, use_selection=False)

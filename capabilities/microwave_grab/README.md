@@ -62,13 +62,13 @@ Stop after each instruction so the guide can use a fresh fit. Set
 
 A standalone goal logs the same instructions and proceeds automatically after
 the dock is inside and steady, followed by a fresh fit. The
-node default line-up budget is 20 seconds; the tested fragments use a one-shot check. Set `dock_line_up_s` to `0.0` for a
+node default line-up budget is 20 seconds; the real fragment gives 90 s. Set `dock_line_up_s` to `0.0` for a
 recoverable one-shot refusal, or set `dock_check` to `false` to record the
 pose and advice and continue. The deployment fragments supply the three bounds.
 Set them as double arrays for a standalone real run.
 
 The capability records the pose, signed margins and guidance in the log,
-`last_dock.json` and the run record. A planner refusal inside the zone says
+`last_dock.json` (with `debug_files`) and the run record (with `record_bag`). A planner refusal inside the zone says
 “The chair is in the zone; the planner refused” and includes the cause.
 
 ## Copied capability reference
@@ -190,7 +190,7 @@ tilt it has at the start until the release.
    x, y at that height, the hand's orientation kept (only that it stays on its line is checked); none
    of it is collision-checked. A **dry run** stops here and returns the plan (target, pre-insert, side
    shift, heading, the transit's clearance, tilt, joint changes and travel, the approach's duration,
-   the line down, attempts); it is written to `state_dir/plans/` and `state_dir/last_plan.json`.
+   the line down, attempts); with `debug_files` it is written to `state_dir/plans/` and `state_dir/last_plan.json`.
 1. **Execute** (only with `execute`): the arm must be ready to command (`not_ready()`) and within 1 deg
    of the plan's start. The side shift, cuRobo's transit and the line in run as planned and checked in
    **one** position-control motion (`approach_knots`), with no stop or check between them. It is timed
@@ -203,7 +203,7 @@ tilt it has at the start until the release.
    touches about 1.3 cm before the box does), hold `hold_press` below the contact. The descent passes
    where the glass should be at about `lower_speed`, and contact counts only while the commanded speed
    is at least 0.75 x the smaller of `lower_speed` and the descent's own peak speed; the descent is
-   recorded to `state_dir/descents/`. Then the release: the gripper opened to `RELEASE_OPEN` (0.5) in
+   recorded to `state_dir/descents/` (with `debug_files`). Then the release: the gripper opened to `RELEASE_OPEN` (0.5) in
    place, still in impedance; the hand pitched `RELEASE_TILT_DEG` nose-down about the tool frame in
    impedance (planned from the measured joints, at `TILT_SPEED_SCALE` of the arm's joint speed) so the
    container slides off the fingers; a stop; out of impedance; and, in position control, the level line
@@ -246,7 +246,7 @@ from the hand's own heading.
    From its endpoint, local IK plans the straight insertion and lift. cuRobo then preplans
    the exit from that nominal lifted configuration before any motion is allowed.
    A **dry run** stops here and saves the cuRobo samples, timing and velocities alongside those
-   Cartesian paths in `state_dir/plans/take_out_*.json`. A planner failure refuses without a local
+   Cartesian paths in `state_dir/plans/take_out_*.json` (with `debug_files`). A planner failure refuses without a local
    IK fallback.
 1. **Execute**. Send the gripper to `grip_open` and, while it opens, execute the exact cuRobo
    trajectory through the driver's `execute_joint_trajectory` in position control, at
@@ -382,6 +382,7 @@ All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 | `impedance_kq`, `impedance_zeta`, `impedance_torque_limit` | the driver's `rammp_arm.IMPEDANCE`           | joint impedance for the lowering, the gripper opening and the release tilt                                                                                                         |
 | `flange_to_tip`                                            | 0.17955                                      | flange face to the closed fingertips (m)                                                                                                                                           |
 | `state_dir`                                                | /config/microwave_grab                       | plans, the descent recordings and each action's run record (`runs/`, Per-run recording)                                                                                            |
+| `debug_files`                                              | false                                        | true: the diagnostic files (`plans/`, `last_*.json`, `descents/`); false: only those an action reads back                                                                          |
 | `take_approach_speed_scale`                                | `0.3`                                        | take_out: fraction of cuRobo approach speed, finite and in (0, 1\]                                                                                                                 |
 | `wrist_topics`                                             | the wrist camera's colour, depth, info       | take_out: the camera the rim is found on                                                                                                                                           |
 | `container_detector`, `brim_model_path`                    | `sam3`, empty                                | take-out detector (`sam3` or `brim_yolo`) and optional path to its weights                                                                                                         |
@@ -401,14 +402,16 @@ All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 
 `brim_yolo` runs a TensorRT FP16 engine of the brim weights when one is in `brim_engine_dir`, and the weights
 on torch when there is none (the log says which). An engine is specific to the machine's GPU and the TensorRT
-version, so it is not in the image: build it once per robot, with the node's container running and
-`brim_engine_dir` on a mounted directory (the default is under `state_dir`):
+version, so it is not in the image: the node builds it the first time it starts on a robot with `brim_yolo`
+and `brim_engine_dir` on a mounted directory (the default is under `state_dir`), running the weights on torch
+until it is ready. To build it ahead, with the node's container running:
 
 ```bash
 docker exec <container> bash -c 'source /module_ws/install/setup.bash && ros2 run microwave_grab build_brim_engine'
 ```
 
-It takes about 6 minutes on an AGX Orin and loads the GPU while it runs, so do it ahead of a session, not during
+Either way it takes about 6 minutes on an AGX Orin and loads the GPU while it runs: let it finish ahead of a
+session, not during
 one. The file name carries the weights' hash and the TensorRT and Ultralytics versions: after new weights or a
 new image the node runs on torch again until the engine is rebuilt. The container needs the NVIDIA runtime for
 either path; without it the weights run on the CPU (seconds per frame on the robot).
@@ -492,7 +495,7 @@ the recorded pre-close joints to predict the unloaded pose.
 
 ## Per-run recording
 
-`record_bag` defaults to `true` for place, take-out, dry runs and mock runs. Each
+`record_bag` defaults to `false` (both fragments too: no recording on the robot's disk in a demo). With `true`, for place, take-out, dry runs and mock runs, each
 accepted action (each press of the UI's Grab Tupperware too) creates
 `state_dir/runs/<action>_<UTC timestamp>_<unique id>/`. The existing `state_dir` volume
 keeps it across container restarts. A successful result includes `bag_path` and
@@ -515,7 +518,7 @@ clearance records as `_save` writes them. A refusal keeps everything saved up to
 
 | Parameter      | Default | Meaning                                                                  |
 | -------------- | ------- | ------------------------------------------------------------------------ |
-| `record_bag`   | `true`  | Record each action; startup failure refuses before motion                |
+| `record_bag`   | `false` | Record each action; startup failure refuses before motion                |
 | `bag_frame_hz` | `1.0`   | Maximum synchronized camera sets per second, per camera                  |
 | `bag_state_hz` | `25.0`  | Maximum joint, tool, gripper and gripper-command messages per second     |
 | `bag_max_mb`   | `500.0` | Camera sets and overlays stop at this bag size; state, TF and logs don't |
@@ -613,7 +616,7 @@ host `/tmp/microwave_data` there. The grab real fragment mounts that same direct
 read-only. Override these mappings together if the deployment uses another path.
 Native launch also accepts `door_geometry_file:=...`.
 
-The node saves the geometry locally in `state_dir/last_microwave_scene.json` and sends
+With `debug_files` the node saves the geometry in `state_dir/last_microwave_scene.json`. It sends
 the shell and door boxes to cuRobo before HOME. The planner retains the robot
 collision scene. The boxes stay in place for the take-out, with bounded cleanup
 on success, failure or cancellation. The orchestrator also resets cuRobo on exit.
@@ -675,7 +678,7 @@ placement change, not a reduction in collision checking.
 
 Each path check records millimetre clearance to three decimal places, the sampled
 joints, gripper extreme, link/obstacle pair and the closest surface points in
-`arm_mount`. `state_dir/last_clearance.json` stores the most recent checked path
+`arm_mount`. With `debug_files`, `state_dir/last_clearance.json` stores the most recent checked path
 minimum (or the first threshold violation); `last_clearance_refusal.json` retains
 the most recent clearance refusal. The surface
 points can be projected onto the camera image or inspected as a 3D segment. They
@@ -699,8 +702,10 @@ remain unchanged. This changes model acceptance, not a motion clearance margin.
 
 ### Cavity insertion
 
-With a fitted cavity, take-out tries the configured stand-off and the shorter
-25, 20 and 15 cm stand-offs in descending order. It selects the first complete
+With a fitted cavity, take-out first tries the deep stand-off: the pre-grasp 5 cm in front of the
+microwave's front face (`MOUTH_STAND_OFF_M`), so cuRobo's approach does the travel and the straight line
+in runs only through the opening. Then the fixed one that worked last time, then the configured stand-off
+and the shorter 25, 20 and 15 cm in descending order. It selects the first complete
 approach, insertion, lift and withdrawal that passes planning and clearance.
 The two insertion segments use local straight-line IK by default. They run as
 planned when the arm stops where the approach plan ends (0.1 deg) and are

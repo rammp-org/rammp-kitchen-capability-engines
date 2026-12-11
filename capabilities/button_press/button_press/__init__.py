@@ -17,7 +17,14 @@ Modules:
 ``dome_pattern``, ``panel_frame`` and ``geometry`` were copied from ``feeding_deployment``.
 """
 
+import os
 import sys
+
+# The scene look's fit (scene_finder) does many small numpy solves: multi-threaded OpenBLAS wakes its threads
+# for each one, and on a busy Jetson that doubled it (109 -> 53 ms a frame, 2026-12-09, snorlax; microwave saw the
+# same). One thread, set before numpy is first imported by the package, and in the Dockerfile; an explicit
+# setting in the environment wins.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 _output = None
 _tee = None  # the running action's console.log (set_tee), or None

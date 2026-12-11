@@ -164,6 +164,16 @@ RUNS_DIR = DATA_DIR / "runs"
 DETECT_FRAMES_DIR = DATA_DIR / "detections"
 
 
+DEBUG_FILES = False  # the run logs (RunLog) and detection frames (save_frame) are written only when this is on
+
+
+def set_debug_files(on):
+    """Turn the debug files on or off (the capability's debug_files parameter). Off, a run writes no run log
+    directory, run.json, arm.npz or camera frames; door.json (the close reads it back) is written either way."""
+    global DEBUG_FILES
+    DEBUG_FILES = bool(on)
+
+
 def configure_paths(data_dir):
     """Point every file above into `data_dir` (created). Modules read them as dc.X at call time."""
     global DATA_DIR, LAST_GRASP_FILE, DOOR_FILE, RUNS_DIR, DETECT_FRAMES_DIR
@@ -569,17 +579,20 @@ def path_not_in_front(qs, in_front):
     return ""
 
 
-def free_move_problem(ai, start, q_goal, in_front=None, end_tool_tol=None, keep_shape=True, from_under_floor=False):
+def free_move_problem(
+    ai, start, q_goal, in_front=None, end_tool_tol=None, keep_shape=True, from_under_floor=False, asked=None
+):
     """cuRobo's plan to joints `q_goal` from joints `start` (plan_to_joints, nothing moves) and why it can't be run as
     it is, "" when it can: the floor (path_below_floor), the tool in front (path_not_in_front), no joint swinging
     FREE_MOVE_MAX_SWING_RAD past its straight range, the end within FREE_MOVE_END_DEG of `q_goal` (or, with
     `end_tool_tol` (m, deg), the tool there). A plan refused only for a full-speed limit is asked again
-    (CUROBO_RETRIES). `from_under_floor`: as path_below_floor's. Returns (plan, why)."""
+    (CUROBO_RETRIES). `from_under_floor`: as path_below_floor's. `asked`: that plan, asked already (from `start`, to
+    `q_goal`). Returns (plan, why)."""
     start = np.asarray(start, dtype=float)
     big = reconfiguration(start, q_goal) if keep_shape else ""
     if big:
         return None, big
-    pl = ai.plan_to_joints(q_goal, start)
+    pl = ai.plan_to_joints(q_goal, start) if asked is None else asked
     for _ in range(CUROBO_RETRIES):
         if pl.success or _over_limit(pl.message) is None:
             break
@@ -807,10 +820,16 @@ def through_curobo_knots(ai, knots, label, speed_scale=None, gains=None, speeds=
     return ai.go_to_joint_configs(targets, label, **go_to)
 
 
+GRIPPER_ON_THE_MOVE_SPEED = 0.2  # the fingers' speed (0..1 of the closing speed) while the arm moves (12-08, the user:
+#   slower; self.arm's default is rammp_arm.GRIPPER_SPEED, 0.5)
+
+
 def gripper_on_the_move(ai, position, label, **kw):
     """Start ai.gripper(position, **kw) in a thread so the arm can move meanwhile (self.arm may be called from any
-    thread during an action; the gripper is its own setpoint stream). Returns wait(): blocks until the gripper call
-    has ended, re-raises what it raised (Cancelled, Refused), returns its result."""
+    thread during an action; the gripper is its own setpoint stream), at GRIPPER_ON_THE_MOVE_SPEED unless `speed` is
+    given. Returns wait(): blocks until the gripper call has ended, re-raises what it raised (Cancelled, Refused),
+    returns its result."""
+    kw.setdefault("speed", GRIPPER_ON_THE_MOVE_SPEED)
     out = {}
 
     def run():
@@ -1306,7 +1325,9 @@ def grab_frames(n=1, gap_s=0.3):
 
 def save_frame(frame, tag, out_dir, result=None, arm_state=None):
     """<time>_<tag>: _rgb.jpg + .npz (uint16 depth mm, K, base_T_cam, arm joints/tool pose if given) +
-    _result.json. ~0.3 MB a frame. Returns the path stem (None if it could not save)."""
+    _result.json. ~0.3 MB a frame. Returns the path stem (None if it could not save, or DEBUG_FILES is off)."""
+    if not DEBUG_FILES:
+        return None
     try:
         import cv2
 
@@ -1374,21 +1395,27 @@ class RunLog:
     arm.npz   -- the arm sampled at STREAM_HZ for the whole run: t, joints, velocity, effort (torques),
                  tool pose, gripper (float32).
     frames    -- camera frames (save_frame: real depth, K, camera pose, arm joints): `frame(tag)`.
-    Read-only towards the arm: it only wraps the arm's send/gripper calls to note them."""
+    Read-only towards the arm: it only wraps the arm's send/gripper calls to note them.
+    With DEBUG_FILES off it writes nothing: `dir` is still named (callers use its path and name) but not made, and
+    there is no sampler, no wrapping and no frame."""
 
     def __init__(self, what, args, ai):
         # read the arm before starting the sampler or wrapping anything: if this raises, nothing is left running
         start = arm_snapshot(ai.get_state())
         self.ai, self.t0 = ai, time.time()
         self.dir = RUNS_DIR / f"{time.strftime('%Y%m%d_%H%M%S')}_{what}"
-        self.dir.mkdir(parents=True, exist_ok=True)
+        self.on = DEBUG_FILES
         self.data = {
             "what": what,
             "args": args,
             "start": time.strftime("%Y-%m-%d %H:%M:%S"),
             "events": [],
         }
-        self._samples, self._stop = [], threading.Event()
+        self._samples, self._stop, self._thread, self._wrapped = [], threading.Event(), None, []
+        if not self.on:
+            say("run log: off (debug_files)")
+            return
+        self.dir.mkdir(parents=True, exist_ok=True)
         self._thread = threading.Thread(target=self._sample, daemon=True)
         self._thread.start()
         self._wrap(ai)
@@ -1396,6 +1423,8 @@ class RunLog:
         say(f"run log: {self.dir}")
 
     def event(self, kind, **kw):
+        if not self.on:
+            return
         self.data["events"].append({"t": round(time.time() - self.t0, 3), "kind": kind, **_jsonable(kw)})
         try:
             (self.dir / "run.json").write_text(json.dumps(self.data, indent=1))
@@ -1404,6 +1433,8 @@ class RunLog:
 
     def frame(self, tag):
         """One RGB-D frame from the wrist camera, saved here with the arm's state (camera read only)."""
+        if not self.on:
+            return
         try:
             f = grab_frames(1)[0]
             stem = save_frame(f, tag, self.dir, arm_state=self.ai.get_state())
@@ -1470,6 +1501,8 @@ class RunLog:
             self._wrapped.append("gripper")
 
     def close(self, ok):
+        if not self.on:
+            return
         for name in self._wrapped:
             self.ai.__dict__.pop(name, None)
         self._stop.set()

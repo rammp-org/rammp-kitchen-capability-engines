@@ -22,10 +22,11 @@ def real():
     open_door, close_door = Mock(), Mock(CLOSE_DEFAULTS={})
     open_door.run.return_value = close_door.run.return_value = True
     open_door.close_view_step.return_value = ""
+    close_door.holding_now.return_value = (False, "an empty hand")
     scope = load(
         NODE,
         {"UI_ACTIONS", "MOCK_FAILURE_CYCLE"},
-        {"execute", "_mock_outcome"},
+        {"execute", "_mock_outcome", "_before_grasp", "_save_chair_pose"},
         EngineError=EngineError,
         Cancelled=type("Cancelled", (Exception,), {}),
         dc=Mock(Refused=FakeRefused),
@@ -39,10 +40,12 @@ def real():
     n.instance_id = "obj"
     n.cfg = defaultdict(str, allow_execute=True, open_contact_thresholds=OPEN, close_contact_thresholds=CLOSE)
     n._fk = Mock()
+    n.sam3 = None  # the SAM 3 client the node makes in __init__ (#158)
     n._say = Mock()
     n._contact = Mock()  # (its restore() asks the driver only where a raise is outstanding: test_contact.py)
     n.get_logger = Mock(return_value=Mock())
     n.arm = Mock()
+    n.world_state_snapshot = {}  # the orchestrator's world state at the last activate (CapabilityEngine's)
     return n, open_door, close_door
 
 

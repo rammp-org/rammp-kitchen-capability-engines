@@ -110,7 +110,9 @@ CONTACT_TOUCH_NM = 3.0  # touch = any wrist torque this far off its baseline (bo
 CONTACT_MIN_TOUCH_M = 0.004  # a touch before this struck something in front of the panel (box-opening
 # EARLY_TRIP_FRAC). Was 0.008: 2026-10-15 real contact starts 7-10 mm in and a
 # good press that clicked registered at 7.6 mm, refused as "struck something else"
-CONTACT_MAX_TOUCH_M = 0.03  # no touch by this: no surface -- the panel is not where the camera put it
+CONTACT_MAX_TOUCH_M = 0.025  # no touch by this: no surface -- the panel is not where the camera put it.
+# Was 0.04 (0.03 before 2026-12-08): the touch came 28.7-32.1 mm in on gen_1_5 2026-12-08; the pre-press spot
+# is now press_button.PREPRESS_IN_M closer, so it should come ~10 mm in
 CONTACT_PUSH_M = 0.001  # the press: at most this far past the touch. Was 0.008 (box-opening's
 # button_travel_m), then 0.004. 2026-10-15: the wrist torques only register the
 # touch 2-4 mm after real contact (1-2 N.m of free-air noise keeps the threshold
@@ -218,13 +220,13 @@ def min_jerk_samples(path, s_knots, duration):
     return t, q, qd
 
 
-def leg_timing(q0, knots, poses, p0, R0, cart_speed=CART_SPEED, joint_speed=JOINT_SPEED):
+def leg_timing(q0, knots, poses, p0, R0, cart_speed=CART_SPEED, joint_speed=JOINT_SPEED, min_duration_s=MIN_DURATION_S):
     """Time a leg of tool `poses` that starts at joints q0 / tool pose (p0, R0).
 
     Returns (joint path from q0, path length at each knot, duration). The duration keeps the
     min-jerk peak speed (1.875 x the average) under `cart_speed` (CART_SPEED unless a caller asks
     for more) in tool travel (a wrist turn counts via ROT_EQUIV_M) and under `joint_speed` (JOINT_SPEED)
-    on every joint."""
+    on every joint, and no shorter than `min_duration_s`."""
     path = [np.asarray(q0, dtype=float)] + unwrap_from(q0, knots)
     seg, prev_p, prev_R = [], np.asarray(p0, dtype=float), np.asarray(R0, dtype=float)
     for pt, Rt in poses:
@@ -233,7 +235,7 @@ def leg_timing(q0, knots, poses, p0, R0, cart_speed=CART_SPEED, joint_speed=JOIN
         prev_p, prev_R = np.asarray(pt, dtype=float), np.asarray(Rt, dtype=float)
     s_knots = np.concatenate([[0.0], np.cumsum(seg)])
     joint_travel = float(np.sum([np.max(np.abs(b - a)) for a, b in zip(path[:-1], path[1:], strict=False)]))
-    duration = max(MIN_DURATION_S, 1.875 * s_knots[-1] / cart_speed, 1.875 * joint_travel / joint_speed)
+    duration = max(min_duration_s, 1.875 * s_knots[-1] / cart_speed, 1.875 * joint_travel / joint_speed)
     return np.array(path), s_knots, duration
 
 
@@ -382,6 +384,7 @@ class PressArm:
         log,
         track_abort_m=TRACK_ABORT_M,
         cart_speed=CART_SPEED,
+        min_duration_s=MIN_DURATION_S,
     ):
         """Execute a pre-checked straight leg and verify where it ended.
 
@@ -400,7 +403,9 @@ class PressArm:
         drift = max_joint_delta_deg(q_now, start[0])
         if drift > START_DRIFT_DEG:
             raise Abort(f"{name}: the arm moved {drift:.1f} deg since this leg was planned -- nothing sent")
-        path, s_knots, duration = leg_timing(q_now, knots, poses, start[1], start[2], cart_speed)
+        path, s_knots, duration = leg_timing(
+            q_now, knots, poses, start[1], start[2], cart_speed, min_duration_s=min_duration_s
+        )
         t, q, qd = min_jerk_samples(path, s_knots, duration)
         self.sent_goals += 1
         res = self.arm.execute_joint_trajectory(
@@ -449,14 +454,14 @@ class PressArm:
         if bad:
             raise Abort(f"{name}: goal fails the gates: {'; '.join(bad)} -- arm not commanded")
 
-    def go_to_ee_pose(self, p_goal, R_goal, name, log, track_abort_m=TRACK_ABORT_M):
+    def go_to_ee_pose(self, p_goal, R_goal, name, log, track_abort_m=TRACK_ABORT_M, speed_scale=None):
         """Long move: send the tool to (p_goal, R_goal) via self.arm.go_to_ee_pose.
 
         cuRobo plans from the measured joints and the driver executes at arm.go_to_speed_scale; the
         path is not straight and is never previewed. Only the goal is gated (dry run: that is all
         it does). Raises MotionFailed (arm holds) on a driver failure (self.arm's own end check is
-        arm.go_to_track_m) or if the tool ends more than `track_abort_m` from the goal. Returns the
-        tool xyz reached (dry run: the current one)."""
+        arm.go_to_track_m) or if the tool ends more than `track_abort_m` from the goal. `speed_scale`: this move's,
+        None = arm.go_to_speed_scale. Returns the tool xyz reached (dry run: the current one)."""
         self.check_goal_pose(p_goal, name)
         target = np.asarray(p_goal, dtype=float)
         travel = float(np.linalg.norm(target - self.ee_pos()))
@@ -475,7 +480,9 @@ class PressArm:
                 phases.append(fb.phase)
 
         self.sent_goals += 1
-        ok = self.arm.go_to_ee_pose(target, Rotation.from_matrix(R_goal).as_quat(), label=name, feedback=on_feedback)
+        ok = self.arm.go_to_ee_pose(
+            target, Rotation.from_matrix(R_goal).as_quat(), label=name, speed_scale=speed_scale, feedback=on_feedback
+        )
         fin = self._wait_still()
         e = float(np.linalg.norm(fin - target))
         rec.update(executed=True, ok=ok, error=self.arm.last_error if not ok else "", phases=phases)
@@ -488,22 +495,38 @@ class PressArm:
             raise MotionFailed(f"{name}: ended {e*100:.1f} cm from the target -- HOLDING HERE")
         return fin
 
-    def go_to_joints(self, q, name, log):
+    def go_to_joints(self, q, name, log, speed_scale=None):
         """Long move to joints `q` (rad, J1..J7): cuRobo plans in joint space and the driver executes
-        at arm.go_to_speed_scale. Raises MotionFailed (arm holds) on a refusal or failure, with the
-        driver's message. Dry run: logs only."""
+        at `speed_scale` (None = arm.go_to_speed_scale). Raises MotionFailed (arm holds) on a refusal or
+        failure, with the driver's message. Dry run: logs only."""
         say(f"  {name:16s} go_to_joint_config (path planned by cuRobo in the driver, not previewed)")
         rec = {"step": name, "planner": "go_to_joint_config", "target_q": [float(x) for x in q], "executed": False}
         if not self.execute:
             log(rec)
             return
         self.sent_goals += 1
-        ok = self.arm.go_to_joint_config(q, label=name)
+        ok = self.arm.go_to_joint_config(q, label=name, speed_scale=speed_scale)
         rec.update(executed=True, ok=ok, error="" if ok else self.arm.last_error, q_after=self.joints().tolist())
         log(rec)
         if not ok:
             raise MotionFailed(f"{name}: go_to_joint_config failed: {self.arm.last_error.strip()} -- HOLDING HERE")
         say(f"  {name:22s} reached the start joints")
+
+    def go_to_preset(self, preset, name, log, speed_scale=None):
+        """Long move to the driver's named preset (go_to_preset: cuRobo plans, the driver executes), as go_to_joints.
+        Raises MotionFailed (arm holds) on a refusal or failure, with the driver's message. Dry run: logs only."""
+        say(f"  {name:16s} go_to_preset '{preset}' (path planned by cuRobo in the driver, not previewed)")
+        rec = {"step": name, "planner": "go_to_preset", "preset": preset, "executed": False}
+        if not self.execute:
+            log(rec)
+            return
+        self.sent_goals += 1
+        ok = self.arm.go_to_preset(preset, speed_scale=speed_scale)
+        rec.update(executed=True, ok=ok, error="" if ok else self.arm.last_error, q_after=self.joints().tolist())
+        log(rec)
+        if not ok:
+            raise MotionFailed(f"{name}: go_to_preset failed: {self.arm.last_error.strip()} -- HOLDING HERE")
+        say(f"  {name:22s} reached '{preset}'")
 
     def turn_off_limit(self, error, name, log):
         """cuRobo refuses to plan from a joint inside its limit margin (START_IN_LIMIT_MARGIN: the
@@ -532,12 +555,15 @@ class PressArm:
             raise MotionFailed(f"{name}: turning {joint} off its limit ended {code} {res.error_string} -- HOLDING HERE")
         return True
 
-    def press_contact(self, p_spot, n_out, name, log, push=CONTACT_PUSH_M, stop_nm=CONTACT_STOP_NM):
+    def press_contact(
+        self, p_spot, n_out, name, log, push=CONTACT_PUSH_M, stop_nm=CONTACT_STOP_NM, min_touch=CONTACT_MIN_TOUCH_M
+    ):
         """Contact press (ContactPress): on ee_twist, hold still CONTACT_BASELINE_S (the wrist torque
         baseline), then push along -n_out at CONTACT_SPEED_MPS until the touch, and `push` past it
         (or until a wrist torque is `stop_nm` off its baseline); then leave the stream at once (it
         closes, and the driver holds at the measured q). Does not come back out: the caller moves
-        back to the spot. Every tick goes into the log (`trace`).
+        back to the spot. Every tick goes into the log (`trace`). `min_touch`: a touch nearer than this is
+        "early" (ContactPress); 0 for a press again from just off the button.
 
         Returns {stop, touch_m, depth_m, peak_nm, t_s}; raises Abort (session closed, holding)
         unless it pressed. A cancel, or the driver ending the session, raises out of the stream
@@ -564,7 +590,7 @@ class PressArm:
         self.joint_torques()  # Abort before anything moves if there are none
         zero = np.zeros(6)
         v_cmd = np.concatenate([-CONTACT_SPEED_MPS * n_out, np.zeros(3)])
-        press = ContactPress(push=push, stop_nm=stop_nm)
+        press = ContactPress(push=push, stop_nm=stop_nm, min_touch=min_touch)
         peak = t = 0.0
         stop = None
         trace = []
@@ -612,5 +638,5 @@ class PressArm:
             f"holding {depth*1000:.1f} mm in after {t:.2f} s"
         )
         if stop[0] not in ("pressed", "stop"):
-            raise Abort(f"{name}: {stop[1]} -- session closed, HOLDING HERE")
+            raise Abort(f"{name}: {stop[1]}")
         return {"stop": stop[0], "touch_m": press.touch_m, "depth_m": depth, "peak_nm": peak, "t_s": t}

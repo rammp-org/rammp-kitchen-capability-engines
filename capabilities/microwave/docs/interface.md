@@ -11,15 +11,28 @@ wrist camera (the scene camera's door → door-plane fit → the vertical bar st
 edge), grasps the handle squared to the door, swings the door open (the largest swing, 75 down
 to 45°, whose whole arc passes the sim gates), lets go and pushes the door further open by
 replaying the user's push-open demo relative to the door. Every leg is planned and sim-gated
-before anything moves; a failed check stops the run with the arm holding where it is. Without
-it, no kitchen task can put anything in the microwave.
+before anything moves; a failed check stops the run with the arm holding where it is. One check
+runs later, to save the wait: cuRobo's plans for the push-open are asked while the arm goes to the
+line-up point in front of the handle. If they fail, the arm stops there, the gripper open and off
+the handle, and the open is planned again from there with every check done before it moves on. A
+closed gripper opens during the move to the view pose. Without it, no kitchen task can put anything
+in the microwave.
 
 **The arm moves only if the node runs with `allow_execute: true` and the goal sets
 `execute`.** Otherwise every goal is a dry run: detect, plan and gate, nothing commanded.
 
-The open saves the door's geometry (`<data_dir>/door.json`) for the close; every run is logged
-to `<data_dir>/runs/<time>_open/` (events, every trajectory sent, arm state at 25 Hz, camera
-frames) and every detection frame to `<data_dir>/detections/`.
+The open saves the door's geometry (`<data_dir>/door.json`) for the close. That is the only
+file a run writes unless `debug_files` is `true`: then every run is logged to
+`<data_dir>/runs/<time>_open/` (events, every trajectory sent, arm state at 25 Hz, camera
+frames, the node's `console.log`, a dry run's `plan.json`) and every detection frame to
+`<data_dir>/detections/`.
+Every open and close also logs where the chair stood relative to the microwave, and with
+`debug_files` appends it to `<data_dir>/placements.jsonl`, with the run's name and outcome
+(`microwave/placement.py`):
+the arm base's distance out from the door at the handle, how far to the right of the handle
+(seen facing the microwave), its height and its turn from square. The open takes it from its
+detection, the close from the door file. A later step can guide the user back to a placement
+that worked.
 
 ## Contact thresholds
 
@@ -87,7 +100,7 @@ Served under `/microwave/`, types from `rammp_orchestrator_interfaces`:
 | Action  | Params                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Result payload                                                             |
 | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
 | `open`  | `execute` (bool, default false), `swing_deg` (45–75; default 50 with the push-open, else 75), `push_open` (bool, default true), `speed` ((0, 1\], default 1.0: scales every arm motion), `view_only` (bool, default false: stop at the view pose). The open always goes to the view pose in front of the microwave first -- placed by boxer's box, or without boxer by the scene camera's view of the door -- and detects the handle from there; a dry run stops before it unless the arm is already there (`view_only` with `execute` first) | `{"executed": bool, "note": str, "runs_dir": str, "holding_handle": bool}` |
-| `close` | `execute`, `speed` as above, plus the close's settings in `close_door.CLOSE_DEFAULTS` (below)                                                                                                                                                                                                                                                                                                                                                                                                                                                 | `{"executed": bool, "note": str, "runs_dir": str, "holding_handle": bool}` |
+| `close` | `execute`, `speed` as above, `from_view_pose` (bool, default false: to the open's view pose first), plus the close's settings in `close_door.CLOSE_DEFAULTS` (below)                                                                                                                                                                                                                                                                                                                                                                          | `{"executed": bool, "note": str, "runs_dir": str, "holding_handle": bool}` |
 
 From the moment `open` closes the gripper on the handle until the push-open lets go of it, its progress is
 reported `pausable: false`: a pause or cancel there would leave the hand holding the door. If the open stops in
@@ -97,27 +110,48 @@ with `push_open: false` ends holding the handle by design.
 
 `close` reaches over the open door's top to its outer side, the gripper closing on the way and pointing down (tilted so the
 wrist leans back), and pushes the door shut: down beside the door, a sweep that carries it nearly shut, then a slow
-seat straight into the closed face that ends on force. The lines are tracked on a joint-velocity impedance stream
-(as the fridge's `close_base`); the move above the door is one blended cuRobo joint motion. The whole plan is checked
+seat straight into the closed face that ends on force, then back off and to the driver's `home` preset (the
+shut door, the body and the wall beside it in cuRobo's world). The wall is the kitchen's cabinet side, as the wrist
+camera's depth placed it on 12-08: 8 cm out from the microwave's hinge side, from 5 cm behind the door's face back
+past the microwave's back (`close_door.WALL_*`); the open's move home has it in cuRobo's world too. The lines are tracked on a joint-velocity impedance stream
+(as the fridge's `close_base`); the move above the door is one cuRobo joint move, planned with the open door in its world
+(through three points of the checked way where cuRobo has no such move). The whole plan is checked
 on the arm's model before anything moves (`close_door.py`), in a forked process of its own, as the open's plan
-search. It needs the door file the open saved, and the door not
-moved since. Its settings:
+search; the streamed lines are checked there against the chair's keep-out too (the stream doesn't check them), so a
+candidate that grazes the chair or its user gives way to the next. The way down passes the open door with the
+gripper's and its camera's boxes 1.5 cm clear of it (`HAND_CLEAR_M`), laid out 2-3 cm off beyond them (`HAND_PRE_M`);
+the seat goes on 8 cm past the deeper of the door file's face and the hinge pivot's (`EXT_M`, `seat_face`); an empty hand pushes 4.5-6.5 cm under the door's top (`PUSH_ZS_BELOW_TOP_M`: the door files' tops agree, their bottoms don't) with the wrist camera 2 cm or more over it (`CAMERA_ABOVE_TOP_M`; placed from the middle of 12-10's short-measured doors, the camera pushed the door in the twin); on the
+stream, a joint that would pass `QD_MAX` slows every joint by the same factor, so the hand stays on its line (12-10 on
+the arm: clipped joint by joint from a near-straight elbow, it left the way down by 4-5 cm). It needs the door file
+the open saved, and the door not moved since. Its settings:
 
 | Setting        | Default  | Meaning                                                                          |
 | -------------- | -------- | -------------------------------------------------------------------------------- |
 | `push_force_n` | `20.0`   | The seat ends once the hand's force rises past this (the door against its frame) |
-| `force_stop_n` | `25.0`   | Any line stops at once past this                                                 |
 | `push_z`       | searched | Height of the push (m, arm_mount)                                                |
 | `door_deg`     | the file | How far the door is open now (deg)                                               |
+| `holding`      | unset    | The hand holds a container: keep it level (below). Unset: decided at the start   |
+
+With `holding` unset, the close takes the hand as holding a container when the world state names what the gripper
+holds, else (the world state's `gripper.holding` is null by default, and microwave_grab doesn't set it) when the
+fingers are closed past 0.2 and their line is within 25 deg of vertical (microwave_grab's level carry; the view pose
+and the close's own push read 86-89 deg). Holding, the container is never tipped further
+than it was carried: the arm lifts straight up, levelling it on the way, and turns the hand only about the vertical.
+The container pushes the door (it must meet the door before the hand or the wrist camera at every door angle). It
+pushes the shut door 16-19 cm in from the handle, 3 cm or more off it on the seat. The sweep and seat are slower, the gripper is left as it is, and the moves over the door and back run exactly the
+checked levelled path (one timed joint trajectory each, not planned again by cuRobo), checked against the
+chair's keep-out while planning, so a heading that grazes the armrest gives way to the next. It plans from where the arm is
+(never from the view pose) and ends level over where it started, not at home.
 
 Failures: `refused` (a check failed; the message says which and the arm holds), `stopped`
 (a motion stopped short), `bad_params`. On an executed success it marks the object `opened`
 (true after `open`, false after `close`). Nothing measures whether the door latched: watch it.
 
-`open_door_ui` and `close_door_ui` are the UI actions **Open Microwave Door** and **Close Microwave Door**.
+`open_door` and `close_door` are the UI actions **Open Microwave Door** and **Close Microwave Door**.
 Each runs the whole `open` or `close` from one press, with no params and no intermediate prompts: `open` with
 `execute` and `push_open` (set explicitly: the direct `open` defaults it off; the open ends at the view pose); `close`
-with `execute` (the node's `UI_ACTIONS`), starting from the view pose. It requests execution;
+with `execute` (the node's `UI_ACTIONS`), starting from where the arm is (home, after an open; `from_view_pose`
+true goes to the view pose first). It requests execution;
 `allow_execute` must be true on hardware. Panels come from the shared `capability_ui.RunUI`, their wording from
 `microwave/ui_text.py`. While the arm moves the panel has **Stop**; during an open its text follows the hand: "the arm
 is moving", then "the hand has the handle and is swinging the door open" once the gripper has closed on the handle,
@@ -126,7 +160,8 @@ Stop cancels the run as the orchestrator's cancel does (the motion stops, the ar
 "Stopped" notice with **Done** says whether the hand may be on the handle (during an open after the grasp: it is; let
 go of it before anything else). A recoverable failure before the hand is on the handle (a check refused, nothing past
 it moved) shows its reason with the same button and **Stop**; retry waits for an explicit tap. A failure with the hand
-still on the handle, or an unrecoverable one, is shown with Done only and not retried. Every wait is bounded: Done at
+still on the handle, or an unrecoverable one, is shown with Done only and not retried. A success shows its message
+and the action ends at once, without waiting for Done. Every wait is bounded: Done at
 most `NOTICE_TIMEOUT_S` (60 s; the result stands either way), a retry question at most `PROMPT_TIMEOUT_S` (600 s; then
 the refusal is returned as it is). An orchestrator cancel shows nothing more, whatever the run raises: the
 orchestrator has taken the UI back. A panel is re-sent only if the bridge dropped it. The UI is offered only the UI
@@ -152,6 +187,7 @@ passes them as a params file.
 | `allow_execute`           | `false`                              | `true` lets execute goals move the arm. Attended runs only                                                                                                                  |
 | `ui_bridge_node_name`     | `ui_bridge_node`                     | The UI bridge the UI buttons' panels go to (`/<name>/request_user_input`)                                                                                                   |
 | `data_dir`                | `/microwave_data`                    | Door file, grasp record, run logs, detection frames (a host volume)                                                                                                         |
+| `debug_files`             | `false`                              | Write the run logs, detection frames, `console.log`, dry-run `plan.json` and `placements.jsonl`. Off: only `door.json`                                                      |
 | `color_topic`             | `/wrist_camera/color/image_raw`      | Wrist colour image                                                                                                                                                          |
 | `camera_info_topic`       | `/wrist_camera/color/camera_info`    | Wrist camera intrinsics                                                                                                                                                     |
 | `depth_topic`             | `/wrist_camera/depth/image_rect_raw` | Wrist depth, aligned to colour (D405, OAK); the D435i needs `/wrist_camera/aligned_depth_to_color/image_raw`                                                                |
@@ -168,7 +204,7 @@ passes them as a params file.
 | `max_reach_m`             | `0.90`                               | How far out (m, arm base to the tool point, 12 cm past the flange) any goal and the swing may reach; the Gen3 is rated to 902 mm, and past ~0.90 the arm nears full stretch |
 | `grasp_max_reach_m`       | `0.915`                              | How far out (m, arm base to the grasp point) the grasp may be: the farthest point of the open, since the handle swings toward the arm. Raise it together with `max_reach_m` |
 | `plan_workers`            | `8`                                  | Forked processes the open's plan search (grasp tilts, arm configurations, swings) runs in; `1` searches in the node's own process. The plan picked is the same              |
-| `record_bag`              | `true`                               | Record a rosbag into each run's folder (skipped with under 5 GB free)                                                                                                       |
+| `record_bag`              | `false`                              | Record a rosbag into each run's folder (skipped with under 5 GB free)                                                                                                       |
 | `bag_frame_hz`            | `0.5`                                | Camera frames a second in the bag, both cameras (~75 MB a minute)                                                                                                           |
 | `bag_max_mb`              | `300.0`                              | Past this the bag takes no more frames (TF still)                                                                                                                           |
 | `wrist_infra*_topic`      | `""`                                 | The wrist stereo pair (infra1/2 image + info) in the bag; any `""`: not recorded                                                                                            |

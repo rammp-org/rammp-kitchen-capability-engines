@@ -3,7 +3,7 @@
 Two containers answer it, sheppy's arm module. The kinova-gen3-ros2 driver
 executes (/execute_joint_trajectory), reports (/joint_states, the gripper
 knuckle included) and takes gripper commands on /setpoint/gripper. The
-RAMMP-CuRobo v2.1.0 planner plans (/rammp_curobo/plan_to_pose,
+RAMMP-CuRobo v2.2.0 planner plans (/rammp_curobo/plan_to_pose,
 plan_to_joints, update_scene) and never moves anything. TF comes from
 kinova_gen3_description's robot_state_publisher, which the launch starts.
 

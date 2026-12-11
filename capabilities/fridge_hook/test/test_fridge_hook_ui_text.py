@@ -68,9 +68,9 @@ def test_open_says_when_no_wheelchair_move_helps():
 
 def test_the_retry_prompt_names_the_button_once():
     raw = OPEN_REFUSED + PLACEMENT + TAIL
-    text = T.retry_prompt("open", Err("refused", raw), "Open Fridge Door")
-    assert text.endswith("Then press Open Fridge Door to try again.")
-    assert text.count("Open Fridge Door") == 1
+    text = T.retry_prompt("open", Err("refused", raw), "Open Fridge")
+    assert text.endswith("Then press Open Fridge to try again.")
+    assert text.count("Open Fridge") == 1
 
 
 def test_a_handle_out_of_reach_says_which_way_to_move():
@@ -208,3 +208,25 @@ def test_the_messages_it_reads_are_the_runs():
         "move the wheelchair ",
     ):
         assert phrase in code, phrase
+
+
+def test_a_short_hook_open_that_let_go_says_the_arm_moved_back():
+    raw = (
+        "the hook pull ended with the door ~82 deg open, outside the 90 to 96 deg an open counts (the grip on the "
+        "bar was lost): the hand let go and the arm backed off the handle"
+    )
+    text = T.failure("open", Err("door_short", raw))
+    assert "opened only part of the way (about 82 degrees)" in text and "lost its hold" in text
+    assert "let go of the handle and moved back" in text
+    assert "holding the handle" not in text
+
+
+def test_a_failure_that_let_go_says_the_arm_moved_back():
+    raw = (
+        "GRIP LOST with the door about 8 deg open: the jaws closed from 0.714 to 0.771 (the bar left them) in the "
+        "firm pull through the seal. The arm stopped; the jaws are closed on nothing and the door is free. Then: the "
+        "hand let go of the handle and the arm backed off it."
+    )
+    text = T.failure("open", Err("let_go", raw))
+    assert text.startswith("The fridge open stopped after the gripper closed on the handle.")
+    assert "let go of the handle and moved back" in text and "holding the handle" not in text

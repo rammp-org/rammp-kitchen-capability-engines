@@ -3,6 +3,8 @@
 Put the tupperware the gripper is already holding (after `grab_container`) into the open microwave
 (`place`), and take it out again (`take_out`).
 
+- `microwave_place/drive_in.py`, `stream.py`: the place on the touchscreen: the driver drives the container in, the arm
+  sets it down. The rest of this list is `take_out`, and `place`, a direct goal only.
 - `microwave_place/microwave_detection.py`: where the microwave is and where the container goes, from the
   **scene camera** (not the wrist camera: the held container blocks its view).
 - `microwave_place/place_motion.py`: planning, checking and running the arm: Walter Hsieh's
@@ -13,6 +15,30 @@ Put the tupperware the gripper is already holding (after `grab_container`) into 
 - `microwave_place/take_out.py`: `take_out`: planning and running the arm.
 - `microwave_place/microwave_place_node.py`: the `CapabilityEngine` action server: parameters, the actions, the plan and
   state files.
+
+## The driver drives it in: `drive_in.py`
+
+No camera, and no model of the microwave. One button on a microwave tap, **Manual Place in Microwave**:
+
+1. **Path is clear?** The user taps Path is clear (or Stop: nothing moves).
+1. `get_ready`: cuRobo takes the arm to `drive_in_joints`, the held container out in front of the chair at the height it
+   goes into the microwave at. It knows the chair and its user, **not the microwave, its door or the counter**: start it
+   with the chair backed away.
+1. The driver drives the container into the microwave, stops, and taps **Place**.
+1. `set_down`, only from that pose (every joint within 4 deg): straight down at
+   `drive_in_lower_speed`, streamed on the driver's `joint_velocity` controller, until the tool's upward force is 3.5 N
+   over what it was with the container hanging. Once the arm is still it must still be 2.5 N over, or that was no
+   bottom: it goes on down, three times at most, `drive_in_lower_m` in all. Then the gripper opens to 0.5.
+1. The driver pulls the joystick in reverse to back out. Read-only `/base/odom` watches the wheelchair back out along
+   its heading; once it has reversed `drive_in_retract_m` (default 25 cm), the empty arm automatically retracts to
+   `"home"` (`go_to_preset`). If `/base/odom` is unavailable, goes stale, or times out (`drive_in_retract_timeout_s`),
+   the arm stays safely still instead of retracting blind.
+
+With nothing under the container it stops and keeps hold. 12 N of force in any direction, or 3 cm or 4 deg off its way,
+stops it, holding. A `get_ready` from there comes straight up to the pose's height first.
+
+`drive_in_joints` is gen_1_5's for one microwave on one counter: found by jogging the arm. In it the hand is level, so a
+container grabbed with the hand 10 deg nose-down (`grab_container`'s) tips about 12 deg.
 
 ## Finding the spot: `microwave_detection.py`
 
@@ -118,7 +144,7 @@ tilt it has at the start until the release.
    x, y at that height, the hand's orientation kept (only that it stays on its line is checked); none
    of it is collision-checked. A **dry run** stops here and returns the plan (target, pre-insert, side
    shift, heading, the transit's clearance, tilt, joint changes and travel, the approach's duration,
-   the line down, attempts); it is written to `state_dir/plans/` and `state_dir/last_plan.json`.
+   the line down, attempts); with `debug_files` on it is written to `state_dir/plans/` and `state_dir/last_plan.json`.
 1. **Execute** (only with `execute`): the arm must be ready to command (`not_ready()`) and within 1 deg
    of the plan's start. The side shift, cuRobo's transit and the line in run as planned and checked in
    **one** position-control motion (`approach_knots`), with no stop or check between them. It is timed
@@ -131,7 +157,7 @@ tilt it has at the start until the release.
    touches about 1.3 cm before the box does), hold `hold_press` below the contact. The descent passes
    where the glass should be at about `lower_speed`, and contact counts only while the commanded speed
    is at least 0.75 x the smaller of `lower_speed` and the descent's own peak speed; the descent is
-   recorded to `state_dir/descents/`. Then the release: the gripper opened to `RELEASE_OPEN` (0.5) in
+   recorded to `state_dir/descents/` (with `debug_files` on). Then the release: the gripper opened to `RELEASE_OPEN` (0.5) in
    place, still in impedance; the hand pitched `RELEASE_TILT_DEG` nose-down about the tool frame in
    impedance (planned from the measured joints, at `TILT_SPEED_SCALE` of the arm's joint speed) so the
    container slides off the fingers; a stop; out of impedance; and, in position control, the level line
@@ -173,7 +199,7 @@ from the hand's own heading.
    From its endpoint, local IK plans the straight insertion and lift. cuRobo then preplans
    the exit from that nominal lifted configuration before any motion is allowed.
    A **dry run** stops here and saves the cuRobo samples, timing and velocities alongside those
-   Cartesian paths in `state_dir/plans/take_out_*.json`. A planner failure refuses without a local
+   Cartesian paths in `state_dir/plans/take_out_*.json` (with `debug_files` on). A planner failure refuses without a local
    IK fallback.
 1. **Execute**. Set the gripper to `grip_open`, execute the exact cuRobo trajectory through the
    driver's `execute_joint_trajectory` in position control, at `take_approach_speed_scale` (default
@@ -205,7 +231,8 @@ The UI is offered two one-press actions, each running a whole action with fixed 
 
 - `retrieve`, **Grab Tupperware** (on a tap of the tupperware, class `food_container` or `food container`):
   `take_out` from `take_home_joints`, executing;
-- `place_in_microwave`, **Place Tupperware in Microwave** (on a microwave tap): `place`, executing.
+- `manual_place_in_microwave`, **Manual Place in Microwave** (on a microwave tap): asks Path is clear, `get_ready`,
+  waits for the user to drive in and tap Place, then `set_down`; each executing.
 
 A fridge tap offers nothing from this capability. `take_out` with `"site": "fridge"` (the fridge's viewing pose,
 grasp height and line-in length) remains a direct goal, refused when executing unless
@@ -251,7 +278,8 @@ available during the wait.
 | `place`    | `execute` (false) | Locates the oven, plans and checks the whole place and returns it; with `execute`, runs it                        |
 | `take_out` | `execute` (false) | Finds the container grasp point from the wrist camera, plans the take-out and returns it; with `execute`, runs it |
 
-A refusal fails the goal with error code `refused` (recoverable).
+A refusal before the arm moves fails the goal with error code `refused` (recoverable); one after it has, `stopped`, and
+an e-stop or lost control, `arm_error` (neither recoverable).
 
 ## Running it standalone
 
@@ -281,7 +309,7 @@ All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 | Parameter                                                  | Default                                     | Meaning                                                                                                                                                                                     |
 | ---------------------------------------------------------- | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `allow_execute`                                            | false                                       | true lets `execute` goals move the arm (attended runs only)                                                                                                                                 |
-| `ui_test_mode`                                             | false                                       | only the `place_in_microwave` UI route; reports a test-only result without planning or commanding hardware                                                                                  |
+| `ui_test_mode`                                             | false                                       | only the `manual_place_in_microwave` UI route; reports a test-only result without planning or commanding hardware                                                                           |
 | `frames`                                                   | 3                                           | locate: this many consecutive detected frames must agree                                                                                                                                    |
 | `agree_m`, `agree_deg`                                     | 0.01, 2.0                                   | ... within this of their median                                                                                                                                                             |
 | `timeout_s`                                                | 20.0                                        | locate (with the "microwave" frame): give up after this                                                                                                                                     |
@@ -313,6 +341,9 @@ All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 | `impedance_in`, `impedance_speed`                          | 0.10, 0.08                                  | take_out: the last this far (m) of the line in in joint impedance, at this peak speed (m/s)                                                                                                 |
 | `take_impedance_kq`, `take_impedance_zeta`                 | 400 x 4, 200 x 3; 0.7                       | take_out: that joint impedance (the driver caps kq at 400)                                                                                                                                  |
 | `take_lift`                                                | 0.03                                        | take_out: straight up this far (m) after the close                                                                                                                                          |
+| `drive_in_joints`                                          | gen_1_5's spot                              | get_ready: the pose the driver drives in from, arm_joint_1..7 (rad). Per robot and microwave                                                                                                |
+| `drive_in_lower_m`, `drive_in_lower_speed`                 | `0.08`, `0.015`                             | set_down: lowered at most this far (m; at most 0.15), at this speed (m/s; over 0.03 is refused)                                                                                             |
+| `drive_in_retract_m`, `drive_in_retract_timeout_s`         | `0.25`, `120.0`                             | set_down: reverse distance (m, on `/base/odom`, 0 disables) before auto-retract to `home`, and wait timeout (s)                                                                             |
 
 ## SAM3 debug view
 
@@ -345,17 +376,18 @@ The explicit `allow_execute` and goal `execute` gates apply to this move too.
 
 ## Per-run recording
 
-`record_bag` defaults to `true` for place, take-out, dry runs and mock runs. Each
+`record_bag` defaults to `false`. When on, it records place, take-out, dry runs and mock runs. Each
 accepted action creates `state_dir/runs/<action>_<UTC timestamp>_<unique id>/bag`
 (sqlite3 ROS 2 bag) and a sibling `run.json`. The existing `state_dir` volume keeps
 these across container restarts. A successful result includes `bag_path` and
 `recording_errors`; failed runs log their bag path before behavior begins.
 
-| Parameter      | Default | Meaning                                                       |
-| -------------- | ------- | ------------------------------------------------------------- |
-| `record_bag`   | `true`  | Record each action; startup failure refuses before motion     |
-| `bag_frame_hz` | `1.0`   | Maximum synchronized camera sets per second                   |
-| `bag_state_hz` | `25.0`  | Maximum joint, tool and gripper messages per second per topic |
+| Parameter      | Default | Meaning                                                                                                                             |
+| -------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `record_bag`   | `false` | Record each action; startup failure refuses before motion                                                                           |
+| `debug_files`  | `false` | Write the plans (`plans/`, `last_plan.json`) and descent CSVs (`descents/`) to `state_dir`; a failed write is logged, never refuses |
+| `bag_frame_hz` | `1.0`   | Maximum synchronized camera sets per second                                                                                         |
+| `bag_state_hz` | `25.0`  | Maximum joint, tool and gripper messages per second per topic                                                                       |
 
 Take-out records its configured wrist color image, color calibration and aligned
 depth together (timestamps within 50 ms), plus the SAM3 overlay at `bag_frame_hz`.

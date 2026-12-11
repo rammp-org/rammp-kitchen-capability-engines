@@ -281,9 +281,9 @@ class WristCamera:
         return None
 
     def grab(self, timeout_s=10.0):
-        """The latest frame: {rgb (bgr8), depth_mm (float32), K (3x3), base_T_cam (4x4 or None), time,
-        frame_id, box (appliance_box(), or None without a box_topic)}. Raises RuntimeError if no frame has come in
-        within `timeout_s`."""
+        """The latest frame: {rgb (bgr8), depth_mm (float32), K (3x3), base_T_cam (4x4 or None), time, stamp
+        (the colour image's), frame_id, box (appliance_box(), or None without a box_topic)}. Raises RuntimeError if
+        no frame has come in within `timeout_s`."""
         if not self.wait_for_frames(timeout_s):
             raise RuntimeError(f"no RGB-D frames on {', '.join(self.topics)} (depth aligned to colour?)")
         with self._lock:
@@ -306,6 +306,7 @@ class WristCamera:
             "K": np.asarray(info.k, dtype=float).reshape(3, 3),
             "base_T_cam": self.base_T_cam(color.header.frame_id, color.header.stamp),
             "time": time.time(),
+            "stamp": color.header.stamp,
             "frame_id": self.camera_frame or color.header.frame_id,
             "box": self.appliance_box() if self.box_topic else self.fixed_box,
             "box2d": self.appliance_box_2d() if self.box2d_topic else None,

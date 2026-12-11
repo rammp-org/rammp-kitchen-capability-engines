@@ -25,13 +25,19 @@ sys.path.insert(0, str(ROOT / "shared/capability_ui"))
 
 from capability_ui.panels import STOP, STOPPED_MESSAGE, RunUI  # noqa: E402
 
-from place_container import spots, table_view, ui  # noqa: E402
+from place_container import place_map, spots, table_view, ui  # noqa: E402
 from place_container.scene import NoTableMask  # noqa: E402
 
 METHODS = {
     "_place_here",
     "_place_here_run",
+    "_looking",
     "_pick_spot",
+    "_map_name",
+    "_map_look",
+    "_spot_for_tap",
+    "_panel_title",
+    "_pick_spot_map",
     "_find_spots",
     "_pick_spot_view",
     "_look",
@@ -161,6 +167,12 @@ CFG = {
     "table_sam3_prompt": "",  # no SAM3 fallback; its own tests turn it on
     "sam3_service": "/perception/sam3/detect",
     "sam3_score_min": 0.5,
+    "place_map": "",
+    "place_map_plan_tol_deg": 0.1,
+    "place_map_lineup_deg": 3.0,
+    "place_map_hz": 50.0,
+    "place_map_frames": 5,
+    "place_map_max_tilt_deg": 5.0,
 }
 
 
@@ -184,6 +196,10 @@ def make():
             NoTableMask=NoTableMask,
             Sam3=sam3 or Mock(side_effect=AssertionError("no SAM3 here")),
             table_view=table_view,
+            place_map=place_map,
+            MAP_STALE_S=2.0,
+            NO_STOP_S=0.05,
+            contextlib=contextlib,
             threading=threading,
             SimpleNamespace=SimpleNamespace,
             _image_msg=lambda image: image,
@@ -464,7 +480,53 @@ def test_the_picture_picker_shows_the_spot_and_places_there(make):
     assert ctx.overlays and ctx.overlays[0].shape == (500, 800, 3)  # the picture, on the overlay feed
     assert ctx.overlay_visible == [True, False]  # shown while asking, hidden after
     looking = [x for x in ctx.sent if x["panel"] and x["panel"]["message"] == ui.LOOKING]
-    assert looking and [b["label"] for b in looking[0]["panel"]["buttons"]] == ["Stop"]  # Stop works while it looks
+    assert looking and looking[0]["panel"]["buttons"] == []  # no Stop yet (test_a_second_tap ...)
+
+
+def test_a_second_tap_on_what_opened_the_picker_does_not_stop_it(make):
+    """The Stop that would be under that tap isn't there for NO_STOP_S, however quick the look is (2026-12-10)."""
+    node, ctx = make([[]], mock=False)
+    run_ui = RunUI(ctx, "Placing the container", cancel=ctx.cancel)
+    type(node)._looking.__wrapped__.__globals__["NO_STOP_S"] = 0.3
+    shown, t0 = [], time.monotonic()
+    real = ctx.update_user_panel
+
+    def watched(panel_json=None, **kw):
+        shown.append((time.monotonic() - t0, [b["label"] for b in panel_json["buttons"]]))
+        return real(panel_json=panel_json, **kw)
+
+    ctx.update_user_panel = watched
+    with node._looking(ctx, run_ui, ui.LOOKING):
+        pass  # at once
+    assert time.monotonic() - t0 >= 0.3
+    assert shown[0][1] == [] and all(t >= 0.3 for t, labels in shown if "Stop" in labels)
+
+
+def test_a_changed_message_does_not_bring_the_stop_early_but_keeps_it(make):
+    node, ctx = make([[]], mock=False)
+    run_ui = RunUI(ctx, "Placing the container", cancel=ctx.cancel)
+    type(node)._looking.__wrapped__.__globals__["NO_STOP_S"] = 0.2
+    with node._looking(ctx, run_ui, ui.LOOKING) as say:
+        say(ui.LOOKING_HARDER)
+        assert ctx.sent[-1]["panel"]["buttons"] == []
+        time.sleep(0.4)
+        assert ctx.sent[-1]["panel"]["buttons"] == [STOP]
+        say(ui.LOOKING)
+        assert ctx.sent[-1]["panel"]["buttons"] == [STOP]
+
+
+def test_a_long_look_can_be_stopped(make):
+    node, ctx = make([[]], mock=False)
+    run_ui = RunUI(ctx, "Placing the container", cancel=ctx.cancel)
+    with pytest.raises(Cancelled):
+        with node._looking(ctx, run_ui, ui.LOOKING):
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:  # the look, until Stop's cancel reaches it
+                ctx.checkpoint()
+                if any(p["panel"] and p["panel"]["buttons"] == [STOP] for p in ctx.sent) and not ctx.events:
+                    ctx.push(press("stop"))
+                time.sleep(0.01)
+    assert run_ui.user_stopped
 
 
 def _picker_view():
@@ -642,3 +704,142 @@ def test_placed_but_not_back_at_the_start_is_said_not_retried():
     said = pui.placed_message("back to the start: a joint moves 173 deg (empty hand: big_turn allows it)")
     assert "on the table" in said and "stayed by it" in said and "back at its start" not in said
     assert pui.placed_message(None) == pui.PLACED
+    assert pui.placed_message(None, "PLANNING_FAILED IK_FAIL") == pui.NOT_HOME
+
+
+# -- the map picker: the table measured once and held ----------------------------------------------------------------
+
+
+def _map_scene(tilt_deg=0.0, shift=0):
+    """spots.synthetic_scene's bare table in colour; `tilt_deg`: seen that much tilted; `shift`: its picture that many
+    pixels over."""
+    scene = spots.synthetic_scene(boxes=())
+    z = scene.depth_m
+    v, u = np.mgrid[0 : z.shape[0], 0 : z.shape[1]]
+    ray = np.stack([(u - scene.K[0, 2]) / scene.K[0, 0], (v - scene.K[1, 2]) / scene.K[1, 1], np.ones(z.shape)], -1)
+    p = (ray * z[..., None]) @ scene.T[:3, :3].T + scene.T[:3, 3]
+    on = (z > 0) & (np.abs(p[..., 2] - spots.MOCK_TABLE["z"]) < 0.01)
+    room = np.kron(np.random.default_rng(0).integers(0, 90, (50, 80, 1)), np.ones((8, 8, 1)))
+    scene.rgb = np.where(on[..., None], np.array([215, 195, 175]), room).astype(np.uint8)
+    scene.rgb = np.roll(scene.rgb, shift, axis=1)
+    a = np.radians(tilt_deg)
+    Ry = np.array([[np.cos(a), 0, np.sin(a)], [0, 1, 0], [-np.sin(a), 0, np.cos(a)]])
+    about = np.array([0.85, 0.0, spots.MOCK_TABLE["z"]])
+    scene.T = scene.T.copy()
+    scene.T[:3, :3], scene.T[:3, 3] = Ry @ scene.T[:3, :3], Ry @ (scene.T[:3, 3] - about) + about
+    return scene
+
+
+class MapCamera:
+    """scene.SceneCamera for the map picker: `measures`, what each measurement (a batch of 5 frames, on the action's
+    own thread) sees; `live`, what the live picture does. `after` is called every nth live frame."""
+
+    def __init__(self, measures, live, after=None, nth=8):
+        self.measures, self.live, self.after, self.nth = measures, live, after, nth
+        self.main, self.n_main, self.n_live, self.stamp = threading.current_thread(), 0, 0, 0.0
+        self.lock = threading.Lock()
+
+    def newest_stamp(self):
+        return self.stamp
+
+    def grab(self, timeout_s, checkpoint=lambda: None, newer_than=None):
+        checkpoint()
+        with self.lock:
+            self.stamp += 1.0
+            stamp = self.stamp
+        if threading.current_thread() is self.main:
+            kw = self.measures[min(self.n_main // 5, len(self.measures) - 1)]
+            self.n_main += 1
+        else:
+            time.sleep(0.005)
+            kw = self.live
+            self.n_live += 1
+            if self.after is not None and self.n_live % self.nth == 0:
+                self.after()
+        scene = _map_scene(**kw)
+        scene.stamp = stamp
+        return scene
+
+
+def _with_map(make, measures, script, live=None, push=()):
+    xs, ys = np.meshgrid(np.arange(0.6, 1.1, 0.02), np.arange(-0.3, 0.3, 0.02), indexing="ij")
+    pmap = SimpleNamespace(
+        x=xs.ravel(),
+        y=ys.ravel(),
+        ok=np.ones(xs.size, bool),
+        hand=np.full(xs.size, "-30 deg"),
+        step=0.02,
+        table_z=spots.MOCK_TABLE["z"] + CFG["table_z_bias"],
+        start_off_deg=lambda q: 0.0,
+        route=lambda k: [],
+    )
+    pmap.x0, pmap.y0 = pmap.x.min(), pmap.y.min()
+    for name in ("cell", "at", "bounds"):
+        setattr(pmap, name, getattr(place_map.PlaceMap, name).__get__(pmap))
+    pmap.grid = np.arange(xs.size).reshape(xs.shape)
+    k = int(pmap.at(0.85, 0.05))
+    scene = spots.synthetic_scene()
+    (uv,), _ = spots.project(np.array([[pmap.x[k], pmap.y[k], spots.MOCK_TABLE["z"]]]), scene.K, scene.T)
+    touch = {
+        "type": "image_tapped",
+        "stream_id": place_map.SCENE_STREAM,
+        "tap_point": [float(c) for c in uv],
+        "image_size": [640, 400],
+    }
+    cam = MapCamera(measures, live or {}, after=lambda: [ctx.push(touch if e == "tap" else e) for e in push])
+    script = [[touch if e == "tap" else e for e in events] for events in script]
+    node, ctx = make(script, mock=False, camera=lambda *a: cam)
+    node.cfg["place_map"] = "counter"
+    node._place_map = lambda: pmap
+    node.arm.raw_joints.return_value = np.zeros(7)
+    node._act.return_value = {"executed": True}
+    return node, ctx, k, cam
+
+
+def test_the_spots_hold_still_while_the_user_picks(make):
+    """2026-12-10: single frames that looked past the tilt limit put every spot out, and the picked one with them."""
+    node, ctx, k, cam = _with_map(make, [{}], [["tap"]], live=dict(tilt_deg=7.0), push=[press("place")])
+    node._place_here({}, ctx)
+    assert cam.n_live >= 8  # the live picture went on, every frame of it tilted
+    assert node._act.call_args.args[1]["map_spot"] == k
+    assert not any("calibration" in p["message"] for p in ctx.panels())
+    assert ui.MAP_CHECK in [p["message"] for p in ctx.panels()]
+    assert cam.n_main == 10  # 5 frames to pick on, 5 at Place here
+
+
+@pytest.mark.parametrize("change", [dict(shift=20), dict(tilt_deg=8.0)])
+def test_a_chair_that_moved_is_picked_for_again(make, change):
+    node, ctx, k, _ = _with_map(make, [{}, change, {}], [], push=["tap", press("place")])
+    node._place_here({}, ctx)
+    asked = [s["panel"]["message"] for s in picker_panels(ctx)]
+    assert node._act.call_count == 1
+    assert any(m.startswith(ui.MAP_GONE) or "calibration" in m for m in asked[1:])
+
+
+def test_a_table_too_tilted_at_first_is_measured_again_until_it_is_not(make):
+    node, ctx, k, cam = _with_map(make, [dict(tilt_deg=8.0), {}], [[]], push=["tap", press("place")])
+    node._place_here({}, ctx)
+    assert any("calibration" in p["message"] for p in ctx.panels())
+    assert node._act.call_args.args[1]["map_spot"] == k
+
+
+def test_the_live_picture_is_over_when_the_picker_is(make):
+    """No thread of the picker's is left to write over the place's panels, or to wait on a camera that has gone."""
+    node, ctx, k, cam = _with_map(make, [{}], [["tap"]], push=[press("place")])
+    before = threading.active_count()
+    node._place_here({}, ctx)
+    assert threading.active_count() <= before
+    n = cam.n_live
+    time.sleep(0.1)
+    assert cam.n_live == n
+
+
+def test_no_phase_is_offered_as_pausable(make):
+    """A pause is only taken between motions: one pressed during a carry would do nothing until it ended."""
+    node, ctx = make()
+    seen = []
+    ctx.progress = lambda phase, pct, message="", pausable=True: seen.append((phase, pausable))
+    pctx = type(node)._place_here.__globals__["_PanelContext"](ctx, "place")
+    pctx.progress("carry", 0.0)
+    pctx.progress("look", 0.0, pausable=True)  # a step that says so still can
+    assert seen == [("carry", False), ("look", True)]

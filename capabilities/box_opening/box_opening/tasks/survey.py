@@ -1283,9 +1283,13 @@ def grab_frame(node, watcher, runner, tag, n=SURVEY_FUSE_FRAMES, timeout_s=SURVE
 
 def save_frame(watcher, snap, cam, frame, caption):
     """A survey frame as a capture (wrist-<SURVEY_CAPTURE_TAG>-<stamp>, its fused depth as
-    depth_fused: wrist_finder.frame_from_capture replays it), written off this thread."""
+    depth_fused: wrist_finder.frame_from_capture replays it), written off this thread. None, nothing
+    written, with the mission's frames off (press_demo.CAPTURES_DIR)."""
+    from box_opening.constants import mission_frames_enabled
     from box_opening.tasks.press_demo import CAPTURES_DIR, _prune_captures, _save_wrist_frame, capture_stamp
 
+    if not mission_frames_enabled():
+        return None
     folder = CAPTURES_DIR / ("wrist-%s-%s" % (SURVEY_CAPTURE_TAG, capture_stamp()))
     extra = {"depth_fused": np.asarray(frame.depth, np.float32), "fused_frames": np.array([SURVEY_FUSE_FRAMES])}
     return _save_wrist_frame(

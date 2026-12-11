@@ -38,3 +38,19 @@ def test_a_spot_into_the_panel_is_refused():
     p = ORIGIN - 0.01 * R[:, 2] - Rt[:, 2] * pb.FINGERTIP_PAST_TOOL_M  # fingertip 1 cm in
     with pytest.raises(Abort, match="INTO the panel"):
         pb.check_fingertip(p, Rt, ORIGIN, R, "pre-press spot")
+
+
+def test_the_motion_frame_is_the_panels_pitched_down_about_its_x():
+    Rm = pb.motion_frame(R)
+    assert np.allclose(Rm[:, 0], R[:, 0])  # the panel's right: the tilt is about it
+    assert np.degrees(np.arccos(Rm[:, 2] @ R[:, 2])) == pytest.approx(pb.PRESS_PITCH_DOWN_DEG)
+    assert Rm[:, 2] @ R[:, 1] > 0  # "out" also points up the panel: the press comes down onto the button
+    assert np.allclose(Rm @ Rm.T, np.eye(3)) and np.isclose(np.linalg.det(Rm), 1.0)
+
+
+def test_the_pitched_spot_keeps_the_fingertips_in_front_of_the_panel():
+    p, Rt = pb.prepress_pose(ORIGIN, pb.motion_frame(R))
+    assert pb.fingertip_out_of_panel(p, Rt, ORIGIN, R) == pytest.approx(
+        pb.STANDOFF_M * np.cos(np.radians(pb.PRESS_PITCH_DOWN_DEG))
+    )
+    pb.check_fingertip(p, Rt, ORIGIN, R, "pre-press spot")

@@ -27,8 +27,10 @@ container:
     # starting: body model: cannot read /config/robot/curobo/planner.yaml ... Nothing moved."). And the
     # robot's rest pose, the arm driver's own arm_presets.yaml (rest_pose below, runtime/rest)
     - ./config/robots/current:/config/robot:ro
-  # No GPU: nothing in it runs a model. The box comes from the scene segmenter
+  # The GPU for the look's lid net (perception/lid_net), through JetPack's NVIDIA runtime, not --gpus (as
+  # button_press). Without it the look uses its geometry finder. The box itself comes from the scene segmenter
   # (/perception/object_detections).
+  runtime: nvidia
 # Defaults for every value a deployment may change per robot or from the sheppy
 # TUI; a profile can override only keys listed here.
 params:
@@ -41,14 +43,22 @@ params:
   world: world_flatbot.yaml
   # where runs keep their logs, captures and videos (the volume above)
   state_dir: /state
+  # The look's lid net runs the TensorRT engine built into this directory (in the volume above; by the node on
+  # its first start there, about 6 minutes, torch meanwhile), else its weights on torch. "" = torch.
+  lid_engine_dir: /state/engines
   # a video of both cameras from the grip to the set-down, written after each
   # run (the newest 20 kept): on for attended data collection only
   video: false
   # what the perception sees and decides, drawn for Foxglove
   viz: false
   # debug: each executed run also keeps what its cameras saw (~10 MB a run,
-  # the newest 20 kept), and its record's flight files and room maps
+  # the newest 20 kept), and its record's flight files and room maps; and
+  # every run its wrist captures (captures/wrist-*: the aim's, the survey's,
+  # a failed look's, the grip's close-up; the newest 20 of each)
   mission_frames: false
+  # debug: each run also keeps its rows as a file, runs/run-<stamp>.jsonl of the state folder (the newest
+  # 100 kept). Off, the node reads a run's progress from a pipe and no file of it is written
+  run_log: false
   # every motion slowed to this fraction of its speed (0 < x <= 1)
   speed_scale: 1.0
   # the cuRobo planner config whose layers (the chair and its user) and robot spheres every
@@ -101,9 +111,16 @@ params:
   # missed, the grip from the look pose with no look, its own regrip its only retry. true: the look after
   # the press, and the press once more where the knob reads flush, as flown to 2026-12-03
   check_open: false
-  # a run's full lines on the node's console too, between the flight view's (off: kept in
-  # runs/console-<stamp>.log of the state folder, and the console is the flight view)
+  # once the lid is lifted and held, the user carries it with the chair's joystick (the base in SHARED: the chair
+  # stands still) and presses Place here; the lid is set down there, the hand comes back up and back the way the
+  # joystick took it, and home (tasks/hand_carry). No lid spot is looked for. Off: the planned carry, as before
+  hand_carry: true  # the owner, 12-10: the person places the lid, never the arm
+  # a run's full lines on the node's console too, between the flight view's (off, with
+  # console_file on: kept in that file, and the console is the flight view)
   full_console: false
+  # debug: each goal's full lines in runs/console-<stamp>.log of the state folder (the
+  # newest 100 kept). false: no file, the full lines on the node's console
+  console_file: false
   # the run's measured table handed to the planner while a way HOME is planned, and at no other time
   # (docs/interface.md, "The planner's world"): one box through /rammp_curobo/update_scene, cleared when
   # the plans are made. false (the default): box opening sends the planner nothing
@@ -142,6 +159,16 @@ params:
   # The node's own default is 0.0: this line is the deployment saying which orchestrator it runs. All the
   # line-ups of one goal wait 10 minutes at most together (node.UI_LINE_UPS_MAX_S, review of 2026-12-03)
   ui_line_up_s: 300.0
+  # The shared table line-up guide on the UI first (box_opening.table_guide): the person drives until the container
+  # sits at line_up_sweet_xy, then presses Open (offered only once lined up). Needs odom3d running.
+  ui_line_up_table: false
+  line_up_sweet_xy: [0.65, 0.0]  # provisional: set from the first good open
+  line_up_tolerance: [0.06, 0.08, 8.0]  # along m, across m, yaw deg
+  line_up_table_s: 300.0
+  # the camera the guide is drawn on: the wrist's, the arm at rest with its wrist turned to look (the owner, 12-10)
+  line_up_color_topic: /wrist_camera/color/image_raw
+  line_up_depth_topic: /wrist_camera/depth/image_rect_raw
+  line_up_camera_info_topic: /wrist_camera/color/camera_info
   # the mock only (mock: true): every failure box_opening can really report, cycled through once each (in
   # the order the real run would meet them), this many attempts apiece, before the mock always succeeds --
   # so the UI's every wait/fail/retry state can be rehearsed with no arm, no params to set. 1 (the default).
@@ -182,3 +209,10 @@ subscribes:
   # line-up waiting for the person ends when the screen no longer shows its question. The node's own
   # subscription, held only while an action runs
   - /ui_bridge_node/ue_connection
+  # hand_carry (the joystick's carry of the lid, tasks/hand_carry), only while it runs: the chair's joystick, the arm
+  # driver's stream status, and the MIB's state (self.base, the base in SHARED). Its stream's /setpoint/twist and
+  # self.base's /rammp/drive_command and /base/setpoint/twist are opened only during the carry, so not declared (as
+  # grab_container's self.arm streams)
+  - /rammp/joystick/xy_twist
+  - /stream_status
+  - /rammp/mib/status

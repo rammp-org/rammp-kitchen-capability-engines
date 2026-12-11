@@ -184,6 +184,12 @@ class FakeCurobo:
         if self.blend_fails:
             return Plan(False, "BAD_LEG: the fake refuses")
         q = np.vstack([legs[0].q] + [leg.q[1:] for leg in legs[1:]])
+        if self.start_blocked and np.allclose(q[0], self.q, atol=1e-9):
+            # cuRobo checks a blend's first state in its world as it does a plan's start
+            return Plan(
+                False,
+                "MotionGenStatus.INVALID_START_STATE_WORLD_COLLISION: the start state collides",
+            )
         t = (np.arange(len(q)) + 1) * 0.02
         qd = np.gradient(q, t, axis=0)
         qd[0] = qd[-1] = 0.0

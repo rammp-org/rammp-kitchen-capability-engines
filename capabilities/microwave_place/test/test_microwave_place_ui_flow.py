@@ -1,4 +1,4 @@
-"""Offline tests of microwave_place's one-press UI actions (retrieve, place_in_microwave) on capability_ui.RunUI:
+"""Offline tests of microwave_place's one-press UI actions (retrieve, manual_place_in_microwave) on capability_ui.RunUI:
 the node's own methods, loaded with `ast` (no ROS, no hardware), against a fake ctx that behaves as the engine's (one
 held UI event, cancel sets a flag checkpoint() raises on, update_user_panel False without a UI)."""
 
@@ -6,6 +6,7 @@ import ast
 import importlib.util
 import sys
 import threading
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -46,12 +47,20 @@ GLOBALS = {
     "UI_MOVING",
     "UI_TEST_MOVING",
     "UI_DONE",
+    "UI_DONE_RETRACTED",
     "UI_TEST_DONE",
     "UI_RETRY",
     "UI_RETRYABLE",
+    "RETRY_WAIT_S",
+    "CLEAR",
+    "UI_ASK_CLEAR",
+    "PLACE_NOW",
+    "UI_ASK_DRIVE_IN",
+    "UI_OUT_FRONT",
+    "BEAT_S",
 }
 FUNCTIONS = {"_site_words", "_hand_note", "_started", "_PhaseCtx"}
-METHODS = {"_ui_run", "availability", "_take_out", "execute"}
+METHODS = {"_ui_goal", "_ui_run", "_ui_step", "_ask", "availability", "_take_out", "execute"}
 
 
 class Cancelled(Exception):
@@ -111,7 +120,13 @@ def load(**extra):
         "cancel_own_run": lambda engine: engine.fake_ctx.cancel(),  # the engine's cancel: sets the run's flag
         "place_motion": SimpleNamespace(Refused=Refused),
         "ArmRefused": type("ArmRefused", (Exception,), {}),
+        "ArmError": type("ArmError", (Exception,), {}),
         "ui_text": UI_TEXT,
+        "Cancelled": Cancelled,
+        "PROMPT_TIMEOUT_S": panels.PROMPT_TIMEOUT_S,
+        "STOP": panels.STOP,
+        "STOPPED_MESSAGE": panels.STOPPED_MESSAGE,
+        "time": time,
         **extra,
     }
     exec(compile(module, str(NODE), "exec"), scope)
@@ -120,11 +135,13 @@ def load(**extra):
 
 class FakeCtx:
     """The engine's ctx as RunUI sees it. A panel with Done is tapped Done at once; one with a retry button gets the
-    next of `answers` ("retry" or "stop")."""
+    next of `answers` ("retry" or "stop"); the manual place's questions (Path is clear, Place) the next of `asks`,
+    tapped at once while there are none left ("stop", or None to leave it unanswered)."""
 
-    def __init__(self, session=True, answers=()):
+    def __init__(self, session=True, answers=(), asks=()):
         self.session = session
         self.answers = list(answers)
+        self.asks = list(asks)
         self.sent = []
         self.phases = []
         self.feedback = []
@@ -139,6 +156,10 @@ class FakeCtx:
             self.tap("done")
         elif "retry" in ids and self.answers:
             self.tap(self.answers.pop(0))
+        elif "clear" in ids or "place" in ids:
+            answer = self.asks.pop(0) if self.asks else ids[0]
+            if answer is not None:
+                self.tap(answer)
         return self.session
 
     def poll_ui_event(self):
@@ -185,11 +206,13 @@ def make(scope, ctx, **cfg):
     return node
 
 
-def stop_during(phase):
-    """An execute() that is moving in `phase` when the user presses Stop: the cancel stops the motion and the
-    arm call raises Cancelled, as self.arm does."""
+def stop_during(phase, action=None):
+    """An execute() that is moving in `phase` when the user presses Stop (in `action`, the others succeed): the
+    cancel stops the motion and the arm call raises Cancelled, as self.arm does."""
 
     def run(action_id, params, ctx):
+        if action is not None and action_id != action:
+            return {"executed": True}
         ctx.progress(phase, 0.0)
         ctx.tap("stop")
         assert ctx._cancelled.wait(2.0), "Stop did not cancel the run"
@@ -206,27 +229,102 @@ def titles(ctx):
 
 RUNS = {
     "retrieve": ("take_out", {"execute": True}, "Holding the tupperware."),
-    "place_in_microwave": ("place", {"execute": True}, "Tupperware placed in the microwave."),
+    "manual_place_in_microwave": (
+        "set_down",
+        {"execute": True},
+        "Tupperware placed in the microwave. Drive straight back, slowly.",
+    ),
 }
+# what an execute() call sequence looks like for each: the manual place readies the arm first
+CALLS = {"retrieve": ["take_out"], "manual_place_in_microwave": ["get_ready", "set_down"]}
+OK = {"executed": True}
 
 
-@pytest.mark.parametrize("ui_id", list(RUNS))
-def test_one_press_runs_the_action_executing_then_done(scope, ui_id):
+def called(node):
+    return [c.args[0] for c in node.execute.call_args_list]
+
+
+def test_the_grab_runs_its_action_executing_then_done(scope):
     ctx = FakeCtx()
     node = make(scope, ctx, fridge_accept_unmodeled_door=True)
-    assert node._ui_run(ui_id, ctx) == {"executed": True}
-    action_id, params, done = RUNS[ui_id]
+    assert node._ui_run("retrieve", ctx) == {"executed": True}
     (called_action, called_params, run_ctx), _ = node.execute.call_args
-    assert (called_action, called_params) == (action_id, params)
+    assert (called_action, called_params) == ("take_out", {"execute": True})
     assert node.execute.call_count == 1
     moving, final = ctx.sent  # the progress panel once (never re-sent while open: no flashing), then Done
     assert moving["buttons"] == [{"button_id": "stop", "label": "Stop"}]
-    assert moving["message"] == scope["UI_MOVING"][ui_id]
-    assert final["message"] == done
+    assert moving["message"] == scope["UI_MOVING"]["retrieve"]
+    assert final["message"] == "Holding the tupperware."
     assert final["buttons"] == [{"button_id": "done", "label": "Done"}]
 
 
-def test_place_in_microwave_ui_test_routes_to_handler_without_motion(scope):
+def test_the_manual_place_asks_readies_waits_for_place_then_sets_down(scope):
+    ctx = FakeCtx()
+    node = make(scope, ctx)
+    assert node._ui_run("manual_place_in_microwave", ctx) == {"executed": True}
+    assert [(c.args[0], c.args[1]) for c in node.execute.call_args_list] == [
+        ("get_ready", {"execute": True}),
+        ("set_down", {"execute": True}),
+    ]
+    clear, ready, drive_in, lower, final = ctx.sent
+    assert unwrap(clear["message"]) == scope["UI_ASK_CLEAR"]
+    assert clear["buttons"] == [{"button_id": "clear", "label": "Path is clear"}, panels.STOP]
+    assert ready["message"] == scope["UI_MOVING"]["get_ready"] and ready["buttons"] == [panels.STOP]
+    assert unwrap(drive_in["message"]) == scope["UI_ASK_DRIVE_IN"]
+    assert drive_in["buttons"] == [{"button_id": "place", "label": "Place"}, panels.STOP]
+    assert lower["message"] == scope["UI_MOVING"]["manual_place_in_microwave"] and lower["buttons"] == [panels.STOP]
+    assert final["message"] == RUNS["manual_place_in_microwave"][2]
+    assert final["buttons"] == [{"button_id": "done", "label": "Done"}]
+    assert {t for t in titles(ctx)} == {"Place in microwave"}
+    assert ctx.phases == ["wait", "wait"]  # each question reports before it waits
+
+
+def test_stop_on_the_path_question_moves_nothing(scope):
+    ctx = FakeCtx(asks=["stop"])
+    node = make(scope, ctx)
+    with pytest.raises(Cancelled):
+        node._ui_run("manual_place_in_microwave", ctx)
+    node.execute.assert_not_called()
+    assert ctx.cancelled() and len(ctx.sent) == 1
+
+
+def test_stop_while_driving_in_never_lowers_and_says_the_arm_is_out(scope):
+    ctx = FakeCtx(asks=["clear", "stop"])
+    node = make(scope, ctx)
+    with pytest.raises(Cancelled):
+        node._ui_run("manual_place_in_microwave", ctx)
+    assert called(node) == ["get_ready"]
+    last = ctx.sent[-1]
+    assert last["title"] == "Place in microwave: stopped"
+    assert unwrap(last["message"]) == f"{panels.STOPPED_MESSAGE} {scope['UI_OUT_FRONT']}"
+    assert last["buttons"] == [{"button_id": "done", "label": "Done"}]
+
+
+def test_an_unanswered_question_reports_progress_then_fails_saying_where_the_arm_is(scope):
+    """The orchestrator cancels a run silent for 120 s: the wait for Place reports every BEAT_S, and ends."""
+    assert scope["BEAT_S"] < 120.0
+    scope["BEAT_S"], scope["PROMPT_TIMEOUT_S"] = 0.02, 0.07
+    ctx = FakeCtx(asks=["clear", None])
+    node = make(scope, ctx)
+    with pytest.raises(EngineError) as error:
+        node._ui_run("manual_place_in_microwave", ctx)
+    assert error.value.error_code == "no_answer" and scope["UI_OUT_FRONT"] in str(error.value)
+    assert called(node) == ["get_ready"]
+    assert ctx.phases.count("wait") >= 3  # the path question once, then a beat each BEAT_S
+    assert ctx.sent[-1]["title"].endswith(": failed")
+    assert scope["UI_OUT_FRONT"] in unwrap(ctx.sent[-1]["message"])
+
+
+def test_the_manual_place_without_a_touchscreen_moves_nothing(scope):
+    ctx = FakeCtx(session=False)
+    node = make(scope, ctx)
+    with pytest.raises(EngineError) as error:
+        node._ui_run("manual_place_in_microwave", ctx)
+    assert error.value.error_code == "no_ui"
+    node.execute.assert_not_called()
+
+
+def test_manual_place_ui_test_routes_to_handler_without_motion(scope):
     ctx = FakeCtx()
     node = scope["Capability"]()
     node.mock = False
@@ -241,7 +339,7 @@ def test_place_in_microwave_ui_test_routes_to_handler_without_motion(scope):
     node._execute_behavior = Mock()
     node.fake_ctx = ctx
 
-    result = node.execute("place_in_microwave", {}, ctx)
+    result = node.execute("manual_place_in_microwave", {}, ctx)
 
     assert result == {
         "executed": False,
@@ -249,15 +347,13 @@ def test_place_in_microwave_ui_test_routes_to_handler_without_motion(scope):
         "ui_test_only": True,
         "message": "UI test only: place handler reached; no robot motion commanded and no placement performed.",
     }
-    assert ctx.feedback == [
-        (
-            "ui_test",
-            100.0,
-            "UI test only: place handler reached; no robot motion commanded and no placement performed.",
-            False,
-        )
-    ]
-    assert ctx.sent[0]["message"] == scope["UI_TEST_MOVING"]
+    stub = (
+        "ui_test",
+        1.0,
+        "UI test only: place handler reached; no robot motion commanded and no placement performed.",
+    )
+    assert [f[:3] for f in ctx.feedback if f[0] == "ui_test"] == [stub, stub]  # get_ready, then set_down
+    assert [p["message"] for p in ctx.sent if p["buttons"] == [panels.STOP]] == [scope["UI_TEST_MOVING"]] * 2
     assert ctx.sent[-1]["message"] == scope["UI_TEST_DONE"]
     assert "Tupperware placed" not in ctx.sent[-1]["message"]
     node.arm.assert_not_called()
@@ -279,23 +375,26 @@ def test_ui_test_mode_does_not_enable_tupperware_retrieval(scope):
 
 
 @pytest.mark.parametrize(
-    "ui_id, phase, holds",
+    "ui_id, action, phase, holds",
     [
-        ("retrieve", "lift", "holding the tupperware where it stood"),
-        ("retrieve", "reach", "nothing is held"),
-        ("retrieve", "retract", "part way back from where it stood"),
-        ("place_in_microwave", "approach", "holding the container"),
-        ("place_in_microwave", "tilt", "gripper is open"),
+        ("retrieve", "take_out", "lift", "holding the tupperware where it stood"),
+        ("retrieve", "take_out", "reach", "nothing is held"),
+        ("retrieve", "take_out", "retract", "part way back from where it stood"),
+        ("manual_place_in_microwave", "get_ready", "ready", "still holding the container"),
+        ("manual_place_in_microwave", "set_down", "lower", "holding the container in the microwave"),
+        ("manual_place_in_microwave", "set_down", "open", "gripper may be open"),
+        ("manual_place_in_microwave", "set_down", "back_out", "waiting for you to back out"),
+        ("manual_place_in_microwave", "set_down", "retract", "empty arm stopped on the way home"),
     ],
 )
-def test_stop_during_motion_cancels_and_says_what_the_hand_holds(scope, ui_id, phase, holds):
+def test_stop_during_motion_cancels_and_says_what_the_hand_holds(scope, ui_id, action, phase, holds):
     ctx = FakeCtx()
     node = make(scope, ctx, fridge_accept_unmodeled_door=True)
-    node.execute.side_effect = stop_during(phase)
+    node.execute.side_effect = stop_during(phase, action)
     with pytest.raises(Cancelled):
         node._ui_run(ui_id, ctx)
     assert ctx.cancelled()
-    assert node.execute.call_count == 1  # never restarted
+    assert called(node)[-1] == action and len(called(node)) == CALLS[ui_id].index(action) + 1  # never restarted
     last = ctx.sent[-1]
     assert last["title"].endswith(": stopped")
     assert last["message"].startswith(panels.STOPPED_MESSAGE)
@@ -309,16 +408,16 @@ def test_stop_during_motion_cancels_and_says_what_the_hand_holds(scope, ui_id, p
     [
         ("retrieve", EngineError("home_failed", "take-out home failed: PLANNING_FAILED", True)),
         ("retrieve", EngineError("refused", "no container found in 60 s", True)),
-        ("place_in_microwave", EngineError("refused", "no side shift and heading passes the checks", True)),
+        ("manual_place_in_microwave", EngineError("refused", "drive_in_joints must be seven joint angles", True)),
         ("retrieve", EngineError("refused", "take-out approach: cuRobo refused: no plan", True)),
     ],
 )
 def test_refusal_before_motion_offers_the_action_again(scope, ui_id, error):
     ctx = FakeCtx(answers=["retry"])
     node = make(scope, ctx, fridge_accept_unmodeled_door=True)
-    node.execute.side_effect = [error, {"executed": True}]
+    node.execute.side_effect = [error, OK, OK]  # the manual place: get_ready refused, then both went fine
     assert node._ui_run(ui_id, ctx)["executed"]
-    assert node.execute.call_count == 2
+    assert called(node) == [CALLS[ui_id][0], *CALLS[ui_id]]
     retry = next(p for p in ctx.sent if any(b["button_id"] == "retry" for b in p["buttons"]))
     shown = unwrap(retry["message"])
     assert shown.startswith(UI_TEXT.reason(str(error), "any" if ui_id == "retrieve" else "microwave")[0])
@@ -336,7 +435,7 @@ def test_stop_on_the_retry_question_ends_without_moving_again(scope):
     node = make(scope, ctx)
     node.execute.side_effect = EngineError("refused", "no plan", True)
     with pytest.raises(Cancelled):
-        node._ui_run("place_in_microwave", ctx)
+        node._ui_run("manual_place_in_microwave", ctx)
     assert node.execute.call_count == 1
 
 
@@ -344,12 +443,12 @@ def test_stop_on_the_retry_question_ends_without_moving_again(scope):
     "ui_id, message, says",
     [
         (
-            "place_in_microwave",
+            "manual_place_in_microwave",
             "STOPPED in the oven, holding the container: the hand is 3.0 cm / 2.0 deg from the target -- not lowering",
             "The hand ended 3.0 cm / 2.0 degrees off its target, so it didn't lower the container.",
         ),
         (
-            "place_in_microwave",
+            "manual_place_in_microwave",
             "STOPPED, nothing moved: the arm is e-stopped (x)",
             "The emergency stop is pressed, so the arm can't move.",
         ),
@@ -421,8 +520,8 @@ def test_orchestrator_cancel_takes_the_ui_back_without_notices(scope):
 
     node.execute.side_effect = cancelled_mid_motion
     with pytest.raises(EngineError):
-        node._ui_run("place_in_microwave", ctx)
-    assert len(ctx.sent) == 1  # the progress panel only
+        node._ui_run("manual_place_in_microwave", ctx)
+    assert len(ctx.sent) == 2  # the path question, then the progress panel only
 
 
 @pytest.mark.parametrize("ui_id", list(RUNS))
@@ -477,27 +576,142 @@ def test_mock_says_nothing_moved(scope):
     [
         ("food_container", {"retrieve"}),
         ("food container", {"retrieve"}),  # the scene segmenter's class, with its space
-        ("microwave", {"place_in_microwave"}),
+        ("microwave", {"manual_place_in_microwave"}),
         ("fridge", set()),  # no fridge grab on the UI
         ("table", set()),
-        (None, {"retrieve", "place_in_microwave"}),  # class unknown: every UI action
+        (None, {"retrieve", "manual_place_in_microwave"}),  # class unknown: every UI action
     ],
 )
 def test_availability_offers_only_the_ui_actions_on_their_class(scope, tapped, offered):
-    node = scope["Capability"]()
+    node = make(scope, None)
     objects = {} if tapped is None else {"obj": {"perception_class": tapped}}
-    got = {a.action_id for a in node.availability("obj", {"objects": objects})}
-    assert got == offered
+    got = node.availability("obj", {"objects": objects})
+    assert {a.action_id for a in got} == offered and all(a.available for a in got)
+
+
+@pytest.mark.parametrize(
+    "cfg, mock, runnable",
+    [
+        (dict(allow_execute=False), False, set()),
+        (dict(allow_execute=False), True, {"manual_place_in_microwave"}),  # a mock never moves
+        (dict(allow_execute=False, ui_test_mode=True), False, {"manual_place_in_microwave"}),
+        (dict(allow_execute=True, ui_test_mode=True), False, {"manual_place_in_microwave"}),
+    ],
+)
+def test_an_action_that_would_be_refused_is_not_offered_as_available(scope, cfg, mock, runnable):
+    node = make(scope, None, **cfg)
+    node.mock = mock
+    got = node.availability("obj", {"objects": {"obj": {"perception_class": "microwave"}}})
+    assert {a.action_id for a in got} == {"manual_place_in_microwave"}
+    assert {a.action_id for a in got if a.available} == runnable
+    assert all(a.reason for a in got if not a.available)
+
+
+@pytest.mark.parametrize("params", [{"execute": "false"}, {"execute": 1}, {"execute": None}, ["execute"]])
+def test_params_that_are_not_the_schemas_never_reach_the_arm(scope, params):
+    node = make(scope, None)
+    node._execute_behavior = Mock()
+    with pytest.raises(EngineError) as error:
+        scope["Capability"].execute(node, "set_down", params, FakeCtx())
+    assert error.value.error_code == "bad_params" and not error.value.recoverable
+    node._execute_behavior.assert_not_called()
+
+
+def test_an_unanswered_retry_ends_before_the_orchestrators_silence_limit(scope):
+    """The orchestrator cancels an action that reports no progress for 120 s: the wait starts with a report, and is
+    shorter."""
+    assert scope["RETRY_WAIT_S"] < 120.0 - panels.GOAL_OPEN_WAIT_S
+    scope["RETRY_WAIT_S"] = 0.05
+    ctx = FakeCtx()
+    node = make(scope, ctx)
+    node.execute.side_effect = EngineError("refused", "no plan", True)
+    with pytest.raises(EngineError, match="no plan"):
+        node._ui_run("manual_place_in_microwave", ctx)
+    assert node.execute.call_count == 1 and ctx.phases == ["wait", "waiting"]
+
+
+def test_an_e_stop_is_reported_as_one_without_retry(scope):
+    ctx = FakeCtx()
+    node = make(scope, ctx)
+
+    def stopped(action_id, params, run_ctx):
+        raise EngineError("arm_error", "e-stopped", False) from scope["ArmError"]("e-stopped")
+
+    node.execute.side_effect = stopped
+    with pytest.raises(EngineError):
+        node._ui_run("manual_place_in_microwave", ctx)
+    assert node.execute.call_count == 1 and ctx.sent[-1]["title"].endswith(": failed")
+
+
+@pytest.mark.parametrize(
+    "action, code, message, says",
+    [
+        (
+            "set_down",
+            "refused",
+            "the arm is 32 deg from the microwave ready pose: run Manual Place in Microwave again -- nothing moved",
+            "The arm isn't reaching out for the microwave.",
+        ),
+        (
+            "set_down",
+            "stopped",
+            "STOPPED holding the container, not let go: lowered 8 cm without it standing on anything: is it in the "
+            "microwave?",
+            "The container didn't touch the bottom of the microwave, so the hand didn't let go.",
+        ),
+        (
+            "get_ready",
+            "stopped",
+            "STOPPED on the way to the microwave ready pose, holding the container: MotionGenStatus.IK_FAIL",
+            "The arm didn't get to where the microwave is reached from.",
+        ),
+    ],
+)
+def test_the_drive_in_places_failures_in_words(scope, action, code, message, says):
+    ctx = FakeCtx(answers=["stop"])
+    node = make(scope, ctx)
+    error = EngineError(code, message, code == "refused")
+    node.execute.side_effect = [error] if action == "get_ready" else [OK, error]
+    with pytest.raises((EngineError, Cancelled)):
+        node._ui_run("manual_place_in_microwave", ctx)
+    assert called(node)[-1] == action
+    shown = unwrap(ctx.sent[-1]["message"])
+    assert shown.startswith(says) and "deg" not in shown and "IK_FAIL" not in shown
+    assert not any(b["button_id"] == "retry" for p in ctx.sent for b in p["buttons"])  # not even set_down's refusal
+    assert ctx.sent[-1]["buttons"] == [{"button_id": "done", "label": "Done"}]
+
+
+@pytest.mark.parametrize("action", ["get_ready", "set_down"])
+def test_a_stop_as_a_step_ends_is_a_stop_not_success(scope, action):
+    """Stop pressed after self.arm's last check, the step returning normally: Stopped, never Done or the next step."""
+    ctx = FakeCtx()
+    node = make(scope, ctx)
+
+    def stop_at_the_end(action_id, params, run_ctx):
+        if action_id == action:
+            run_ctx.tap("stop")
+            assert run_ctx._cancelled.wait(2.0), "Stop did not cancel the run"
+        return OK
+
+    node.execute.side_effect = stop_at_the_end
+    with pytest.raises(Cancelled):
+        node._ui_run("manual_place_in_microwave", ctx)
+    assert called(node)[-1] == action
+    last = ctx.sent[-1]
+    assert last["title"] == "Place in microwave: stopped" and last["message"].startswith(panels.STOPPED_MESSAGE)
+    assert not any(unwrap(p["message"]) == scope["UI_ASK_DRIVE_IN"] for p in ctx.sent) or action == "set_down"
+    assert all(p["message"] != RUNS["manual_place_in_microwave"][2] for p in ctx.sent)
 
 
 def test_direct_actions_stay_declared_and_the_tupperware_activates_the_engine(scope):
     cap = scope["Capability"]
     ids = {a.action_id for a in cap.actions}
-    assert ids == {"place", "take_out", "retrieve", "place_in_microwave"}
+    ui = {"retrieve", "manual_place_in_microwave"}
+    assert ids == {"place", "get_ready", "set_down", "take_out", *ui}
     assert set(cap.perception_classes) == {"microwave", "food_container", "food container"}
     labels = {a.action_id: a.label for a in cap.actions}
     assert labels["retrieve"] == "Grab Tupperware"
-    assert labels["place_in_microwave"] == "Place Tupperware in Microwave"
+    assert labels["manual_place_in_microwave"] == "Manual Place in Microwave"
     assert scope["UI_RETRY"]["retrieve"] == "Grab Tupperware"
 
 
@@ -575,10 +789,31 @@ def test_microwave_take_out_keeps_its_own_settings(take):
 
 def test_phase_ctx_remembers_the_phase_and_passes_everything_on(scope):
     ctx = FakeCtx()
-    run_ctx = scope["_PhaseCtx"](ctx)
+    ui = Mock()
+    run_ctx = scope["_PhaseCtx"](ctx, ui=ui)
     run_ctx.progress("close", 0.0)
     assert run_ctx.phase == "close" and ctx.phases == ["close"]
+    assert run_ctx.ui is ui
     assert run_ctx.cancelled() is False
+
+
+def test_manual_place_done_message_reflects_auto_retract_outcome(scope):
+    ctx = FakeCtx()
+    node = make(scope, ctx)
+    node.execute.side_effect = [OK, {"executed": True, "retracted": True, "backed_m": 0.26}]
+    node._ui_run("manual_place_in_microwave", ctx)
+    assert ctx.sent[-1]["message"] == scope["UI_DONE_RETRACTED"]
+
+
+def test_manual_place_that_cannot_go_home_fails_and_says_the_tupperware_is_placed(scope):
+    ctx = FakeCtx()
+    node = make(scope, ctx)
+    error = EngineError("stopped", "STOPPED on the way home, the container placed: PLANNING_FAILED", recoverable=False)
+    node.execute.side_effect = [OK, error]
+    with pytest.raises(EngineError):
+        node._ui_run("manual_place_in_microwave", ctx)
+    assert "The tupperware is placed, but the arm couldn't go home." in ctx.sent[-1]["message"]
+    assert "PLANNING_FAILED" not in ctx.sent[-1]["message"]
 
 
 @pytest.fixture(autouse=True)

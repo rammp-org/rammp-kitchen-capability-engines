@@ -20,6 +20,7 @@ Refusals raise common.Refused: the arm holds where it is.
 
 import multiprocessing
 import signal
+import threading
 import time
 
 import numpy as np
@@ -153,6 +154,7 @@ DOOR_FACE_BEHIND_HANDLE = None  # the door's front face this far behind the dete
 #   handle, more when tilted). None: DOOR_MODEL's face_behind_grasp, measured from the grasp itself
 DOOR_Z_FROM_HANDLE = None  # door bottom / top relative to the handle, when it is taller than any detection sees
 KEEP_ARM_IN_FRAMES = False  # each saved detection frame also keeps the arm's joints + tool pose
+LAST_DETECTION = None  # the last open_task's detection: {handle, normal, hinge, door_z} in the arm base's frame
 LAST_PLAN = None  # the last open_task's chosen plan: {q0 (start joints), plan (plan_open's), geom} -- e.g. to save a
 #   dry run's plan for rendering
 GRASPED_GAINS = None  # joint impedance {kq, zeta, torque_limit} from the grasp on (the swing, what follows it); None:
@@ -209,6 +211,10 @@ def _swing_waypoints(start_pose, hinge, deg):
 class AfterSwing:
     """What follows the swing, planned with it: a capability subclasses this. This default: nothing."""
 
+    # True: a real run checks the chosen candidate while the arm goes to its line-up and in, not before any motion
+    # (_line_up_while_checking): a failed check backs the hand out to the line-up, the gripper untouched
+    ON_THE_WAY = False
+
     def check(self, scene, rb, geom, cand, explain):
         """Plan what follows from candidate `cand` (plan_open's dict: its "wps"[-1] and "arc"[-1] are the swing's end)
         before any motion. `geom`: the detection. `explain`: if it fails, print why in full. Returns (ok, message)."""
@@ -216,6 +222,10 @@ class AfterSwing:
 
     def recheck(self, scene, rb, geom, cand, advice):
         """After the grasp, before the swing, from what the swing will really run. Raises Refused to stop there."""
+
+    def during_swing(self, cand, q_end):
+        """Called as the swing starts, the planner free while it runs: `q_end` the joints it ends on. Nothing here
+        may use the sim (the swing's move_joints checks the keep-out in it meanwhile)."""
 
 
 def _direct():
@@ -243,9 +253,10 @@ class _CuroboFirst(AfterSwing):
     so a candidate cuRobo can't run is passed over for the next instead of the whole open being refused. 11-10: the
     chosen line-up was 2 mm into cuRobo's person/lap (its arm is padded spheres, fatter than the sim's meshes)."""
 
-    def __init__(self, ai, inner):
+    def __init__(self, ai, inner, defer=False):
         self.ai, self.inner = ai, inner
         self._line_ups_asked = set()  # (side, tilt, swing) whose cuRobo line-ups _other_approach has been through
+        self.defer = defer  # `inner` is not asked here: open_task asks it on the way to the line-up
 
     def check(self, scene, rb, geom, cand, explain):
         why = self._refused(cand)
@@ -255,7 +266,12 @@ class _CuroboFirst(AfterSwing):
                 return False, why
             cand.update(other)
         cand["curobo_ok"] = True
+        if self.defer:
+            return True, "what follows the swing is checked on the way to the line-up"
         return self.inner.check(scene, rb, geom, cand, explain)
+
+    def during_swing(self, cand, q_end):
+        self.inner.during_swing(cand, q_end)
 
     def _refused(self, cand):
         """Why cuRobo can't run the candidate's move to the line-up (previewed as checked_curobo_move will run it),
@@ -362,12 +378,17 @@ def _check_arc(scene, rb, wps, q0):
 
 
 FRAME_ARM = None  # KEEP_ARM_IN_FRAMES: the arm, so each saved detection frame also keeps its joints + tool pose
+LOOK_HOOK = None  # (frame, tag, attempt, detection or None, detector) after every try of a look: a live view. Its
+#   errors are swallowed; None: nothing is called
 
 
 def _save_frame(frame, tag, attempt, det):
     """Keep every detection's colour + depth frame (and the result) for looking at misses afterwards: real
     depth (uint16 mm), K and the camera pose (common.save_frame). Until 10-21 the depth was written
-    as a float32 PNG, which saturated to 0/255 -- those older frames have no usable depth."""
+    as a float32 PNG, which saturated to 0/255 -- those older frames have no usable depth. Only with
+    common.DEBUG_FILES on."""
+    if not dc.DEBUG_FILES:
+        return
     try:
         arm_state = None
         if FRAME_ARM is not None:
@@ -467,6 +488,11 @@ def detect_handle(mock=False):
                     )
                 )
             _save_frame(f, tag, attempt, det)
+            if LOOK_HOOK is not None:
+                try:
+                    LOOK_HOOK(f, tag, attempt, det, detector)
+                except Exception as e:  # noqa: BLE001 -- a view must never stop a look
+                    say(f"  (look hook failed: {e!r})")
             if det is not None:
                 break
             say(f"  no detection on look {tag} (retry {attempt}/{MAX_EMPTY_RETRIES})")
@@ -1093,6 +1119,128 @@ def _placement_advice(scene, rb, geom, q0, max_swing, min_swing, after_swing):
     return f"\nWould work with the {dc.APPLIANCE} moved: " + "; or ".join(works) + "."
 
 
+def _on_the_move(fn, name):
+    """Start fn() in a thread (self.arm may be called from any thread during an action). Returns wait(): blocks until
+    it has ended, re-raises what it raised, returns its result."""
+    out = {}
+
+    def run():
+        try:
+            out["result"] = fn()
+        except BaseException as e:  # noqa: BLE001 -- handed to wait(), which re-raises it in the caller's thread
+            out["error"] = e
+
+    t = threading.Thread(target=run, name=name, daemon=True)
+    t.start()
+
+    def wait():
+        t.join()
+        if "error" in out:
+            raise out["error"]
+        return out["result"]
+
+    return wait
+
+
+def _kept_line_up(ai, plan):
+    """_CuroboFirst's checked plan to `plan`'s line-up, if the arm is still where it was planned from; else None."""
+    pl = plan.get("to_line_up")
+    if pl is not None and _joint_dist_deg(ai.raw_joints(), np.asarray(pl.q, dtype=float)[0]) > LINE_UP_AT_START_DEG:
+        return None
+    return pl
+
+
+def _to_line_up(ai, plan):
+    """The arm to `plan`'s line-up: the kept plan run as it is, else dc.checked_curobo_move. Whether it got there."""
+    pl = _kept_line_up(ai, plan)
+    if pl is not None:
+        return dc.run_checked_plan(ai, pl, "to line-up")
+    return dc.checked_curobo_move(ai, plan["q_pre"], "to line-up")
+
+
+def _straight_in_ahead(plan, start):
+    """`plan`'s straight-in (APPROACH_EXACT) as move_joints would send it from joints `start` -- the line-up's planned
+    end -- as driver points [(t, q, qd)], keep-out checked here, so it can run while another thread uses the sim (it
+    is the process's one PyBullet copy: move_joints would check it there, at the same time). None when it is not
+    APPROACH_EXACT's or the keep-out refuses it: it then runs once the check is done, as before."""
+    if not APPROACH_EXACT:
+        return None
+    lengths = _approach_lengths(plan["grasp"].position, plan["pre_p"], plan["leg"])
+    if trajectory_keep_out(start, plan["leg"], lengths) is not None:
+        return None
+    samples = rammp_arm.joint_trajectory(start, list(plan["leg"]), lengths)
+    return None if samples is None else [(float(t), q, qd) for t, q, qd in zip(*samples, strict=True)]
+
+
+def _line_up_while_checking(ai, scene, rb, geom, q0, plan, after_swing, plan_again):
+    """The arm to `plan`'s line-up and in to the handle while what follows the swing (`after_swing`, ON_THE_WAY) is
+    checked for it: the planner is free while the driver runs the moves. The plan to the line-up that _CuroboFirst
+    checked (_kept_line_up) is run exactly in a thread, then the straight-in as checked (_straight_in_ahead), the
+    gripper still open; the check's asks follow in this one. 12-08: the five asks held the arm at the line-up 4 s.
+    Without such a plan the check comes first and the move after it, as dc.checked_curobo_move runs it (it asks the
+    planner too: one ask at a time).
+    A failed check backs the hand out of the straight-in to the line-up, the gripper untouched, and the open is
+    planned again from there with every candidate checked in full (`plan_again()` -> (start joints, plan_open's
+    result)) -- a candidate further down the list may still pass -- then the arm goes to that plan's line-up.
+    Returns (the start joints, the plan, whether the hand is already in at the handle) to go on with, the arm at the
+    plan's line-up or in at its handle; raises Refused."""
+    not_reached = "Did not reach the line-up point -- ABORT before touching the handle, gripper untouched."
+    pl = _kept_line_up(ai, plan)
+    wait = None
+    if pl is not None:
+        start = np.asarray(pl.q, dtype=float)[-1]
+        points = _straight_in_ahead(plan, start)
+
+        def move():
+            """(reached the line-up, went in to the handle)."""
+            if not dc.run_checked_plan(ai, pl, "to line-up"):
+                return False, False
+            if points is None or _joint_dist_deg(ai.raw_joints(), start) > LINE_UP_AT_START_DEG:
+                return True, False
+            say("  straight in while the check finishes ...")
+            res = ai.execute_joint_trajectory(
+                list(rammp_arm.JOINTS), points, path_tolerance=rammp_arm.PATH_TOL_RAD
+            )  # fmt: skip
+            if res.error_code != 0:
+                raise Refused(f"the straight-in stopped ({res.error_string or res.error_code}) -- ABORT, gripper open.")
+            return True, True
+
+        say("to line-up while what follows the swing is checked ...")
+        wait = _on_the_move(move, "to line-up")
+    try:
+        ok, m = after_swing.check(scene, rb, geom, plan, True)
+    except BaseException:
+        if wait is not None:
+            try:  # never left running; the check's own error is the one raised
+                wait()
+            except BaseException:  # noqa: BLE001
+                pass
+        raise
+    went_in = False
+    if wait is not None:
+        lined_up, went_in = wait()
+        if not lined_up:
+            raise Refused(not_reached)
+    elif ok and not dc.checked_curobo_move(ai, plan["q_pre"], "to line-up"):
+        raise Refused(not_reached)
+    if ok:
+        plan["after"] = m
+        return q0, plan, went_in
+    if went_in:  # back out the way it went in, the open fingers round the bar
+        say(f"  {m} -- backing out to the line-up, gripper untouched")
+        leg = list(plan["leg"])
+        lengths = _approach_lengths(plan["grasp"].position, plan["pre_p"], leg)
+        ai.move_joints([*leg[-2::-1], plan["q_pre"]], cart_lengths=lengths[::-1])
+    where = "at the line-up" if wait is not None else "where it started"
+    say(f"  {m} -- the arm is {where}, gripper untouched: planning again from here, every candidate checked in full")
+    q0, (plan, why) = plan_again()
+    if plan is None:
+        raise Refused(f"{why} -- stopping {where}, before touching the handle, gripper untouched.")
+    if not _to_line_up(ai, plan):
+        raise Refused(not_reached)
+    return q0, plan, False
+
+
 def open_task(
     ai,
     execute,
@@ -1114,8 +1262,16 @@ def open_task(
     scene, rb = make_sim()
     after_swing = after_swing or AfterSwing()
     plain_after_swing = after_swing  # the placement advice's quick re-plans skip cuRobo (7 shifts x candidates)
+    on_the_way = False
     if CUROBO_PATHS:
-        after_swing = _CuroboFirst(ai, after_swing)
+        on_the_way = (
+            execute
+            and not mock
+            and after_swing.ON_THE_WAY
+            and hasattr(ai, "execute_joint_trajectory")
+            and hasattr(ai, "raw_joints")
+        )
+        after_swing = _CuroboFirst(ai, after_swing, defer=on_the_way)
     if before_detect is not None and before_detect(ai, scene, rb, execute):
         return True
 
@@ -1124,8 +1280,10 @@ def open_task(
     if float(st["gripper_pos"]) > 0.2:
         say("gripper is closed -- " + ("opening it first" if execute else "the real run opens it first"))
         if execute:
-            ai.execute_command(OpenGripperCommand())
-            time.sleep(1.5)
+            ai.execute_command(OpenGripperCommand())  # self.arm's returns once the fingers have stopped
+            t0 = time.time()
+            while float(ai.get_state()["gripper_pos"]) > 0.2 and time.time() - t0 < 1.5:
+                time.sleep(0.02)
             if float(ai.get_state()["gripper_pos"]) > 0.2:
                 raise Refused("Gripper still closed after opening -- refusing to grasp.")
 
@@ -1133,6 +1291,8 @@ def open_task(
     if KEEP_ARM_IN_FRAMES:
         FRAME_ARM = ai
     h_raw, orient, n, door_z, door_mid, hinge_seen = detect_handle(mock=mock)
+    global LAST_DETECTION
+    LAST_DETECTION = dict(handle=h_raw, normal=n, hinge=hinge_seen, door_z=door_z)
     advice = ""
     if PLACEMENT_NOTE is not None:
         advice = "\n" + PLACEMENT_NOTE(h_raw, n, q0)
@@ -1155,6 +1315,16 @@ def open_task(
         say(f"  (refused -- looking for a {dc.APPLIANCE} placement that works ...)")
         advice += _placement_advice(scene, rb, geom, q0, max_swing, min_swing, plain_after_swing)
         raise Refused(f"{why} -- refusing before any motion. Start joints {np.round(np.degrees(q0), 1)}.{advice}")
+    lined_up = went_in = False
+    if on_the_way:  # the arm goes to the line-up, and in, while what follows the swing is checked (ON_THE_WAY)
+
+        def plan_again():
+            q = np.asarray(ai.get_state()["position"], dtype=float)
+            full = _CuroboFirst(ai, plain_after_swing)
+            return q, plan_open(scene, rb, geom, q, max_swing, min_swing, full)
+
+        q0, plan, went_in = _line_up_while_checking(ai, scene, rb, geom, q0, plan, plain_after_swing, plan_again)
+        lined_up = True
     global LAST_PLAN
     LAST_PLAN = dict(q0=q0, plan=plan, geom=geom)
     deg, pitch, grasp, h = plan["swing"], plan["pitch"], plan["grasp"], plan["h"]
@@ -1177,18 +1347,13 @@ def open_task(
     # --- grasp: cuRobo to the planned line-up JOINTS, then through the planned straight-in joints ---
     if CUROBO_PATHS and hasattr(ai, "go_to_joint_configs"):  # the line-up checked and run as planned, then in
         checked = hasattr(ai, "execute_joint_trajectory") and hasattr(ai, "raw_joints")
-        pl = plan.get("to_line_up")  # _CuroboFirst's checked plan, if the arm is still where it was planned from
-        if pl is not None and _joint_dist_deg(ai.raw_joints(), np.asarray(pl.q, dtype=float)[0]) > LINE_UP_AT_START_DEG:
-            pl = None
-        if checked and not (
-            dc.run_checked_plan(ai, pl, "to line-up")
-            if pl is not None
-            else dc.checked_curobo_move(ai, plan["q_pre"], "to line-up")
-        ):
+        if checked and not lined_up and not _to_line_up(ai, plan):
             raise Refused("Did not reach the line-up point -- ABORT before touching the handle, gripper untouched.")
         rest = [plan["leg"][-1]] if _direct() else curobo_knots(plan["leg"])
         knots = ([] if checked else [plan["q_pre"]]) + rest
-        if APPROACH_EXACT and checked:  # the checked straight-in joints, timed as the line they are, not re-planned
+        if went_in:  # run already, as move_joints would have, while what follows the swing was checked
+            moved = True
+        elif APPROACH_EXACT and checked:  # the checked straight-in joints, timed as the line they are, not re-planned
             ai.move_joints(list(plan["leg"]), cart_lengths=_approach_lengths(g_p, plan["pre_p"], plan["leg"]))
             moved = True
         elif checked and _direct():  # cuRobo's own way in, checked (the floor, in front of the door), run as planned
@@ -1263,6 +1428,7 @@ def open_task(
         if why:
             raise Refused(f"{why} -- stopping, still holding the handle.")
     after_swing.recheck(scene, rb, geom, {**plan, "wps": wps, "arc": arc}, advice)
+    after_swing.during_swing(plan, arc[-1])
     save_door_geometry(**hinge_fields)
     if CUROBO_PATHS and not SWING_EXACT and hasattr(ai, "go_to_joint_configs"):  # checked joints as cuRobo targets
         say(f"swing {deg} deg: cuRobo through {len(curobo_knots(arc))} of the {len(arc)} checked waypoints' joints ...")

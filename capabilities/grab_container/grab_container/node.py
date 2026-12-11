@@ -33,7 +33,7 @@ SAFETY: the arm moves only if the node runs with `allow_execute:=true` AND the g
 `execute`. Otherwise the goal is a dry run (grab: locate and plan the view move; park: report the
 move). Someone stands at the e-stop whenever allow_execute is on.
 
-UI action `grab_by_brim` (a tupperware tap, one press): `grab` executing, under capability_ui.RunUI: a
+UI action `grab_from_table` (a tupperware tap, one press): `grab` executing, under capability_ui.RunUI: a
 progress panel with Stop that names each step, then Done, failed or Stopped (what the hand holds).
 `grab` and `park` stay direct goals (their params need setting) and are not offered to the UI.
 
@@ -42,8 +42,9 @@ progress panel with Stop that names each step, then Done, failed or Stopped (wha
 """
 
 import os
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from types import SimpleNamespace
 
 import numpy as np
@@ -54,7 +55,7 @@ from capability_ui import RunUI, cancel_own_run
 from rammp_orchestrator_interfaces.msg import ActionAvailability
 from scipy.spatial.transform import Rotation
 
-from . import free_space, grasp, route_check, scene, ui_text
+from . import floor, free_space, grasp, route_check, scene, ui_text
 
 # ROS parameter -> default. Topics, frames and paths are per robot (the fragment's params:).
 # after going home, a table_clear received this much later counts: its frame was taken with the arm out of view
@@ -78,9 +79,28 @@ FREE_SPACE_PARAMS = {
     "free_space_edge_end_m": ("EDGE_END_M", 0.0, 0.5),
 }
 
+LINE_UP_STYLES = ("floor_box", "ghost_top")  # table_line_up.run.STYLES (checked at start-up: no ramms_ui_tools needed)
 PARAMS = {
     "allow_execute": False,
+    # The UI's run first shows a line-up guide on the camera overlay (shared/table_line_up): the person drives the chair
+    # until the container sits where the grab has worked, guided by the scene camera, then presses Grab (or Grab
+    # anyway).
+    # Off by default; needs ramms_ui_tools in the image. Targets: provisional, from one success; tolerances loose, as
+    # the microwave's guide found on the chair (12-09)
+    # (gen_1_5, 2026-12-08 dry run); the chair's outline is ramms_ui_tools' Gen1.5 stand-in
+    "ui_line_up": False,
+    # its picture (table_line_up.run.STYLES): floor_box, a box on the floor where the chair has to be with a map from
+    # above (as the microwave's and the fridge's line-ups), or ghost_top, the table's edge and the item where they
+    # have to be with a card from above
+    "ui_line_up_style": "floor_box",
+    "line_up_along_m": 0.06,
+    "line_up_across_m": 0.08,
+    "line_up_yaw_deg": 8.0,
+    "line_up_timeout_s": 300.0,
     "model_path": "/module_ws/install/grab_container/share/grab_container/models/food_container_brim_seg.pt",
+    # the ring detector runs the TensorRT engine built from model_path into this directory (brim_engine.py: by
+    # the node the first time it starts on a robot, torch meanwhile), else the weights on torch; "" = torch
+    "model_engine_dir": "",
     "color_topic": "/wrist_camera/color/image_raw",
     "camera_info_topic": "/wrist_camera/color/camera_info",
     "depth_topic": "/wrist_camera/depth/image_rect_raw",
@@ -152,7 +172,7 @@ GRAB = {
 # "food_container" the same without its space, for a selection typed by hand (as microwave_place's)
 CONTAINER_CLASSES = ["food_container", "food container"]
 # The UI's one press: grab, executing, its other params at their defaults (stiff position control)
-UI_GRAB = "grab_by_brim"
+UI_GRAB = "grab_from_table"  # the touchscreen shows the id (underscores as spaces)
 UI_GRAB_PARAMS = {"execute": True}
 # Steps (ui_text.step) whose failure comes before the hand reaches for the brim: the UI offers the grab again
 UI_RETRY_STEPS = ("", "home", "locate", "view", "detect")
@@ -232,8 +252,11 @@ class Capability(CapabilityEngine):
     def __init__(self, **node_kwargs):
         super().__init__("grab_container", **node_kwargs)
         self.cfg = {name: self.declare_parameter(name, default).value for name, default in PARAMS.items()}
+        if self.cfg["ui_line_up_style"] not in LINE_UP_STYLES:
+            raise ValueError(f"ui_line_up_style {self.cfg['ui_line_up_style']!r}: one of {LINE_UP_STYLES}")
         # the detector's loading (a Future): from startup, so the first grab finds it warm; a grab
         # starts it again after a failed load
+        self._engine_building = False  # one engine build for the node's life (_build_engine)
         self.model = None if self.mock else ThreadPoolExecutor(1).submit(self._load_model)
         # mock_fail_repeat's per-action_id attempt count (mock only); see _mock_outcome
         self._mock_attempts = {}
@@ -428,6 +451,9 @@ class Capability(CapabilityEngine):
                 f"{ui_text.TITLE} is disabled: launch with allow_execute:=true for an attended run.",
                 recoverable=True,
             )
+        # the line-up, until it has run once: a retry after the grab's own refusal doesn't line up again, one after the
+        # line-up's refusal does
+        line_up = self.cfg.get("ui_line_up", False) and not self.mock
         kept = []
 
         def sensors():
@@ -446,6 +472,9 @@ class Capability(CapabilityEngine):
             run_ctx = _PhaseCtx(ctx, ui)
             tries += 1  # a retry finds the container again, from home: the selection's point is the failed try's
             try:
+                if line_up:  # inside the try: a timeout or missing TF is shown and offered again, as any refusal
+                    self._table_line_up(ctx, ui)
+                    line_up = False
                 result = ui.motion(
                     ui_text.MOVING,
                     lambda run_ctx=run_ctx, first=tries == 1: self._direct(
@@ -476,13 +505,53 @@ class Capability(CapabilityEngine):
                     ui.error(ui_text.unexpected(error, ui_text.hand(run_ctx.step)))
                 raise
             waiting("Done")
-            if result.get("mock"):
-                ui.done(ui_text.DONE, mock=True)
-            elif not result.get("raised", True):
+            if not result.get("raised", True):
                 ui.done(ui_text.DONE_NOT_RAISED)
+            elif not result.get("returned", True):
+                ui.done(ui_text.DONE_NOT_RETURNED)
             else:
-                ui.done(ui_text.DONE if result.get("returned", True) else ui_text.DONE_NOT_RETURNED)
+                ui.done(ui_text.DONE, mock=bool(result.get("mock")))
             return result
+
+    def _line_up_scope(self):
+        """An ActionScope of the line-up's own: the engine's class and callback group, so its subscriptions and tf
+        buffer are made and destroyed as safely as the action's, but closed as soon as the line-up ends (the
+        caller's finally) instead of with the action: none of them runs while the arm plans and moves, and a retry
+        opens no second set (as microwave's _floor_box_scope)."""
+        from capability_engine.action_scope import ActionScope
+
+        return ActionScope(self, self._group, default_callbacks=self._action_subscription_default_callbacks)
+
+    def _table_line_up(self, ctx, ui, spot_arm=None):
+        """The line-up guide before the grab (ui_line_up): until the person presses Grab or Grab anyway. Returns the
+        spot in arm_mount now (the place's, moved by the chair's drive) or None. Refused, nothing moved, if no one
+        lines up within line_up_timeout_s."""
+        from table_line_up import guide as line_up_guide
+        from table_line_up import run as line_up_run
+
+        c = self.cfg
+        tolerance = line_up_guide.Tolerance(c["line_up_along_m"], c["line_up_across_m"], c["line_up_yaw_deg"])
+        scope = self._line_up_scope()
+        try:
+            _, spot = line_up_run.run(
+                self,
+                ctx,
+                ui,
+                line_up_guide.GRAB,
+                (c["scene_color_topic"], c["scene_depth_topic"], c["scene_camera_info_topic"]),
+                self.get_logger().info,
+                spot_arm=spot_arm,
+                timeout_s=c["line_up_timeout_s"],
+                tolerance=tolerance,
+                style=c["ui_line_up_style"],
+                scope=scope,
+            )
+        except TimeoutError as error:
+            raise EngineError("refused", f"{error} -- nothing moved", recoverable=True) from None
+        finally:
+            ui.hide_overlay()
+            scope.close()  # the scene camera, odom3d's objects and TF off before the arm plans
+        return spot
 
     def _grab(
         self,
@@ -577,6 +646,7 @@ class Capability(CapabilityEngine):
         def execute_checked(plan, pos):
             """The checked home -> view joint trajectory on the driver. Abort ("view: ...") when the driver refuses
             it (Refused, which sets no last_error), ends it with an error, or the tool ends off the checked pose."""
+            self._check_floor(plan, c[2], c, "the way to the view", "view")
             try:
                 result = self.arm.execute_joint_trajectory(
                     rammp_arm.JOINTS,
@@ -690,13 +760,22 @@ class Capability(CapabilityEngine):
                 was = "none" if q_view is None else f"J2 {np.degrees(q_view[1]):.0f}"
                 if found is None:
                     raise grasp.Abort(f"view: no view in the grabbing shape (cuRobo's: {was}) -- move the container")
+                if found[1] > np.radians(grasp.PRE_MAX_CHANGE_DEG):  # it swung through the table (2026-12-09)
+                    log(f"view re-solved in the grabbing shape turns {np.degrees(found[1]):.0f} deg: refused")
+                    raise grasp.Abort(
+                        "view: the tupperware is too far for the arm to look at safely: move closer to it"
+                    )
                 q_view = found[0]
                 joints = np.round(np.degrees(q_view)).astype(int).tolist()
                 log(f"view re-solved in the grabbing shape (cuRobo's: {was}): {joints}")
-            if q_view is not None:
-                ok = self.arm.go_to_joint_config(q_view, "view", **motion)
+            if self.mock:
+                ok = (
+                    self.arm.go_to_joint_config(q_view, "view", **motion)
+                    if q_view is not None
+                    else self.arm.go_to_ee_pose(pos, quat, "view", **motion)
+                )
             else:
-                ok = self.arm.go_to_ee_pose(pos, quat, "view", **motion)
+                ok = self._view(q_view, pos, quat, c, log, motion)
         if not ok:
             raise grasp.Abort(f"view: {self.arm.last_error} -- HOLDING HERE")
         if self.mock:
@@ -725,6 +804,7 @@ class Capability(CapabilityEngine):
             # on only when the ring detector runs
             get_model=None if self.mock else self._model,
             gpd_threads=int(self.cfg.get("gpd_threads", 4)),
+            free_yaws=None if free is None else [grasp.approach_yaw(c, a) for a in free],
             checkpoint=ctx.checkpoint,  # polled while GPD runs at the view: a cancel stops it
             check_route=check_route,
             **motion,
@@ -732,8 +812,20 @@ class Capability(CapabilityEngine):
         if grabbed.get("raised"):  # home with the container: the tool keeps the tilt it lifted it at
             pace()
             ctx.progress("return", 95.0)
-            grabbed["returned"] = self.arm.go_to_preset("home", orientation_hold=HOLD_LEVEL, **motion)
-            if grabbed["returned"]:
+            stopped = ""
+            if "floor" in grabbed and not self.mock:  # the driver plans this one unseen: watched instead
+                held_container = floor.held_points(grabbed["grasp_rotation"])
+                shut = float(self.arm.gripper_state().position)
+                with floor.Floor(**grabbed["floor"]) as lowest:
+                    with floor.Watch(self.arm, lowest, shut, held_container) as watch:
+                        grabbed["returned"] = self.arm.go_to_preset("home", orientation_hold=HOLD_LEVEL, **motion)
+                stopped = watch.why
+            else:
+                grabbed["returned"] = self.arm.go_to_preset("home", orientation_hold=HOLD_LEVEL, **motion)
+            if stopped:
+                grabbed["returned"] = False
+                log(f"return stopped: {stopped} -- holding in place")
+            elif grabbed["returned"]:
                 log("home, holding")
             elif not self.mock and "PLANNING_FAILED" in (self.arm.last_error or ""):
                 # home refused at planning (PRESET_SHAPE: carried level, the arm cannot take home's shape):
@@ -742,6 +834,60 @@ class Capability(CapabilityEngine):
             else:
                 log(f"return skipped ({self.arm.last_error}) -- holding in place")
         return {**located, **grabbed}
+
+    def _check_floor(self, plan, z, container, what, step_):
+        """The planned joint path stays over the floor at height `z` (floor.py), or grasp.Abort: nothing moved."""
+        shut = float(self.arm.gripper_state().position)
+        try:
+            with floor.Floor(z, container) as lowest:
+                return lowest.check(plan.q, shut, what)
+        except floor.TooLow as e:
+            self.get_logger().info(f"floor: {e}")
+            raise grasp.Abort(
+                f"{step_}: the hand would go too low, into the table: move closer to the tupperware"
+            ) from e
+
+    def _view(self, q_view, pos, quat, c, log, motion):
+        """To the view: cuRobo's plan (to the joints `q_view`, or the pose), its path over the floor (the container's
+        middle `c`, which stands on the table), then exactly that path. True, or grasp.Abort."""
+        q_now = np.asarray(self.arm.raw_joints(), dtype=float)
+        if q_view is not None:
+            q_view = np.asarray(q_view, dtype=float)
+            if np.degrees(np.max(np.abs(grasp._wrap(q_view - q_now)))) < 0.5:
+                return True  # already there
+            plan = self.arm.plan_to_joints(q_view, q_now)
+        else:
+            plan = self.arm.plan_to_pose(pos, quat, q_now)
+        if not plan.success or len(plan.q) < 2:
+            raise grasp.Abort(f"view: PLANNING_FAILED {plan.message} -- HOLDING HERE")
+        lowest = self._check_floor(plan, c[2], c, "the way to the view", "view")
+        log(
+            f"view: cuRobo's path checked, {plan.t[-1]:.1f} s at full speed, its lowest point {lowest * 100:.0f} cm "
+            f"(the floor {c[2] * 100:.0f} cm)"
+        )
+        why = self._run_plan(plan, motion)
+        if why:
+            raise grasp.Abort(f"view: {why} -- HOLDING HERE")
+        off = np.degrees(np.max(np.abs(grasp._wrap(np.asarray(plan.q[-1]) - np.asarray(self.arm.raw_joints())))))
+        if off > rammp_arm.GO_TO_TRACK_DEG:
+            raise grasp.Abort(f"view: the arm stopped {off:.1f} deg from the checked path's end -- HOLDING HERE")
+        return True
+
+    def _run_plan(self, plan, motion):
+        """Exactly the planned samples on the driver, at the go_to speed: why it failed, or ""."""
+        try:
+            result = self.arm.execute_joint_trajectory(
+                rammp_arm.JOINTS,
+                zip(plan.t, plan.q, plan.qd, strict=True),
+                speed_scale=float(self.get_parameter("arm.go_to_speed_scale").value),
+                **motion,
+            )
+        except Refused as e:
+            return str(e)
+        if result.error_code != 0:
+            return result.error_string or f"driver error {result.error_code}"
+        time.sleep(0.3)  # /joint_states and /ee_state catch up with the move's end
+        return ""
 
     def _carry(self, grabbed, log, motion):
         """After a refused return home: BACK_OFF_M straight back along the approach on the ee_twist stream (the
@@ -767,14 +913,24 @@ class Capability(CapabilityEngine):
             log(f"back off stopped ({e}) -- holding in place")
             return out
         for target in CARRY_POSES:
-            if self.arm.go_to_ee_pose(np.asarray(target), quat, "carry", orientation_hold=HOLD_LEVEL, **motion):
-                out["carried_to"] = list(target)
-                log(f"carried to {list(target)}, holding level")
+            plan = self.arm.plan_to_pose(np.asarray(target), quat, self.arm.raw_joints(), HOLD_LEVEL)
+            if not plan.success or len(plan.q) < 2:
+                log(f"carry to {list(target)} refused at planning ({plan.message}) -- the next")
+                continue
+            if "floor" in grabbed:
+                try:
+                    with floor.Floor(**grabbed["floor"]) as lowest:
+                        lowest.check(plan.q, 1.0, "the carry", floor.held_points(grabbed["grasp_rotation"]))
+                except floor.TooLow as e:
+                    log(f"carry to {list(target)} refused: {e} -- the next")
+                    continue
+            why = self._run_plan(plan, motion)
+            if why:  # it moved and then failed: stay put
+                log(f"carry to {list(target)} failed ({why}) -- holding in place")
                 return out
-            if "PLANNING_FAILED" not in (self.arm.last_error or ""):  # it moved and then failed: stay put
-                log(f"carry to {list(target)} failed ({self.arm.last_error}) -- holding in place")
-                return out
-            log(f"carry to {list(target)} refused at planning -- the next")
+            out["carried_to"] = list(target)
+            log(f"carried to {list(target)}, holding level")
+            return out
         log("no carry pose planned -- holding where the back-off ended")
         return out
 
@@ -791,14 +947,48 @@ class Capability(CapabilityEngine):
             raise
 
     def _load_model(self):
-        """The detector, run once on each image shape it will see (turned or not): the first inference
-        initialises CUDA and takes seconds."""
-        from ultralytics import YOLO
+        """The detector (its TensorRT engine from model_engine_dir when this robot has one, else the weights on
+        torch), run once on each image shape it will see (turned or not): the first inference initialises CUDA
+        and takes seconds. A robot with no engine yet gets one built behind it (_build_engine)."""
+        from . import brim_engine
 
-        model = YOLO(self.cfg["model_path"])
+        weights, engine_dir, log = self.cfg["model_path"], self.cfg["model_engine_dir"], self.get_logger().info
+        try:
+            model = self._warmed(brim_engine.load(weights, engine_dir, log))
+        except Exception as e:  # noqa: BLE001 -- an engine that does not load here must not cost the grab
+            if not engine_dir:
+                raise
+            log(f"ring detector: the engine did not load ({e}), running the weights on torch")
+            return self._warmed(brim_engine.load(weights, "", log))
+        if brim_engine.missing(weights, engine_dir) and not self._engine_building:
+            self._engine_building = True
+            threading.Thread(target=self._build_engine, name="ring-engine", daemon=True).start()
+        return model
+
+    def _warmed(self, model):
         for shape in ((400, 640, 3), (640, 400, 3)):
             model.predict(np.zeros(shape, np.uint8), conf=grasp.CONF, retina_masks=True, verbose=False)
         return model
+
+    def _build_engine(self):
+        """Build this robot's engine (once: about 6 minutes on an AGX Orin) and switch the detector to it. Grabs
+        meanwhile, and after a failed build, run the weights on torch."""
+        from . import brim_engine
+
+        log = self.get_logger().info
+        try:
+            brim_engine.build(self.cfg["model_path"], self.cfg["model_engine_dir"], log)
+            switched = Future()
+            switched.set_result(
+                self._warmed(brim_engine.load(self.cfg["model_path"], self.cfg["model_engine_dir"], log))
+            )
+        except Exception as e:  # noqa: BLE001 -- no GPU, a full disk, ...: the weights on torch keep working
+            log(f"ring detector: building the engine failed, staying on torch: {e}")
+            # one that was built and does not run must not be the next start's
+            brim_engine.engine_path(self.cfg["model_engine_dir"], self.cfg["model_path"]).unlink(missing_ok=True)
+            return
+        self.model = switched
+        log("ring detector: switched to the engine")
 
 
 def main():

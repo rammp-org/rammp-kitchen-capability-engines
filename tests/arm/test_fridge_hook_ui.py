@@ -142,6 +142,10 @@ def engine(*outcomes, mock=False, allow_execute=True):
     log = Log()
     cap.get_logger = lambda: log
     cap.log, cap.mock, cap.cfg, cap.calls = log, mock, {"allow_execute": allow_execute}, []
+    cap.gripper = 0.004  # what the gripper reads at a close's press: an open, empty hand (11-11)
+    cap.arm = types.SimpleNamespace(
+        gripper_state=lambda: types.SimpleNamespace(position=cap.gripper)
+    )
     queue = list(outcomes)
 
     def _execute(action_id, params, ctx):
@@ -159,6 +163,7 @@ def engine(*outcomes, mock=False, allow_execute=True):
         return out
 
     cap._execute = _execute
+    cap._close_base = lambda params, ctx: _execute("close_base", params, ctx)  # the close button
     return cap
 
 
@@ -200,16 +205,6 @@ def messages(ctx):
     return [p["message"] for p in ctx.panels]
 
 
-def asked_move(move):
-    """An _execute outcome: the close refuses, having planned with the wheelchair moved `move`."""
-
-    def out(action_id, params):
-        close_door.LAST_CHAIR_BACK = move
-        return EngineError("refused", "Move the WHEELCHAIR ... chair_moved true", recoverable=True)
-
-    return out
-
-
 def pulled_asking(move):
     """An _execute outcome: the open's pull is done and the push asks for the wheelchair moved."""
 
@@ -236,18 +231,18 @@ def stopped_while_moving(ctx):
 
 
 OK = {"executed": True, "note": ""}
-START_CALL = ("go_to_start", {"execute": True, "speed": 0.5})
+START_CALL = ("go_to_start", {"execute": True, "speed": 1.0})
 OPEN_CALL = ("open", {"execute": True, "speed": 0.7})
-DRIVING_OPEN_CALL = (
-    "open",
-    {"execute": True, "speed": 0.7, "drive_base": True, "base_speed": 0.03},
-)
+# the close button runs close_base, which reads the gripper (holding: its level close)
+CLOSE_CALL = ("close_base", {"execute": True})
+SEATED = {"executed": True, "why": "contact"}
+HOLDING = 0.965  # the gripper's reading holding the container (11-11)
 
 
 def test_the_ui_is_offered_only_its_buttons(_fridge_node):
     cap = engine()
     offered = {a.action_id for a in cap.availability("fridge_1", {})}
-    assert offered == {"open_door", "open_door_drive", "close_door", "close_door_with_driving"}
+    assert offered == {"open_door", "close_door"}
 
 
 def test_close_base_action_schema(_fridge_node):
@@ -267,13 +262,9 @@ def test_each_button_runs_its_action_with_the_tested_settings(_fridge_node):
     # the start pose: the node's start_joints_deg (constants.START_JOINTS_DEG, or a profile's)
     assert constants.START_JOINTS_DEG == (103.04, -30.7, -169.63, -123.05, 101.64, 110.04, 2.5)
     assert ui["open_door"][2] == {"execute": True, "speed": 0.7}
-    assert ui["close_door"][2] == {"execute": True}  # the close's own 0.7: slower doesn't shut it
-    assert ui["open_door_drive"][2] == DRIVING_OPEN_CALL[1]
-    assert ui["close_door_with_driving"] == (
-        "close_base",
-        "Close Fridge Door (with driving)",
-        {"execute": True},
-    )
+    assert ui["open_door"][:2] == ("open", "Open Fridge")  # one open: the wheelchair stays still
+    # one close button: close_base, empty or holding (it reads the gripper: its level close)
+    assert ui["close_door"] == ("close_base", "Close Fridge Door", {"execute": True})
     declared = {a.action_id: a.label for a in fridge_node.Capability.actions}
     for ui_id, (action_id, label, _) in ui.items():
         assert declared[ui_id] == label and action_id in declared
@@ -329,21 +320,22 @@ def test_stop_while_the_arm_moves_cancels_the_run_and_says_stopped(clock):
     assert clock.t < 1.0  # ended at Done
 
 
-def test_close_asks_for_its_planned_move_then_closes(clock):
-    cap, ctx = engine(asked_move(0.12), OK), Ctx(clock, ["continue", "done"])
-    assert press(cap, "close_door", ctx) == OK
-    assert cap.calls == [
-        ("close", {"execute": True}),
-        ("close", {"execute": True, "chair_moved": True}),
-    ]
-    assert "straight back, away from the fridge, about 12 cm" in ctx.panels[1]["message"]
-    assert messages(ctx)[-1] == "Fridge door closed."
+def test_holding_the_container_the_close_button_runs_close_bases_level_close(clock):
+    cap, ctx = engine(SEATED), Ctx(clock, ["done"])
+    cap.gripper = HOLDING
+    assert press(cap, "close_door", ctx) == SEATED  # close_base reads the same gripper
+    assert cap.calls == [CLOSE_CALL]  # never the flick (`close`): a direct goal only
+    assert messages(ctx) == [fridge_node.UI_MOVING_HOLDING["close_base"], "Fridge door closed."]
 
 
-def test_close_forward_move(clock):
-    cap, ctx = engine(asked_move(-0.08), OK), Ctx(clock, ["continue", "done"])
-    press(cap, "close_door", ctx)
-    assert "straight forward, toward the fridge, about 8 cm" in ctx.panels[1]["message"]
+def test_an_empty_hand_the_close_button_runs_close_base(clock):
+    cap, ctx = engine(), Ctx(clock, ["done"])
+    result = {"executed": True, "why": "contact"}
+    based = []
+    cap._close_base = lambda params, ctx_: based.append(params) or result
+    assert press(cap, "close_door", ctx) == result
+    assert based == [{"execute": True}] and cap.calls == []
+    assert messages(ctx) == [fridge_node.UI_MOVING["close_base"], "Fridge door closed."]
 
 
 def test_a_refusal_offers_the_same_button_again(clock):
@@ -354,8 +346,8 @@ def test_a_refusal_offers_the_same_button_again(clock):
     assert press(cap, "open_door", ctx) == OK
     retry = ctx.panels[1]
     assert retry["title"] == "Couldn't open the fridge"
-    assert "press Open Fridge Door to try again" in retry["message"]
-    assert retry["buttons"] == [{"button_id": "retry", "label": "Open Fridge Door"}, STOP]
+    assert "press Open Fridge to try again" in retry["message"]
+    assert retry["buttons"] == [{"button_id": "retry", "label": "Open Fridge"}, STOP]
     assert "NO DETECTION" not in retry["message"]  # the log has it, not the UI
     assert cap.calls == [START_CALL, OPEN_CALL, START_CALL, OPEN_CALL]
 
@@ -397,16 +389,11 @@ def test_stop_instead_of_retry_cancels_the_run(clock):
             "The arm stopped.",
             False,
         ),
-        (
-            EngineError("base_stopped", "x", True),
-            "open_door_drive",
-            "Check where the wheelchair is",
-            False,
-        ),
     ],
 )
 def test_failures_that_are_not_retried(clock, error, ui_id, has, holding):
     cap, ctx = engine(*((error,) if ui_id == "close_door" else (OK, error))), Ctx(clock, ["done"])
+    cap.gripper = HOLDING  # a close: close_base's level close
     with pytest.raises(EngineError) as raised:
         press(cap, ui_id, ctx)
     assert raised.value is error  # reported unchanged
@@ -417,8 +404,7 @@ def test_failures_that_are_not_retried(clock, error, ui_id, has, holding):
     assert [b["button_id"] for b in failed["buttons"]] == ["done"]
     expected = {
         "open_door": [START_CALL, OPEN_CALL],
-        "open_door_drive": [START_CALL, DRIVING_OPEN_CALL],
-        "close_door": [("close", {"execute": True})],
+        "close_door": [CLOSE_CALL],
     }
     assert cap.calls == expected[ui_id]
 
@@ -426,6 +412,7 @@ def test_failures_that_are_not_retried(clock, error, ui_id, has, holding):
 def test_a_bug_shows_the_generic_failure_and_is_reraised(clock):
     bug = KeyError("door_deg")
     cap, ctx = engine(bug), Ctx(clock, ["done"])
+    cap.gripper = HOLDING
     with pytest.raises(KeyError) as raised:
         press(cap, "close_door", ctx)
     assert raised.value is bug
@@ -480,8 +467,9 @@ def test_no_ui_session(clock):
     cap = engine(OK, pulled_asking(0.05))
     assert press(cap, "open_door", Ctx(clock, session=False))["executed"]  # its note says the move
     assert cap.calls == [START_CALL, OPEN_CALL]
-    close_refusal = EngineError("refused", "Move the WHEELCHAIR ...", True)
-    cap = engine(lambda a, p: (setattr(close_door, "LAST_CHAIR_BACK", 0.1), close_refusal)[1])
+    close_refusal = EngineError("refused", "no push start plans", True)
+    cap = engine(close_refusal)
+    cap.gripper = HOLDING
     with pytest.raises(EngineError) as raised:
         press(cap, "close_door", Ctx(clock, session=False))
     assert raised.value is close_refusal
@@ -520,9 +508,9 @@ def test_a_notice_waits_at_most_its_timeout(clock):
 
 
 def test_a_question_with_no_answer_fails_the_goal(clock):
-    cap, ctx = engine(asked_move(0.1)), Ctx(clock, [None])
+    cap, ctx = engine(OK, pulled_asking(0.1)), Ctx(clock, [None])
     with pytest.raises(EngineError) as raised:
-        press(cap, "close_door", ctx)
+        press(cap, "open_door", ctx)
     assert raised.value.error_code == "no_answer"
     assert constants.UI_PROMPT_TIMEOUT_S <= clock.t < constants.UI_PROMPT_TIMEOUT_S + 0.2
 
@@ -530,6 +518,7 @@ def test_a_question_with_no_answer_fails_the_goal(clock):
 def test_a_failure_panel_that_raises_never_hides_the_failure(clock):
     error = EngineError("stopped", "x", True)
     cap, ctx = engine(error), Ctx(clock)
+    cap.gripper = HOLDING
 
     def broken(**kw):
         if kw["panel_json"].get("style") == "error":
@@ -566,47 +555,13 @@ def test_panel_open_without_a_run_record_counts_as_open():
     assert not hasattr(fridge_node, "_panel_open")
 
 
-def drove_then(error):
-    """An _execute outcome: the base drove (drive_base), then `error`."""
-
-    def out(action_id, params, cap):
-        cap._drove = True
-        return error
-
-    out.with_cap = True
-    return out
-
-
-def test_no_retry_once_the_wheelchair_drove(clock):
-    """A retry would drive the picked move again from where the chair now is (TESTING.md)."""
-    error = EngineError(
-        "refused", "after the wheelchair move the open no longer plans -- the arm holds.", True
-    )
-    cap, ctx = engine(OK, drove_then(error)), Ctx(clock, ["done"])
-    with pytest.raises(EngineError) as raised:
-        press(cap, "open_door_drive", ctx)
-    assert raised.value is error and cap.calls == [START_CALL, DRIVING_OPEN_CALL]
-    failed = ctx.panels[-1]
-    assert failed["style"] == "error" and [b["button_id"] for b in failed["buttons"]] == ["done"]
-    assert "wheelchair has already moved" in failed["message"]
-
-
-def test_base_stopped_after_driving_says_it_once(clock):
-    error = EngineError("base_stopped", "x", True)
-    cap, ctx = engine(OK, drove_then(error)), Ctx(clock, ["done"])
-    with pytest.raises(EngineError):
-        press(cap, "open_door_drive", ctx)
-    assert "already moved" not in ctx.panels[-1]["message"]
-    assert "Check where the wheelchair is" in ctx.panels[-1]["message"]
-
-
 # -- what the UI relies on in the real open and close, on the fake planner (fridge_fake) --
 
 
 def test_an_executed_close_refuses_naming_its_move_and_continue_closes(fridge):  # noqa: F811
-    """The UI runs the close executing, with no dry run first: a needed move refuses before
-    anything moves, with LAST_CHAIR_BACK set (the UI's question), and chair_moved then closes.
-    11-12's close only offers a move whose after-move plan plans too."""
+    """A direct close executing, with no dry run first: a needed move refuses before anything
+    moves, naming it (LAST_CHAIR_BACK), and chair_moved then closes. 11-12's close only offers a
+    move whose after-move plan plans too. (The UI's button drives the move: drive_base.)"""
     arm, planner, _ = fridge
     assert open_door.run(arm, planner, False, save_door=True)
     first = {}
@@ -620,13 +575,11 @@ def test_an_executed_close_refuses_naming_its_move_and_continue_closes(fridge): 
         return first.setdefault("door", door) == door
 
     arm.unreachable = unreachable
-    with pytest.raises(dc.Refused, match="WHEELCHAIR") as refused:
+    with pytest.raises(dc.Refused, match="WHEELCHAIR"):
         close_door.run(arm, planner, True)
     assert arm.sent == []
     move = close_door.LAST_CHAIR_BACK
     assert move == F.CLOSE_CHAIR_MOVES_M[1]
-    error = EngineError("refused", str(refused.value), recoverable=True)
-    assert fridge_node.Capability._ui_close_move("close", error, {"execute": True}) == move
     arm.unreachable = lambda *a: False
     assert close_door.run(arm, planner, True, chair_moved=True)  # Continue
     assert len(arm.sent) == 1

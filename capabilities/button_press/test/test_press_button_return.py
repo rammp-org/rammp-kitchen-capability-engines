@@ -45,30 +45,48 @@ class FakeArm:
 def run_at(p, execute=True, fail=()):
     """A Run whose straight moves and cuRobo moves are recorded; straight legs named in `fail` abort."""
     run = pb.Run.__new__(pb.Run)
-    run.args = argparse.Namespace(execute=execute, presses=1, push_mm=1.0, stop_nm=4.0)
+    run.args = argparse.Namespace(execute=execute, presses=1, no_return=False, push_mm=1.0, stop_nm=4.0)
     run.arm = FakeArm(p)
-    run.sent, run.speeds = [], {}
+    run.sent, run.speeds, run.durations = [], {}, {}
 
-    def move(path, name, track_abort_m=pb.TRACK_ABORT_M, cart_speed=pb.CART_SPEED, collide=True):
+    def move(
+        path,
+        name,
+        track_abort_m=pb.TRACK_ABORT_M,
+        cart_speed=pb.CART_SPEED,
+        collide=True,
+        min_duration_s=1.0,
+        check_points=None,
+    ):
         if not execute:
             return
         run.sent.append(("straight", name, path))
         run.speeds[name] = cart_speed
+        run.durations[name] = min_duration_s
         run.collide[name] = collide
         if name in fail:
             run.arm.p = np.asarray(path[0][0], float)  # stopped partway along the leg
             raise Abort(f"{name}: ended 1.2 cm from the target -- HOLDING HERE")
         run.arm.p = np.asarray(path[-1][0], float)
 
-    def long_move(p, Rm, name):
+    def long_move(p, Rm, name, speed_scale=None):
         run.sent.append(("curobo", name, p))
+        run.speeds[name] = speed_scale
         run.arm.p = np.asarray(p, float)
 
-    def go_to_joints(q, name, log):
+    def go_to_joints(q, name, log, speed_scale=None):
         if run.arm.refuse:
             raise MotionFailed(run.arm.refuse.pop(0))
         run.sent.append(("curobo joints", name, q))
+        run.speeds[name] = speed_scale
         run.arm.p, run.arm.q = HOME, np.asarray(q, float)
+
+    def go_to_preset(preset, name, log, speed_scale=None):
+        if run.arm.refuse:
+            raise MotionFailed(run.arm.refuse.pop(0))
+        run.sent.append(("curobo preset", name, preset))
+        run.speeds[name] = speed_scale
+        run.arm.p = HOME
 
     def turn_off_limit(error, name, log):
         if "START_IN_LIMIT_MARGIN" not in error:
@@ -76,7 +94,7 @@ def run_at(p, execute=True, fail=()):
         run.sent.append(("turn off limit", name, None))
         return True
 
-    run.arm.go_to_joints, run.arm.turn_off_limit = go_to_joints, turn_off_limit
+    run.arm.go_to_joints, run.arm.go_to_preset, run.arm.turn_off_limit = go_to_joints, go_to_preset, turn_off_limit
     run.q0, run.panel, run.world = Q_HOME, (BUTTON, N_OUT), SimpleNamespace(loaded=[{"name": "microwave"}])
     run.move, run.long_move, run.log = move, long_move, lambda rec: None
     run.collide = {}  # leg name -> whether run.move was asked to clearance-check it
@@ -96,6 +114,7 @@ def test_go_home_backs_straight_out_first_then_goes_to_the_start_joints():
     assert all(np.allclose(Rm, np.eye(3)) for _, Rm in path)  # without turning the wrist
     assert all(abs(float((p - SPOT) @ N_OUT) - np.linalg.norm(p - SPOT)) < 1e-9 for p, _ in path)
     assert np.allclose(run.sent[1][2], Q_HOME)  # the start JOINTS, not just the start pose
+    assert run.speeds["back to start"] == pb.CUROBO_SPEED_SCALE == 0.6  # every cuRobo move at 0.6
 
 
 def test_the_retreat_clears_the_panel_like_staging():
@@ -204,7 +223,7 @@ def test_turn_off_limit_turns_only_that_joint_clear_of_the_margin():
 def test_an_aborted_press_returns_to_the_spot_in_a_straight_line():
     run = run_at(SPOT)
 
-    def press_contact(p_spot, n_out, name, log, push, stop_nm):
+    def press_contact(p_spot, n_out, name, log, push, stop_nm, min_touch):
         run.arm.p = SPOT - 0.008 * N_OUT  # stopped 8 mm in
         raise Abort(f"{name}: no touch within 30 mm -- session closed, HOLDING HERE")
 
@@ -222,7 +241,7 @@ def test_a_press_the_driver_failed_holds_where_it_is(error):
     the run; nothing moves the arm again."""
     run = run_at(SPOT)
 
-    def press_contact(p_spot, n_out, name, log, push, stop_nm):
+    def press_contact(p_spot, n_out, name, log, push, stop_nm, min_touch):
         run.arm.p = SPOT - 0.004 * N_OUT
         raise error
 
@@ -230,6 +249,86 @@ def test_a_press_the_driver_failed_holds_where_it_is(error):
     with pytest.raises(type(error)):
         run.press(SPOT, np.eye(3), N_OUT)
     assert run.sent == []
+
+
+def _pressing_run(presses, no_return=False):
+    """A run whose presses each stop 12 mm past where they started; records each press's start and early guard."""
+    run = run_at(SPOT)
+    run.args.presses, run.args.no_return = presses, no_return
+    run.presses = []
+
+    def press_contact(p_from, n_out, name, log, push, stop_nm, min_touch):
+        assert np.allclose(run.arm.p, p_from)  # a press starts where the arm is
+        run.presses.append((np.asarray(p_from, float), min_touch))
+        run.arm.p = np.asarray(p_from, float) - 0.012 * N_OUT
+        return {"stop": "stop", "touch_m": 0.011, "depth_m": 0.012, "peak_nm": 4.2, "t_s": 1.3}
+
+    run.arm.press_contact = press_contact
+    return run
+
+
+def test_presses_again_from_just_off_the_button():
+    run = _pressing_run(3)
+    run.press(SPOT, np.eye(3), N_OUT)
+    (p1, g1), (p2, g2), (p3, g3) = run.presses
+    assert np.allclose(p1, SPOT) and g1 == pb.CONTACT_MIN_TOUCH_M  # the first from the spot, guarded
+    in1 = 0.012 - pb.PRESS_BACKOFF_M  # backed off the button, on the press line
+    assert np.allclose(p2, SPOT - in1 * N_OUT) and g2 == 0.0
+    assert np.allclose(p3, SPOT - 2 * in1 * N_OUT) and g3 == 0.0
+    legs = [n for k, n, _ in run.sent if k == "straight"]
+    assert legs == ["off the button", "off the button"]  # never back to the spot between presses
+    assert run.durations["off the button"] == pb.PRESS_BACKOFF_S
+    assert run.sent[-1] == ("reseed", "after the press", None)  # the back-out is checked from the last press
+
+
+def test_after_the_last_press_the_back_out_goes_straight_out_from_the_button():
+    run = _pressing_run(1)
+    run.press(SPOT, np.eye(3), N_OUT)
+    pressed_at = run.arm.p.copy()
+    run.go_home()
+    kinds = [(k, n) for k, n, _ in run.sent if k != "reseed"]
+    assert kinds == [("straight", "back out from the panel"), ("curobo joints", "back to start")]
+    assert np.allclose(run.sent[1][2][-1][0], pressed_at + pb.RETREAT_OUT_M * N_OUT)
+
+
+def test_after_the_presses_the_run_ends_at_the_home_preset_not_its_start():
+    # 2026-12-10: in Operate Microwave the run starts at the microwave's view pose; it must end at home
+    run = _pressing_run(1)
+    run.press(SPOT, np.eye(3), N_OUT)
+    run.go_home(preset=pb.HOME_PRESET)
+    kinds = [(k, n, x) for k, n, x in run.sent if k not in ("reseed", "straight")]
+    assert [k for k, _, _ in run.sent if k != "reseed"] == ["straight", "curobo preset"]  # backed straight out first
+    assert kinds == [("curobo preset", "to 'home'", "home")]
+    assert run.speeds["to 'home'"] == pb.CUROBO_SPEED_SCALE
+
+
+def test_the_home_preset_is_gone_to_even_from_the_start_joints():
+    run = run_at(HOME)
+    run.arm.q = Q_HOME  # e.g. presses 0 from home: still sent (the driver's preset, not this run's start)
+    run.go_home(preset="home")
+    assert [(k, x) for k, _, x in run.sent] == [("curobo preset", "home")]
+
+
+def test_the_way_to_the_home_preset_turns_a_joint_off_its_limit_and_tries_again():
+    run = run_at(BUTTON + 0.30 * N_OUT)
+    run.arm.refuse = [LIMIT_REFUSAL]
+    run.go_home(preset="home")
+    assert [(k, n) for k, n, _ in run.sent] == [("turn off limit", "to 'home'"), ("curobo preset", "to 'home'")]
+
+
+def test_no_return_ends_at_the_spot():
+    run = _pressing_run(2, no_return=True)
+    run.press(SPOT, np.eye(3), N_OUT)
+    legs = [(n, path[-1][0]) for k, n, path in run.sent if k == "straight"]
+    assert [n for n, _ in legs] == ["off the button", "back to the spot"]
+    assert np.allclose(legs[-1][1], SPOT)
+
+
+def test_the_way_in_is_faster_than_the_way_out():
+    run = run_at(HOME)
+    pb.go_to_staging(run, SPOT + 0.15 * N_OUT, np.eye(3), N_OUT, 0.0)
+    assert run.speeds["to staging"] == pb.CUROBO_SPEED_SCALE == 0.6
+    assert pb.APPROACH_SPEED_MPS == 2 * pb.CART_SPEED
 
 
 def test_a_dry_run_leaves_without_moving():
@@ -333,6 +432,28 @@ def test_preflight_waits_for_the_wrist_colour_image():
     assert waited[:2] == ["info", "color"]
 
 
+def test_preflight_does_not_close_the_gripper_when_wrist_tf_is_missing():
+    closed = []
+
+    def missing_tf():
+        raise Abort("wrist camera transform unavailable")
+
+    run = pb.Run.__new__(pb.Run)
+    run.args = pb.Args(execute=True)
+    run.arm = SimpleNamespace(
+        state=lambda: {"gripper_pos": 0.0, "ee_pos": np.r_[HOME, 0, 0, 0, 1], "position": np.zeros(7)},
+        status=lambda: ([], []),
+        gripper_present=lambda: True,
+        close_gripper=lambda: closed.append(True) or 1.0,
+        joints=lambda: np.zeros(7),
+    )
+    run.per = SimpleNamespace(wait=lambda *args: object(), cam_rotation_in_base=missing_tf)
+    run.log = lambda rec: None
+    with pytest.raises(Abort, match="nothing commanded: wrist camera transform unavailable"):
+        run.preflight()
+    assert closed == []
+
+
 def test_only_the_legs_toward_the_panel_are_clearance_checked():
     """Straight out along the normal and back from the button: not checked (they touch the panel or only move
     away from it); the straight lead-in to staging: checked."""
@@ -357,3 +478,51 @@ def test_a_long_move_is_refused_until_curobo_has_the_microwave():
     run.world.loaded = [{"name": "microwave"}]
     run.long_move(HOME, np.eye(3), "to staging")
     assert len(sent) == 1
+
+
+def test_the_approach_is_clearance_checked_down_to_the_touch_depth_short_of_the_spot(monkeypatch):
+    # 2026-12-09: the spot PREPRESS_IN_M closer put the fingertip on the fitted plane, and the approach's
+    # clearance check refused it (-0.0 cm, need >= 0.5). The last PREPRESS_IN_M in is the measured touch depth.
+    far_spot = SPOT + pb.PREPRESS_IN_M * N_OUT  # prepress_pose's spot, before moving it in
+    run = run_at(far_spot + 0.14 * N_OUT)  # at staging
+    run.seed_posture = None
+    for name in ("check_fingertip", "check_move", "publish_pose"):
+        monkeypatch.setattr(pb, name, lambda *a, **k: None)
+    monkeypatch.setattr(pb, "prepress_pose", lambda origin, R, aim_mm: (far_spot, np.eye(3)))
+
+    def precheck_poses(path, name, log, posture=None, start=None):
+        knots = [np.asarray(p, float) for p, _ in path]  # a "joint solution" per point: its xyz
+        return 0.0, 0.0, (knots[-1], path[-1][0], path[-1][1]), knots
+
+    checked = {}
+
+    def check_leg(name, q, knots):
+        checked[name] = knots
+        return 1.0, ""
+
+    run.arm.precheck_poses, run.check_leg = precheck_poses, check_leg
+    a = SimpleNamespace(target="start_30s", prepress_aim_mm=(0.0, 0.0), push_mm=1.0)
+    R = np.column_stack([np.cross(N_OUT, [0, 0, 1.0]), [0, 0, 1.0], N_OUT])
+    go, _, _, p_goal, _ = pb.plan_press(run, a, None, SPOT, BUTTON, R, presses=1, back=False)
+
+    assert np.allclose(p_goal, SPOT)
+    knots = checked["to pre-press"]
+    assert np.allclose(knots[-1], far_spot)  # checked down to the old spot
+    assert all(np.linalg.norm(k - SPOT) >= pb.PREPRESS_IN_M - 1e-9 for k in knots)
+    assert len(knots) < len(go)  # ... and not the last PREPRESS_IN_M
+    assert all(np.linalg.norm(np.cross(p - SPOT, N_OUT)) < 1e-9 for p, _ in go)  # one straight line, no corner
+
+
+def test_run_move_clearance_checks_only_the_points_it_is_told_to():
+    # 2026-12-09 twin: plan_press checked the approach down to PREPRESS_IN_M short, but Run.move re-checked all of it
+    run = pb.Run.__new__(pb.Run)
+    run.args = argparse.Namespace(execute=True)
+    run.arm, run.seed_posture, run.log = FakeArm(SPOT + 0.1 * N_OUT), None, lambda rec: None
+    path = [(SPOT + k * 0.01 * N_OUT, np.eye(3)) for k in range(10, 0, -1)]
+    run.arm.precheck_poses = lambda path, name, log, posture=None, start=None: (0, 0, None, list(range(len(path))))
+    run.arm.smooth_poses = lambda *a, **k: None
+    checked = []
+    run.check_leg = lambda name, q, knots: checked.append(list(knots))
+    run.move(path, "to pre-press", check_points=pb.approach_checked_points(path, SPOT))
+    run.move(path, "a leg")
+    assert checked == [list(range(9)), list(range(10))]  # the last 1 cm (< PREPRESS_IN_M) unchecked; default all

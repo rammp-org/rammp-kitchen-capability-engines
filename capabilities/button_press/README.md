@@ -26,8 +26,8 @@ run that needs staging stops after gating the staging goal, because the press is
 re-detect there. Someone stands at the e-stop whenever `allow_execute` is on. The first motion:
 `{"presses": 0, "no_return": true}`, attended, before any press.
 
-How a run ends: back at the start joints, also when it fails its own checks (straight out from the panel
-first when close to it; a press its own checks stopped goes back to the pre-press spot before that). A
+How a run ends: at the driver's `home` preset after the presses (straight out from the panel first), and
+back at the start joints when it fails its own checks (straight out from the panel first when close to it; a press its own checks stopped goes back to the pre-press spot before that). A
 motion the driver fails (an e-stop, control taken, a tracking abort), a cancel, or bad arm state leaves
 the arm holding where it stopped. The
 approach, press and return report `pausable: false`.
@@ -48,6 +48,22 @@ if the fingertips stop off the button's centre, set `prepress_aim_mm` to the cor
 mm, seen from the front) and run again. `check_fingertip` still refuses any spot whose fingertip is less
 than 1 cm in front of the fitted plane.
 
+### Pitched press (gen_1_5, 2026-12-08)
+
+The motions are not built straight in any more: `motion_frame` tilts the panel frame
+`PRESS_PITCH_DOWN_DEG` (15) about the panel's x axis, so staging, the pre-press spot, the press stroke
+and the back-out all run along an axis that points out of the panel and up. The tool looks down at the
+buttons and presses diagonally down into the panel, the top edge of the closed fingertips leading. The
+collision boxes and `check_fingertip` keep the measured panel frame. Why: with the chair docked at the
+microwave the straight press has no IK closer than about 0.90 m from the button (base x). At 30 deg the
+arm reached it from 0.85 m and pressed START once, then missed it twice; 15 deg has not pressed yet
+(one try, no IK for staging with the button at 0.78 m).
+
+`prepress_aim_mm` defaults to `[7, -11]` for it: the closed 2F-85 has a gap between its fingertips, so a
+centred press pushes nothing (7 mm right puts the left fingertip on the button), and 11 mm down puts
+the fingertips' top edge on the button's centre line. The touch comes 29-31 mm into the stroke on this
+arm (20 modelled), so `CONTACT_MAX_TOUCH_M` is 4 cm.
+
 ## Scene camera far stage
 
 The first look (`far: scene`, the default) uses the fixed **scene camera** (Orbbec Gemini 336L,
@@ -59,6 +75,16 @@ offset from the front's bottom-right corner. From ~1.2 m it is good to a few cm:
 cuRobo takes the arm straight to the pre-press pose + `SCENE_STAGE_OUT_M` (15 cm), the wrist-turn
 limit lifted for that one move, and the wrist camera's dome detection there plans the press, exactly
 as before.
+
+Since 2026-12-08 the button model also looks at each scene frame (`button_model.scene_button`): it runs
+on a crop round the finder's button, enlarged twice, and its pixel for the target goes onto the finder's
+front plane. When it finds the button in every fitted frame that replaces the stored offset; one miss
+keeps the stored offset for all. On gen_1_5 the two agree within a pixel, and the scene estimate was
+still 4-8 cm to the side of the wrist camera's: the two cameras' mounts disagree. Until the scene
+camera is calibrated `SCENE_TO_WRIST_M` (-5.5 cm y, -2.3 cm z, base frame, from three runs) is added to
+the model's estimate, which then is not pulled toward the arm (`SCENE_NORMAL_CORRECTION_M`, 9 cm:
+gen_1_5's depth is right within about 1 cm); staging stands 9 cm further out in its place. With it
+the wrist look found the button 2.3-2.6 cm from the scene estimate, about 12 cm before.
 
 - **Needs** the `scene_camera` node and its tf (`base_link -> scene_camera_*`), which box-opening's
   launch publishes from its `config/camera_scene.yaml`. This package reads that tf as published and
@@ -86,6 +112,30 @@ as before.
   wrong size, no window, grey, two of them, hidden, floating, facing away) and runs the recorded
   scene frames in `tools/frames/scene/` (`record_scene_frames.py LABEL`; `neg_*` = must find nothing).
 
+## Wrist look: the button model
+
+At the staging pose (and for a first look from the wrist camera) the five domes come from a learned
+model, `button_model.py`: a YOLO pose model with one object, the button block, and five keypoints, the
+dome centres. Its keypoints are the candidates of `dome_pattern.fit_layout` (3-over-2 layout, pitch,
+one depth), which refuses a wrong answer and gives the fit the panel plane and the press are built
+from. It replaces `dome_pattern.detect`'s ring search, which on gen_1_5 (2026-12-08) found the buttons
+in 2 of 46 still looks and fitted the door handle in 16. Weights, training data and results:
+[`models/`](models/README.md) and [`training/`](training/README.md).
+
+The model runs on the GPU (`runtime: nvidia` in the fragment). It runs a TensorRT FP16 engine when one
+is in `button_engine_dir`, and the weights on torch when there is none (the log says which). An engine
+is specific to the machine's GPU and the TensorRT version, so it is not in the image: the node builds
+it into the mounted directory when it starts without one (about 6 minutes on an AGX Orin, the GPU shared
+with everything else; presses meanwhile use the weights on torch), then switches to it. The engine is
+kept for every later start. To build it by hand instead:
+
+```bash
+docker exec <container> bash -c 'source /module_ws/install/setup.bash && ros2 run button_press build_button_engine'
+```
+
+The file name carries the weights' hash and the TensorRT and Ultralytics versions: after new weights or
+a new image the node runs on torch until the engine is rebuilt. The node loads the model when it starts.
+
 ## What changed from `button-task`
 
 | Old (`ArmInterfaceClient`)                       | Now (`PressArm` on `self.arm`, `press_arm.py`)                                                                                                      |
@@ -94,14 +144,14 @@ as before.
 | `get_state()["ee_pos"]` (Kortex tool pose)       | `/ee_state` + 0.134 m along the flange z (`/ee_state` is the flange, `end_effector_link`; 0.120 before the sensor puck)                             |
 | `get_state()["gripper_pos"]`                     | `/gripper_state.position` (0 open … 1 closed)                                                                                                       |
 | `get_arm_state()` (`SERVOING_READY`)             | `/control_status` (e-stop, arbitration, owner) + `/diagnostics` (`Arm` task)                                                                        |
-| `get_speed()` low/medium                         | none. Each leg is timed here: min-jerk, peak 6 cm/s tool, 0.35 rad/s per joint                                                                      |
+| `get_speed()` low/medium                         | none. Each leg is timed here: min-jerk, peak 6 cm/s tool (12 cm/s to the pre-press spot), 0.35 rad/s per joint                                      |
 | `CartesianTrajectoryCommand` (Kortex's own IK)   | `execute_joint_trajectory`: **the exact joint solutions the sim gates checked**, 20 ms samples, driver-side `path_tolerance` 0.15 rad               |
 | full `FeedingDeploymentPyBulletSimulator` for IK | `urdf/gen3_tool_frame_kinematic.urdf` alone (same chain, same `tool_frame`; FK/IK identical to the full sim, tested); loads in 10 ms instead of 2 s |
 | camera `/camera/...`, frame `arm_base_link`      | `/wrist_camera/...` (`camera_ns`), frame `arm_mount`                                                                                                |
 | `feeding_deployment.ros2.calibration_tf`         | the deployment's camera mounts in tf (rammp-deployments `static_tf`)                                                                                |
 
 Unchanged: `dome_pattern.py`, `panel_frame.py`, `geometry.py` are copies (only the import path
-differs). The detection, panel
+differs). The detection (but for the wrist look's dome finder, above), panel
 frame, staging and planning in `press_button.py`, and every existing gate: IK error ≤ 5 mm,
 orientation ≤ 1°, joint step ≤ 10°, reach ≤ 1.2 m, tool height 0–1.2 m above the arm base (a table guard; widened 2026-10-13), wrist turn ≤ 45° (the 40 cm move cap was removed 2026-10-12),
 press ≤ 3 cm, final position within 1 cm (approach and press; staging, bail and back-to-start within 5 cm since 2026-10-12).
@@ -124,7 +174,7 @@ cuRobo plans from the measured joints and the driver
 executes. The target is `tool_frame` in `base_link`, the same frame as `ee_pose()`. What that gives up:
 the path can't be previewed or gated before it runs (only the goal's reach and z band are checked,
 and a dry run checks only the goal). These moves run at `self.arm`'s
-`arm.go_to_speed_scale` (0.3 by default; 1.0 before the port): on
+`CUROBO_SPEED_SCALE` (0.6; the deployment's `arm.go_to_speed_scale` is 0.3, and 1.0 before the port): on
 2026-10-14 a 51 cm staging move from HOME took 1.2 s at full speed and hit the microwave. Since then
 cuRobo's world has the microwave and its counter (`collision.py`, from each panel estimate; the
 wheelchair and user are the planner config's own layers on flatbot), and the approach and the straight
