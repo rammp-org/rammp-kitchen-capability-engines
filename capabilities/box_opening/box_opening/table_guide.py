@@ -104,4 +104,5 @@ def line_up(engine, ctx, ui, topics, log, sweet_xy, tolerance, timeout_s, zone=N
         timeout_s=float(timeout_s),
         tolerance=line_up_guide.Tolerance(along, across, yaw_deg),
         zone=zone,
+        style="ghost_top",  # the zone is drawn on the ghost view (the green area), not the floor box
     )

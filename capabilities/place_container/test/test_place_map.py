@@ -199,7 +199,10 @@ def test_whole_turns_from_the_start_are_told_apart(tmp_path):
     pmap = make_map(tmp_path)
     q = pmap.q0.copy()
     q[6] += 2 * np.pi
-    assert pmap.start_off_deg(q) < 1e-6 and pmap.turned(q) and not pmap.turned(pmap.q0)
+    assert pmap.start_off_deg(q) < 1e-6
+    turns = place_map.whole_turns(pmap.q0, q)
+    np.testing.assert_allclose(turns, [0, 0, 0, 0, 0, 0, 2 * np.pi])
+    assert not place_map.whole_turns(pmap.q0, pmap.q0 + 0.5).any()
 
 
 def test_spots_off_the_maps_height_on_a_table_tilted_within_the_limit_cannot_be_picked(tmp_path):
@@ -325,3 +328,24 @@ def test_a_spots_route(tmp_path):
     np.savez(tmp_path / "map" / "map.npz", **d)
     pmap = place_map.load(tmp_path / "map")
     assert pmap.route(3) == [[0.5, 0.1, 0.43, 0.0], [0.7, 0.1, 0.43, -30.0]] and pmap.route(4) == []
+
+
+def test_a_plan_runs_whole_turns_on():
+    q = np.linspace(0.0, 0.6, 14).reshape(2, 7)
+    samples = (np.array([0.0, 1.0]), q, q * 0.1)
+    p = SimpleNamespace(
+        knots=list(q),
+        line=([0.4, 0.3], q),
+        descent=([0.3, 0.2], q),
+        approach=[("approach", q[1])],
+        carry=samples,
+        appr=None,
+        back=samples,
+    )
+    turns = np.array([0, 0, 2 * np.pi, 0, 0, 0, 0])
+    out = place_map.turned_by(p, turns)
+    for joints in (out.knots, out.line[1], out.descent[1], out.carry[1], out.back[1]):
+        np.testing.assert_allclose(joints, q + turns)
+    np.testing.assert_allclose(out.approach[0][1], q[1] + turns)
+    np.testing.assert_allclose(out.carry[2], q * 0.1)  # the speeds are the same
+    assert out.appr is None and out.line[0] == [0.4, 0.3]

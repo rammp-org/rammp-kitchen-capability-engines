@@ -191,3 +191,70 @@ def test_place_here_after_the_place_a_stopped_reset_fails_a_refused_one_is_place
     else:
         result = node._act("place_here", {"x": 0.8, "y": 0.0, "table_z": 0.2}, ctx)
         assert result["executed"] and "173 deg" in result["not_back"]
+
+
+def home_node(went, last_error=""):
+    class Refused(Exception):
+        pass
+
+    EngineError, _ = engine_classes()
+    plan = SimpleNamespace(
+        Refused=Refused, Model=lambda *a: "model", explain_failure=lambda error, legs: f"{legs[0]}: {error}"
+    )
+    scope = load(NODE, [], ["_act", "_home"], plan=plan, EngineError=EngineError, ArmError=RuntimeError)
+    node = scope["Capability"].__new__(scope["Capability"])
+    node.cfg = {
+        "allow_execute": True,
+        "return_mode": "legacy",
+        "carry_targets": "level",
+        "tip_past_tool": 0.06,
+        "pitch_deg": 5.0,
+        "go_to_speed_scale": 0.6,
+    }
+    node.mock = False
+    node.get_logger = lambda: SimpleNamespace(info=lambda *a: None, warning=lambda *a: None)
+    calls = []
+    node._place = lambda *a: calls.append("place") or {"executed": True}
+    node._reset = lambda *a: calls.append("start")
+    node.arm = SimpleNamespace(
+        go_to_preset=lambda name, speed_scale: calls.append((name, speed_scale)) or went, last_error=last_error
+    )
+    return node, calls, EngineError
+
+
+CTX = SimpleNamespace(progress=lambda *a, **k: None)
+
+
+def test_place_here_ends_at_home_by_way_of_the_start():
+    node, calls, _ = home_node(True)
+    result = node._act("place_here", {"x": 0.8, "y": 0.0, "table_z": 0.2}, CTX)
+    assert calls == ["place", "start", ("home", 0.6)]
+    assert result == {"executed": True}
+
+
+def test_no_way_home_is_still_placed():
+    node, _, _ = home_node(False, "go_to_preset home: PLANNING_FAILED IK_FAIL")
+    result = node._act("place_here", {"x": 0.8, "y": 0.0, "table_z": 0.2}, CTX)
+    assert result["executed"] and "IK_FAIL" in result["not_home"]
+
+
+def test_a_move_home_that_is_stopped_fails_the_place():
+    """REVIEW_RULES C5: an arm goal that comes back aborted or rejected."""
+    node, _, EngineError = home_node(False, "go_to_preset home: ABORTED unexpected contact")
+    with pytest.raises(EngineError, match="STOPPED on the way home"):
+        node._act("place_here", {"x": 0.8, "y": 0.0, "table_z": 0.2}, CTX)
+
+
+def test_an_arm_taken_away_on_the_way_home_fails_the_place_and_does_not_ask_for_a_spot():
+    """The container is down: "STOPPED" is what keeps _place_here from going back to the picker."""
+    node, _, EngineError = home_node(True)
+    node.arm.go_to_preset = Mock(side_effect=RuntimeError("control taken"))  # the harness's ArmError
+    with pytest.raises(EngineError, match="STOPPED on the way home.*control taken"):
+        node._act("place_here", {"x": 0.8, "y": 0.0, "table_z": 0.2}, CTX)
+
+
+def test_a_level_carry_is_brought_back_before_home_whatever_the_return_mode():
+    node, calls, _ = home_node(True)
+    node.cfg["return_mode"] = "blended"
+    node._act("place_here", {"x": 0.8, "y": 0.0, "table_z": 0.2}, CTX)
+    assert calls == ["place", "start", ("home", 0.6)]

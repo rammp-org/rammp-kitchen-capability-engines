@@ -64,7 +64,8 @@ def test_an_executed_move_is_planned_once_by_the_driver(node, speed, scale):
 def test_the_ui_runs_it_as_fast_as_the_approach(node):
     assert node.UI_START_SPEED == 1.0
     assert node.UI_ACTIONS["open_door"][:2] == ("open", "Open Fridge")
-    assert [a for a, _, _ in node.UI_ACTIONS.values()] == ["open", "close", "close_base"]
+    # one open, one close (close_base; holding, the flick with the base driving)
+    assert [a for a, _, _ in node.UI_ACTIONS.values()] == ["open", "close_base"]
 
 
 @pytest.mark.parametrize(

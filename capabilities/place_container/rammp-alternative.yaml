@@ -31,6 +31,11 @@ params:
   # The arm moves only with this true AND `execute` in the goal; otherwise every goal is a dry run.
   # true only for attended runs, someone on the e-stop.
   allow_execute: false
+  # A run from the UI first shows a line-up guide (shared/table_line_up): the person drives the chair, guided on the
+  # UI by the scene camera, until the tapped spot sits where the place has worked, then they press Place.
+  ui_line_up: false
+  # floor_box (a box on the floor and a map from above) or ghost_top
+  ui_line_up_style: floor_box
   # Flange face to the closed fingertips (m): where the container centre lands. Not ruler-measured yet.
   tip_past_tool: 0.05955
   # The hand points this many deg down while placing, so the container touches before the fingers.
@@ -191,9 +196,10 @@ params:
   place_map: ""
   # At Place here the picked spot's stored plan runs as it is with every joint within place_map_plan_tol_deg (deg)
   # of the map's start; within place_map_lineup_deg a checked joint move to the map's start goes first; further,
-  # the spot is planned from where the arm is (the map's hand direction first).
+  # the arm goes to the map's start first, the container kept level, at place_map_start_speed of cuRobo's speed.
   place_map_plan_tol_deg: 0.1
   place_map_lineup_deg: 3.0
+  place_map_start_speed: 0.3
   # The map picker's live picture: frames a second.
   place_map_hz: 3.0
   # The map picker measures the table from this many frames together when it opens (and again at Place here), and
@@ -278,3 +284,5 @@ subscribes:
   - /scene_camera/depth/image_rect_raw
   - /perception/object_detections_raw
   - /perception/table_clear
+  # the line-up guide (ui_line_up): odom3d's tracked objects, for the table's box and the container
+  - /perception/object_detections

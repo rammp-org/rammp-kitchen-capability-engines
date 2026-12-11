@@ -190,3 +190,194 @@ def test_a_zone_is_cut_at_the_tables_front_edge_on_the_chairs_side():
     assert len(cut) == 4 and np.allclose(sorted(set(np.round(cut[:, 0], 6))), [0.5, 0.9])
     assert np.allclose(cut[:, 2], 0.7)  # the table's height kept
     assert len(G.clip_beyond(zone, (1.0, -1.0), (1.0, 1.0))) == 0  # all of it in front of the edge: nothing
+
+
+# -- the floor-box view (floor_box.py, ui_line_up_style floor_box)
+
+
+def _parked_guide():
+    """A guide that has measured the table and the container, and the chair driven to its goal and held there."""
+    clock, odom = Clock(), {"P": Pose2D(0.0, 0.0, 0.0)}
+    g = G.Guide(G.GRAB, T_BASE_ARM, T_BASE_CAM, K, (640, 400), lambda: odom["P"], clock=clock)
+    face, item = Face(1.4, 0.0, math.pi, 1.6, 0.6, "table"), (1.75, -0.05)
+    for _ in range(G.LOCK_N):
+        g.measured(G.Look(face, TOP_Z, (*item, TOP_Z + 0.03)), odom["P"])
+    g.view()
+    goal = g.goal_W
+    for k in range(40):
+        u = min(1.0, k / 25)
+        odom["P"] = Pose2D(goal.x * u, goal.y * u, goal.yaw * u)
+        clock.t += 0.1
+        v = g.view()
+    return g, v, odom["P"]
+
+
+def test_the_floor_box_is_the_chair_at_the_guides_goal():
+    from table_line_up import floor_box as FB
+
+    g, v, P = _parked_guide()
+    box = FB.Boxes(g.tolerance, G.FOOTPRINT).box(g.goal_W)
+    assert (box.goal.x, box.goal.y, box.goal.yaw) == pytest.approx((g.goal_W.x, g.goal_W.y, g.goal_W.yaw))
+    assert box.contains(g.goal_W, G.FOOTPRINT)  # parked at the goal: inside the box
+    assert not box.contains(Pose2D(g.goal_W.x - 0.5, g.goal_W.y, g.goal_W.yaw), G.FOOTPRINT)  # half a metre short
+
+
+def test_the_box_is_built_once_per_goal():
+    from table_line_up import floor_box as FB
+
+    g, _, _ = _parked_guide()
+    boxes = FB.Boxes(g.tolerance, G.FOOTPRINT)
+    assert boxes.box(g.goal_W) is boxes.box(g.goal_W)
+    assert boxes.box(None) is None
+
+
+def test_the_floor_box_frame_draws_and_pickles_and_says_grab_when_parked():
+    from table_line_up import floor_box as FB
+
+    g, v, P = _parked_guide()
+    assert v.parking.state == PARKED
+    box = FB.Boxes(g.tolerance, G.FOOTPRINT).box(g.goal_W)
+    T_odom_cam = G.pose3(P) @ T_BASE_CAM
+    ov = FB.overlay(v.parking, box, P, np.linalg.inv(T_odom_cam), K, G.GRAB.button)
+    pickle.dumps(ov)  # drawn in the feed's worker process
+    frame = render(np.zeros((400, 640, 3), np.uint8), ov, bgr=True, aspect=1.0, height=720)
+    assert frame.shape == (720, 720, 3)
+    assert FB.sentence(v.parking, G.GRAB.button, G.GRAB.anyway)[0] == "Parked at the table. Press Grab."
+
+
+def test_before_any_look_the_floor_box_view_looks_for_the_table():
+    from table_line_up import floor_box as FB
+
+    g = G.Guide(G.GRAB, T_BASE_ARM, T_BASE_CAM, K, (640, 400), lambda: None, clock=Clock())
+    v = g.view()
+    ov = FB.overlay(v.parking, None, None, None, K, G.GRAB.button)
+    pickle.dumps(ov)
+    assert FB.sentence(v.parking, G.GRAB.button, G.GRAB.anyway)[0].startswith("Looking for the table")
+
+
+def test_the_runner_knows_both_styles():
+    from table_line_up import run
+
+    assert run.STYLES == ("floor_box", "ghost_top")
+
+
+# -- the runner (run.run) with fakes: its own scope, a beat that takes no pause, the place's spot needs odom
+
+
+def _engine_error(monkeypatch):
+    """capability_engine's EngineError, or a stand-in where its messages aren't built (the error's code and
+    recoverable are all these tests read)."""
+    import sys
+    import types
+
+    try:
+        from capability_engine import EngineError
+
+        return EngineError
+    except ImportError:
+
+        class EngineError(Exception):
+            def __init__(self, error_code, message, recoverable=False):
+                super().__init__(message)
+                self.error_code, self.recoverable = error_code, recoverable
+
+        monkeypatch.setitem(sys.modules, "capability_engine", types.SimpleNamespace(EngineError=EngineError))
+        return EngineError
+
+
+def _run_with_fakes(monkeypatch, *, spot_arm=None, odom_at_press=True, beat=False):
+    pytest.importorskip("rclpy")
+    _engine_error(monkeypatch)
+    from types import SimpleNamespace
+
+    from ramms_ui_tools import ros as uiros
+
+    from table_line_up import run as R
+
+    subs = []
+
+    class Buffer:
+        def lookup_transform(self, target, source, _t):
+            if (target, source) == ("odom", "base_link") and not state["odom"]:
+                raise LookupError("no odom")
+            q = SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0)
+            return SimpleNamespace(
+                transform=SimpleNamespace(translation=SimpleNamespace(x=0.0, y=0.0, z=0.0), rotation=q)
+            )
+
+    class Scope:
+        def create_subscription(self, msg_type, topic, cb, qos):
+            subs.append(topic)
+            if topic == "/scene/info":
+                cb(SimpleNamespace(k=K.ravel().tolist(), width=640, height=400))
+            if topic == "/scene/depth":
+                cb(
+                    SimpleNamespace(
+                        header=SimpleNamespace(frame_id="cam", stamp=SimpleNamespace(sec=0, nanosec=0)),
+                        encoding="32FC1",
+                        data=np.zeros(4, np.float32).tobytes(),
+                        height=2,
+                        width=2,
+                    )
+                )
+
+        def create_tf_buffer(self):
+            return Buffer()
+
+    class Engine:
+        def create_action_subscription(self, *a, **k):
+            raise AssertionError("subscribed for the whole action")
+
+        def create_action_tf_buffer(self):
+            raise AssertionError("a tf buffer for the whole action")
+
+        def get_logger(self):
+            return SimpleNamespace(info=lambda *a: None, warning=lambda *a: None)
+
+    state = {"odom": True, "waits": 0}
+    progress = []
+
+    def wait(wanted, timeout):
+        state["waits"] += 1
+        if state["waits"] < 3:
+            return None
+        state["odom"] = odom_at_press
+        return "go"
+
+    feed = SimpleNamespace(
+        source=None, set_overlay=lambda f: None, start=lambda: None, stop=lambda: None, set_source=lambda m: None
+    )
+    monkeypatch.setattr(uiros, "overlay_feed", lambda ctx, **k: feed)
+    if beat:
+        monkeypatch.setattr(R, "BEAT_S", 0.0)
+    ui = SimpleNamespace(show_overlay=lambda: True, send=lambda *a, **k: True, _wait=wait)
+    ctx = SimpleNamespace(progress=lambda *a, **k: progress.append(k.get("pausable", True)), checkpoint=lambda: None)
+    out = R.run(
+        Engine(),
+        ctx,
+        ui,
+        G.PLACE if spot_arm else G.GRAB,
+        ("/scene/color", "/scene/depth", "/scene/info"),
+        lambda *a: None,
+        spot_arm=spot_arm,
+        timeout_s=30.0,
+        scope=Scope(),
+    )
+    return out, subs, progress
+
+
+def test_the_runner_subscribes_on_its_own_scope(monkeypatch):
+    _, subs, _ = _run_with_fakes(monkeypatch)
+    assert sorted(subs) == sorted(["/perception/object_detections", "/scene/depth", "/scene/info", "/scene/color"])
+
+
+def test_the_beat_is_not_pausable(monkeypatch):
+    _, _, progress = _run_with_fakes(monkeypatch, beat=True)
+    assert progress and not any(progress)
+
+
+def test_place_pressed_without_odom_is_refused_not_placed_at_the_old_spot(monkeypatch):
+    EngineError = _engine_error(monkeypatch)
+    with pytest.raises(EngineError) as e:
+        _run_with_fakes(monkeypatch, spot_arm=(0.75, -0.13, 0.75), odom_at_press=False)
+    assert e.value.error_code == "line_up_no_tf" and e.value.recoverable

@@ -26,8 +26,8 @@ run that needs staging stops after gating the staging goal, because the press is
 re-detect there. Someone stands at the e-stop whenever `allow_execute` is on. The first motion:
 `{"presses": 0, "no_return": true}`, attended, before any press.
 
-How a run ends: back at the start joints, also when it fails its own checks (straight out from the panel
-first when close to it; a press its own checks stopped goes back to the pre-press spot before that). A
+How a run ends: at the driver's `home` preset after the presses (straight out from the panel first), and
+back at the start joints when it fails its own checks (straight out from the panel first when close to it; a press its own checks stopped goes back to the pre-press spot before that). A
 motion the driver fails (an e-stop, control taken, a tracking abort), a cancel, or bad arm state leaves
 the arm holding where it stopped. The
 approach, press and return report `pausable: false`.

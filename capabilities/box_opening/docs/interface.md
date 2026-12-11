@@ -590,9 +590,12 @@ segmenter's class), or a `food_container`: the same class without its space,
 for an object list typed by hand (the orchestrator's
 `interactive_perception_node` reads `add <instance_id> <perception_class>` split
 on spaces). `open_box` is offered
-where `allow_execute` is on, until the world state holds the container `opened`,
+where `allow_execute` is on,
 and only while the world state's gripper holds nothing (`gripper.holding`, which
-a run stopped with the lid in the fingers leaves set).
+a run stopped with the lid in the fingers leaves set). It is offered again on a
+container the world state holds `opened`: the lid may have been put back by
+hand, which nothing here sees. A run on a container whose lid is off ends at its
+look with `no_button`, the arm sent home.
 
 | Action     | Params | Result payload                                                                                                                      |
 | ---------- | ------ | ----------------------------------------------------------------------------------------------------------------------------------- |

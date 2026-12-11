@@ -22,10 +22,10 @@ from fridge_hook._door.common import DoorFrame, Refused, door_dims, say
 from . import door_sweep
 
 # the handle: a bar this far out of the door's face (measured 11-06), this wide along the door, and this much taller
-# than its grippable straight length (its mounts)
+# than its grippable straight length (its mounts): 40 cm in all with the 33 cm bar (handle_length_m; 12-09, was 38)
 HANDLE_PROTRUSION_M = 3.5 * 0.0254
 HANDLE_WIDTH_M = 0.05
-HANDLE_MOUNTS_M = 0.05
+HANDLE_MOUNTS_M = 0.40 - 0.3302
 HANDLE_LENGTH_M = 8 * 0.0254  # for a door file without handle_length_m: the node's (configure_handle sets it)
 MIN_DIM_M = 0.002  # a piece of a cut slab thinner than this is left out
 OBSTACLE_PREFIX = "fridge_hook_"

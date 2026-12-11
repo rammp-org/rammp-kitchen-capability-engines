@@ -32,6 +32,7 @@ from . import (
     base_close,
     base_drive,
     close_door,
+    close_library,
     constants,
     docking,
     guidance_overlay,
@@ -90,7 +91,7 @@ PARAMS = {
     "open_profile": "standard",
     "open_hook_fallback": True,
     "open_speed": 0.7,
-    "close_speed": constants.CLOSE_SPEED,  # the close with no 'speed' in its goal (the UI's Close buttons)
+    "close_speed": constants.CLOSE_SPEED,  # a `close` goal with no 'speed' (direct: the UI's close runs close_base)
     # the arm driver's contact thresholds (N.m, joints 1..7) while an executed open holds or pushes the door: the
     # default with the wrist's J5 and J6 at the driver's ceiling of 7. 12-06, the hook pull at 0.5: J5 5.3 and J6 5.5
     # at most over two pulls that finished (J1..J4 at most 8.8, 7.6, 6.7, 7.4; J7 0.9); two at 0.6 stopped as J6
@@ -184,8 +185,9 @@ PARAMS = {
     # the planned joint trajectories saved into the run folder (stage_plan.npz). Off: nothing is published or saved
     "stage_viz_enabled": False,
     # an open from the UI shows its steps on the moving panel, and its looks and the planner's routes on the UI's
-    # camera overlay until the arm starts to move (door_common.ui_view). Off: the panel says only that the arm is moving
-    "ui_planning_view": False,
+    # camera overlay until the arm starts to move (door_common.ui_view). Off: the panel says only that the arm is
+    # moving. On: the hook open holds the arm still 10-20 s on the chair while it looks and plans; this shows why
+    "ui_planning_view": True,
     "motion_stop_details": False,
     "motion_camera_timeout_s": 0.0,
     "open_step_through": False,
@@ -194,8 +196,8 @@ PARAMS = {
     "go_to_start_stepped": False,
     # An open from the UI first waits at the start pose while the person lines the chair up with the fridge, guided on
     # the UI's camera overlay by the open's own handle looks (line_up.py: the microwave's guide, #173), until they press
-    # Open the door (or Open anyway). Off by default; needs ramms_ui_tools in the image
-    "ui_line_up": False,
+    # Open the door (or Open anyway). On by default; needs ramms_ui_tools in the image (the fridge_hook image has it)
+    "ui_line_up": True,
     # line_up.STYLES: ghost_top (both), ghost, top, gauges, arrow on the wrist camera; floor_box: the scene camera
     # with a box on the floor where the chair has to be and a map (floor_box.py, the microwave's #173 view), the same
     # measurement and words
@@ -262,6 +264,13 @@ PARAMS = {
     # and seeds the approach. "packaged": the one shipped with this package (hook_library.jsonl); a path; "" for none.
     # Used only when it was built with this configuration (plan_library.settings), else ignored with a warning
     "open_hook_library": "packaged",
+    # the close's plan library (close_library): what the planner found offline for doors near this one, as the close
+    # plans them, orders the close's push starts and back-outs. "packaged": the one shipped with this package
+    # (close_library.jsonl); a path; "" for none. Used only when built with this configuration (close_library.settings)
+    "close_library": "packaged",
+    # the close's search time limit (s): past it, the close refuses with the wheelchair moves it tried, nothing moved.
+    # 0: only the planner's whole budget (PLAN_BUDGET_S, 240 s: past the orchestrator's action limit)
+    "close_plan_s": 40.0,
     # the frame saved at a run's start: false, the camera's latest, which is the last frame of the action before this
     # one and costs a 2 s wait for its camera pose once it is over 10 s old; true, the first frame captured after the
     # goal (waited for 0.5 s at most, as before)
@@ -333,15 +342,20 @@ PARAMS = {
 # The UI's buttons (one press each, no settings): the action each runs, with what. An open first moves the arm to the
 # start pose (start_joints_deg: where the wrist camera sees the handle) at UI_START_SPEED, then opens: the hook at its
 # configured speed, the wheelchair still (the hook open never asks for a wheelchair move, so it has no driving button).
-# The close at close_speed. "with driving": close_base, the arm and the wheelchair together, at its own settings
-# (base_close.SETTINGS). A wheelchair move the close (or the standard profile's push) needs is asked for on the UI
-# (Continue, then the rest with chair_moved). UI_START_SPEED 1: the start pose at cuRobo's full speed (speed_scale 1),
-# as the hook's approach; until 12-09 0.5, then GO_TO_SPEED_SCALE x 1 (0.3): ~26 s, then ~13 s from home.
+# UI_START_SPEED 1: the start pose at cuRobo's full speed (speed_scale 1), as the hook's approach; until 12-09 0.5,
+# then GO_TO_SPEED_SCALE x 1 (0.3): ~26 s, then ~13 s from home. A wheelchair move the standard profile's push needs
+# is asked for on the UI (Continue, then the rest with chair_moved).
+# The one close button moves the arm and the wheelchair base together: close_base, at its own settings
+# (base_close.SETTINGS). It reads the gripper at its start (closed past CLOSE_HOLDING_GRIPPER: the hand holds the
+# container) and closes accordingly: empty, the 12-02 close; holding, its level close (base_close.holding_prepushes: the
+# hand turned only about vertical, the container kept clear of the door, the cabinet front and the handle). Until 12-09
+# the button ran the flick (`close`, the base driving its move) while holding; offline at the 12-09 door's height it
+# planned from fewer chair positions than close_base's level close, and slower (data/close_speed). `close` stays
+# callable as a direct goal. _ui_holding reads the same gripper for the moving notice.
 UI_START_SPEED = 1.0
 UI_ACTIONS = {
     "open_door": ("open", "Open Fridge", {"execute": True, "speed": 0.7}),
-    "close_door": ("close", "Close Fridge Door", {"execute": True}),
-    "close_door_with_driving": ("close_base", "Close Fridge Door (with driving)", {"execute": True}),
+    "close_door": ("close_base", "Close Fridge Door", {"execute": True}),
 }
 # The door's pre- and post-conditions, on the orchestrator's record of this fridge (`opened` in its object state).
 # Pre: the UI offers an open only while the door is closed and a close only while it is open (availability); with no
@@ -356,6 +370,9 @@ UI_MOVING = {
     "open": "Opening the fridge door. The arm is moving.",
     "close": "Closing the fridge door. The arm is moving.",
     "close_base": "Closing the fridge door. The arm and the wheelchair are moving.",
+}
+UI_MOVING_HOLDING = {
+    "close_base": "Closing the fridge door with the container in the hand. The arm and the wheelchair are moving.",
 }
 UI_DONE = {"open": "Fridge door opened.", "close": "Fridge door closed.", "close_base": "Fridge door closed."}
 UI_NOT_MOVED = {
@@ -574,6 +591,10 @@ class Capability(CapabilityEngine):
             **{k: self.cfg[k] for k in constants.MEASURED},
         )
         open_door.PLAN_LIBRARY = self._plan_library()
+        close_door.CLOSE_LIBRARY = self._close_library()
+        if self.cfg["close_plan_s"] < 0:
+            raise ValueError("close_plan_s must be 0 (no limit of its own) or positive")
+        close_door.CLOSE_PLAN_S = float(self.cfg["close_plan_s"])
         if self.cfg["handle_source"] not in ("depth", "sam3"):
             raise ValueError(f"handle_source must be 'depth' or 'sam3', not {self.cfg['handle_source']!r}")
         if self.cfg["door_normal"] in ("handle_model", "handle") and self.cfg["handle_source"] != "sam3":
@@ -737,7 +758,7 @@ class Capability(CapabilityEngine):
             try:
                 return self._ui_run(action_id, ctx)
             finally:
-                self._ui = None  # a direct goal after it shows nothing
+                self._ui = self._ui_moving = None  # a direct goal after it shows nothing
                 self._line_up_ui = None  # ... nor waits on this press's line-up (a UI open that failed before it)
         if action_id == "close_base":
             return self._close_base(params, ctx)
@@ -786,6 +807,14 @@ class Capability(CapabilityEngine):
             )
             self._ui_failed(ui, action_id, error)
             raise error
+        try:  # a close: the container in the hand picks how (UI_ACTIONS' note)
+            holding = self._ui_holding(action_id)
+        except EngineError as error:
+            self._ui_failed(ui, action_id, error)
+            raise
+        if holding:
+            log.info(f"{ui_id}: the hand holds the container: close_base's level close")
+        self._ui_moving = UI_MOVING_HOLDING[action_id] if holding else UI_MOVING[action_id]
         parking = self.cfg.get("guided_parking_instruction", "").strip()
         if (
             parking
@@ -829,19 +858,12 @@ class Capability(CapabilityEngine):
             self._guided = False
             leg[0] = action_id
             try:
-                result = ui.motion(UI_MOVING[action_id], run, stopped_note=lambda: self._ui_stopped_note(leg[0]))
+                result = ui.motion(self._ui_moving, run, stopped_note=lambda: self._ui_stopped_note(leg[0]))
             except Cancelled:
                 raise
             except EngineError as error:
                 if ui.user_stopped:  # stopped on the UI (a move that ended as a failure): the Stopped notice said so
                     raise
-                move = self._ui_close_move(action_id, error, params)
-                if move:  # the close planned, with the wheelchair moved first
-                    log.info(f"{ui_id}: the close asks for a wheelchair move of {move * 100:+.0f} cm (+ back)")
-                    if not self._ui_ask_move(ui, action_id, move, "close the door"):
-                        raise  # no UI session: as the direct close, which says the move
-                    params["chair_moved"] = True
-                    continue
                 log.error(f"{ui_id}: {error}")
                 if self._ui_can_retry(leg[0], error):
                     if not self._ui_ask_retry(ui, leg[0], label, error):
@@ -867,6 +889,37 @@ class Capability(CapabilityEngine):
             done = UI_NOT_MOVED[action_id] if self.mock else UI_DONE[action_id]
             ui.notice(done, timeout_s=constants.UI_NOTICE_TIMEOUT_S)
             return result
+
+    def _ui_holding(self, action_id):
+        """For a close: whether the hand holds the container at the press -- the gripper closed past
+        CLOSE_HOLDING_GRIPPER (close_door.gripper_holds, the reading close_door.run then picks its strategy by), with
+        the world state's gripper.holding logged against it (grab_container writes it; nothing clears it, and the grabs
+        from the microwave and the fridge don't write it: the gripper decides). Mock: the world state's. An open: False.
+        Raises EngineError if the gripper can't be read."""
+        if action_id not in ("close", "close_base"):
+            return False
+        said = ((getattr(self, "world_state_snapshot", None) or {}).get("gripper") or {}).get("holding")
+        if self.mock:
+            return bool(said)
+        try:
+            position = float(self.arm.gripper_state().position)
+        except Cancelled:  # the read waits for the gripper's state: a cancel meanwhile ends the goal cancelled
+            raise
+        except Exception as e:
+            raise EngineError(
+                "gripper_state_unavailable",
+                f"the gripper's state can't be read ({e}), so the close can't tell whether it holds the container -- "
+                "nothing moved",
+                recoverable=True,
+            ) from e
+        holds = bool(close_door.gripper_holds({"gripper_pos": position}))
+        if bool(said) != holds:
+            self.get_logger().warning(
+                f"the gripper reads {position:.3f} ({'closed' if holds else 'open'}) but the world state "
+                + (f"says it holds {said}" if said else "records nothing held")
+                + f": closing as {'holding' if holds else 'empty'} (the gripper decides)"
+            )
+        return holds
 
     def _line_up(self, ctx, ui, camera):
         """At the start pose, before the open's looks: the line-up guide on the UI (line_up.run) until Open the door
@@ -911,19 +964,6 @@ class Capability(CapabilityEngine):
                 payload=result,
             )
         return result
-
-    @staticmethod
-    def _ui_close_move(action_id, error, params):
-        """The wheelchair move (m, + back) a close refused for before moving anything: it planned with that move,
-        and asks for it (close_door.run, without chair_moved or drive_base). 0: not that refusal."""
-        if (
-            action_id != "close"
-            or error.error_code != "refused"
-            or params.get("chair_moved")
-            or params.get("drive_base")
-        ):
-            return 0.0
-        return float(close_door.LAST_CHAIR_BACK or 0.0)
 
     def _ui_can_retry(self, action_id, error):
         """A check refused (recoverable) with nothing holding: the same button may try again. Never after an open
@@ -973,7 +1013,7 @@ class Capability(CapabilityEngine):
             show("Docking the wheelchair. Keep the route clear." if move is None else ui_text.driving(move))
         yield
         if ui is not None:  # not after a drive that raised: the Stopped or failure notice follows
-            show(UI_MOVING[action_id])
+            show(getattr(self, "_ui_moving", None) or UI_MOVING[action_id])
 
     def _ui_failed(self, ui, action_id, error):
         """The failure on the UI (Done): its reason in plain words, the state it leaves things in, what to do
@@ -1370,24 +1410,17 @@ class Capability(CapabilityEngine):
         if self.mock:
             ctx.progress("close_base", 100.0, "mock: nothing detected or moved")
             return {"executed": False, "mock": True}
+        container = self._ui_holding("close_base")  # the gripper decides, as for the close
         execute = bool(params.get("execute", False)) and self.cfg["allow_execute"]
         note = "allow_execute is false: ran as a DRY RUN" if params.get("execute") and not execute else ""
         ctx.progress("close_base", 0.0, note or ("executing" if execute else "dry run"))
         ctx.checkpoint()
         if self._fk is None:
             self._fk = Chain(self.arm.robot_description())
-        camera = WristCamera(
-            self,
-            self.cfg["scene_color_topic"],
-            self.cfg["scene_camera_info_topic"],
-            self.cfg["scene_depth_topic"],
-            rammp_arm.FRAME,
-            "",
-            checkpoint=ctx.checkpoint,
-        )
+        camera = self._scene_camera(ctx)
         dc.set_output(self.get_logger().info)
         try:
-            report = base_close.run(self, ctx, self._fk, camera, execute, **settings)
+            report = base_close.run(self, ctx, self._fk, camera, execute, container=container, **settings)
         except dc.Refused as e:
             raise EngineError("refused", f"{e} -- the arm holds where it is", recoverable=True) from e
         except BaseError as e:
@@ -1403,6 +1436,19 @@ class Capability(CapabilityEngine):
             ctx.update_object(self.instance_id, opened=None)
         return {**report, "note": note}
 
+    def _scene_camera(self, ctx):
+        """The scene RGB-D camera, for this action only (its subscriptions end with it): close_base's look, and the
+        close's measure of the wheelchair's move since the open (relocalize)."""
+        return WristCamera(
+            self,
+            self.cfg["scene_color_topic"],
+            self.cfg["scene_camera_info_topic"],
+            self.cfg["scene_depth_topic"],
+            rammp_arm.FRAME,
+            "",
+            checkpoint=ctx.checkpoint,
+        )
+
     def _execute(self, action_id, params, ctx):
         self._contact.restore()  # asks only if the default did not come back when the last action ended
         if action_id != "open" or not self.cfg.get("open_timing_enabled", False):
@@ -1417,6 +1463,7 @@ class Capability(CapabilityEngine):
             return result
 
     def _execute_action(self, action_id, params, ctx):
+        goal_t0 = time.monotonic()  # the close logs how long the user waited, still, from here to its first motion
         self._drove = False  # whether this goal has driven the wheelchair (drive_base)
         self._guided = False
         profile = "standard"
@@ -1712,8 +1759,8 @@ class Capability(CapabilityEngine):
                     predictive=fast and may_dock and docking_requested and not guidance_requested,
                     on_contact=None if self.mock else self._open_contact,  # the mock has no driver to ask
                 )
-                if ok and execute:  # the door file is true now: the view the close re-detects the fridge against
-                    relocalize.capture_reference(self.arm)
+                if ok and execute:  # the door file is true now: the scene frame the close measures the move from
+                    relocalize.capture_reference(self._scene_camera(ctx))
                 if ok and push_open.NEXT_STEP:  # the wheelchair move it asks for, where the goal was sent
                     ctx.progress(action_id, 1.0, push_open.NEXT_STEP)
                     note = f"{note}. {push_open.NEXT_STEP}" if note else push_open.NEXT_STEP
@@ -1728,6 +1775,12 @@ class Capability(CapabilityEngine):
                     log_args=log_args,
                     drive_chair=drive_chair,
                     pushing=partial(self._contact_expected, execute, "close"),
+                    goal_t0=goal_t0,
+                    # the scene camera measures the wheelchair's move since the open (the wrist sees the container)
+                    scene=self._scene_camera(ctx) if settings.get("relocalize", True) else None,
+                    world_holding=((getattr(self, "world_state_snapshot", None) or {}).get("gripper") or {}).get(
+                        "holding"
+                    ),
                     **settings,
                 )
                 chair_back = close_door.LAST_CHAIR_BACK or 0.0  # the move the plan used
@@ -1819,9 +1872,13 @@ class Capability(CapabilityEngine):
                     recoverable=True,
                     payload=payload,
                 )
+            where = close_door.LAST_STOP if action_id == "close" else None
+            if where:  # where the close stopped: the hand left at the door or not, and what to do next
+                payload = {**(payload or {}), "close_stop": where["phase"]}
             raise EngineError(
                 "stopped",
-                f"the {action_id} stopped short -- the arm holds where it is{self._latch_words(latch)}",
+                f"the {action_id} stopped short -- the arm holds where it is{self._latch_words(latch)}"
+                + (f"; it stopped {where['text']}" if where else ""),
                 recoverable=True,
                 payload=payload,
             )
@@ -1838,6 +1895,8 @@ class Capability(CapabilityEngine):
         result = {"executed": execute, "note": note, "runs_dir": str(dc.RUNS_DIR)}
         if action_id == "open" and push_open.FINAL_ANGLE_DEG is not None:
             result["push_final_angle_deg"] = push_open.FINAL_ANGLE_DEG
+        if action_id == "close":  # flick (holding the container) or push (an empty hand)
+            result["close_strategy"] = getattr(close_door, "LAST_STRATEGY", None)
         if action_id == "open" and getattr(open_door, "LAST_CHECKS", None):
             result["checks"] = dict(open_door.LAST_CHECKS)
         return result
@@ -1882,6 +1941,21 @@ class Capability(CapabilityEngine):
             return None
         logger = self.get_logger()
         return plan_library.PlanLibrary.load(path, expected, log=logger.info, warn=logger.warning)
+
+    def _close_library(self):
+        """close_library, if it was built with this configuration; None otherwise (the close plans unordered)."""
+        path = self.cfg["close_library"]
+        if not path:
+            return None
+        if path == "packaged":
+            path = str(Path(__file__).with_name("close_library.jsonl"))
+        try:
+            expected = close_library.settings(self.cfg, self.cfg["planner_sweep_config"])
+        except OSError as e:
+            self.get_logger().warning(f"close plan library: not used, the planner config is unreadable ({e})")
+            return None
+        logger = self.get_logger()
+        return close_library.CloseLibrary.load(path, expected, log=logger.info, warn=logger.warning)
 
     def _door_checks(self):
         """open_swing_checks local: the swing's door checks on the CPU with the planner's collision model (door_checks),

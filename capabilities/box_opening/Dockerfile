@@ -22,9 +22,9 @@ WORKDIR /module_ws
 RUN pip install --no-cache-dir pybullet==3.2.7
 
 # rammp_curobo_interfaces (the cuRobo planner's messages) is not in the base:
-# build it from the RAMMP-CuRobo v2.1.0 release (the table box and
+# build it from the RAMMP-CuRobo v2.2.0 release (the table box and
 # self.arm.set_obstacles need its UpdateScene) alongside the packages below.
-ADD https://github.com/rammp-org/RAMMP-CuRobo/archive/refs/tags/v2.1.0.tar.gz /tmp/curobo.tar.gz
+ADD https://github.com/rammp-org/RAMMP-CuRobo/archive/refs/tags/v2.2.0.tar.gz /tmp/curobo.tar.gz
 RUN mkdir -p src && tar -xzf /tmp/curobo.tar.gz -C src --strip-components=1 --wildcards '*/rammp_curobo_interfaces' && rm /tmp/curobo.tar.gz
 
 # The look's lid (perception/lid_net): grab_container's segmentation net and the ultralytics it runs with, pinned
@@ -47,11 +47,12 @@ COPY capability_engine/ src/capability_engine/
 # shared with the other capabilities
 COPY shared/capability_ui/ src/capability_ui/
 # table_line_up: the chair's line-up with the table on the UI (ui_line_up_table), the shared guide, and
-# ramms_ui_tools for its frames, pinned; its dependencies are here already (numpy,
-# OpenCV, Pillow from ultralytics), so none are installed with it (pip's OpenCV would shadow the system cv2)
+# ramms_ui_tools for its frames, pinned as grab_container's (the floor box's lineup module); its dependencies are
+# here already (numpy, OpenCV, Pillow from ultralytics), so none are installed with it (pip's OpenCV would shadow
+# the system cv2)
 COPY shared/table_line_up/ src/table_line_up/
 RUN pip install --no-cache-dir --no-deps \
-    https://github.com/rammp-org/ramms-demo-ui-tools/archive/cb1b46f27f037bdc747d345b491b6af2045950fc.tar.gz
+    https://github.com/rammp-org/ramms-demo-ui-tools/archive/1f9e6b3b3e69b0be7b936cece005276cb75cd675.tar.gz
 # glibc's malloc keeps a frame's memory instead of faulting it in again every frame (ramms_ui_tools docs/performance.md)
 ENV MALLOC_MMAP_THRESHOLD_=33554432 MALLOC_TRIM_THRESHOLD_=268435456 MALLOC_TOP_PAD_=67108864
 COPY capabilities/box_opening/ src/box_opening/
