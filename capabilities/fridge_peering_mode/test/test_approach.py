@@ -959,6 +959,37 @@ def test_unfold_follower_hall_sensor_low_speed_steps_and_smooth_stop():
     assert float(np.max(np.abs(q_sim - q0))) < 0.04
 
 
+def test_unfold_follower_brisk_chair_drive_with_driver_lag_never_trips_tracking():
+    """Replays the 2026-12-11 snorlax can drive-in (chair at 0.39 m/s over a 19 cm unfold span
+    with 140 ms joint_velocity driver lag): capped reference velocity + 20% P-gain headroom keeps
+    joint speed <= UNFOLD_JOINT_VEL_RAD_S and tracking error well below UNFOLD_STOP_ERR_RAD."""
+    q0 = np.array([0.5257, -1.9629, -2.7810, -2.1771, -0.3172, -1.3061, 1.8762])
+    q1 = np.array([0.5255, -0.3979, -3.5286, -1.9963, 0.0372, 0.3357, 1.3223])
+    q_path = np.linspace(q0, q1, 60)
+    uf = ap.UnfoldFollower(q_path, 0.19, (0.0, 0.0, 0.0))
+
+    dt = 0.02
+    lag_steps = 7  # 140 ms driver command-to-encoder lag
+    qd_pipe = [np.zeros(7) for _ in range(lag_steps)]
+    q_sim = q0.copy()
+    b_true = 0.0
+    max_qd = 0.0
+
+    for _ in range(int(6.0 / dt)):
+        v_cmd = 0.20 if b_true < 0.25 else 0.0
+        v_real = 0.39 if b_true < 0.25 else 0.0
+        b_true = min(0.28, b_true + v_real * dt)
+        tk = uf.tick(dt, (b_true, 0.0, 0.0), v_cmd, q_sim)
+        assert tk.why == "", f"unexpected unfold stop: {tk.why}"
+        max_qd = max(max_qd, float(np.max(np.abs(tk.qd))))
+        qd_pipe.append(tk.qd.copy())
+        q_sim = q_sim + qd_pipe.pop(0) * dt
+
+    assert max_qd <= ap.UNFOLD_JOINT_VEL_RAD_S + 1e-6
+    assert uf.u >= 0.98
+    assert float(np.max(np.abs(q_sim - q1))) < 0.03
+
+
 def test_unfold_follower_heading_jitter_vs_real_veering():
     """Small Hall-sensor yaw jitter with no lateral drift is ignored; sustained heading veering
     with lateral drift stops the stream with zero velocity."""
