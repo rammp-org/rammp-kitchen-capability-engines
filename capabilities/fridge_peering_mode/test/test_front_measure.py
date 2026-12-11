@@ -424,3 +424,97 @@ def test_twin_closed_door_degraded_masks():
     got, why = fm.sam_front(labels, dets, depth, TW_K, TW_CAM, AXES, 0.0505, TW_W)
     assert why == "" and got.closed
     assert abs(got.lateral) < 0.005 and got.edges.width == pytest.approx(TW_W, abs=0.01)
+
+
+def test_cabinet_plane_recovers_angled_fridge_yaw_and_ignores_open_door():
+    """When the chair approaches 14 deg crooked relative to the fridge and adjacent cabinet
+    (with the door open), cabinet_plane_roi + cabinet_plane + cabinet_axes recover the true
+    cabinet normal within 0.5 deg and align the fridge model parallel to the cabinet."""
+    yaw_true = float(np.radians(14.0))
+    n_true = np.array([np.cos(yaw_true), np.sin(yaw_true), 0.0])
+    a_true = np.array([-np.sin(yaw_true), np.cos(yaw_true), 0.0])
+    up = np.array([0.0, 0.0, 1.0])
+
+    # Render a 240x320 synthetic scene: flat cabinet surround at n_true . p = 1.15 m,
+    # fridge opening recessed 5.5 cm behind it (n_true . p = 1.205 m), back wall at 1.55 m,
+    # and an angled open door on the left side.
+    H, W = 240, 320
+    K = np.array([[280.0, 0.0, 160.0], [0.0, 280.0, 120.0], [0.0, 0.0, 1.0]])
+    T_S_cam = np.eye(4)
+    # Camera optical +z -> arm_mount +x, +x -> -y, +y -> -z
+    T_S_cam[:3, :3] = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
+    T_S_cam[:3, 3] = np.array([0.0, 0.0, 0.45])
+
+    vv, uu = np.mgrid[0:H, 0:W]
+    rays_c = np.stack([(uu - K[0, 2]) / K[0, 0], (vv - K[1, 2]) / K[1, 1], np.ones_like(uu)], -1)
+    rays_s = rays_c @ T_S_cam[:3, :3].T
+    o = T_S_cam[:3, 3]
+
+    def ray_plane(n_p, d_p):
+        t = (d_p - float(o @ n_p)) / (rays_s @ n_p)
+        P = o + t[..., None] * rays_s
+        return t, P
+
+    t_cab, P_cab = ray_plane(n_true, 1.15)
+    t_body, P_body = ray_plane(n_true, 1.205)
+    t_back, _ = ray_plane(n_true, 1.55)
+
+    # Open door on left side (a_true > 0.23), angled 75 deg out toward robot
+    n_door = np.array([np.cos(yaw_true - 1.1), np.sin(yaw_true - 1.1), 0.0])
+    t_door, P_door = ray_plane(n_door, 0.90)
+
+    lat_cab = P_cab @ a_true
+    z_cab = P_cab @ up
+    lat_body = P_body @ a_true
+    z_body = P_body @ up
+
+    in_opening = (np.abs(lat_body) <= 0.18) & (z_body >= 0.12) & (z_body <= 0.78)
+    in_fridge = (np.abs(lat_body) <= 0.225) & (z_body >= 0.06) & (z_body <= 0.84)
+    in_door = (lat_cab > 0.225) & (lat_cab < 0.42) & (z_cab >= 0.06) & (z_cab <= 0.84)
+    in_cabinet = (
+        ((lat_cab >= -0.65) & (lat_cab < -0.225)) | ((z_cab > 0.84) & (z_cab <= 1.05))
+    ) & (z_cab >= 0.0)
+
+    depth = np.full((H, W), np.nan, dtype=float)
+    depth[in_cabinet] = t_cab[in_cabinet]
+    depth[in_fridge] = t_body[in_fridge]
+    depth[in_opening] = t_back[in_opening]
+    depth[in_door] = t_door[in_door]
+
+    labels = np.zeros((H, W), dtype=np.uint16)
+    labels[in_fridge] = 1
+    labels[in_opening] = 2
+    labels[in_door] = 3
+
+    def _box(m):
+        ys, xs = np.nonzero(m)
+        return (float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max()))
+
+    dets = [
+        (1, fm.FRIDGE, 0.95, _box(in_fridge)),
+        (2, fm.INTERIOR, 0.92, _box(in_opening)),
+        (3, fm.DOOR, 0.90, _box(in_door)),
+    ]
+
+    sam0, why = fm.sam_front(labels, dets, depth, K, T_S_cam, AXES, 0.0505, 0.45)
+    assert why == "" and sam0 is not None
+    roi = fm.cabinet_plane_roi(sam0, depth, K)
+    plane, qual, p_why = fm.cabinet_plane(
+        depth, K, T_S_cam, roi, AXES, yaw_deg=25.0, sam_offset=sam0.offset
+    )
+    assert p_why == "" and plane is not None and qual["trusted"]
+    assert abs(qual["yaw_deg"] - 14.0) < 0.5
+    assert qual["rms_mm"] < 2.0
+
+    axes_cab, info = fm.cabinet_axes([(plane, qual)] * 3, AXES, 3)
+    assert info["cabinet_aligned"]
+    assert abs(info["cabinet_yaw_deg"] - 14.0) < 0.5
+    # Re-projecting sam_front onto the cabinet-aligned normal hits true 1.205 m front depth cleanly
+    sam_cab, why2 = fm.sam_front(labels, dets, depth, K, T_S_cam, axes_cab, 0.0505, 0.45)
+    assert why2 == "" and sam_cab is not None
+    assert abs(sam_cab.offset - 1.205) < 0.015
+
+    # Without trusted planes, cabinet_axes safely falls back to robot_forward
+    axes_fb, info_fb = fm.cabinet_axes([(None, None)] * 3, AXES, 3)
+    assert not info_fb["cabinet_aligned"]
+    assert np.allclose(axes_fb[0], AXES[0])

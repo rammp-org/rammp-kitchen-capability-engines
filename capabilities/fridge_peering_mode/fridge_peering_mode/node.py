@@ -32,7 +32,6 @@ import time
 import traceback
 
 import numpy as np
-from capability_engine.driver_state import Refused
 from capability_ui import STOPPED_MESSAGE, RunUI, cancel_own_run, sentence
 
 from capability_engine import (
@@ -46,6 +45,7 @@ from capability_engine import (
     StreamClosed,
     run,
 )
+from capability_engine.driver_state import Refused
 
 try:  # vendored in the image (Dockerfile, with the cup route); the offline tests run without it
     from rammp_drinking.ui_goal import UiGoalRetry
@@ -172,8 +172,8 @@ PARAMS = {
     "front_interior_prompt": "refrigerator interior",
     "front_door_face_ahead_m": 0.0505,
     "front_check_plane_ahead_m": 0.055,
-    "front_check_frames": 15,
-    "front_check_yaw_deg": 5.0,
+    "front_check_frames": 3,
+    "front_check_yaw_deg": 25.0,
     "front_max_disagreement_m": 0.15,
     "front_max_lateral_disagreement_m": 0.15,
     "fridge_width_m": 0.4477,
@@ -258,7 +258,7 @@ PARAMS = {
     # lookat_cache_tol_m, the tool clear of them and the move guard passes its path; else planned
     "lookat_cache": True,
     # lookat_early.py: disabled by default so the arm makes one smooth move after front_measure
-    # instead of jerking on a failed front or sweeping back-and-forth home <-> fridge on >1 cm shift.
+    # instead of jerking on a failed front or sweeping home <-> fridge on >1 cm shift.
     "lookat_early": False,
     "lookat_cache_tol_m": 0.01,
     "lookat_cache_tol_deg": 2.0,
@@ -682,8 +682,8 @@ def _problems(cfg) -> list[str]:
         out.append(f"front_source must be one of {FRONT_SOURCES}, got {cfg['front_source']!r}")
     if cfg["front_check_frames"] < 1:
         out.append("front_check_frames must be >= 1")
-    if not 0.0 <= cfg["front_check_yaw_deg"] <= 20.0:
-        out.append(f"front_check_yaw_deg must be in [0, 20], got {cfg['front_check_yaw_deg']}")
+    if not 0.0 <= cfg["front_check_yaw_deg"] <= 35.0:
+        out.append(f"front_check_yaw_deg must be in [0, 35], got {cfg['front_check_yaw_deg']}")
     for name in ("front_door_face_ahead_m", "front_check_plane_ahead_m"):
         if not 0.0 <= cfg[name] <= 0.2:
             out.append(f"{name} must be in [0, 0.2], got {cfg[name]}")
@@ -1103,6 +1103,7 @@ class Capability(UiGoalRetry, CapabilityEngine):
                 t_base = time.monotonic() - t0
                 front, iid, report = self._fpm_odom3d_front(ctx)
             elif cfg.get("front_live_confirm", True):
+
                 def _enter_on_confirm():
                     nonlocal t_base
                     tb0 = time.monotonic()

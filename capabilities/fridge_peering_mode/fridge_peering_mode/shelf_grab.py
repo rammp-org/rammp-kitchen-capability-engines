@@ -651,9 +651,8 @@ def can_reach(item, front, cfg, above=None, arm_point=(0.0, 0.0, 0.0)):
                 f"the {item.cls} is {item.size[2] * 100:.0f} cm tall: no brim at "
                 f"{cfg['grab_brim_height_m'] * 100:.1f} cm to pinch"
             )
-        if (
-            not cfg.get("_confirm_ceiling")
-            and room < float(cfg["grab_container_lift_m"]) + float(cfg["grab_headroom_margin_m"])
+        if not cfg.get("_confirm_ceiling") and room < float(cfg["grab_container_lift_m"]) + float(
+            cfg["grab_headroom_margin_m"]
         ):
             return False, f"only {room * 100:.0f} cm over the {item.cls} to lift it"
     return True, ""
@@ -675,8 +674,7 @@ def cup_reach(item, front, cfg, above, d) -> tuple:
         )
     if d < lo:
         return False, (
-            f"the cup is {d:.2f} m from the arm; the grab needs {lo:.2f} m "
-            f"({lo - d:.2f} m further)"
+            f"the cup is {d:.2f} m from the arm; the grab needs {lo:.2f} m ({lo - d:.2f} m further)"
         )
     why = cup_grab.wall_room(item, front, cfg)
     if why:
@@ -1108,7 +1106,7 @@ def _fridge_wall_clearance(front, cfg, p_level, p_grasp, half_w: float = 0.055) 
 
 
 def _min_j6_deg(*q_segs) -> float:
-    """Minimum |J6| (wrist pitch, deg) across predicted joint segments (near 0 = wrist singularity)."""
+    """Minimum |J6| (wrist pitch, deg) across predicted segments (near 0 = wrist singularity)."""
     vals = []
     for seg in q_segs:
         if seg is not None and len(seg):
@@ -1140,13 +1138,13 @@ def _direct_can_stream(
     item, cfg, arm, ctx, log, execute, grasp, stream, centre, yaw, lift, held, front=None
 ):
     """Flip-free, jolt-free can / plain-cup grasp from the pre-look photo pose (Alex 12-10):
-      1. Search approach angles (0, ±10, ±20, ±30 deg around fridge normal) for IK feasibility,
-         wrist singularity avoidance (|J6| >= grab_min_wrist_deg), fridge side-wall clearance,
-         and MoveGuard body/forearm clearance.
-      2. Open gripper wide (CAN_GRIP_OPEN = 0.0) in free space.
-      3. Stream straight down/laterally to p_level (exact grasp height, >= 12 cm standoff).
-      4. Stream a straight horizontal velocity line IN to p_grasp (with palm-contact early stop).
-      5. Close gripper, verify hold (held()), lift straight up `lift` m, then resume retreat."""
+    1. Search approach angles (0, ±10, ±20, ±30 deg around fridge normal) for IK feasibility,
+       wrist singularity avoidance (|J6| >= grab_min_wrist_deg), fridge side-wall clearance,
+       and MoveGuard body/forearm clearance.
+    2. Open gripper wide (CAN_GRIP_OPEN = 0.0) in free space.
+    3. Stream straight down/laterally to p_level (exact grasp height, >= 12 cm standoff).
+    4. Stream a straight horizontal velocity line IN to p_grasp (with palm-contact early stop).
+    5. Close gripper, verify hold (held()), lift straight up `lift` m, then resume retreat."""
     from scipy.spatial.transform import Rotation
 
     from .move_guard import MoveRefused
@@ -1249,7 +1247,8 @@ def _direct_can_stream(
 
     if not cands:
         raise GrabRefused(
-            f"no clear {item.cls} approach in 0/±10/±20/±30° ({'; '.join(rejects[:4])}): Adjust closer"
+            f"no clear {item.cls} approach in 0/±10/±20/±30° ({'; '.join(rejects[:4])}): "
+            "Adjust closer"
         )
 
     # Prefer non-singular wrist (|J6| >= min_wrist_deg), clear of fridge side walls (wall_m >= 0),
@@ -1298,7 +1297,7 @@ def _direct_can_stream(
     if not execute:
         return out
 
-    # Grant MoveGuard stream permits on the winning candidate (cache hit from measure(remember=True))
+    # Grant MoveGuard stream permits on the winning candidate (cache hit from measure)
     if body is not None:
         try:
             if do_level:
@@ -1413,7 +1412,18 @@ def _grab_can(item, front, cfg, arm, ctx, log, execute, above, grasp, presolve=N
             and hasattr(grasp, "can_targets")
         ):
             return _direct_can_stream(
-                item, cfg, arm, ctx, log, execute, grasp, stream, centre, yaw, lift, held,
+                item,
+                cfg,
+                arm,
+                ctx,
+                log,
+                execute,
+                grasp,
+                stream,
+                centre,
+                yaw,
+                lift,
+                held,
                 front=front,
             )
         log(

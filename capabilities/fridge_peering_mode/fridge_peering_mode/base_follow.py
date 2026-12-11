@@ -813,10 +813,11 @@ class BaseLink:
     execute(); every entity is the action's."""
 
     def __init__(self, engine, shared, odom_topic: str):
-        from capability_engine.arm import SETPOINT_QOS
         from nav_msgs.msg import Odometry
         from rammp_base_interfaces.msg import TwistSetpoint
         from rclpy.qos import qos_profile_sensor_data
+
+        from capability_engine.arm import SETPOINT_QOS
 
         self._shared = shared
         self._Twist = TwistSetpoint
@@ -2292,14 +2293,15 @@ class ApproachViews:
         lv = getattr(v, "_level", None)
         if lv is not None and getattr(v, "_T_cam_G", None) is not None:
             try:
-                pts = (lv.cameras(np.asarray(path.q, dtype=float)) @ np.asarray(v._T_cam_G, dtype=float))[:, :3, 3]
+                pts = (
+                    lv.cameras(np.asarray(path.q, dtype=float))
+                    @ np.asarray(v._T_cam_G, dtype=float)
+                )[:, :3, 3]
                 self._ui("grab_preview", pts, "trying", "carry", 0, 1, got.why)
             except Exception:  # noqa: BLE001 -- preview is best-effort
                 pass
         why_short = got.why or "tight clearance"
-        log.warning(
-            f"carry: proposing uncertain plan for user confirmation: {label} ({why_short})"
-        )
+        log.warning(f"carry: proposing uncertain plan for user confirmation: {label} ({why_short})")
         hold = ap.SideHold(self.p)
         k = 0
         while True:
@@ -2449,7 +2451,9 @@ class ApproachViews:
                         s_m = float(getattr(got_rev, "seat_m", math.inf))
                         f_m = float(getattr(got_rev, "forearm_m", math.inf))
                         if got_rev.ok:
-                            return found(path_rev, f"carry: reversed move-out, the {item.cls} level")
+                            return found(
+                                path_rev, f"carry: reversed move-out, the {item.cls} level"
+                            )
                         if p_m >= 0.08 and s_m >= 0.005 and f_m >= 0.020:
                             try:
                                 self.guard.approve_confirmed(
@@ -2526,9 +2530,7 @@ class ApproachViews:
             if got.ok:
                 chip("accepted", k)
                 return found(path, f"carry: to home's tool point, level, turned {yaw:+d} deg")
-            note_uncertain(
-                path, f"carry: to home's tool point, level, turned {yaw:+d} deg", got
-            )
+            note_uncertain(path, f"carry: to home's tool point, level, turned {yaw:+d} deg", got)
             whys.append(f"{yaw:+d} deg: {got.why}")
             chip("rejected", k, got.why)
         log.info(
@@ -3098,7 +3100,10 @@ class ApproachViews:
                                 f"a force of {df:.0f} N on the gripper as the chair drove in"
                             )
                         q = np.asarray(arm.raw_joints(), dtype=float)
-                        if not unfolding and float(np.max(np.abs(_wrapped(q - q0)))) > MOVED_TOL_RAD:
+                        if (
+                            not unfolding
+                            and float(np.max(np.abs(_wrapped(q - q0)))) > MOVED_TOL_RAD
+                        ):
                             raise stopped("the arm moved while it should hold")
                         sample = io.stick()
                         tk = d.tick(step_dt, sample, base.profile(), *got)
@@ -3121,11 +3126,7 @@ class ApproachViews:
                             log.info(
                                 f"approach: the chair stopped {tk.b * 100:.1f} cm in, in the "
                                 f"grab's window ({tk.lo * 100:.1f}-{tk.hi * 100:.1f} cm)"
-                                + (
-                                    f" (unfold {utk.u:.0%})"
-                                    if utk is not None
-                                    else ""
-                                )
+                                + (f" (unfold {utk.u:.0%})" if utk is not None else "")
                                 + ": grabbing"
                             )
                             return GRAB

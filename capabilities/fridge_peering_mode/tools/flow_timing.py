@@ -223,7 +223,7 @@ LATENCY = {
         "none passes, the scenario's view is assumed at the limit)",
     ),
     "bundle_write": Lat(
-        0.018, "measured", "failures.write here (640x400 wrist, 800-point path), " "x CPU scale"
+        0.018, "measured", "failures.write here (640x400 wrist, 800-point path), x CPU scale"
     ),
     # the chair and the user
     "chair_tau": Lat(0.25, "assumed", "the MIB follows a commanded speed, first order"),

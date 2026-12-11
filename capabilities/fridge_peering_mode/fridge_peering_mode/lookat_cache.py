@@ -154,8 +154,7 @@ def why_not(e: Entry, lv, q_now, target, p_start, cands, boxes, speed_scale, max
     d_c = float(np.linalg.norm(p_end - np.asarray(cands[e.k], dtype=float)))
     if d_c > tol_m:
         return Verdict(
-            f"its end camera is {d_c * 100:.1f} cm from candidate {e.k} (at most "
-            f"{tol_m * 100:.1f})"
+            f"its end camera is {d_c * 100:.1f} cm from candidate {e.k} (at most {tol_m * 100:.1f})"
         )
     look = np.asarray(target, dtype=float) - p_end
     cos = float(axis @ look) / max(float(np.linalg.norm(axis) * np.linalg.norm(look)), 1e-12)

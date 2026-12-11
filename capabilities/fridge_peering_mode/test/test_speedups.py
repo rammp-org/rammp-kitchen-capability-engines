@@ -6,12 +6,11 @@ import time
 from types import SimpleNamespace
 
 import numpy as np
-from scipy.spatial.transform import Rotation
-
 from fridge_peering_mode import pre_grasp
 from fridge_peering_mode.strategies import WristFrame
 from fridge_peering_mode.strategies import _backoff as bk
 from fridge_peering_mode.strategies import container as cs
+from scipy.spatial.transform import Rotation
 
 
 def _mini_urdf() -> str:
@@ -37,25 +36,87 @@ def _mini_urdf() -> str:
   <link name="arm_robotiq_85_left_finger_tip_link"/>
   <link name="arm_robotiq_85_right_finger_link"/>
   <link name="arm_robotiq_85_right_finger_tip_link"/>
-  <joint name="arm_base_joint" type="fixed"><parent link="arm_mount"/><child link="arm_base_link"/><origin xyz="0 0 0" rpy="0 0 0"/></joint>
-  <joint name="arm_joint_1" type="continuous"><parent link="arm_base_link"/><child link="arm_shoulder_link"/><origin xyz="0 0 0.16" rpy="3.1416 0 0"/><axis xyz="0 0 1"/></joint>
-  <joint name="arm_joint_2" type="revolute"><parent link="arm_shoulder_link"/><child link="arm_half_arm_1_link"/><origin xyz="0 0.005 -0.13" rpy="1.5708 0 0"/><axis xyz="0 0 1"/><limit lower="-2.24" upper="2.24" effort="39" velocity="1.4"/></joint>
-  <joint name="arm_joint_3" type="continuous"><parent link="arm_half_arm_1_link"/><child link="arm_half_arm_2_link"/><origin xyz="0 -0.21 -0.006" rpy="-1.5708 0 0"/><axis xyz="0 0 1"/></joint>
-  <joint name="arm_joint_4" type="revolute"><parent link="arm_half_arm_2_link"/><child link="arm_forearm_link"/><origin xyz="0 -0.006 -0.21" rpy="1.5708 0 0"/><axis xyz="0 0 1"/><limit lower="-2.57" upper="2.57" effort="39" velocity="1.4"/></joint>
-  <joint name="arm_joint_5" type="continuous"><parent link="arm_forearm_link"/><child link="arm_spherical_wrist_1_link"/><origin xyz="0 -0.21 -0.006" rpy="-1.5708 0 0"/><axis xyz="0 0 1"/></joint>
-  <joint name="arm_joint_6" type="revolute"><parent link="arm_spherical_wrist_1_link"/><child link="arm_spherical_wrist_2_link"/><origin xyz="0 0 -0.106" rpy="1.5708 0 0"/><axis xyz="0 0 1"/><limit lower="-2.09" upper="2.09" effort="9" velocity="1.2"/></joint>
-  <joint name="arm_joint_7" type="continuous"><parent link="arm_spherical_wrist_2_link"/><child link="arm_bracelet_link"/><origin xyz="0 -0.106 0" rpy="-1.5708 0 0"/><axis xyz="0 0 1"/></joint>
-  <joint name="arm_ee_joint" type="fixed"><parent link="arm_bracelet_link"/><child link="arm_end_effector_link"/><origin xyz="0 0 -0.06" rpy="3.1416 0 0"/></joint>
-  <joint name="arm_tool_joint" type="fixed"><parent link="arm_end_effector_link"/><child link="arm_tool_frame"/><origin xyz="0 0 0.12" rpy="0 0 0"/></joint>
-  <joint name="arm_grip_base_j" type="fixed"><parent link="arm_end_effector_link"/><child link="arm_robotiq_85_base_link"/><origin xyz="0 0 0.014" rpy="0 0 0"/></joint>
-  <joint name="arm_grip_lk_j" type="fixed"><parent link="arm_robotiq_85_base_link"/><child link="arm_robotiq_85_left_knuckle_link"/><origin xyz="0.03 0 0.05" rpy="0 0 0"/></joint>
-  <joint name="arm_grip_rk_j" type="fixed"><parent link="arm_robotiq_85_base_link"/><child link="arm_robotiq_85_right_knuckle_link"/><origin xyz="-0.03 0 0.05" rpy="0 0 0"/></joint>
-  <joint name="arm_grip_lik_j" type="fixed"><parent link="arm_robotiq_85_base_link"/><child link="arm_robotiq_85_left_inner_knuckle_link"/><origin xyz="0.01 0 0.06" rpy="0 0 0"/></joint>
-  <joint name="arm_grip_rik_j" type="fixed"><parent link="arm_robotiq_85_base_link"/><child link="arm_robotiq_85_right_inner_knuckle_link"/><origin xyz="-0.01 0 0.06" rpy="0 0 0"/></joint>
-  <joint name="arm_grip_lf_j" type="fixed"><parent link="arm_robotiq_85_left_knuckle_link"/><child link="arm_robotiq_85_left_finger_link"/><origin xyz="0.03 0 0.0" rpy="0 0 0"/></joint>
-  <joint name="arm_grip_lft_j" type="fixed"><parent link="arm_robotiq_85_left_finger_link"/><child link="arm_robotiq_85_left_finger_tip_link"/><origin xyz="0.01 0 0.05" rpy="0 0 0"/></joint>
-  <joint name="arm_grip_rf_j" type="fixed"><parent link="arm_robotiq_85_right_knuckle_link"/><child link="arm_robotiq_85_right_finger_link"/><origin xyz="-0.03 0 0.0" rpy="0 0 0"/></joint>
-  <joint name="arm_grip_rft_j" type="fixed"><parent link="arm_robotiq_85_right_finger_link"/><child link="arm_robotiq_85_right_finger_tip_link"/><origin xyz="-0.01 0 0.05" rpy="0 0 0"/></joint>
+  <joint name="arm_base_joint" type="fixed">
+    <parent link="arm_mount"/><child link="arm_base_link"/><origin xyz="0 0 0" rpy="0 0 0"/>
+  </joint>
+  <joint name="arm_joint_1" type="continuous">
+    <parent link="arm_base_link"/><child link="arm_shoulder_link"/>
+    <origin xyz="0 0 0.16" rpy="3.1416 0 0"/><axis xyz="0 0 1"/>
+  </joint>
+  <joint name="arm_joint_2" type="revolute">
+    <parent link="arm_shoulder_link"/><child link="arm_half_arm_1_link"/>
+    <origin xyz="0 0.005 -0.13" rpy="1.5708 0 0"/><axis xyz="0 0 1"/>
+    <limit lower="-2.24" upper="2.24" effort="39" velocity="1.4"/>
+  </joint>
+  <joint name="arm_joint_3" type="continuous">
+    <parent link="arm_half_arm_1_link"/><child link="arm_half_arm_2_link"/>
+    <origin xyz="0 -0.21 -0.006" rpy="-1.5708 0 0"/><axis xyz="0 0 1"/>
+  </joint>
+  <joint name="arm_joint_4" type="revolute">
+    <parent link="arm_half_arm_2_link"/><child link="arm_forearm_link"/>
+    <origin xyz="0 -0.006 -0.21" rpy="1.5708 0 0"/><axis xyz="0 0 1"/>
+    <limit lower="-2.57" upper="2.57" effort="39" velocity="1.4"/>
+  </joint>
+  <joint name="arm_joint_5" type="continuous">
+    <parent link="arm_forearm_link"/><child link="arm_spherical_wrist_1_link"/>
+    <origin xyz="0 -0.21 -0.006" rpy="-1.5708 0 0"/><axis xyz="0 0 1"/>
+  </joint>
+  <joint name="arm_joint_6" type="revolute">
+    <parent link="arm_spherical_wrist_1_link"/><child link="arm_spherical_wrist_2_link"/>
+    <origin xyz="0 0 -0.106" rpy="1.5708 0 0"/><axis xyz="0 0 1"/>
+    <limit lower="-2.09" upper="2.09" effort="9" velocity="1.2"/>
+  </joint>
+  <joint name="arm_joint_7" type="continuous">
+    <parent link="arm_spherical_wrist_2_link"/><child link="arm_bracelet_link"/>
+    <origin xyz="0 -0.106 0" rpy="-1.5708 0 0"/><axis xyz="0 0 1"/>
+  </joint>
+  <joint name="arm_ee_joint" type="fixed">
+    <parent link="arm_bracelet_link"/><child link="arm_end_effector_link"/>
+    <origin xyz="0 0 -0.06" rpy="3.1416 0 0"/>
+  </joint>
+  <joint name="arm_tool_joint" type="fixed">
+    <parent link="arm_end_effector_link"/><child link="arm_tool_frame"/>
+    <origin xyz="0 0 0.12" rpy="0 0 0"/>
+  </joint>
+  <joint name="arm_grip_base_j" type="fixed">
+    <parent link="arm_end_effector_link"/><child link="arm_robotiq_85_base_link"/>
+    <origin xyz="0 0 0.014" rpy="0 0 0"/>
+  </joint>
+  <joint name="arm_grip_lk_j" type="fixed">
+    <parent link="arm_robotiq_85_base_link"/><child link="arm_robotiq_85_left_knuckle_link"/>
+    <origin xyz="0.03 0 0.05" rpy="0 0 0"/>
+  </joint>
+  <joint name="arm_grip_rk_j" type="fixed">
+    <parent link="arm_robotiq_85_base_link"/><child link="arm_robotiq_85_right_knuckle_link"/>
+    <origin xyz="-0.03 0 0.05" rpy="0 0 0"/>
+  </joint>
+  <joint name="arm_grip_lik_j" type="fixed">
+    <parent link="arm_robotiq_85_base_link"/><child link="arm_robotiq_85_left_inner_knuckle_link"/>
+    <origin xyz="0.01 0 0.06" rpy="0 0 0"/>
+  </joint>
+  <joint name="arm_grip_rik_j" type="fixed">
+    <parent link="arm_robotiq_85_base_link"/><child link="arm_robotiq_85_right_inner_knuckle_link"/>
+    <origin xyz="-0.01 0 0.06" rpy="0 0 0"/>
+  </joint>
+  <joint name="arm_grip_lf_j" type="fixed">
+    <parent link="arm_robotiq_85_left_knuckle_link"/><child link="arm_robotiq_85_left_finger_link"/>
+    <origin xyz="0.03 0 0.0" rpy="0 0 0"/>
+  </joint>
+  <joint name="arm_grip_lft_j" type="fixed">
+    <parent link="arm_robotiq_85_left_finger_link"/>
+    <child link="arm_robotiq_85_left_finger_tip_link"/>
+    <origin xyz="0.01 0 0.05" rpy="0 0 0"/>
+  </joint>
+  <joint name="arm_grip_rf_j" type="fixed">
+    <parent link="arm_robotiq_85_right_knuckle_link"/>
+    <child link="arm_robotiq_85_right_finger_link"/>
+    <origin xyz="-0.03 0 0.0" rpy="0 0 0"/>
+  </joint>
+  <joint name="arm_grip_rft_j" type="fixed">
+    <parent link="arm_robotiq_85_right_finger_link"/>
+    <child link="arm_robotiq_85_right_finger_tip_link"/>
+    <origin xyz="-0.01 0 0.05" rpy="0 0 0"/>
+  </joint>
 </robot>"""
 
 
@@ -158,7 +219,7 @@ def test_continuous_approach_yolo_latches_unclipped_large_brim(monkeypatch):
     H, W = 100, 100
     c_scan = np.array([0.90, 0.0, 0.28])
 
-    # Frame sequence: (1) far away (>0.65m), (2) clipped at bottom, (3) tiny (<18%), (4) crisp >=25%!
+    # Frame sequence: (1) far (>0.65m), (2) clipped bottom, (3) tiny (<18%), (4) crisp >=25%
     frames = [
         WristFrame(
             color=np.full((H, W, 3), 10, dtype=np.uint8),

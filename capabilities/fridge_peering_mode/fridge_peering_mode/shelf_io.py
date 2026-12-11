@@ -355,7 +355,9 @@ class RosIo:
         """A candidate the grab is trying, on the feed (GrabTracker.preview): read-only."""
         self.grab.preview(pts_S, state, what, k, n, reason, item_id)
 
-    def grab_mask(self, mask_bool, label: str = "", clipped: bool = False, hold_s: float = 6.0) -> None:
+    def grab_mask(
+        self, mask_bool, label: str = "", clipped: bool = False, hold_s: float = 6.0
+    ) -> None:
         """Show the generated segmentation mask on the user's live feed (GrabTracker.mask)."""
         self.grab.mask(mask_bool, label=label, clipped=clipped, hold_s=hold_s)
 
@@ -565,7 +567,9 @@ class ShelfFeed:
         self._ripple = None  # (frame point, hit, monotonic) of the last tap
         self._shown = None  # (Layout, ((item_id, xyxy source px), ...)) of the last frame drawn
         self._last_roll = 0.0  # last valid horizon derotation angle (rad)
-        self._last_M_inv = None  # 2x3 inverse affine of the last frame's derotation (for tap_source)
+        self._last_M_inv = (
+            None  # 2x3 inverse affine of the last frame's derotation (for tap_source)
+        )
         self._decoded = (None, None, False)  # (source msg, array, bgr): a still decoded once
         self.render_s = deque(maxlen=240)  # the last frames' draw times (s), for the log
         self.stage_s = {k: deque(maxlen=240) for k in STAGES}  # the same, stage by stage
@@ -990,7 +994,11 @@ class ShelfFeed:
         self._last_M_inv = M_inv
         if M is not None:
             T = T_lvl
-            if view is not None and screen is not None and getattr(screen, "still", None) is not None:
+            if (
+                view is not None
+                and screen is not None
+                and getattr(screen, "still", None) is not None
+            ):
                 v_rot = pan.live_view(
                     screen.still,
                     screen.items,
@@ -1101,7 +1109,9 @@ def level_frame(arr, T_cam_S, K=None, *, bgr: bool = False, roll_rad: float | No
     M = cv2.getRotationMatrix2D((cx, cy), deg, 1.0)
     M_inv = cv2.getRotationMatrix2D((cx, cy), -deg, 1.0)
     rgb = style.ROLE_BACKDROP
-    fill = (int(rgb[2]), int(rgb[1]), int(rgb[0])) if bgr else (int(rgb[0]), int(rgb[1]), int(rgb[2]))
+    fill = (
+        (int(rgb[2]), int(rgb[1]), int(rgb[0])) if bgr else (int(rgb[0]), int(rgb[1]), int(rgb[2]))
+    )
     rot = cv2.warpAffine(
         arr,
         M,
@@ -1126,8 +1136,7 @@ def rotate_seg_mask(layer, M):
     a, b, tx = float(M[0, 0]), float(M[0, 1]), float(M[0, 2])
     c, d, ty = float(M[1, 0]), float(M[1, 1]), float(M[1, 2])
     new_cnts = tuple(
-        tuple((a * u + b * v + tx, c * u + d * v + ty) for u, v in poly)
-        for poly in layer.contours
+        tuple((a * u + b * v + tx, c * u + d * v + ty) for u, v in poly) for poly in layer.contours
     )
     return replace(layer, contours=new_cnts)
 

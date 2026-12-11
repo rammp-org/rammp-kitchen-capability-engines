@@ -102,16 +102,10 @@ class CupStrategy:
 
         pre = self._lib().handle.grasp_poses(h)["pre"]
         p_pre, R_tool = (np.asarray(v, dtype=float) for v in pre)
-        R_pitch = Rotation.from_rotvec(
-            math.radians(CUP_LOOK_PITCH_DOWN_DEG) * R[:, 1]
-        ).as_matrix()
+        R_pitch = Rotation.from_rotvec(math.radians(CUP_LOOK_PITCH_DOWN_DEG) * R[:, 1]).as_matrix()
         T = np.eye(4)
         T[:3, :3] = R_pitch @ R_tool
-        T[:3, 3] = (
-            p_pre
-            + float(cfg["grab_cup_look_back_m"]) * R[:, 2]
-            - CUP_LOOK_DOWN_M * R[:, 0]
-        )
+        T[:3, 3] = p_pre + float(cfg["grab_cup_look_back_m"]) * R[:, 2] - CUP_LOOK_DOWN_M * R[:, 0]
         return T
 
     # ---------------------------------------------------------------- step 2: while the arm moves

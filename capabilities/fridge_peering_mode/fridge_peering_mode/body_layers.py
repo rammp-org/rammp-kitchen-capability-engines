@@ -322,7 +322,9 @@ class SphereBodyChecker:
     def _spheres_world(self, Q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         N = Q.shape[0]
         I3 = np.eye(3, dtype=float)
-        poses = {"arm_mount": (np.zeros((N, 3), dtype=float), np.broadcast_to(I3, (N, 3, 3)).copy())}
+        poses = {
+            "arm_mount": (np.zeros((N, 3), dtype=float), np.broadcast_to(I3, (N, 3, 3)).copy())
+        }
         for parent, child, xyz, R, index, K, K2 in self._joints:
             p, Rp = poses[parent]
             Rc = Rp @ R
@@ -394,14 +396,42 @@ class SphereBodyChecker:
             d1 = self._min_dist(C[-1:], R_s, forearm)[0]
             need_f = forearm_need(d0, forearm_goal_m)
         return _build_path_check(
-            jump, len(q), person_m, seat_m, forearm_goal_m, d_p, l_p, b_p, d_s, l_s, b_s,
-            d_f, at_f, need_f, d0, d1,
+            jump,
+            len(q),
+            person_m,
+            seat_m,
+            forearm_goal_m,
+            d_p,
+            l_p,
+            b_p,
+            d_s,
+            l_s,
+            b_s,
+            d_f,
+            at_f,
+            need_f,
+            d0,
+            d1,
         )
 
 
 def _build_path_check(
-    jump, n_pts, person_m, seat_m, forearm_goal_m, d_p, l_p, b_p, d_s, l_s, b_s,
-    d_f, at_f, need_f, d0, d1,
+    jump,
+    n_pts,
+    person_m,
+    seat_m,
+    forearm_goal_m,
+    d_p,
+    l_p,
+    b_p,
+    d_s,
+    l_s,
+    b_s,
+    d_f,
+    at_f,
+    need_f,
+    d0,
+    d1,
 ) -> PathCheck:
     why = []
     if jump > MAX_CONTINUOUS_STEP_RAD:
@@ -482,6 +512,20 @@ def check_path(
         d1 = clear_of_body(q[-1:], sim, forearm_goal_m, forearm, **kw)[1]
         need_f = forearm_need(d0, forearm_goal_m)
     return _build_path_check(
-        jump, len(q), person_m, seat_m, forearm_goal_m, d_p, l_p, b_p, d_s, l_s, b_s,
-        d_f, at_f, need_f, d0, d1,
+        jump,
+        len(q),
+        person_m,
+        seat_m,
+        forearm_goal_m,
+        d_p,
+        l_p,
+        b_p,
+        d_s,
+        l_s,
+        b_s,
+        d_f,
+        at_f,
+        need_f,
+        d0,
+        d1,
     )

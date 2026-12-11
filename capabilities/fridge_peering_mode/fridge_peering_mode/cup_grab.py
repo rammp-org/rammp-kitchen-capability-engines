@@ -1494,9 +1494,7 @@ def _nominal_shapes(item, front, cfg, above, urdf, libs, log, body, want=1, q_se
     roomy, floor = margins(lib, G)
     model = place_motion.Model()
     goal = goal_check(item, front, cfg, above, urdf, log)
-    checker = place_motion.Checker(
-        model, path_boxes(item, front, cfg, above)
-    )
+    checker = place_motion.Checker(model, path_boxes(item, front, cfg, above))
     cup_check = place_motion.Checker(model, cup)
     ctx, why, good = _NoCtx(), [], []
 

@@ -177,7 +177,7 @@ class MoveGuard:
         return got
 
     def knot_clearances(self, q_knots):
-        """Fast vectorized per-knot (person_m, forearm_m) via SphereBodyChecker (None if unavailable)."""
+        """Vectorized per-knot (person_m, forearm_m) via SphereBodyChecker (or None)."""
         sc = self._spheres()
         if sc is None:
             return None

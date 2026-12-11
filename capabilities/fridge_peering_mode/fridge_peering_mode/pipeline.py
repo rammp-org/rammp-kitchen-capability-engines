@@ -113,7 +113,9 @@ class ScannerWrist:
         self._s, self._on_look, self._on_mask, self._log = scanner, on_look, on_mask, log
         self._err_logged = False
 
-    def show_mask(self, mask_bool, label: str = "", clipped: bool = False, hold_s: float = 6.0) -> None:
+    def show_mask(
+        self, mask_bool, label: str = "", clipped: bool = False, hold_s: float = 6.0
+    ) -> None:
         if self._on_mask is not None:
             try:
                 self._on_mask(mask_bool, label, clipped, hold_s)
@@ -427,7 +429,7 @@ class Pipeline(Recovering):
                 try:
                     from capability_engine.driver_state import ControlTaken, EStopped
 
-                    if isinstance(exc, (ControlTaken, EStopped)):
+                    if isinstance(exc, ControlTaken | EStopped):
                         raise
                 except ImportError:
                     pass
@@ -506,9 +508,7 @@ class Pipeline(Recovering):
                 if unfold_route is not None and unfold_route.path is not None
                 else None
             )
-            f2, out = a._direct_drive(
-                item, fwd, q_now, route.excess_m, unfold_path=unfold_path
-            )
+            f2, out = a._direct_drive(item, fwd, q_now, route.excess_m, unfold_path=unfold_path)
             v._ctx.checkpoint()
             if f2 is None:
                 self._refuse(item, out, "1 out: the drive-in", route=route)
@@ -554,9 +554,7 @@ class Pipeline(Recovering):
                 )
                 v._ctx.checkpoint()
                 how = (
-                    "planned after overshoot"
-                    if out == "overshot"
-                    else "planned after the drive-in"
+                    "planned after overshoot" if out == "overshot" else "planned after the drive-in"
                 )
         if route.path is None:
             log.warning(f"pipeline: {item.item_id} refused, nothing moved: {route.why}")
@@ -760,7 +758,7 @@ class Pipeline(Recovering):
                             "holds at the pre-look")  # fmt: skip
             except (st.GrabFailed, EngineError, ArmError) as exc:
                 stop_early_drive(halt_base=True)
-                if isinstance(exc, (ControlTaken, EStopped)):
+                if isinstance(exc, ControlTaken | EStopped):
                     raise
                 is_held = self._holding(exc, closed=closed, item=it)
                 if isinstance(exc, EngineError) and getattr(exc, "error_code", "") != "grab_failed":
@@ -794,7 +792,9 @@ class Pipeline(Recovering):
                     line=f"holding {item.cls} ({reason.line}) — safe to continue and carry home?",
                 )
                 if self._hold(it, front, ask_reason, False, carry=True) == CARRY:
-                    log.info(f"pipeline: {item.item_id}: user confirmed Carry home after: {reason.line}")
+                    log.info(
+                        f"pipeline: {item.item_id}: user confirmed Carry home after: {reason.line}"
+                    )
                     got = {"executed": True, "carry_after_failure": str(err)}
                     break
                 self._unview()
@@ -805,7 +805,8 @@ class Pipeline(Recovering):
                 return {"ended": "exit", "why": "grab_failed"}
             low_err = str(err).lower()
             ceiling_uncertain = any(
-                k in low_err for k in ("ceiling", "room over", "headroom", "fridge_peering_top", "shelf_above")
+                k in low_err
+                for k in ("ceiling", "room over", "headroom", "fridge_peering_top", "shelf_above")
             )
             body_hit = any(
                 k in low_err
@@ -819,22 +820,19 @@ class Pipeline(Recovering):
                     "body check",
                 )
             )
-            wall_uncertain = (
-                not body_hit
-                and any(
-                    k in low_err
-                    for k in (
-                        "left_wall",
-                        "right_wall",
-                        "left wall",
-                        "right wall",
-                        "back wall",
-                        "fridge_peering_back",
-                        "fridge_peering_door",
-                        "cabinet_left",
-                        "cabinet_right",
-                        "wall",
-                    )
+            wall_uncertain = not body_hit and any(
+                k in low_err
+                for k in (
+                    "left_wall",
+                    "right_wall",
+                    "left wall",
+                    "right wall",
+                    "back wall",
+                    "fridge_peering_back",
+                    "fridge_peering_door",
+                    "cabinet_left",
+                    "cabinet_right",
+                    "wall",
                 )
             )
             risk_shown = False
@@ -890,12 +888,16 @@ class Pipeline(Recovering):
                     if choice in (RETRY, CONTINUE) and ceiling_uncertain and not confirm_ceiling:
                         confirm_ceiling = True
                         choice = RETRY
-                        log.info(f"pipeline: {item.item_id}: user confirmed safe to continue past ceiling check")
+                        log.info(
+                            f"pipeline: {item.item_id}: user confirmed continuing past ceiling"
+                        )
                         break
                     if choice in (RETRY, CONTINUE) and wall_uncertain and not confirm_walls:
                         confirm_walls = True
                         choice = RETRY
-                        log.info(f"pipeline: {item.item_id}: user confirmed safe to continue past wall risk")
+                        log.info(
+                            f"pipeline: {item.item_id}: user confirmed continuing past wall risk"
+                        )
                         break
                     if choice == CONTINUE:
                         choice = RETRY
@@ -931,8 +933,10 @@ class Pipeline(Recovering):
                     if out == GRAB:
                         choice = RETRY
                         break
-                    reason = replace(reason, line=f"the chair drove {db * 100:.0f} cm: Retry, Adjust "
-                                     "or Back out")  # fmt: skip
+                    reason = replace(
+                        reason,
+                        line=f"Drove {db * 100:.0f} cm",
+                    )
             finally:
                 if risk_shown:
                     a._ui("grab_risk", None)
@@ -1056,12 +1060,7 @@ class Pipeline(Recovering):
         # Can & food container strategies signal `closed` via ctx.gripper_closed() only after
         # actually closing on the item (a food container pre-opens to GRIP_OPEN=0.35 > GRIP_HOLDING
         # before view->pre-grasp, so position alone false-positives before any grasp happened).
-        if (
-            closed is not None
-            and not closed
-            and item is not None
-            and sg.route_of(item) != sg.CUP
-        ):
+        if closed is not None and not closed and item is not None and sg.route_of(item) != sg.CUP:
             return False
         try:
             pos = float(self.a._v._arm.gripper_state().position)

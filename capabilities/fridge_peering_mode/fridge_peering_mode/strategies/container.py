@@ -81,7 +81,9 @@ BRIM_CONF = 0.5
 BRIM_CLASS = "grabber"
 LOCAL_BRIM_N_FRAMES = 3
 LOCAL_BRIM_MASK_IOU = 0.80
-LOCAL_BRIM_POINT_AGREE_M = 0.035  # reject single-frame depth dropouts (e.g. +12 cm back-wall flicker)
+LOCAL_BRIM_POINT_AGREE_M = (
+    0.035  # reject single-frame depth dropouts (e.g. +12 cm back-wall flicker)
+)
 LOCAL_BRIM_Z_AGREE_M = 0.020  # Z must agree within 2 cm across the 3 frames
 LOCAL_BRIM_TIMEOUT_S = 10.0
 LOCAL_BRIM_RADIUS_TOL_M = 0.12
@@ -419,9 +421,7 @@ class WristCameraAdapter:
             time.sleep(0.005)
         # Recompute upright quarter-turn per frame so continuous approach watching tracks wrist roll
         R = np.asarray(f.T_S_cam, dtype=float)[:3, :3]
-        self._turns = max(
-            range(4), key=lambda k: -(R @ np.linalg.matrix_power(_QUARTER, k))[2, 1]
-        )
+        self._turns = max(range(4), key=lambda k: -(R @ np.linalg.matrix_power(_QUARTER, k))[2, 1])
         self._frame = f
         self.stamp = f.stamp_ns
         rgb = np.asarray(f.color)
@@ -698,9 +698,9 @@ class LocalBrim:
             if float(np.linalg.norm(t_cam - c_scan)) > APPROACH_WATCH_DIST_M:
                 continue
             try:
-                res = locked_model.predict(
-                    bgr, conf=grasp.CONF, retina_masks=True, verbose=False
-                )[0]
+                res = locked_model.predict(bgr, conf=grasp.CONF, retina_masks=True, verbose=False)[
+                    0
+                ]
             except Exception:  # noqa: BLE001
                 continue
             if res.masks is None or res.boxes is None or len(res.boxes) == 0:
@@ -724,9 +724,9 @@ class LocalBrim:
                 continue
             h_img, w_img = m.shape[:2]
             xyxy = res.boxes.xyxy[best].cpu().numpy()
-            bbox_frac = float(
-                max(0.0, xyxy[2] - xyxy[0]) * max(0.0, xyxy[3] - xyxy[1])
-            ) / max(float(h_img * w_img), 1.0)
+            bbox_frac = float(max(0.0, xyxy[2] - xyxy[0]) * max(0.0, xyxy[3] - xyxy[1])) / max(
+                float(h_img * w_img), 1.0
+            )
             if bbox_frac < APPROACH_BBOX_FRAC:
                 continue
             ov = {
@@ -897,9 +897,7 @@ class LocalBrim:
                 why = f"no TF/intrinsics ({type(exc).__name__})"
                 rejected[why] = rejected.get(why, 0) + 1
                 continue
-            res = locked_model.predict(
-                bgr, conf=BRIM_CONF, retina_masks=True, verbose=False
-            )[0]
+            res = locked_model.predict(bgr, conf=BRIM_CONF, retina_masks=True, verbose=False)[0]
             if res.masks is None or res.boxes is None or len(res.boxes) == 0:
                 rejected["no brim mask"] = rejected.get("no brim mask", 0) + 1
                 continue
@@ -907,7 +905,9 @@ class LocalBrim:
             names = getattr(res, "names", None) or {}
             idx = [i for i, c in enumerate(classes) if names.get(int(c)) == BRIM_CLASS]
             if not idx:
-                rejected[f"no {BRIM_CLASS!r} class"] = rejected.get(f"no {BRIM_CLASS!r} class", 0) + 1
+                rejected[f"no {BRIM_CLASS!r} class"] = (
+                    rejected.get(f"no {BRIM_CLASS!r} class", 0) + 1
+                )
                 continue
             best = max(idx, key=lambda i: float(res.boxes.conf[i]))
             conf = float(res.boxes.conf[best])
@@ -998,7 +998,9 @@ class LocalBrim:
                 "attempts": attempts,
                 "iou_min": round(iou_min, 3),
                 "conf": round(min(s["conf"] for s in streak), 3),
-                "mean_depth_m": round(float(np.mean([s["info"]["mean_depth_m"] for s in streak])), 4),
+                "mean_depth_m": round(
+                    float(np.mean([s["info"]["mean_depth_m"] for s in streak])), 4
+                ),
                 "frames_spread_m": round(frames_spread, 4),
                 "spread_m": round(max(s["info"]["spread_m"] for s in streak), 4),
                 "valid_depth_px": streak[-1]["info"]["valid_depth_px"],
@@ -1142,9 +1144,7 @@ class ContainerStrategy:
     @property
     def settle(self) -> bool:
         """Skip stationary settle when continuous approach YOLO latched an unclipped brim."""
-        return not (
-            isinstance(self.detector, LocalBrim) and self.detector.has_approach_brim()
-        )
+        return not (isinstance(self.detector, LocalBrim) and self.detector.has_approach_brim())
 
     def stop_watch(self) -> None:
         if isinstance(self.detector, LocalBrim):
@@ -1424,7 +1424,7 @@ class ContainerStrategy:
 
     def _predict_stream_segment(self, urdf_xml, q_start, p0, R0, p1, R1, n_steps: int = 12):
         """Predict joint path along linear tool motion (p0, R0) -> (p1, R1) in arm_mount via
-        local damped-least-squares IK so MoveGuard checks body/forearm clearance before streaming."""
+        local damped-least-squares IK so MoveGuard checks body clearance before streaming."""
         from scipy.spatial.transform import Rotation
 
         from .. import pre_grasp as pg
@@ -1467,13 +1467,13 @@ class ContainerStrategy:
         brim_radius: float = BRIM_RADIUS_M,
     ) -> dict:
         """Simple, flip-free brim grasp from the pre-look photo pose (Alex 12-10):
-          1. Search approach angles (0, ±10, ±20, ±30 deg around the fridge normal) around the
-             circular brim for IK feasibility, wrist singularity avoidance (|J6| >= 10 deg),
-             fridge side-wall clearance, and MoveGuard body/forearm clearance.
-          2. Drive gripper to 40% closed (~5.1 cm jaw gap).
-          3. Stream straight down/laterally from the photo pose to p_level (exact brim height).
-          4. Stream a straight horizontal line velocity IN to p_grasp.
-          5. Close gripper, verify hold (held()), lift straight up `lift` m, then retreat."""
+        1. Search approach angles (0, ±10, ±20, ±30 deg around the fridge normal) around the
+           circular brim for IK feasibility, wrist singularity avoidance (|J6| >= 10 deg),
+           fridge side-wall clearance, and MoveGuard body/forearm clearance.
+        2. Drive gripper to 40% closed (~5.1 cm jaw gap).
+        3. Stream straight down/laterally from the photo pose to p_level (exact brim height).
+        4. Stream a straight horizontal line velocity IN to p_grasp.
+        5. Close gripper, verify hold (held()), lift straight up `lift` m, then retreat."""
         from scipy.spatial.transform import Rotation
 
         from ..move_guard import MoveRefused
@@ -1534,10 +1534,14 @@ class ContainerStrategy:
             len_level = float(np.linalg.norm(p_level - p_now))
             len_push = float(np.linalg.norm(p_grasp - p_level))
             if len_level > max_seg:
-                rejects.append(f"{dyaw:+.0f}°: level {len_level * 100:.0f} cm > {max_seg * 100:.0f} cm")
+                rejects.append(
+                    f"{dyaw:+.0f}°: level {len_level * 100:.0f} cm > {max_seg * 100:.0f} cm"
+                )
                 continue
             if len_push > max_seg:
-                rejects.append(f"{dyaw:+.0f}°: push {len_push * 100:.0f} cm > {max_seg * 100:.0f} cm")
+                rejects.append(
+                    f"{dyaw:+.0f}°: push {len_push * 100:.0f} cm > {max_seg * 100:.0f} cm"
+                )
                 continue
             wall_m = sg._fridge_wall_clearance(front, cfg, p_level, p_grasp, half_w=0.040)
             if wall_m < -0.12:
@@ -1605,7 +1609,8 @@ class ContainerStrategy:
 
         if not cands:
             raise sg.GrabRefused(
-                f"no clear brim approach in 0/±10/±20/±30° ({'; '.join(rejects[:4])}): Adjust closer"
+                f"no clear brim approach in 0/±10/±20/±30° ({'; '.join(rejects[:4])}): "
+                "Adjust closer"
             )
 
         def _rank(c):
@@ -1629,8 +1634,7 @@ class ContainerStrategy:
             f"{best['j6_deg']:.1f}°, clear {min(best['clear_m'], 0.99) * 100:.1f} cm{rej_note}): "
             f"down {len_level * 100:.1f} cm to brim level {np.round(p_level, 3).tolist()}, "
             f"straight in {len_push * 100:.1f} cm to {np.round(p_grasp, 3).tolist()}, "
-            f"raise {lift * 100:.1f} cm"
-            + ("" if execute else " -- planned only")
+            f"raise {lift * 100:.1f} cm" + ("" if execute else " -- planned only")
         )
         show_target = getattr(ctx, "target", None)
         if show_target is not None:
@@ -1650,7 +1654,7 @@ class ContainerStrategy:
         if not execute:
             return out
 
-        # Grant MoveGuard stream permits on the winning candidate (cache hit from measure(remember=True))
+        # Grant MoveGuard stream permits on the winning candidate (cache hit from measure)
         if body is not None:
             try:
                 if do_level:

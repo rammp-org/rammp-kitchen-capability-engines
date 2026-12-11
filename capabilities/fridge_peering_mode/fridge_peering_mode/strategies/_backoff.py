@@ -40,7 +40,7 @@ def _critical_exceptions() -> tuple[type[BaseException], ...]:
 
 
 def mask_clipped(mask, margin_px: int = MASK_EDGE_PX) -> list[str]:
-    """Return image borders touched by a 2D mask within `margin_px` (empty list if cleanly inside)."""
+    """Return image borders touched by a 2D mask within `margin_px` (empty if cleanly inside)."""
     if mask is None:
         return []
     m = np.asarray(mask, dtype=bool)

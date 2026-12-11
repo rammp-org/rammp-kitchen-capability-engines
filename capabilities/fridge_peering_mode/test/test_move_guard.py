@@ -550,7 +550,7 @@ def _session_with_tied_lookats(fake_body, monkeypatch, ride_b, window=(0.0, 0.22
     a.guard = types.SimpleNamespace(forearm_goal_m=0.045)
     a._target = lambda item: (np.array([0.9, 0.0, 0.4]), None)
     a._window = lambda item, fwd, room, above: (window[0], window[1], "")
-    a._with_grab_start = lambda item, fwd, above: (lambda c: c)
+    a._with_grab_start = lambda item, fwd, above: lambda c: c
     item = Item("food_container_1", "food container", 0.9, (0.9, 0.0, 0.4), (0.1, 0.15, 0.08),
                 0.2, 0.0, 0.0, -0.04, (0, 0, 1, 1), 0)  # fmt: skip
     return a, v, c6, item, executed, rides

@@ -109,8 +109,8 @@ params:
   front_interior_prompt: "refrigerator interior"
   front_door_face_ahead_m: 0.0505
   front_check_plane_ahead_m: 0.055
-  front_check_frames: 15
-  front_check_yaw_deg: 5.0
+  front_check_frames: 3
+  front_check_yaw_deg: 25.0
   front_max_disagreement_m: 0.15
   front_max_lateral_disagreement_m: 0.15
   front_live_confirm: true

@@ -605,7 +605,7 @@ class BoxTapIo(TapIo):
 def test_rescan_button_rescans_and_updates_items():
     views = FakeViews(items=[CUP])
     scans = [[CUP], [CUP, FOOD1]]
-    views.scan = lambda: (views.calls.append(("scan",)) or scans.pop(0))
+    views.scan = lambda: views.calls.append(("scan",)) or scans.pop(0)
     io = FakeIo(buttons=[(0.5, sv.RESCAN), (2.0, sv.GRAB)])
     out, views, _ = run(views=views, io=io)
     assert len([c for c in views.calls if c[0] == "scan"]) == 2

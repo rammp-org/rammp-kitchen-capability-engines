@@ -253,9 +253,17 @@ class FridgeModelLayer:
                 return
             overlay = canvas.img.copy()
             cv2.polylines(
-                overlay, segs, False, canvas.c(color_rgb), max(1, canvas.px(width_px)), cv2.LINE_AA, shift
+                overlay,
+                segs,
+                False,
+                canvas.c(color_rgb),
+                max(1, canvas.px(width_px)),
+                cv2.LINE_AA,
+                shift,
             )
-            cv2.addWeighted(overlay, float(alpha), canvas.img, 1.0 - float(alpha), 0.0, dst=canvas.img)
+            cv2.addWeighted(
+                overlay, float(alpha), canvas.img, 1.0 - float(alpha), 0.0, dst=canvas.img
+            )
 
         if self.wall_runs:
             draw_runs(self.wall_runs, style.ROLE_PROGRESS, 2 if self.prominent else 1.5, w_alpha)
@@ -273,13 +281,18 @@ class FridgeModelLayer:
                 rx0 = max(ax0 + 4, min(ax1 - tw - 2 * pad_x - 4, x - tw // 2 - pad_x))
                 ry0 = max(ay0 + 4, min(ay1 - th - 2 * pad_y - 4, y - th - 2 * pad_y - canvas.px(4)))
                 canvas.round_rect(
-                    rx0, ry0, rx0 + tw + 2 * pad_x, ry0 + th + 2 * pad_y, canvas.px(4), style.ROLE_SURFACE
+                    rx0,
+                    ry0,
+                    rx0 + tw + 2 * pad_x,
+                    ry0 + th + 2 * pad_y,
+                    canvas.px(4),
+                    style.ROLE_SURFACE,
                 )
                 canvas.text(label, rx0 + pad_x, ry0 + pad_y, fs, style.ROLE_SELECTED)
 
 
 def fridge_model_layer(front, cfg, T_cam_S, K, prominent: bool = False) -> FridgeModelLayer | None:
-    """Project the fridge's modelled opening, walls, back, and inner ceiling plane onto the image."""
+    """Project the fridge's modelled opening, walls, back, and inner ceiling onto the image."""
     if front is None or T_cam_S is None or K is None:
         return None
     from .obstacles import front_axes
@@ -409,7 +422,12 @@ class GripperRiskLayer:
                     rx0 = max(ax0 + 6, min(ax1 - tw - 2 * px - 6, cx - tw // 2 - px))
                     ry0 = max(ay0 + 6, min(ay1 - th - 2 * py - 6, cy - th - 2 * py - canvas.px(16)))
                     canvas.round_rect(
-                        rx0, ry0, rx0 + tw + 2 * px, ry0 + th + 2 * py, canvas.px(6), style.ROLE_SURFACE
+                        rx0,
+                        ry0,
+                        rx0 + tw + 2 * px,
+                        ry0 + th + 2 * py,
+                        canvas.px(6),
+                        style.ROLE_SURFACE,
                     )
                     canvas.text(self.label, rx0 + px, ry0 + py, fs, _RISK_RED_RGB)
 
@@ -742,8 +760,12 @@ class SegMaskLayer:
             return
         overlay = canvas.img.copy()
         cv2.fillPoly(overlay, polys, canvas.c(fill_rgb))
-        cv2.addWeighted(overlay, float(self.alpha), canvas.img, 1.0 - float(self.alpha), 0.0, dst=canvas.img)
-        cv2.polylines(canvas.img, polys, True, canvas.c(edge_rgb), max(2, canvas.px(2.5)), cv2.LINE_AA)
+        cv2.addWeighted(
+            overlay, float(self.alpha), canvas.img, 1.0 - float(self.alpha), 0.0, dst=canvas.img
+        )
+        cv2.polylines(
+            canvas.img, polys, True, canvas.c(edge_rgb), max(2, canvas.px(2.5)), cv2.LINE_AA
+        )
         if self.label:
             pts = np.vstack(all_pts)
             x0, y0 = int(pts[:, 0].min()), int(pts[:, 1].min())
@@ -757,7 +779,12 @@ class SegMaskLayer:
             rx0 = max(ax0 + 4, min(ax1 - tw - 2 * pad_x - 4, cx - tw // 2 - pad_x))
             ry0 = max(ay0 + 4, min(ay1 - th - 2 * pad_y - 4, y0 - th - 2 * pad_y - canvas.px(6)))
             canvas.round_rect(
-                rx0, ry0, rx0 + tw + 2 * pad_x, ry0 + th + 2 * pad_y, canvas.px(6), style.ROLE_SURFACE
+                rx0,
+                ry0,
+                rx0 + tw + 2 * pad_x,
+                ry0 + th + 2 * pad_y,
+                canvas.px(6),
+                style.ROLE_SURFACE,
             )
             canvas.text(text, rx0 + pad_x, ry0 + pad_y, fs, edge_rgb)
 
@@ -795,14 +822,20 @@ class GraspTargetLayer:
         if not layout.in_image((tx, ty)):
             return
         dark = canvas.c(style.DARK_TEXT)
-        ink = canvas.c((255, 50, 120))  # bright magenta-red: high contrast on white fridge & blue brim
+        ink = canvas.c(
+            (255, 50, 120)
+        )  # bright magenta-red: high contrast on white fridge & blue brim
         c = (int(round(tx)), int(round(ty)))
         if self.start is not None:
             sx, sy = layout.to_frame(self.start)
             if layout.in_image((sx, sy)):
                 s = (int(round(sx)), int(round(sy)))
-                cv2.arrowedLine(canvas.img, s, c, dark, max(3, canvas.px(5)), cv2.LINE_AA, tipLength=0.14)
-                cv2.arrowedLine(canvas.img, s, c, ink, max(2, canvas.px(2.5)), cv2.LINE_AA, tipLength=0.14)
+                cv2.arrowedLine(
+                    canvas.img, s, c, dark, max(3, canvas.px(5)), cv2.LINE_AA, tipLength=0.14
+                )
+                cv2.arrowedLine(
+                    canvas.img, s, c, ink, max(2, canvas.px(2.5)), cv2.LINE_AA, tipLength=0.14
+                )
         r = max(10, canvas.px(16))
         arm = max(16, canvas.px(26))
         t_out = max(3, canvas.px(5))
@@ -828,7 +861,12 @@ class GraspTargetLayer:
             rx0 = max(ax0 + 4, min(ax1 - tw - 2 * pad_x - 4, c[0] + r + canvas.px(8)))
             ry0 = max(ay0 + 4, min(ay1 - th - 2 * pad_y - 4, c[1] - (th + 2 * pad_y) // 2))
             canvas.round_rect(
-                rx0, ry0, rx0 + tw + 2 * pad_x, ry0 + th + 2 * pad_y, canvas.px(6), style.ROLE_SURFACE
+                rx0,
+                ry0,
+                rx0 + tw + 2 * pad_x,
+                ry0 + th + 2 * pad_y,
+                canvas.px(6),
+                style.ROLE_SURFACE,
             )
             canvas.text(self.label, rx0 + pad_x, ry0 + pad_y, fs, (255, 80, 145))
 

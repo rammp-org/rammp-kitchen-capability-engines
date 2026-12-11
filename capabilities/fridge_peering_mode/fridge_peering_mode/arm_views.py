@@ -1122,7 +1122,7 @@ class _ArmMoves:
         incrementally, prioritizing +left and +up within each shifted tier (the directions that
         immediately clear the armrest/forearm on gen_1_5) and yielding on the FIRST roomy local IK
         goal without spending ~7 s ranking all 12 remaining candidates in PyBullet. Non-roomy
-        local goals and cuRobo free IK (`curobo_ik=True`) run only if no roomy local goal succeeds."""
+        local goals and cuRobo free IK (`curobo_ik=True`) run only if no roomy local goal wins."""
         seeds = (("home", self.home_joints), ("the known look-at", self.lookat_seed))
         p0 = np.asarray(poses_k[0][1], dtype=float) if poses_k else None
 

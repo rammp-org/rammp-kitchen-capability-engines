@@ -220,7 +220,7 @@ def test_move_guard_does_not_fast_accept_relaxed_sphere_forearm():
 
     class _FakeSph:
         def check_path(self, q, person_m, seat_m, forearm=(), forearm_goal_m=0.045):
-            # Inflated spheres saw d0 < 4.5 cm so forearm_need relaxed to 2.8 cm and returned ok=True
+            # Inflated spheres saw d0 < 4.5 cm so forearm_need relaxed to 2.8 cm and returned ok
             return types.SimpleNamespace(
                 ok=True,
                 person_m=0.20,
@@ -245,6 +245,7 @@ def test_move_guard_does_not_fast_accept_relaxed_sphere_forearm():
     mg._sim = object()
     orig = body_layers.check_path
     try:
+
         def _fake_pb(q, sim, person_m, seat_m, forearm=(), forearm_goal_m=0.045, checkpoint=None):
             called_pybullet.append(True)
             return types.SimpleNamespace(
@@ -269,9 +270,8 @@ def test_move_guard_does_not_fast_accept_relaxed_sphere_forearm():
 
 
 def test_container_direct_stream_drops_to_brim_level_then_streams_straight_in():
-    from scipy.spatial.transform import Rotation
-
     from fridge_peering_mode.strategies import container as ct
+    from scipy.spatial.transform import Rotation
 
     events = []
     p_cur = [np.array([0.78, -0.22, 0.42])]  # photo pose: 10 cm above brim, ~24 cm back
@@ -312,7 +312,12 @@ def test_container_direct_stream_drops_to_brim_level_then_streams_straight_in():
         GRIP_FORCE=0.5,
         GRIP_SPEED=1.0,
         HYBRID_RAISE_STOP_FORCE_N=20.0,
-        grasp_targets=lambda pt, yaw: (p_grasp - [0.08, 0, 0], p_grasp, p_grasp + [0, 0, 0.02], R_grasp),
+        grasp_targets=lambda pt, yaw: (
+            p_grasp - [0.08, 0, 0],
+            p_grasp,
+            p_grasp + [0, 0, 0.02],
+            R_grasp,
+        ),
     )
     fake_stream = types.SimpleNamespace(
         Abort=RuntimeError,
@@ -377,9 +382,8 @@ def test_container_direct_stream_drops_to_brim_level_then_streams_straight_in():
 
 
 def test_can_direct_stream_stays_clear_of_cup_then_streams_straight_in():
-    from scipy.spatial.transform import Rotation
-
     from fridge_peering_mode import shelf_grab as sg
+    from scipy.spatial.transform import Rotation
 
     events = []
     p_cur = [np.array([0.74, 0.10, 0.50])]  # photo pose: 6 cm above cup, 17 cm back from p_grasp
@@ -421,7 +425,12 @@ def test_can_direct_stream_stays_clear_of_cup_then_streams_straight_in():
         GRIP_FORCE=0.5,
         GRIP_SPEED=1.0,
         HYBRID_RAISE_STOP_FORCE_N=20.0,
-        can_targets=lambda c, yaw: (p_grasp - [0.08, 0, 0], p_grasp, p_grasp + [0, 0, 0.01], R_grasp),
+        can_targets=lambda c, yaw: (
+            p_grasp - [0.08, 0, 0],
+            p_grasp,
+            p_grasp + [0, 0, 0.01],
+            R_grasp,
+        ),
     )
     fake_stream = types.SimpleNamespace(
         Abort=RuntimeError,
@@ -597,9 +606,8 @@ def test_direct_can_stream_picks_angled_yaw_to_avoid_wrist_singularity_and_wall(
     import math
     import types
 
-    from scipy.spatial.transform import Rotation
-
     from fridge_peering_mode import shelf_grab as sg
+    from scipy.spatial.transform import Rotation
 
     # Fridge front along +x, origin at (0.85, 0.15, 0.35), inner walls at y = 0.15 ± 0.184
     front = {
@@ -710,12 +718,11 @@ def test_direct_can_stream_picks_angled_yaw_to_avoid_wrist_singularity_and_wall(
 
 
 def test_direct_can_stream_closes_can_at_35pct_and_zero_force():
-    """Aluminum cans close to 0.35 (35% closed) with force=0.0, speed=0.2 so they are not crushed."""
+    """Aluminum cans close to 0.35 (35% closed) with force=0.0, speed=0.2 so they don't crush."""
     import types
 
-    from scipy.spatial.transform import Rotation
-
     from fridge_peering_mode import shelf_grab as sg
+    from scipy.spatial.transform import Rotation
 
     grips = []
     p_cur = [np.array([0.70, 0.0, 0.45])]
@@ -747,7 +754,12 @@ def test_direct_can_stream_closes_can_at_35pct_and_zero_force():
         GRIP_FORCE=0.5,
         GRIP_SPEED=1.0,
         HYBRID_RAISE_STOP_FORCE_N=20.0,
-        can_targets=lambda c, yaw: (p_grasp - [0.08, 0, 0], p_grasp, p_grasp + [0, 0, 0.01], R_grasp),
+        can_targets=lambda c, yaw: (
+            p_grasp - [0.08, 0, 0],
+            p_grasp,
+            p_grasp + [0, 0, 0.01],
+            R_grasp,
+        ),
     )
     fake_stream = types.SimpleNamespace(
         Abort=RuntimeError,
@@ -798,7 +810,7 @@ def test_lookat_attempts_exits_early_on_first_roomy_5cm_candidate():
     ]
     pts = [p0] + [p0 + 0.05 * d for d in dirs] + [p0 + 0.10 * d for d in dirs]
     poses_k = [(k, p, np.eye(4)) for k, p in enumerate(pts)]
-    for k, p, T in poses_k:
+    for _, p, T in poses_k:
         T[:3, 3] = p
 
     evaluated = []

@@ -340,9 +340,7 @@ class CanStrategy:
             - CAN_LOOK_BACK_M * a_h
             - np.array([0.0, 0.0, CAN_LOOK_DOWN_M], dtype=float)
         )
-        R_pitch = Rotation.from_rotvec(
-            math.radians(CAN_LOOK_PITCH_DOWN_DEG) * R[:, 0]
-        ).as_matrix()
+        R_pitch = Rotation.from_rotvec(math.radians(CAN_LOOK_PITCH_DOWN_DEG) * R[:, 0]).as_matrix()
         return pose(p_look, R_pitch @ R)
 
     def warm(self, item, front, cfg, env=None) -> None:
@@ -489,9 +487,7 @@ class CanStrategy:
                     clipped=bool(edges),
                     hold_s=6.0,
                 )
-            _save_bgr_overlay(
-                bgr, overlays, item, log, f"yoloe_step{step}", debug_dir=debug_dir
-            )
+            _save_bgr_overlay(bgr, overlays, item, log, f"yoloe_step{step}", debug_dir=debug_dir)
             if edges and self.execute and step < BACKOFF_MAX_STEPS:
                 log(
                     f"grab: can YOLOE mask clipped ({', '.join(edges)}, {ms:.0f} ms) -- backing EE "
@@ -591,9 +587,7 @@ class CanStrategy:
                         matched_det = (mid, box)
                         break
 
-            _save_can_closeup(
-                wrist, seg, front, item, matched_it, log, step, debug_dir=debug_dir
-            )
+            _save_can_closeup(wrist, seg, front, item, matched_it, log, step, debug_dir=debug_dir)
 
             sam_mask = labels == int(matched_det[0]) if matched_det is not None else None
             clipped = mask_clipped(sam_mask) if sam_mask is not None else ["not_seen"]

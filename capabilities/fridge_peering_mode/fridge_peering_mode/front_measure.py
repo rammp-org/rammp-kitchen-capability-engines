@@ -90,6 +90,13 @@ BODY_NEAR_M = (-0.02, 0.03)  # the body's front face: points this near the front
 RIM_SEEK_PX = 6  # the opening's rim is seen in a row if the face is this near its outline (px)
 Z_RANGE = (0.15, 4.0)  # usable depth, m
 FRAME_REACH_M = 0.12  # the depth plane's ROI: SAM 3's fridge grown by this (the face frame)
+CABINET_REACH_M = 0.45  # wider ROI capturing the flat cabinet face parallel to the fridge front
+CABINET_DOOR_CLEAR_M = 0.14  # extra exclusion around open door so it never hijacks cabinet yaw
+CABINET_STRIDE = 4  # stride for fast cabinet plane fit (~4x faster than stride 2, >1k pts)
+CABINET_BAND_M = (-0.30, 0.22)  # depth window around sam.offset along n (supports +-25 deg yaw)
+CABINET_MIN_INLIERS = 50  # minimum stride-4 points (~800 full-res px) to trust cabinet yaw
+CABINET_MIN_WIDTH_M = 0.14  # flat cabinet face must span at least 14 cm horizontally
+CABINET_MAX_RMS_M = 0.015  # 1.5 cm max RMS residual to trust cabinet plane yaw
 PLANE_STRIDE = 2  # px
 # a face-frame plane: tall, but maybe only one stile wide (chair, 12-08: the hinge side's stile is
 # behind the open door and the door is out of the ROI; the far stile alone is 7 cm wide)
@@ -403,6 +410,7 @@ class SamFront:
     door: np.ndarray = field(repr=False)  # the door's pixels (grown): never its face
     edges: Edges | None = None  # the edges `lateral` is the middle of
     checks: tuple = ()  # (name, centre) lateral centres measured another way (lateral_check)
+    interior: np.ndarray | None = field(default=None, repr=False)  # open interior pixels
 
 
 def _from_edges(edges: Edges, width, side):
@@ -498,6 +506,7 @@ def sam_front(labels, dets, depth_m, K, T_S_cam, axes, face_ahead, width) -> tup
         door=gone,
         edges=edges,
         checks=checks,
+        interior=reg.interior,
     ), ""
 
 
@@ -522,14 +531,14 @@ def lateral_check(lateral, checks, max_gap):
 # ------------------------------------------------------------------ the depth plane
 
 
-def face_plane(P, N, cam_S, n, yaw_deg, up):
+def face_plane(P, N, cam_S, n, yaw_deg, up, min_points: int = MIN_POINTS):
     """The nearest qualifying level plane facing the camera (module docstring), or None: (m, d)
     with m its level unit normal (within yaw_deg of n, INTO the scene) and m . p = d on it. P, N:
     (k, 3) points and normals in S."""
     ok = np.isfinite(P).all(1) & np.isfinite(N).all(1)
     ok[ok] &= np.abs(N[ok] @ up) < LEVEL_MAX_NZ
     P = P[ok]
-    if len(P) < MIN_POINTS:
+    if len(P) < min_points:
         return None
     a = np.cross(up, n)
     Q = np.stack([P @ n, P @ a], 1)  # level coordinates
@@ -588,6 +597,139 @@ def plane_roi(sam: SamFront, depth_m, K, reach_m=FRAME_REACH_M):
     z = z[np.isfinite(z) & (z > 0)]
     r = int(round(float(K[0][0]) * reach_m / float(np.median(z)))) if len(z) else 0
     return _grow(sam.roi, r) & ~_grow(sam.door, r)
+
+
+def cabinet_plane_roi(sam: SamFront, depth_m, K, reach_m=CABINET_REACH_M):
+    """ROI for the flat cabinet face parallel to the fridge front: grows SAM 3's fridge by
+    `reach_m` (45 cm) to capture the adjacent cabinet surround/counter front, while excluding the
+    open door (grown by CABINET_DOOR_CLEAR_M) and, when open, the recessed fridge interior so
+    neither the angled door nor shelves/back-wall bias the front plane yaw."""
+    z = np.asarray(depth_m, dtype=float)[sam.roi]
+    z = z[np.isfinite(z) & (z > 0)]
+    if not len(z):
+        return sam.roi.copy()
+    z_med = float(np.median(z))
+    fx = float(K[0][0])
+    r_cab = int(round(fx * float(reach_m) / z_med))
+    r_door = max(DOOR_DILATE_PX + 4, int(round(fx * CABINET_DOOR_CLEAR_M / z_med)))
+    roi = _grow(sam.roi, r_cab) & ~_grow(sam.door, r_door)
+    if not sam.closed and sam.interior is not None and sam.interior.any():
+        roi = roi & ~_grow(sam.interior, 4)
+    return roi
+
+
+def _refine_plane_pca(P_on, n, a, up):
+    """Refine a horizontal plane normal (m, d) from inlier 3D points `P_on` using 2D PCA in the
+    horizontal (n, a) plane. Returns (m, d, rms_m, wide_m, tall_m)."""
+    Q = np.stack([P_on @ n, P_on @ a], 1)
+    q_mean = Q.mean(axis=0)
+    Qc = Q - q_mean
+    _, _, vt = np.linalg.svd(Qc, full_matrices=False)
+    # Minor eigenvector (row 1) is the horizontal plane normal; orient into the scene (m2[0] > 0).
+    m2 = vt[-1].copy()
+    if m2[0] < 0.0:
+        m2 = -m2
+    m = m2[0] * n + m2[1] * a
+    m = m / float(np.linalg.norm(m))
+    proj = P_on @ m
+    d = float(np.median(proj))
+    rms = float(np.sqrt(np.mean((proj - d) ** 2)))
+    lat = Q @ np.array([-m2[1], m2[0]])
+    wide = float(np.ptp(np.percentile(lat, [3, 97])))
+    tall = float(np.ptp(np.percentile(P_on @ up, [3, 97])))
+    return m, d, rms, wide, tall
+
+
+def cabinet_plane(
+    depth_m,
+    K,
+    T_S_cam,
+    roi,
+    axes,
+    yaw_deg,
+    sam_offset: float | None = None,
+    stride: int = CABINET_STRIDE,
+):
+    """Fast PCA-refined fit of the flat cabinet face parallel to the fridge front inside `roi`.
+    Returns ((m, d), quality_dict, '') on success, or (None, None, why)."""
+    n, a, up = axes
+    Pc = lift_camera(depth_m, K, stride)
+    P, N = to_S(Pc, T_S_cam), to_S(grid_normals(Pc), T_S_cam, point=False)
+    rows, cols = P.shape[:2]
+    roi_s = np.asarray(roi, bool)[::stride, ::stride][:rows, :cols]
+    Ps, Ns = P[roi_s], N[roi_s]
+    if sam_offset is not None and len(Ps):
+        with np.errstate(invalid="ignore"):
+            ds = Ps @ n - float(sam_offset)
+            keep = np.isfinite(ds) & (ds >= CABINET_BAND_M[0]) & (ds <= CABINET_BAND_M[1])
+        Ps, Ns = Ps[keep], Ns[keep]
+    # Scale MIN_POINTS proportionally when using a coarser stride than PLANE_STRIDE.
+    ok = np.isfinite(Ps).all(1) & np.isfinite(Ns).all(1)
+    ok[ok] &= np.abs(Ns[ok] @ up) < LEVEL_MAX_NZ
+    if int(ok.sum()) < CABINET_MIN_INLIERS:
+        return None, None, "too few vertical cabinet points"
+    plane = face_plane(
+        Ps,
+        Ns,
+        np.asarray(T_S_cam, dtype=float)[:3, 3],
+        n,
+        yaw_deg,
+        up,
+        min_points=CABINET_MIN_INLIERS,
+    )
+    if plane is None:
+        return None, None, "no cabinet plane facing the robot"
+    m0, d0 = plane
+    P_ok = Ps[ok]
+    on = np.abs(P_ok @ m0 - d0) < PLANE_BAND_M
+    if int(on.sum()) < CABINET_MIN_INLIERS:
+        return None, None, f"only {int(on.sum())} cabinet plane inliers"
+    m, d, rms, wide, tall = _refine_plane_pca(P_ok[on], n, a, up)
+    refined = (m, d)
+    why = turned(refined, axes, yaw_deg)
+    if why:
+        return None, None, why
+    yaw = float(np.degrees(np.arctan2(m @ a, m @ n)))
+    qual = {
+        "inliers": int(on.sum()),
+        "wide_m": round(wide, 3),
+        "tall_m": round(tall, 3),
+        "rms_mm": round(rms * 1000.0, 1),
+        "yaw_deg": round(yaw, 2),
+        "trusted": (
+            int(on.sum()) >= CABINET_MIN_INLIERS
+            and wide >= CABINET_MIN_WIDTH_M
+            and tall >= PLANE_MIN_HEIGHT_M
+            and rms <= CABINET_MAX_RMS_M
+        ),
+    }
+    return refined, qual, ""
+
+
+def cabinet_axes(fits_with_qual, axes, frames: int):
+    """If enough frames found a trusted flat cabinet face, return `(axes_cab, info_dict)` aligned
+    to the median cabinet normal; otherwise `(axes, info_dict)` unchanged."""
+    trusted = [(p, q) for p, q in fits_with_qual if p is not None and q and q.get("trusted")]
+    need = max(1, int(np.ceil(MIN_CHECK_FRAC * max(1, frames))))
+    if len(trusted) < need:
+        return axes, {"cabinet_aligned": False, "cabinet_trusted": f"{len(trusted)}/{frames}"}
+    ms = np.array([p[0] for p, _ in trusted], dtype=float)
+    m_med = np.median(ms, axis=0)
+    norm = float(np.linalg.norm(m_med))
+    if norm < 1e-6:
+        return axes, {"cabinet_aligned": False, "cabinet_trusted": f"{len(trusted)}/{frames}"}
+    n_cab = m_med / norm
+    axes_cab = robot_axes(n_cab, axes[2])
+    yaw_med = float(np.degrees(np.arctan2(axes_cab[0] @ axes[1], axes_cab[0] @ axes[0])))
+    rms_med = float(np.median([q["rms_mm"] for _, q in trusted]))
+    wide_med = float(np.median([q["wide_m"] for _, q in trusted]))
+    return axes_cab, {
+        "cabinet_aligned": True,
+        "cabinet_trusted": f"{len(trusted)}/{frames}",
+        "cabinet_yaw_deg": round(yaw_med, 2),
+        "cabinet_rms_mm": round(rms_med, 1),
+        "cabinet_wide_m": round(wide_med, 3),
+    }
 
 
 def depth_plane(depth_m, K, T_S_cam, roi, axes, yaw_deg):
@@ -863,16 +1005,40 @@ class FrontMeasure:
         }
         if lateral is None:
             raise MeasureError(lat_why, report)
-        roi = plane_roi(sam, depth, K)
-        fits = [self._plane(m, info, roi, axes) for m in frames]
+        # Fit the flat cabinet surround parallel to the fridge front (fast stride-4 PCA fit across
+        # front_check_frames) so an angled chair approach still produces a square, uncrooked model.
+        cab_roi = cabinet_plane_roi(sam, depth, K)
+        cab_fits = [
+            self._cabinet_plane(m, info, cab_roi, axes, sam_offset=sam.offset) for m in frames
+        ]
+        axes_use, cab_info = cabinet_axes(cab_fits, axes, len(frames))
+        fits = [p for p, _ in cab_fits]
+        if cab_info.get("cabinet_aligned"):
+            sam_cab, _ = sam_front(labels, objs, depth, K, T, axes_use, self.face_ahead, self.width)
+            if sam_cab is not None and sam_cab.lateral is not None:
+                sam = sam_cab
+                lateral = sam.lateral
+                lat_why, lat_gap = lateral_check(lateral, sam.checks, self.max_lateral_gap)
+                report.update(
+                    {
+                        "sam3_m": round(sam.offset, 4),
+                        "lateral_m": round(lateral, 4),
+                        "lateral_checks_m": {k: round(c, 4) for k, c in sam.checks},
+                        "lateral_gap_mm": None if lat_gap is None else round(lat_gap * 1000.0, 1),
+                        "edges_m": None
+                        if sam.edges is None or sam.edges.left is None
+                        else [round(sam.edges.left, 4), round(sam.edges.right, 4)],
+                    }
+                )
         checks = [
-            None if p is None else plane_offset(p, axes, lateral, sam.height) + self.plane_ahead
+            None if p is None else plane_offset(p, axes_use, lateral, sam.height) + self.plane_ahead
             for p in fits
         ]
         yaws = [float(np.degrees(np.arctan2(p[0] @ axes[1], p[0] @ axes[0]))) for p in fits if p]
         med, why = cross_check(sam.offset, checks, len(frames), self.max_gap)
         report.update(
             {
+                **cab_info,
                 "depth_check_m": None if med is None else round(med, 4),
                 "gap_mm": None if med is None else round(abs(med - sam.offset) * 1000.0, 1),
                 "check_frames": f"{sum(c is not None for c in checks)}/{len(frames)}",
@@ -889,8 +1055,23 @@ class FrontMeasure:
             report["warnings"] = warn
         if why and med is not None and not moving:
             raise MeasureError(why, report)
-        front = front_dict(sam.offset, lateral, sam.height, axes, self.width, self.tall, self.depth)
+        front = front_dict(
+            sam.offset, lateral, sam.height, axes_use, self.width, self.tall, self.depth
+        )
         return front, report
+
+    def _cabinet_plane(self, msg, info, roi, axes, sam_offset=None):
+        try:
+            T = self._pose(msg.header.frame_id, msg.header.stamp)
+        except MeasureError:
+            return None, None
+        depth = itm.depth_metres(msg)
+        if depth.shape != roi.shape:
+            return None, None
+        plane, qual, _ = cabinet_plane(
+            depth, self._K(info, msg), T, roi, axes, self.yaw_deg, sam_offset=sam_offset
+        )
+        return plane, qual
 
     def _plane(self, msg, info, roi, axes):
         try:

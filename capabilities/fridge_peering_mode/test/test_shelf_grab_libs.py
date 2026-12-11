@@ -262,9 +262,9 @@ def _grab_from(model, q0, it, monkeypatch, execute=True, front=None, cfg=None):
     monkeypatch.setattr(
         grasp.stream,
         "stream_move",
-        lambda arm, path, quat, speed, label, log, **k: pushed.append(label)
-        or CHECKED.append((label, k.get("checked")))
-        or {},
+        lambda arm, path, quat, speed, label, log, **k: (
+            pushed.append(label) or CHECKED.append((label, k.get("checked"))) or {}
+        ),
     )
     arm = Arm(model, q0)
     t0 = __import__("time").monotonic()

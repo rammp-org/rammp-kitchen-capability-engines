@@ -280,9 +280,7 @@ def wrist(grasp, route_check, stream, model, q, pre, quat, p_grasp, raise_m, min
     `path_ok(qs)`: '' or why the path's joints are refused. {'error': why} when either fails."""
     R = Rotation.from_quat(quat)
     try:
-        base_push = getattr(
-            grasp, "STREAM_APPROACH_SPEED_MPS", getattr(stream, "SPEED_MPS", 0.02)
-        )
+        base_push = getattr(grasp, "STREAM_APPROACH_SPEED_MPS", getattr(stream, "SPEED_MPS", 0.02))
         push_speed = getattr(grasp, "STREAM_SPEED_SCALE", 1.0) * float(base_push)
         push = model.follow(
             np.asarray(q),
@@ -507,9 +505,7 @@ def solve_fast_local(
 
         cands = []
         for q_init, q_rest, gain in seed_specs:
-            got_q, _why = chain.ik(
-                T_goal, q_init, T_tip_tool, q_rest=q_rest, rest_gain=gain
-            )
+            got_q, _why = chain.ik(T_goal, q_init, T_tip_tool, q_rest=q_rest, rest_gain=gain)
             if got_q is None:
                 continue
             q = q_now + grasp._wrap(np.asarray(got_q, dtype=float) - q_now)
