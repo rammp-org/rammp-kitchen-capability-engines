@@ -73,7 +73,9 @@ def runs_on(path):
     engine = Path(path).suffix == ".engine"
     kind = "TensorRT engine" if engine else "torch weights (.pt)"
     if gpu:
-        predict = dict(device=0) if engine else dict(device=0, half=True)
+        predict = dict(
+            device=0
+        )  # FP32 on torch: as fast as FP16 on the Orin (12-10), faster to warm, no deprecation spam
         return dict(kind=kind, device=f"cuda:0 ({name})", gpu=True, predict=predict)
     return dict(kind=kind, device="CPU", gpu=False, predict={} if engine else dict(device="cpu"))
 

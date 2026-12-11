@@ -249,7 +249,10 @@ from the hand's own heading.
    fine-tuned brim YOLO segmentation, always: `container_detector` is ignored (a deployment's `sam3` logs a
    warning at start-up). SAM3 found no container on the wrist view on 12-10, and its whole-container mask gives no
    brim height. YOLO runs on upright RGB-D pairs and selects the highest-scoring brim above
-   the 0.50 cutoff. `rim_frames` (3), `rim_mask_iou` (0.85) and `rim_timeout_s` apply.
+   the 0.50 cutoff. `rim_frames` (3), `rim_mask_iou` (0.85) and `rim_timeout_s` (20 s) apply; 25 frames in a row
+   without a brim end the look sooner, and a brim height that disagrees drops the oldest frames of the streak, not
+   all of them. YOLO needs the GPU (`runtime: nvidia`): 0.13 s per frame on the Orin's GPU, 3.2 s on its CPU
+   (12-10). The node logs the device and the time per frame when it warms the model at start-up, and warns on the CPU.
    Every container mask must agree with every earlier mask in the consecutive-frame streak.
    Disagreement or a failed detection resets that streak. Within each mask, average the 50
    nearest locally consistent valid depth pixels (finite and strictly between 0.2 and 2 m), transformed into
@@ -413,7 +416,7 @@ All are ROS parameters, with their defaults in `rammp-alternative.yaml`:
 | `brim_engine_dir`                                          | `/config/microwave_grab/engines`             | `brim_yolo` runs the TensorRT engine built from the weights into this directory (see below), else the weights on torch; empty: torch                                               |
 | `container_prompt`                                         | food container together with its blue sleeve | take_out: SAM3 prompt                                                                                                                                                              |
 | `sam3_threshold`                                           | 0.5                                          | take_out: SAM3's score threshold                                                                                                                                                   |
-| `rim_frames`, `rim_mask_iou`, `rim_timeout_s`              | 3, 0.85, 60.0                                | take_out: consecutive frames whose masks overlap this much, at most this long                                                                                                      |
+| `rim_frames`, `rim_mask_iou`, `rim_timeout_s`              | 3, 0.85, 20.0                                | take_out: consecutive frames whose masks overlap this much, at most this long; 25 frames in a row without a brim end it sooner                                                     |
 | `grasp_depth`, `grasp_up`                                  | -0.05, 0.035                                 | take_out: the tool frame this far (m) along the heading (- = short of it) and above the rim point                                                                                  |
 | `reach_in`                                                 | 0.25                                         | take_out: the pre-grasp pose this far back (m): the line in's length                                                                                                               |
 | `grip_open`                                                | 0.0                                          | take_out: the gripper's opening for the reach in (0 = fully open)                                                                                                                  |

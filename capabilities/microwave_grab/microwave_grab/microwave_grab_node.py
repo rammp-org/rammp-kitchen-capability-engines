@@ -279,7 +279,7 @@ PARAMS = {
     # Agreement of consecutive masks from the selected detector.
     "rim_frames": 3,
     "rim_mask_iou": 0.85,
-    "rim_timeout_s": 60.0,
+    "rim_timeout_s": 20.0,  # 3 agreeing frames take < 1 s on the GPU (0.13 s per frame); the CPU takes ~3 s each
     # the grasp: the tool frame this far (m) past the detected container point along the hand's heading (0: on it)
     "grasp_depth": 0.0,
     # ... and this far (m) above it: the tool's height for the pinch over the detected rim point (2026-11-03: the hand
@@ -589,7 +589,9 @@ class Capability(CapabilityEngine):
     def _warm_brim_model(self):
         log = self.get_logger()
         try:
-            rim_detection.warm_brim_model(self.cfg["brim_model_path"], self.cfg["brim_engine_dir"], log.info)
+            rim_detection.warm_brim_model(
+                self.cfg["brim_model_path"], self.cfg["brim_engine_dir"], log.info, log.warning
+            )
         except Exception as error:  # noqa: BLE001 -- the take-out loads it itself and says why it cannot
             log.warning(f"brim YOLO not loaded at start: {type(error).__name__}: {error}")
 

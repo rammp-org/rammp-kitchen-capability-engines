@@ -216,7 +216,7 @@ def test_the_warm_up_at_start_runs_both_shapes_and_a_take_out_waits_for_it(monke
     shapes = ["warm-up image (400, 640, 3)", "warm-up image (640, 400, 3)"]
     assert order == shapes + shapes + ["the take-out has the model"]
     sys.modules["ultralytics"].YOLO.assert_called_once()  # one model, loaded once
-    device = dict(device=0, half=True) if cuda else dict(device="cpu")
+    device = dict(device=0) if cuda else dict(device="cpu")
     assert kwargs == [dict(conf=0.5, retina_masks=True, verbose=False, **device)] * 4
     ready = log.call_args.args[0]
     assert ready.startswith("brim YOLO ready: torch weights (.pt) on ")
@@ -245,7 +245,7 @@ def test_a_take_out_predicts_on_the_device_the_model_was_loaded_for(monkeypatch,
     log, warn = Mock(), Mock()
     assert detection.load_brim_model(str(weights), "", log, warn) is model
     assert detection.brim_mask(model, np.zeros((4, 6, 3), np.uint8), np.eye(4)) is None
-    device = dict(device=0, half=True) if cuda else dict(device="cpu")
+    device = dict(device=0) if cuda else dict(device="cpu")
     assert model.predict.call_args.kwargs == dict(conf=0.5, retina_masks=True, verbose=False, **device)
     if cuda:
         assert "brim.pt on cuda:0 (Orin (nvgpu))" in log.call_args.args[0]
