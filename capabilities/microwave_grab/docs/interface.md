@@ -291,22 +291,23 @@ The real and mock alternative fragments override the node defaults with the atte
 YOLO detector used in that test; retrieval with SAM3 needs an attended pass. These
 values are setup-specific and need validation on another robot or microwave installation.
 
-| Parameter                                            | Fragment value                | Purpose                                                                           |
-| ---------------------------------------------------- | ----------------------------- | --------------------------------------------------------------------------------- |
-| `container_detector`                                 | `brim_yolo`                   | Brim model: also measures the brim's height for the grasp                         |
-| `dock_depth_m`                                       | `[0.90, 0.95]`                | Opening centre ahead of arm_mount, m (nearer: J4 at its limit for the carry home) |
-| `dock_lateral_m`                                     | `[-0.30, -0.05]`              | Opening centre right of arm_mount, m                                              |
-| `dock_yaw_deg`                                       | `[-5.0, 5.0]`                 | Dock yaw limits, deg                                                              |
-| `dock_line_up_s`                                     | `90.0`                        | Live line-up on the UI, s                                                         |
-| `timeout_s`                                          | `45.0`                        | Cavity-fit timeout, s                                                             |
-| `cavity_height_offset_m`                             | `-0.021`                      | Lower the fitted microwave by 21 mm                                               |
-| `cavity_brim_source`                                 | `measured`                    | Grasp tool at the measured brim height                                            |
-| `cavity_brim_height_m`                               | `0.060`                       | Model brim above modeled glass, m: the check, and the fallback height             |
-| `cavity_grasp_depth`                                 | `-0.025`                      | Grasp target 25 mm short of detected brim front                                   |
-| `impedance_in`                                       | `0.0`                         | Entire insertion in position control                                              |
-| `take_approach_speed_scale`, `take_exit_speed_scale` | `0.6`                         | Fractions of planned speed                                                        |
-| `take_home_joints`                                   | Seven angles in the fragments | Fixed tested wrist viewing pose, radians                                          |
-| `take_home_dock_m`                                   | Unset                         | Disable automatic view shifting with cavity-fit jitter                            |
+| Parameter                                            | Fragment value                | Purpose                                                                            |
+| ---------------------------------------------------- | ----------------------------- | ---------------------------------------------------------------------------------- |
+| `container_detector`                                 | `brim_yolo`                   | Brim model: also measures the brim's height for the grasp                          |
+| `dock_depth_m`                                       | `[0.925, 0.99]`               | Opening centre ahead of arm_mount, m (nearer: J4 at its limit for the carry home)  |
+| `dock_lateral_m`                                     | `[-0.15, -0.05]`              | Opening centre right of arm_mount, m (further right: the forearm by the open door) |
+| `dock_yaw_deg`                                       | `[-5.0, 5.0]`                 | Dock yaw limits, deg                                                               |
+| `dock_target`                                        | `[0.955, -0.10, 0.0]`         | The floor box's goal for the opening (depth, lateral, yaw)                         |
+| `dock_line_up_s`                                     | `90.0`                        | Live line-up on the UI, s                                                          |
+| `timeout_s`                                          | `45.0`                        | Cavity-fit timeout, s                                                              |
+| `cavity_height_offset_m`                             | `-0.021`                      | Lower the fitted microwave by 21 mm                                                |
+| `cavity_brim_source`                                 | `measured`                    | Grasp tool at the measured brim height                                             |
+| `cavity_brim_height_m`                               | `0.060`                       | Model brim above modeled glass, m: the check, and the fallback height              |
+| `cavity_grasp_depth`                                 | `-0.025`                      | Grasp target 25 mm short of detected brim front                                    |
+| `impedance_in`                                       | `0.0`                         | Entire insertion in position control                                               |
+| `take_approach_speed_scale`, `take_exit_speed_scale` | `0.6`                         | Fractions of planned speed                                                         |
+| `take_home_joints`                                   | Seven angles in the fragments | Fixed tested wrist viewing pose, radians                                           |
+| `take_home_dock_m`                                   | Unset                         | Disable automatic view shifting with cavity-fit jitter                             |
 
 The fixed viewing pose is reached only after the live cavity and door obstacles are
 loaded into the planner. A dry run requires the arm already at that view. The real

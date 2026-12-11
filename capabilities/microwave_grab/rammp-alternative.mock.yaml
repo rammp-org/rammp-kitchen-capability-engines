@@ -17,10 +17,17 @@ params:
   dock_check: true
   dock_line_up_s: 90.0
   dock_back_up_m: 0.17
-  # Gen 1.5 dock validated on 2026-12-08: mouth 5-30 cm right of the arm in arm_mount.
-  dock_depth_m: [0.90, 0.95]
-  dock_lateral_m: [-0.3, -0.05]
+  # The dock zone: the opening's centre (depth ahead, lateral +left) and inward heading in arm_mount. Twin sweep
+  # (2026-12-10, this code, 27 openings, gen_1_5's planner config): with the opening 17.5-40 cm right of the arm the
+  # forearm passes the open door at 3.8-4.96 mm on the first stand-offs (5 mm needed: those pass only on a 15-20 cm
+  # stand-off, or not at all); 5-15 cm right and 0.925-1.0 m ahead the door never comes near it. Nearer than 0.925 m
+  # the withdrawal ends with J4 at its limit and the carry home can't be planned (12-10 robot: 0.864 m; twin: 0.86 and
+  # 0.90 m refused). The 12-08 hardware runs were 0.90-0.95 m and 5-30 cm right; deeper than 0.95 m is twin-only.
+  dock_depth_m: [0.925, 0.99]
+  dock_lateral_m: [-0.15, -0.05]
   dock_yaw_deg: [-5.0, 5.0]
+  # the floor box steers the opening here (the box: 80 % of the way to the zone's bounds around it)
+  dock_target: [0.955, -0.10, 0.0]
   container_detector: brim_yolo
   brim_model_path: ""  # empty: packaged weights
   take_clear_min: 0.005  # 5 mm for local insertion, lift and withdrawal checks

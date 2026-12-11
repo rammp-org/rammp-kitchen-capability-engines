@@ -41,16 +41,19 @@ BEAT_S = 20.0  # ctx.progress while the person drives: the orchestrator cancels 
 CHECKING = "Checking where the chair is. Keep it still."
 
 
-def target_pose(bounds, target=None):
-    """The opening pose (depth_m, lateral_m, yaw_deg) the guide steers to: `target`, or the zone's centre."""
-    if target is not None:
-        if len(target) != 3 or not all(math.isfinite(float(v)) for v in target):
-            raise ValueError("dock_target must be three finite numbers: depth_m, lateral_m, yaw_deg")
-        pose = tuple(float(v) for v in target)
-    else:
-        pose = tuple((lo + hi) / 2 for lo, hi in bounds)
+def target_pose(bounds, target=None, warn=None):
+    """The opening pose (depth_m, lateral_m, yaw_deg) the guide steers to: `target`, or the zone's centre. A target
+    outside the zone (a deployment's zone that doesn't match its dock_target) falls back to the centre, `warn`ed."""
+    centre = tuple((lo + hi) / 2 for lo, hi in bounds)
+    if target is None:
+        return centre
+    if len(target) != 3 or not all(math.isfinite(float(v)) for v in target):
+        raise ValueError("dock_target must be three finite numbers: depth_m, lateral_m, yaw_deg")
+    pose = tuple(float(v) for v in target)
     if not dock_zone.assess(pose, bounds)["inside"]:
-        raise ValueError(f"dock_target {pose} is outside the dock zone {bounds}")
+        if warn is not None:
+            warn(f"dock_target {list(pose)} is outside the dock zone {bounds}: steering to its centre {list(centre)}")
+        return centre
     return pose
 
 
@@ -63,11 +66,11 @@ def tolerance_for(bounds, target) -> Tolerance:
 class DockSpot:
     """The opening fixed in odom (from one fit) and the chair's goal for the dock zone."""
 
-    def __init__(self, fit, T_odom_arm, T_base_arm, bounds, target=None, clock=time.monotonic):
+    def __init__(self, fit, T_odom_arm, T_base_arm, bounds, target=None, clock=time.monotonic, warn=None):
         """`fit`: the locate's fit (arm_mount, the chair where T_odom_arm was); `bounds`: the dock zone, as
         dock_zone.assess takes it; `target`: the opening's (depth_m, lateral_m, yaw_deg) to steer to."""
         self.bounds = [tuple(b) for b in bounds]
-        self.target = target_pose(self.bounds, target)
+        self.target = target_pose(self.bounds, target, warn)
         self.T_base_arm = np.asarray(T_base_arm, float)
         self.clock = clock
         self.tolerance = tolerance_for(self.bounds, self.target)

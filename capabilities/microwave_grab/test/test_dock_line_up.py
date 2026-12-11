@@ -52,9 +52,13 @@ def test_a_target_in_the_zone_is_steered_to():
     assert np.allclose(spot.opening_pose(spot.goal), (0.93, -0.25, 2.0), atol=1e-9)
 
 
-def test_a_target_outside_the_zone_is_refused():
-    with pytest.raises(ValueError, match="outside the dock zone"):
-        _spot(target=[0.80, -0.175, 0.0])
+def test_a_target_outside_the_zone_falls_back_to_its_centre():
+    said = []
+    spot = dock_line_up.DockSpot(
+        _fit(1.10, 0.10, 8.0), T_BASE_ARM, T_BASE_ARM, BOUNDS, [0.80, -0.175, 0.0], warn=said.append
+    )
+    assert spot.target == pytest.approx((0.925, -0.175, 0.0))
+    assert "outside the dock zone" in said[0]
 
 
 def test_the_box_is_inside_the_zone():

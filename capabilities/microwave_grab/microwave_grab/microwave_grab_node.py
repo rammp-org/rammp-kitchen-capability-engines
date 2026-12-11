@@ -2203,7 +2203,9 @@ class Capability(CapabilityEngine):
             log("dock line-up: no odom or base_link TF -- the text guide instead")
             return None
         bounds = [c[f"dock_{axis}"] for axis in dock_zone.AXES]
-        spot = dock_line_up.DockSpot(loc["fit"], T_odom_arm, T_base_arm, bounds, c.get("dock_target"))
+        spot = dock_line_up.DockSpot(
+            loc["fit"], T_odom_arm, T_base_arm, bounds, c.get("dock_target"), warn=self.get_logger().warning
+        )
         log(f"dock line-up: the floor box, steering the opening to {list(spot.target)} in {bounds}")
         self._drive_by_hand(log)
 

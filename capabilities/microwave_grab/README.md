@@ -55,7 +55,8 @@ chair should stand, a map from above, and the moves in words. The opening is
 fixed in odom from the first fit; after that only the chair's odometry moves
 the chair against the box, so the picture follows the driving without waiting
 for SAM3. The box steers the opening to `dock_target` (unset: the zone's
-centre, (0.925, -0.175, 0) on gen_1_5) and is as large as the zone allows
+centre; gen_1_5's fragment sets (0.955, -0.10, 0), where the twin's forearm never
+comes near the open door) and is as large as the zone allows
 around it (80 % of the closest bound per axis), so a chair in the box is in
 the zone. Parked, the panel offers **Take out**; a press takes a fresh fit,
 and the take-out goes on only if that fit is inside the zone with the chair
