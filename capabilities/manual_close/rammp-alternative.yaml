@@ -32,6 +32,11 @@ params:
   "fridge_joints": [0.31241, 0.06458, -2.87107, -2.19911, 0.47124, 1.35438, -0.50265]
   # cuRobo's speed_scale out to that pose and home (0.01..1)
   "speed_scale": 0.3
+  # The driver's contact stop (N.m, joints 1..7) from the arm's arrival until the action ends: the user's push on
+  # the door, then the move home; the driver's default profile comes back however it ends. At the deployed
+  # contact_thresholds_ceiling (rammp-deployments #343): the driver refuses a value over it, and the action then
+  # runs on the default.
+  "contact_thresholds": [30.0, 30.0, 22.0, 22.0, 9.0, 9.0, 9.0]
   # arm.*: every tunable of self.arm; see Parameters in docs/interface.md.
   "arm.dt": 0.02
   "arm.joint_speed": 0.85
