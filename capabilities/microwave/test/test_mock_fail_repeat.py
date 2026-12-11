@@ -18,6 +18,9 @@ NODE = ROOT / "capabilities/microwave/microwave/node.py"
 sys.path.insert(0, str(ROOT / "shared/capability_ui"))
 
 
+from microwave import sam3_door  # noqa: E402
+
+
 def load(path, names, methods, **scope):
     tree = ast.parse(path.read_text())
     body = [n for n in tree.body if isinstance(n, ast.Assign) and any(getattr(t, "id", "") in names for t in n.targets)]
@@ -74,12 +77,13 @@ def scope():
     return load(
         NODE,
         {"UI_ACTIONS", "MOCK_FAILURE_CYCLE"},
-        {"execute", "_mock_outcome", "_say"},
+        {"execute", "_mock_outcome", "_say", "_close_door_now"},
         EngineError=EngineError,
         Cancelled=Cancelled,
         dc=dc,
         open_door=open_door,
         close_door=close_door,
+        sam3_door=sam3_door,  # the mock's door (mock_door): no SAM 3 look
     )
 
 

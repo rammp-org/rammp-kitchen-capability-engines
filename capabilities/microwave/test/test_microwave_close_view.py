@@ -109,7 +109,7 @@ def test_the_card_says_the_close_s_steps():
 def test_the_close_says_the_lines_the_view_follows():
     """close_door.run says the stage lines the script waits for, and its plan line matches `chosen`."""
     src = (ROOT / "capabilities/microwave/microwave/close_door.py").read_text()
-    assert 'say(f"close: planning the push from the door file' in src
+    assert 'say(f"close: planning the push from ' in src
     assert 'say("close: reaching above the door")' in src
     assert 'view.say(f"close: option declined: {why}")' in src
     script = cv.script()
