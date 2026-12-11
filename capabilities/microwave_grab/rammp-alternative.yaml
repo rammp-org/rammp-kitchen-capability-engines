@@ -11,7 +11,9 @@ id: microwave_grab_real
 tier: experimental
 kind: docker
 container:
-  gpus: all  # used by the optional brim YOLO detector
+  # The GPU for the brim YOLO detector, through JetPack's NVIDIA runtime, not --gpus (as the microwave and
+  # grab_container fragments; on snorlax `gpus: all` fails at start). Without it YOLO runs on the CPU.
+  runtime: nvidia
   # :dev is mutable and overwritten on every merge to dev. A demo profile needs
   # a release tag or digest; `tier: demo-ready` is rejected without one.
   image: ghcr.io/rammp-org/rammp-kitchen-capability-engines/microwave_grab:dev
@@ -43,7 +45,9 @@ params:
   dock_depth_m: [0.90, 0.95]
   dock_lateral_m: [-0.3, -0.05]
   dock_yaw_deg: [-5.0, 5.0]
-  container_detector: sam3
+  # the brim model: its mask also measures the brim's height for the grasp (cavity_brim_source); SAM3 (sam3) saw
+  # no container on the wrist view on 12-10 and its whole-container mask gives no brim height
+  container_detector: brim_yolo
   brim_model_path: ""  # empty: packaged weights
   brim_engine_dir: /config/microwave_grab/engines  # TensorRT engine built once per robot; empty: torch
   cavity_height_offset_m: -0.021  # lower the fitted oven by 21 mm
@@ -61,14 +65,17 @@ params:
   # /config/robot mount above)
   cavity_model: true
   cavity_pitch_deg: 16.0  # the hand nose-down for the reach in
-  cavity_brim_height_m: 0.060  # tool height over the fitted glass at the grasp
+  cavity_brim_source: measured  # the tool at the brim's height the wrist camera measures ("model": the line below)
+  cavity_brim_offset_m: 0.0  # the tool this far above the measured brim
+  cavity_brim_height_m: 0.060  # the model's brim over the fitted glass: the check, and the height when not measured
   cavity_grip_open: 0.5  # the gripper closed this far before the reach in (fingertips ~43 mm apart)
   cavity_grasp_depth: -0.025  # tool 25 mm short of the detected brim front
   cavity_lift: 0.024  # nominal vertical rise after closing
   cavity_lift_pitch_deg: -22.0  # the nose-up turn during the rise
   cavity_margin: 0.005  # the hand's hull off the glass and ceiling at the chosen height
-  cavity_brim_tol: 0.04  # detected container point vs the model's brim height
+  cavity_brim_tol: 0.04  # the measured brim (else the detected point) vs the model's brim height
   cavity_heading: oven  # the line in along the oven's axis ("home": the viewing pose's heading)
+  grasp_view: true  # Pick From Microwave shows the container's outline and the planned grasp on the wrist feed
   ui_bridge_node_name: ui_bridge_node
   record_bag: false  # the per-run bag (runs/); off for demos
   bag_frame_hz: 1.0
@@ -156,7 +163,7 @@ params:
   # Consecutive agreeing masks from the selected detector.
   rim_frames: 3
   rim_mask_iou: 0.85
-  rim_timeout_s: 60.0
+  rim_timeout_s: 20.0  # 3 frames take < 2 s on the GPU; brim_yolo also ends after 25 frames without a brim
   # the grasp: the tool frame this far (m) past the detected container point along the hand's heading (- = short of it) ...
   grasp_depth: 0.0
   # ... and this far (m) above it

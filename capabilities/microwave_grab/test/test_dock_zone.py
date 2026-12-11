@@ -140,11 +140,12 @@ def test_inside_planner_refusal_reaches_panel_without_chair_advice():
     take = Mock()
     take.plan_take_out.side_effect = refused("take-out approach: cuRobo refused: IK_FAIL")
     cls = load_node(
-        {"_take_out", "_clear_stopped_grasp"},
+        {"_take_out", "_take_out_run", "_grasp_view", "_clear_stopped_grasp"},
         take_out=take,
         place_motion=SimpleNamespace(Refused=refused),
         ArmRefused=type("ArmRefused", (Exception,), {}),
         rim_detection=SimpleNamespace(WristCamera=Mock(), detect_container=Mock(return_value={"point": [0, 0, 0]})),
+        BRIM_DETECTOR="brim_yolo",
     )
     node = dock_node(cls, fit_at(0.89, -0.25, 0))
     node.cfg.update(

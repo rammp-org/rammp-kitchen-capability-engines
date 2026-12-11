@@ -41,7 +41,7 @@ def test_home_refusal_prevents_camera_detection(driver_error):
     cls = load_class(
         ROOT / "capabilities/microwave_grab/microwave_grab/microwave_grab_node.py",
         "Capability",
-        {"_take_out", "_clear_stopped_grasp"},
+        {"_take_out", "_take_out_run", "_grasp_view", "_clear_stopped_grasp"},
         EngineError=EngineError,
         ArmRefused=arm_refused,
         take_out=take,
@@ -81,7 +81,7 @@ def bridge():
     node._ui_on_goal_response = Mock()
     node._ui_on_feedback = Mock()
     node._ui_update_client = Mock()
-    return node, run_cls("retrieve", None)
+    return node, run_cls("pick_from_microwave", None)
 
 
 def test_bridge_can_reopen_after_server_temporarily_unavailable(bridge):
@@ -109,7 +109,7 @@ def test_home_keeps_the_loaded_microwave_scene_instead_of_resetting_world():
     cls = load_class(
         ROOT / "capabilities/microwave_grab/microwave_grab/microwave_grab_node.py",
         "Capability",
-        {"_take_out", "_clear_stopped_grasp"},
+        {"_take_out", "_take_out_run", "_grasp_view", "_clear_stopped_grasp"},
         EngineError=EngineError,
         ArmRefused=refused,
         take_out=take,
@@ -244,7 +244,7 @@ def test_fitted_mouth_selects_home_before_camera_detection():
     cls = load_class(
         ROOT / "capabilities/microwave_grab/microwave_grab/microwave_grab_node.py",
         "Capability",
-        {"_take_out", "_clear_stopped_grasp"},
+        {"_take_out", "_take_out_run", "_grasp_view", "_clear_stopped_grasp"},
         EngineError=EngineError,
         ArmRefused=refused,
         take_out=take,

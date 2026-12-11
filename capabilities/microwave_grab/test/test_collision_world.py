@@ -472,6 +472,82 @@ def test_cavity_grasp_uses_configured_height_and_lift_pitch(monkeypatch, oven, b
     assert info["detected_point_minus_brim_m"] == pytest.approx(0.054 - brim_height)
 
 
+def _cavity_grasp_call(monkeypatch, oven, rim, **cfg_extra):
+    tree = ast.parse((PACKAGE / "microwave_grab_node.py").read_text())
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Capability")
+    method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_cavity_grasp")
+
+    def grasp_pose(model, q0, point, *_):
+        return dict(target=point, quat=np.array([0.0, 0.0, 0.0, 1.0]))
+
+    names = dict(
+        np=np,
+        json=json,
+        collision_world=world,
+        microwave_detection=SimpleNamespace(OPENING=CAVITY[0]),
+        take_out=SimpleNamespace(grasp_pose=grasp_pose),
+        place_motion=SimpleNamespace(Refused=RuntimeError),
+        GRIPPER_FULL_RAD=0.8,
+        CAVITY_OBSTACLES_FILE="last_cavity_obstacles.json",
+    )
+    exec(compile(ast.Module(body=[method], type_ignores=[]), "microwave_grab_node.py", "exec"), names)
+    node = SimpleNamespace(_cavity_world=Mock(return_value="boxes"), _run_save=Mock())
+    model = SimpleNamespace(ik=Mock(return_value=np.zeros(7)))
+    monkeypatch.setattr(world, "hand_extent", lambda *_: (0.04, 0.04, 0.04, 0.04))
+    monkeypatch.setattr(world, "finger_gap", lambda *_: 0.045)
+    cfg = dict(
+        cavity_brim_height_m=0.059,
+        cavity_lift_pitch_deg=-14.0,
+        cavity_brim_tol=0.04,
+        cavity_heading="oven",
+        cavity_pitch_deg=16.0,
+        cavity_grasp_depth=-0.015,
+        cavity_grip_open=0.5,
+        cavity_margin=0.005,
+        cavity_lift=0.024,
+        reach_in=0.30,
+        **cfg_extra,
+    )
+    log = Mock()
+    grasp, _, info = names["_cavity_grasp"](
+        node, model, np.zeros(7), rim, dict(cavity=dict(oven=oven, spheres=[])), cfg, log
+    )
+    return grasp, info, log
+
+
+def test_the_cavity_grasp_goes_to_the_measured_brim(monkeypatch, oven):
+    measured = oven.floor_z + 0.054
+    rim = dict(point=np.array([0.10, 0.0, oven.floor_z + 0.05]), brim_z=measured)
+    grasp, info, _ = _cavity_grasp_call(
+        monkeypatch, oven, rim, cavity_brim_source="measured", cavity_brim_offset_m=-0.002
+    )
+    assert grasp["target"][2] == pytest.approx(measured - 0.002)
+    assert info["brim_source"] == "measured"
+    assert info["measured_brim_z"] == pytest.approx(round(measured, 4))
+    assert info["model_brim_z"] == pytest.approx(round(oven.floor_z + 0.059, 4))
+
+
+def test_an_unmeasured_brim_falls_back_to_the_models_height(monkeypatch, oven):
+    rim = dict(point=np.array([0.10, 0.0, oven.floor_z + 0.05]), brim_z=None, brim_z_info=dict(why="12 brim pixels"))
+    grasp, info, log = _cavity_grasp_call(monkeypatch, oven, rim, cavity_brim_source="measured")
+    assert grasp["target"][2] == pytest.approx(oven.floor_z + 0.059)
+    assert info["brim_source"] == "model"
+    assert "12 brim pixels" in log.call_args_list[0].args[0]
+
+
+def test_a_measured_brim_far_from_the_models_is_refused(monkeypatch, oven):
+    rim = dict(point=np.array([0.10, 0.0, oven.floor_z + 0.05]), brim_z=oven.floor_z + 0.11)
+    with pytest.raises(RuntimeError, match="brim's measured height is"):
+        _cavity_grasp_call(monkeypatch, oven, rim, cavity_brim_source="measured")
+
+
+def test_the_model_source_ignores_a_measured_brim(monkeypatch, oven):
+    rim = dict(point=np.array([0.10, 0.0, oven.floor_z + 0.05]), brim_z=oven.floor_z + 0.054)
+    grasp, info, _ = _cavity_grasp_call(monkeypatch, oven, rim, cavity_brim_source="model")
+    assert grasp["target"][2] == pytest.approx(oven.floor_z + 0.059)
+    assert info["brim_source"] == "model"
+
+
 def _cavity_node(oven, reply, no_pad=frozenset()):
     door_box = dict(name="microwave_open_door", position=[0, 0.3, 0.1], rpy_deg=[0, 0, 90], dims=[0.05, 0.4, 0.3])
     node = SimpleNamespace(
