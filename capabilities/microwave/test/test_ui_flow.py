@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -50,6 +51,28 @@ def engine_classes():
 
 
 EngineError, Cancelled = engine_classes()
+
+
+class Refused(Exception):
+    pass
+
+
+DC = SimpleNamespace(DOOR_FILE=Path("/data/door.json"), Refused=Refused)
+
+
+class DOORS:
+    """close_door.door_for_close's choice (test_close_door_file has the real one's): the open's file while it has a
+    door (`live`), else the kept one (`kept`) where close_default_door names it, else Refused."""
+
+    live, kept = None, None
+
+    @classmethod
+    def pick(cls, door_file, default_door):
+        if cls.live is not None:
+            return cls.live, str(door_file)
+        if cls.kept is not None and default_door:
+            return cls.kept, str(default_door)
+        raise Refused("no open door")
 
 
 def load_ui_text():
@@ -139,8 +162,12 @@ def flow():
     scope = load(
         NODE,
         {"UI_ACTIONS", "UI_TITLE", "UI_DONE", "UI_NOT_HOME", "_PanelCtx"},
-        {"_ui_run", "_ui_stopped_note"},
+        {"_ui_run", "_ui_stopped_note", "_confirm_kept_door", "_close_door", "_floor_box"},
         EngineError=EngineError,
+        dc=DC,
+        close_door=SimpleNamespace(
+            door_for_close=lambda door_file, default_door="": DOORS.pick(door_file, default_door)
+        ),
         Cancelled=Cancelled,
         ui_text=UI_TEXT,
         RunUI=UI,
@@ -149,6 +176,8 @@ def flow():
     node = scope["Capability"]()
     node.mock = False
     node.cfg = {"allow_execute": True}
+    node.orchestrated = True
+    DOORS.live, DOORS.kept = {"door_open_deg": 90.0, "who": "live"}, None
     node.get_logger = Mock(return_value=Mock())
     node.execute = Mock(return_value={"executed": True})
     node.ctx = FakeCtx(["done"])
@@ -530,3 +559,98 @@ def test_a_panel_update_that_raises_never_stops_the_open(flow):
     assert node._ui_run("open_door", ctx) == {"executed": True}
     assert ctx.sent[-1]["message"] == "Microwave door opened."
     node.get_logger().warning.assert_called_once()
+
+
+# -- a close planned from the kept door file (close_default_door): nothing has measured the door
+
+
+def kept_file(node):
+    DOORS.live, DOORS.kept = None, {"door_open_deg": 90.0, "who": "kept"}
+    node.cfg["close_default_door"] = "/data/door_default.json"
+
+
+def questions(ctx):
+    return [p for p in ctx.sent if p["message"] == UI_TEXT.CONFIRM_DOOR_OPEN]
+
+
+def test_a_close_from_the_opens_own_door_file_asks_nothing(flow):
+    node, ctx, _, _ = flow
+    node.cfg["close_default_door"] = "/data/door_default.json"  # set, but the open's file has the door
+    node._ui_run("close_door", ctx)
+    node.execute.assert_called_once()
+    assert not questions(ctx)
+
+
+def test_a_close_from_the_kept_file_asks_that_the_door_is_open_first(flow):
+    node, ctx, _, _ = flow
+    kept_file(node)
+    ctx.answers = ["door_open", "done"]
+    node._ui_run("close_door", ctx)
+    node.execute.assert_called_once()
+    (asked,) = questions(ctx)
+    assert asked is ctx.sent[0]  # before anything moves
+    assert [b["button_id"] for b in asked["buttons"]] == ["door_open", "stop"]
+
+
+def test_no_answer_about_the_door_moves_nothing(flow):
+    node, ctx, _, _ = flow
+    kept_file(node)
+    ctx.answers = [None, None]  # the question, then the offer to try again
+    with pytest.raises(EngineError) as error:
+        node._ui_run("close_door", ctx)
+    assert error.value.error_code == "door_not_confirmed" and error.value.recoverable
+    node.execute.assert_not_called()
+
+
+def test_stop_at_the_door_question_cancels_and_moves_nothing(flow):
+    node, ctx, _, _ = flow
+    kept_file(node)
+    ctx.answers = ["stop"]
+    with pytest.raises(Cancelled):
+        node._ui_run("close_door", ctx)
+    node.execute.assert_not_called()
+
+
+def test_the_open_and_a_standalone_close_are_not_asked(flow):
+    node, ctx, _, _ = flow
+    kept_file(node)
+    node._ui_run("open_door", ctx)
+    node.orchestrated = False
+    ctx.answers = ["done"]
+    node._ui_run("close_door", ctx)
+    assert node.execute.call_count == 2 and not questions(ctx)
+
+
+def test_no_door_file_at_all_asks_nothing_and_lets_the_close_refuse(flow):
+    node, ctx, _, _ = flow
+    DOORS.live = None
+    node._ui_run("close_door", ctx)
+    node.execute.assert_called_once()  # execute's own refusal says which file is missing
+    assert not questions(ctx)
+
+
+def test_the_close_line_up_uses_the_door_the_close_plans_from(flow, monkeypatch):
+    """The floor box before the close parks the chair where the picked file's open had it: the kept file's when the
+    close plans from the kept file, never an older open's left in the open's file."""
+    node, ctx, scope, _ = flow
+    kept_file(node)
+    seen = []
+    floor_box = SimpleNamespace(
+        close_target=lambda door, *a: seen.append(door) or "target",
+        run=lambda *a, **k: seen.append(a[8]),
+        BUTTON_CLOSE="close",
+        BUTTON_CLOSE_ANYWAY="anyway",
+    )
+    line_up = SimpleNamespace(
+        Tolerance=lambda *a: a,
+        tf_fns=lambda buffer: (lambda a, b: "T", None),
+        start_front=lambda: SimpleNamespace(door_span=lambda: (0.0, 0.3)),
+    )
+    monkeypatch.setitem(sys.modules, "mw_pkg", SimpleNamespace(floor_box=floor_box, line_up=line_up, __path__=[]))
+    scope["__package__"] = "mw_pkg"
+    node.cfg.update(line_up_along_m=0.1, line_up_across_m=0.1, line_up_yaw_deg=5.0, line_up_timeout_s=1.0)
+    node._floor_box_scope = lambda: Mock()
+    ui = Mock()
+    node._floor_box(ctx, ui, close=True)
+    assert seen == [DOORS.kept, "target"]
+    ui.hide_overlay.assert_called_once()

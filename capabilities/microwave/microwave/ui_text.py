@@ -11,6 +11,13 @@ from capability_ui import wording as W
 
 WHAT = {"open": "open the microwave door", "close": "close the microwave door"}
 
+# Before a close planned from a kept door file (the node's _confirm_kept_door): nothing has measured the door
+CONFIRM_DOOR_OPEN = (
+    "Is the microwave door fully open? The arm will push it shut from where a fully open door stands."
+    " If it is shut or only part open, press Stop."
+)
+BUTTON_DOOR_OPEN = "Door Is Fully Open"
+
 # The Stop panel's text as the open moves on: execute()'s ctx.progress messages (its on_hold) -> what the arm does next
 PHASE = {
     "holding the handle": "the hand has the handle and is swinging the door open.",

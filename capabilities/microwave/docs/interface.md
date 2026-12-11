@@ -157,6 +157,14 @@ open wrote with the chair at the line-up's spot. The file is in arm_mount, so it
 while the chair stands where it stood for that open. To make one: line the chair up, run **Open
 Microwave Door**, and copy `<data_dir>/door.json` before anything closes the door.
 
+The kept file's door angle is the angle of the open it was copied from, not the door's now:
+nothing measures the door before such a close. It assumes the door is fully open, and a door that
+is shut or part open still gets the whole push. So before the UI's close plans from the kept
+file it asks "Is the microwave door fully open?" (**Door Is Fully Open**, or Stop); with no
+answer it is refused (`door_not_confirmed`) and nothing moves. The line-up before the close
+(`ui_close_line_up`) uses the chair pose in the same file the close plans from. A direct `close`
+(no UI) asks nothing.
+
 `open_door` and `close_door` are the UI actions **Open Microwave Door** and **Close Microwave Door**.
 Each runs the whole `open` or `close` from one press, with no params and no intermediate prompts: `open` with
 `execute` and `push_open` (set explicitly: the direct `open` defaults it off; the open ends at the view pose); `close`
