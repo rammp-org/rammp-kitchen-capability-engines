@@ -11,9 +11,9 @@ through the orchestrator.
 | `open`        | Omit goal options to use the profile's hook defaults. Set `execute: false` for a dry run or `release_only: true` for recovery.  |
 | `close`       | `execute` and `speed`. Uses the door geometry saved by the open. Holding the container (gripper closed), the push is the flick. |
 
-The touchscreen has one open button, **Open Fridge**: it moves to the start
+The touchscreen has one open button, **Open**: it moves to the start
 pose and opens with the wheelchair still. There is no wheelchair-drive open
-button. There is one close button, **Close Fridge Door**: it runs `close_base`,
+button. There is one close button, **Close**: it runs `close_base`,
 which reads the gripper and, holding the container, runs its level close.
 
 The fragment lists the topics and the ROS parameters accepted from Sheppy.

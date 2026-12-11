@@ -359,8 +359,8 @@ PARAMS = {
 # callable as a direct goal. _ui_holding reads the same gripper for the moving notice.
 UI_START_SPEED = 1.0
 UI_ACTIONS = {
-    "open_door": ("open", "Open Fridge", {"execute": True, "speed": 0.7}),
-    "close_door": ("close_base", "Close Fridge Door", {"execute": True}),
+    "open_door": ("open", "Open", {"execute": True, "speed": 0.7}),
+    "close_door": ("close_base", "Close", {"execute": True}),
 }
 # The door's pre- and post-conditions, on the orchestrator's record of this fridge (`opened` in its object state).
 # Pre: the UI offers an open only while the door is closed and a close only while it is open (availability); with no
@@ -807,7 +807,7 @@ class Capability(CapabilityEngine):
             # commissioning: a close would move the arm at its own speed with no confirmations
             error = EngineError(
                 "commissioning_open_only",
-                "open_step_through is on (commissioning): the UI runs only Open Fridge",
+                "open_step_through is on (commissioning): the UI runs only Open",
                 recoverable=True,
             )
             self._ui_failed(ui, action_id, error)
@@ -1521,7 +1521,7 @@ class Capability(CapabilityEngine):
         ):
             raise EngineError(
                 "step_through_parked_only",
-                "Step-through requires the stationary Open Fridge button, with wrist re-look motion disabled.",
+                "Step-through requires the stationary Open button, with wrist re-look motion disabled.",
                 recoverable=True,
             )
         if action_id == "go_to_start":  # mock too: self.arm's mock plans and moves the mock joints

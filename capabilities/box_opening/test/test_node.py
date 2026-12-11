@@ -4423,7 +4423,7 @@ def test_an_error_with_its_own_words_says_them_on_its_notice_and_the_rest_its_co
     ):
         error = node.saying(EngineError("not_lined_up", "many words for the log", recoverable=True), says)
         assert ui_text.failure(error.error_code, str(error), says=error.says) == (
-            reason + " Nothing was pressed. Line up again, then press Open the container."
+            reason + " Nothing was pressed. Line up again, then press Open."
         )
     # without its own words, its code's
     plain = ui_text.failure("not_lined_up", "many words for the log")
@@ -4532,7 +4532,7 @@ def test_a_person_in_place_who_does_not_answer_is_not_told_they_were_not_in_plac
             cap.execute("open_box", {}, ctx)
         assert e.value.error_code == "not_lined_up" and e.value.says == ui_text.NO_ANSWER
         assert ctx.panels[-1]["message"] == node.wrap(
-            "No answer came in time. Nothing was pressed. Line up again, then press Open the container."
+            "No answer came in time. Nothing was pressed. Line up again, then press Open."
         )
     finally:
         cap.destroy_node()

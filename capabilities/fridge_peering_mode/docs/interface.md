@@ -62,9 +62,9 @@ A `fridge` tap offers one button (`availability()` returns only it; the orchestr
 params). It runs `peer` with fixed params under `capability_ui.RunUI` (`shared/capability_ui`),
 from `fridge_peering_mode/ui_flow.py`, its wording in `ui_text.py`:
 
-| Action id        | Button               | Offered on a tap of | Runs                                             |
-| ---------------- | -------------------- | ------------------- | ------------------------------------------------ |
-| `look_in_fridge` | "Look Inside Fridge" | `fridge`            | `peer` `{"execute": true, "max_teleop_s": 90.0}` |
+| Action id        | Button        | Offered on a tap of | Runs                                             |
+| ---------------- | ------------- | ------------------- | ------------------------------------------------ |
+| `look_in_fridge` | "Look Inside" | `fridge`            | `peer` `{"execute": true, "max_teleop_s": 90.0}` |
 
 `peer` and `pick` stay callable directly (dry runs by default, the CLI) but are not offered to the
 UI: from it they would only dry-run. A `pick` goal sent while `look_in_fridge` runs is refused

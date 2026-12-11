@@ -59,9 +59,9 @@ The planner deployment supplies the robot collision scene.
 The UI is offered one action (`availability()` returns only `retrieve`; the orchestrator sends no
 params). It runs the whole grab with fixed params under `capability_ui.RunUI` (`shared/capability_ui`):
 
-| Action id  | Button            | Offered on a tap of        | Runs                           |
-| ---------- | ----------------- | -------------------------- | ------------------------------ |
-| `retrieve` | "Grab Tupperware" | the microwave: `microwave` | `take_out` `{"execute": true}` |
+| Action id  | Button | Offered on a tap of        | Runs                           |
+| ---------- | ------ | -------------------------- | ------------------------------ |
+| `retrieve` | "Grab" | the microwave: `microwave` | `take_out` `{"execute": true}` |
 
 The capability's `perception_classes` is `["microwave"]`, the scene segmenter's class: the oven is always in the scene
 camera's view, the tupperware inside it is not. Each UI action's own `perception_classes` picks where it is offered:
@@ -80,7 +80,7 @@ Every UI action, in `execute()`:
   hand was left holding (from the run's last progress phase, e.g. "The hand is holding the container in the
   microwave.").
 - A recoverable refusal (`refused`, `home_failed`, `recording`) whose message does **not** start with
-  `STOPPED`: the reason, with the same action again (button `retry`, labelled Grab Tupperware) and Stop. A
+  `STOPPED`: the reason, with the same action again (button `retry`, labelled Grab) and Stop. A
   tap re-runs it from the start (fresh run bag, detection and plan). These are checks that refused before the
   arm started on the take-out or place proper (HOME may have moved).
 - A refusal starting `STOPPED` (anything once the arm has started on the place or the take-out proper: the

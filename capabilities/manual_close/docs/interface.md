@@ -32,7 +32,7 @@ joystick throughout.
 - Stop on either question or during a move: cancelled. Nothing has moved if it
   came on the path question; otherwise the arm holds where it is. A Stop while
   waiting for Closed says how to bring the arm home: back away from the door,
-  run Close Door Manually again, tap Path is clear (the arm is sent to the pose
+  run Manual Close again, tap Path is clear (the arm is sent to the pose
   it is already at), then Closed. A
   Stop as a move ends is still a cancel, not a success.
 - A move that fails (no plan, a fault): `stopped`. If it is the move home, the

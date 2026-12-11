@@ -648,7 +648,7 @@ def test_a_fridge_tap_offers_only_the_one_press_action():
     world = {"objects": {"microwave_1": {"perception_class": "microwave"}}}
     assert node_instance().availability("microwave_1", world) == []
     labels = {a.action_id: a.label for a in cap.actions}
-    assert labels["look_in_fridge"] == "Look Inside Fridge"
+    assert labels["look_in_fridge"] == "Look Inside"
     assert {"peer", "pick"} <= set(labels)  # still there for direct goals
 
 

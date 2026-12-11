@@ -263,9 +263,9 @@ CONTAINER_CLASSES = ["food_container", "food container"]
 # class it is offered. The grab is offered on the tupperware itself and runs take_out from take_home_joints (wherever
 # that viewing pose looks); the fridge site stays a direct take_out goal, not a button.
 UI_ACTIONS = {
-    "retrieve": ("take_out", "Grab Container from Microwave", {"execute": True}, CONTAINER_CLASSES),
+    "retrieve": ("take_out", "Grab Container", {"execute": True}, CONTAINER_CLASSES),
     # get_ready first, then this (_ui_run)
-    "manual_place_in_microwave": ("set_down", "Place in Microwave", {"execute": True}, ["microwave"]),
+    "manual_place_in_microwave": ("set_down", "Manual Place", {"execute": True}, ["microwave"]),
 }
 UI_TITLE = {
     "retrieve": "Grab container from microwave",
@@ -325,7 +325,7 @@ MOCK_FAILURE_CYCLE = {
     "set_down": (
         (
             "refused",
-            "the arm is 32 deg from the microwave ready pose: run Manual Place in Microwave again -- nothing moved",
+            "the arm is 32 deg from the microwave ready pose: run Manual Place again -- nothing moved",
         ),
         (
             "stopped",
@@ -626,7 +626,7 @@ class Capability(CapabilityEngine):
         ui = RunUI(ctx, title, cancel=lambda: cancel_own_run(self), logger=self.get_logger())
         test_place_route = self.cfg.get("ui_test_mode", False) and ui_id == "manual_place_in_microwave"
         if self.cfg.get("ui_test_mode", False) and not test_place_route:
-            message = "UI test mode only supports the Manual Place in Microwave no-motion test."
+            message = "UI test mode only supports the Manual Place no-motion test."
             ui.refuse(message)
             raise EngineError("ui_test_only", message, recoverable=True)
         if not self.mock and not self.cfg["allow_execute"] and not test_place_route:
@@ -724,7 +724,7 @@ class Capability(CapabilityEngine):
         for a in offered:
             if self.cfg.get("ui_test_mode", False):
                 if a.action_id != "manual_place_in_microwave":
-                    a.available, a.reason = False, "Touchscreen test: only Manual Place in Microwave runs."
+                    a.available, a.reason = False, "Touchscreen test: only Manual Place runs."
             elif not self.mock and not self.cfg["allow_execute"]:
                 a.available, a.reason = False, "Arm motion is off."
         return offered

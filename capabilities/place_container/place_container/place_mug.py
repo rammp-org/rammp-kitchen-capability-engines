@@ -51,7 +51,7 @@ class PlaceMug(Capability):
     ENGINE_ID = "place_mug"
     display_name = "Place drink"
     ITEM = "drink"
-    actions = [Action("place_mug", "Place Drink on Table")]
+    actions = [Action("place_mug", "Place Drink")]
 
     def __init__(self, **node_kwargs):
         super().__init__(**node_kwargs)

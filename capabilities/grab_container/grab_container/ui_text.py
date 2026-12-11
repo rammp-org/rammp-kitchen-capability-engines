@@ -11,7 +11,7 @@ from capability_ui import wording as W
 
 TITLE = "Grab container from table"
 # The button on a tupperware tap: it picks it up off the table, by its brim (grab_container's ring detector).
-LABEL = "Grab Container from Table"
+LABEL = "Grab from Table"
 FAILED_TITLE = "Couldn't grab the container"
 RETRY_LABEL = "Grab"
 MOVING = "Grabbing the container. The arm is moving. Press Stop to stop it."

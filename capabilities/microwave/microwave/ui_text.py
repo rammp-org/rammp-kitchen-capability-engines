@@ -30,7 +30,7 @@ SAID = (
     (
         r"need \S*door\S*|door file has no door_open_deg",
         "There's no record of the microwave door being opened, so the arm doesn't know where the door is.",
-        "Open the door with Open Microwave Door first: the close starts from where the open left the door.",
+        "Open the door first, with the microwave's Open button: the close starts from where the open left the door.",
     ),
     (
         r"no plan passes every gate",

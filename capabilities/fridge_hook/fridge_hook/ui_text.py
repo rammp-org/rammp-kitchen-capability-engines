@@ -11,7 +11,7 @@ import re
 from capability_ui import explain, failure_text, sentence
 
 # what each action's button is called on the UI (node.UI_ACTIONS), for "open the door with ... first"
-BUTTON = {"open": "Open Fridge", "close": "Close Fridge Door"}
+BUTTON = {"open": "Open", "close": "Close"}
 
 HOLDING = "The hand may still be holding the handle."
 HOLDING_TODO = "Have the site operator secure the door and check the grip and arm before any release or movement."
@@ -206,8 +206,8 @@ _REFUSALS = (
         r"has no opened door|need .*the open writes it",
         "There's no record of an opened fridge door to close.",
         None,
-        f"Open the door with {BUTTON['open']} first: the close pushes the door from where the open left it. If the "
-        "door was opened by hand, close it by hand.",
+        f"Open the door first, with the fridge's {BUTTON['open']} button: the close pushes the door from where "
+        "the open left it. If the door was opened by hand, close it by hand.",
     ),
     (
         r"no wheelchair move from (?P<fwd>\d+) cm forward to (?P<back>\d+) cm back lets the close plan",
@@ -393,7 +393,7 @@ def failure(action_id, error, maybe_holding=False, drove=False):
         reason = "Arm motion is turned off for the fridge on this robot."
         todo = "Ask the operator to restart the fridge with arm motion allowed (allow_execute)."
     elif code == "commissioning_open_only":
-        reason = "The fridge is in commissioning mode, where only Open Fridge runs from the screen."
+        reason = "The fridge is in commissioning mode, where only Open runs from the screen."
         state = "Nothing moved."
     else:
         reason, todo = explain(raw)

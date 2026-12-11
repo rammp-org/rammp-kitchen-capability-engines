@@ -492,8 +492,8 @@ def test_a_refusal_offers_the_same_button_again():
     retry = f.ctx.sent[1]
     assert retry["title"] == "Couldn't open the fridge"
     assert retry["message"].startswith("The wrist camera couldn't find the fridge handle.")
-    assert retry["message"].endswith("then press Open Fridge to try again.")
-    assert retry["buttons"] == [{"button_id": "retry", "label": "Open Fridge"}, STOP]
+    assert retry["message"].endswith("then press Open to try again.")
+    assert retry["buttons"] == [{"button_id": "retry", "label": "Open"}, STOP]
     assert "NO DETECTION" not in retry["message"]  # the log's words, said plainly
     assert f.calls == [START_CALL, OPEN_CALL, START_CALL, OPEN_CALL]
 
@@ -512,7 +512,7 @@ def test_start_refusal_retries_the_open_from_the_start_pose():
     assert f.calls == [START_CALL, START_CALL, OPEN_CALL]
     retry = f.ctx.sent[1]
     assert retry["title"] == "Couldn't move to the fridge"
-    assert retry["buttons"] == [{"button_id": "retry", "label": "Open Fridge"}, STOP]
+    assert retry["buttons"] == [{"button_id": "retry", "label": "Open"}, STOP]
 
 
 def test_start_stopped_shows_the_start_failure_without_a_handle_warning():
@@ -585,7 +585,7 @@ def test_the_close_retries_a_refusal_only_before_the_chair_moves(drove):
         retry = f.ctx.sent[1]
         assert retry["title"] == "Couldn't close the fridge"
         assert retry["message"].startswith("The scene camera couldn't find the open fridge door.")
-        assert retry["buttons"] == [{"button_id": "retry", "label": "Close Fridge Door"}, STOP]
+        assert retry["buttons"] == [{"button_id": "retry", "label": "Close"}, STOP]
 
 
 def test_a_failure_that_may_hold_the_handle_is_not_retried():

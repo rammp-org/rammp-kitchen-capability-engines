@@ -185,7 +185,7 @@ def test_one_press_open_runs_the_open_executing(flow):
     assert (action, params) == ("open", {"execute": True, "push_open": True})
     assert run_ctx.checkpoint == ctx.checkpoint and run_ctx.cancelled == ctx.cancelled  # the run's own ctx underneath
     moving = ctx.sent[0]
-    assert moving["message"] == "Open Microwave Door: the arm is moving."
+    assert moving["message"] == "Open: the arm is moving."
     assert moving["buttons"] == [STOP]
     assert ctx.sent[-1]["message"] == "Microwave door opened."
     assert ctx.sent[-1]["buttons"] == [DONE]
@@ -285,10 +285,8 @@ def test_recoverable_refusal_waits_for_explicit_retry_then_runs_again(flow):
     assert node.execute.call_count == 2
     retry = ctx.sent[1]
     assert retry["title"] == "Unable to open microwave"
-    assert retry["message"] == (
-        "No grasp passes the checks. The arm is holding still. Press Open Microwave Door to try again."
-    )
-    assert retry["buttons"] == [{"button_id": "retry", "label": "Open Microwave Door"}, STOP]
+    assert retry["message"] == ("No grasp passes the checks. The arm is holding still. Press Open to try again.")
+    assert retry["buttons"] == [{"button_id": "retry", "label": "Open"}, STOP]
     assert ctx.sent[-1]["message"] == "Microwave door opened."
 
 
@@ -409,7 +407,7 @@ def test_a_refusal_shows_its_reason_and_what_to_do(flow):
     message = ctx.sent[1]["message"].replace(f"</>\n<{panels.UI_TEXT_STYLE}>", " ")
     assert message == (
         "The wrist camera couldn't see the microwave handle (3 tries). The arm is holding still. Make sure the handle "
-        "is in view of the wrist camera and nothing covers it. Press Open Microwave Door to try again."
+        "is in view of the wrist camera and nothing covers it. Press Open to try again."
     )
 
 
@@ -426,7 +424,7 @@ def test_a_close_that_ended_false_names_what_its_run_said(flow):
         node._ui_run("close_door", ctx)
     message = ctx.sent[1]["message"].replace(f"</>\n<{panels.UI_TEXT_STYLE}>", " ")
     assert "no record of the microwave door being opened" in message
-    assert "Open the door with Open Microwave Door first" in message
+    assert "Open the door first, with the microwave's Open button" in message
 
 
 def test_the_arms_own_error_is_named_only_if_this_run_set_it(flow):
@@ -473,9 +471,9 @@ def test_the_stop_panel_follows_the_open_through_the_grasp_and_the_release(flow)
     assert [p[2] for p in ctx.progressed] == ["executing", "holding the handle", "let go of the handle"]
     assert ctx.progressed[1][3] is False  # passed on as it was: the hold isn't pausable
     assert [p["message"] for p in ctx.sent] == [
-        "Open Microwave Door: the arm is moving.",
-        "Open Microwave Door: the hand has the handle and is swinging the door open.",
-        "Open Microwave Door: the hand has let go of the handle and is pushing the door further open.",
+        "Open: the arm is moving.",
+        "Open: the hand has the handle and is swinging the door open.",
+        "Open: the hand has let go of the handle and is pushing the door further open.",
         "Microwave door opened.",
     ]
     assert all(p["buttons"] == [STOP] for p in ctx.sent[:3])

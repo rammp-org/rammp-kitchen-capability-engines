@@ -482,9 +482,9 @@ def test_direct_actions_stay_declared_and_the_microwave_activates_the_engine(sco
     assert set(scope["UI_ACTIONS"]) == {"retrieve", "manual_pick_from_microwave"}
     assert set(cap.perception_classes) == {"microwave"}
     labels = {a.action_id: a.label for a in cap.actions}
-    assert labels["retrieve"] == "Grab Tupperware"
+    assert labels["retrieve"] == "Grab"
     assert "Place Tupperware in Microwave" not in labels.values()
-    assert scope["UI_RETRY"]["retrieve"] == "Grab Tupperware"
+    assert scope["UI_RETRY"]["retrieve"] == "Grab"
 
 
 # -- the node's motion boundary and the fridge settings ------------------------------------------------------------

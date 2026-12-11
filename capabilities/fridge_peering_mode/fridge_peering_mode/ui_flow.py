@@ -43,7 +43,7 @@ DISABLED_REASON = "arm motion is off: fridge_peering_mode was started with allow
 UI_ACTIONS = {
     "look_in_fridge": (
         "peer",
-        "Look Inside Fridge",
+        "Look Inside",
         {"execute": True, "max_teleop_s": LOOK_S},
         ["fridge"],
     ),

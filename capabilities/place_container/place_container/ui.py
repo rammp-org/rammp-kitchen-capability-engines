@@ -15,7 +15,7 @@ from capability_ui import clean, failure_text, sentence, wrap  # wrap: lines Unr
 from capability_ui import explain as plain_explain
 
 OK = "ok"  # the error panel's button
-PLACE_HERE = "Place Container on Table"  # the one-tap action's label on the UI's action list
+PLACE_HERE = "Place Container"  # the one-tap action's label on the UI's action list
 
 # place_here's spot picker: its buttons (RunUI adds Stop)
 PLACE = {"button_id": "place", "label": "Place here"}

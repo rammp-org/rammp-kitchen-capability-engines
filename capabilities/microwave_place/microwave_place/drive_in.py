@@ -160,8 +160,7 @@ def set_down(arm, model, cfg, execute, ctx, log, *, odom=None, say=None):
     off = off_deg(q, joints)
     if off > READY_TOL_DEG:
         raise pm.Refused(
-            f"the arm is {off:.0f} deg from the microwave ready pose: run Manual Place in Microwave again -- nothing "
-            "moved"
+            f"the arm is {off:.0f} deg from the microwave ready pose: run Manual Place again -- nothing " "moved"
         )
     top = float(model.fk(q)[2, 3])
     down = pm.plan_descent(model, q, top - depth, log=log)[1]

@@ -7,10 +7,10 @@ it open. The hook package uses the same `fridge` engine id.
 
 The touchscreen has two buttons, one press each:
 
-| Button id    | Label             | What it runs                                                         |
-| ------------ | ----------------- | -------------------------------------------------------------------- |
-| `open_door`  | Open Fridge       | `go_to_start` at speed 1, then `open`, in the one press              |
-| `close_door` | Close Fridge Door | `close_base`: empty hand, or holding the container (its level close) |
+| Button id    | Label | What it runs                                                         |
+| ------------ | ----- | -------------------------------------------------------------------- |
+| `open_door`  | Open  | `go_to_start` at speed 1, then `open`, in the one press              |
+| `close_door` | Close | `close_base`: empty hand, or holding the container (its level close) |
 
 The hook open keeps the wheelchair still, so it has one button and no driving
 variant. A direct `open` with `drive_base` true is still accepted.
@@ -223,7 +223,7 @@ planned 50, and 5 cm planned 14, its push at 0.725 m, 1 cm under the door's
 top. At 3 cm the push starts at z 0.70–0.71 m. If the handle or the chair's
 height changes, update both constants.
 
-**Close Fridge Door** is the one close button, and it moves the arm and the
+**Close** is the one close button, and it moves the arm and the
 wheelchair base together. It runs `close_base`, which reads the gripper: with
 an empty hand, the 12-02 close; with the container, its level close. Until
 12-09 the button ran the flick (`close`) while holding. Offline at the 12-09
@@ -248,7 +248,7 @@ The deployments profile `gen_1_5_fridge_hook` selects it with the touchscreen.
 Start one fridge engine per ROS domain. The image uses `allow_execute: false`
 by default. For an attended run with someone at the e-stop, enable
 `allow_execute` in Sheppy's parameter panel. Send `open` with no goal
-options with the arm at the start pose, or press **Open Fridge**.
+options with the arm at the start pose, or press **Open**.
 
 The fragment's defaults are the gen_1_5 chair's: the 30° mount
 (`mount_tilt_deg`), its start pose (`start_joints_deg`) and the kitchenette

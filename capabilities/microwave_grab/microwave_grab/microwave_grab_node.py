@@ -333,9 +333,9 @@ MICROWAVE_CLASSES = ["microwave"]
 # class it is offered. The grab is offered on the microwave and runs take_out from take_home_joints (wherever
 # that viewing pose looks); the fridge site stays a direct take_out goal, not a button.
 UI_ACTIONS = {
-    "retrieve": ("take_out", "Grab Tupperware", {"execute": True}, MICROWAVE_CLASSES),
+    "retrieve": ("take_out", "Grab", {"execute": True}, MICROWAVE_CLASSES),
     # the driver lines the open hand up with the brim (manual_pick.py): pick_ready, then pick_close
-    "manual_pick_from_microwave": ("pick_close", "Pick up from microwave", {"execute": True}, MICROWAVE_CLASSES),
+    "manual_pick_from_microwave": ("pick_close", "Manual Grab", {"execute": True}, MICROWAVE_CLASSES),
 }
 UI_TITLE = {
     "retrieve": "Grab tupperware",
@@ -352,7 +352,7 @@ UI_DONE = {
     "manual_pick_from_microwave": "Holding the tupperware, stowed for the table.",
 }
 UI_NOT_STOWED = "Holding the tupperware where it is: no way to stow it was found."
-UI_RETRY = {"retrieve": "Grab Tupperware", "manual_pick_from_microwave": "Try Again"}
+UI_RETRY = {"retrieve": "Grab", "manual_pick_from_microwave": "Try Again"}
 # the manual pick's two questions: the path out in front, then the line-up
 CLEAR = {"button_id": "clear", "label": "Path is clear"}
 UI_ASK_CLEAR = "The arm will reach out in front of the chair with the gripper open. Is the path clear?"
