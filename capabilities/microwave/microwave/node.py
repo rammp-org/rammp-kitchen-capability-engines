@@ -32,8 +32,9 @@ from door_common import open_door as shared_open
 from door_common.contact import ContactThresholds
 from door_common.contact import parameter as contact_parameter
 from rammp_orchestrator_interfaces.msg import ActionAvailability
+from rammp_orchestrator_interfaces.srv import GetWorldState
 
-from . import close_door, close_line_up, handle_model, open_door, recording, ui_text, ui_view
+from . import close_door, close_line_up, handle_model, open_door, recording, scene_door, ui_text, ui_view
 from .kinematics import Chain
 from .perception import WristCamera
 from .tee_logger import TeeLogger
@@ -140,10 +141,12 @@ PARAMS = {
     "ui_line_up_mode": "floor_box_wrist",
     # the close's floor box (floor_box.close_target), before the arm moves: the chair driven to where the close plans
     # with this hand, empty or holding the container (config/close_placement.json, close_line_up.py), placed from the
-    # open's door file and the chair's pose when the open took the handle, on the scene camera; then the door file
-    # moved by the chair's drive since, unless odometry's own wander explains it (close_line_up.drove). Without that
-    # pose in the door file (an older open, no odom) the close runs as without it
+    # microwave as the orchestrator's world state has it (scene_door.py), on the scene camera
     "ui_close_line_up": True,
+    # where the close finds the microwave: the orchestrator's world state (its get_world_state), the tapped
+    # microwave's last_pose -- odom3d's box, in the scene camera's optical frame (scene_door.py)
+    "world_state_service": "/rammp_orchestrator/get_world_state",
+    "scene_camera_frame": "scene_camera_color_optical_frame",
     # lined up: the chair within these of the placement the open was tuned at (config/start_placement.json).
     # Provisional, from 12-09's chair runs: opens worked from 2.5 and 3.2 cm further out and 8 cm further right of it;
     # one 3.5 cm closer was refused (hinge fit 23 cm). The envelope itself is not measured
@@ -205,6 +208,8 @@ UI_NOT_HOME = " The arm didn't return home: it is holding where it stopped."
 # a close that found no plan from where the chair stands (close_line_up.plan_refused): its floor box comes again
 UI_CLOSE_BOX_NEXT = " Next, the box on the floor shows where to park the chair so the arm can close the door."
 ODOM_WAIT_S = 2.0  # the close's floor box: base_link <- arm_mount and odometry's pose, each waited on at most this long
+DEPTH_FRAMES, DEPTH_WAIT_S = 3, 2.0  # the scene camera's depth for the close's door: frames, waited on at most
+WORLD_WAIT_S = 2.0  # the orchestrator's get_world_state: ready, and each answer, waited on at most this long
 
 # mock_fail_repeat cycles through these, per action_id, in the order a real run would meet them: (holding, message).
 # "open"'s own failures are all real `raise Refused(message)`s, so execute() raises dc.Refused(message) for them too
@@ -255,8 +260,7 @@ MOCK_FAILURE_CYCLE = {
         (False, "push-open: 'up and back' stopped (ik unreachable) -- the arm holds where it is."),
     ),
     "close": (
-        (False, "need /microwave_data/door.json -- refusing."),
-        (False, "door file has no door_open_deg/open_sign (the pull and push-open write them) -- refusing."),
+        (False, "close: no microwave with a pose in the orchestrator's world state -- refusing; the arm did not move."),
         (False, "no plan passes every gate -- refusing, arm untouched."),
         (False, "the hand would tilt -- refusing, arm untouched."),
     ),
@@ -339,6 +343,10 @@ class Capability(CapabilityEngine):
             self.cfg[name] = contact_parameter(name, self.cfg[name])
         self._contact = ContactThresholds(self, self.arm)
         open_door.configure(self.cfg["data_dir"])
+        # the close's microwave: the orchestrator's world state, asked fresh (scene_door)
+        self._world_client = self.create_client(
+            GetWorldState, self.cfg["world_state_service"], callback_group=self._group
+        )
         dc.set_debug_files(self.cfg["debug_files"])
         dc.enable_chair_collision()  # the moves PyBullet plans stay out of the chair and user, as cuRobo's do
         open_door.VIEW_DISTS = tuple(float(v) for v in self.cfg["view_dists"])
@@ -530,7 +538,7 @@ class Capability(CapabilityEngine):
 
     def _close_planning_view(self, ui, params):
         """The close's view on the UI (close_view) while it plans, begun on this thread: close_door.run shows it the
-        door file's door and every candidate its search checks. Its scene camera and TF are on a scope of its own,
+        door and every candidate its search checks. Its scene camera and TF are on a scope of its own,
         made at its first frame and closed once the arm starts to move (close_view.CloseView). The caller ends it."""
         from types import SimpleNamespace
 
@@ -557,10 +565,9 @@ class Capability(CapabilityEngine):
     def _floor_box(self, ctx, ui, close=False, params=None):
         """Before the arm moves: the chair driven to the microwave on the scene camera, the box placed from odom3d's
         (the open's floor_box_scene) or, `close`, where this hand's close plans (close_line_up.goal: empty, or holding
-        the container), placed from the door file and the chair's pose when the open took the handle (without that
-        pose the close goes on as it would have); once Close is pressed, the door file moved by the chair's drive since
-        the grasp, unless odometry's own wander explains it. Nothing moves; a timeout is a refusal the UI offers again,
-        Stop a cancel with its notice."""
+        the container), placed from the microwave in the orchestrator's world state (scene_door) and where the chair
+        stands now (without either the close goes on as it would have; it reads the microwave again before it plans).
+        Nothing moves; a timeout is a refusal the UI offers again, Stop a cancel with its notice."""
         from . import close_line_up, floor_box, line_up  # here: ramms_ui_tools is only needed with ui_line_up on
 
         cfg, log = self.cfg, self.get_logger().info
@@ -570,19 +577,32 @@ class Capability(CapabilityEngine):
             tf_buffer = scope.create_tf_buffer()
             target, words = None, {}
             if close:
-                door = json.loads(dc.DOOR_FILE.read_text()) if dc.DOOR_FILE.exists() else {}
-                # a TF buffer made just now: waited on (the goal and the door file's move both use it; gen_1_5's
-                # numbers on another chair would put the door centimetres off)
-                T_base_arm = self._tf_within(line_up.tf_fns(tf_buffer)[0], "base_link", "arm_mount", ODOM_WAIT_S)
+                # a TF buffer made just now: waited on (gen_1_5's numbers on another chair would put the door
+                # centimetres off)
+                tf = line_up.tf_fns(tf_buffer)[0]
+                T_base_arm = self._tf_within(tf, "base_link", "arm_mount", ODOM_WAIT_S)
                 if T_base_arm is None:
                     log(
                         f"close floor box: no TF base_link <- arm_mount within {ODOM_WAIT_S:g} s -- the close goes on"
-                        " without it, on the door file as the open wrote it"
+                        " without it"
                     )
                     return
+                try:
+                    door = self._door_now(ctx, tf, scope)
+                except scene_door.NoMicrowave as error:
+                    log(f"close floor box: {error} -- the close goes on without it")
+                    return
+                chair = self._tf_within(tf, "odom", "base_link", ODOM_WAIT_S)
+                if chair is None:
+                    log(f"close floor box: no odometry within {ODOM_WAIT_S:g} s -- the close goes on without it")
+                    return
+                # the box in odom: the door (arm_mount, now) and the chair now (close_line_up.goal's CHAIR_KEY)
+                door[floor_box.CHAIR_KEY] = [
+                    float(chair[0, 3]), float(chair[1, 3]), math.atan2(chair[1, 0], chair[0, 0])
+                ]  # fmt: skip
                 width = line_up.start_front().door_span()[1]
                 target = None
-                if door.get(floor_box.CHAIR_KEY) is not None and door.get("closed_handle") is not None:
+                if door.get("closed_handle") is not None:
                     holding, why = close_door.holding_now(
                         (params or {}).get("holding"), self.world_state_snapshot, self.arm.get_state()
                     )
@@ -595,16 +615,12 @@ class Capability(CapabilityEngine):
                     )
                     target = floor_box.close_target(door, T_base_arm, width, tolerance, goal)
                 if target is None:
-                    log(
-                        f"close floor box: no chair pose in {dc.DOOR_FILE} (the open's) -- the close goes on without it"
-                    )
+                    log("close floor box: no door front -- the close goes on without it")
                     return
                 words = dict(button=floor_box.BUTTON_CLOSE, anyway=floor_box.BUTTON_CLOSE_ANYWAY, action="close")
             floor_box.run(
                 self, ctx, ui, tf_buffer, cfg, tolerance, cfg["line_up_timeout_s"], log, target, scope=scope, **words
             )
-            if close:  # before the scope's TF closes
-                self._move_door_file(door, line_up.tf_fns(tf_buffer)[0], T_base_arm)
         except TimeoutError as error:
             raise EngineError("floor_box_timeout", f"{error} -- nothing moved.", recoverable=True) from None
         except Cancelled:
@@ -615,31 +631,120 @@ class Capability(CapabilityEngine):
             ui.hide_overlay()
             scope.close()  # the scene camera and TF off before the open or close plans
 
-    def _move_door_file(self, door, tf, T_base_arm, wait_s=ODOM_WAIT_S):
-        """After the close's floor box: the door file moved by how far the chair drove since the open took the handle
-        (close_line_up.after_drive), so the close plans on the door where it is now; a drive within odometry's own
-        wander (close_line_up.drove) leaves it as it is. No odometry within `wait_s`: refused, nothing moved (the file
-        would no longer match the chair)."""
-        from . import close_line_up
+    def _world_now(self, ctx):
+        """The orchestrator's world state now (its get_world_state), as a dict; None when it doesn't answer within
+        WORLD_WAIT_S (standalone: the activate's snapshot)."""
+        if not self.orchestrated:
+            return self.world_state_snapshot or None
+        client, t0 = self._world_client, time.monotonic()
+        while not client.service_is_ready():
+            if time.monotonic() - t0 > WORLD_WAIT_S:
+                return None
+            time.sleep(0.05)
+        future, t0 = client.call_async(GetWorldState.Request()), time.monotonic()
+        while not future.done():
+            if time.monotonic() - t0 > WORLD_WAIT_S:
+                future.cancel()
+                return None
+            time.sleep(0.02)
+        try:
+            return json.loads(future.result().snapshot_json or "{}")
+        except (ValueError, AttributeError):
+            return None
 
-        log = self.get_logger().info
-        now = self._tf_within(tf, "odom", "base_link", wait_s)
-        if now is None:
-            raise EngineError(
-                "close_line_up_no_odom",
-                "close floor box: no odometry to move the door file -- nothing moved.",
-                recoverable=True,
-            )
-        moved, M = close_line_up.after_drive(door, now, T_base_arm)
-        how = (
-            f"the chair drove {np.linalg.norm(M[:2, 3]) * 100:.1f} cm and turned"
-            f" {math.degrees(math.atan2(M[1, 0], M[0, 0])):+.1f} deg since the grasp"
-        )
-        if not close_line_up.drove(M):
-            log(f"close: odometry says {how}: within its own wander -- the door file is kept as the open wrote it")
-            return
-        dc.DOOR_FILE.write_text(json.dumps(moved, indent=1))
-        log(f"close: {how}: the door file moved with it")
+    def _door_now(self, ctx, tf, scope):
+        """The close's door where the microwave is now: the world state's (scene_door.collect, door_from_box), the
+        scene camera's pose moved to arm_mount by `tf` (line_up.tf_fns'), then put on the microwave's side wall in
+        the scene camera's depth (scene_door.refine; `scope` subscribes to it). Raises scene_door.NoMicrowave."""
+        frame = self.cfg["scene_camera_frame"]
+        to_arm = self._tf_within(tf, "arm_mount", frame, ODOM_WAIT_S)
+        if to_arm is None:
+            raise scene_door.NoMicrowave(f"no TF arm_mount <- {frame} within {ODOM_WAIT_S:g} s")
+        c, R, words = scene_door.collect(lambda: self._world_now(ctx), to_arm, self.instance_id)
+        door = scene_door.door_from_box(c, R, source=f"the world state's microwave ({words})")
+        points = self._scene_points(tf, scope)
+        if points is None:
+            how = f"no scene camera depth within {DEPTH_WAIT_S:g} s: the box's door"
+        else:
+            door, how = scene_door.refine(door, points)
+        door["source"] += f"; {how}"
+        return door
+
+    def _scene_points(self, tf, scope):
+        """Up to DEPTH_FRAMES of the scene camera's depth as points in arm_mount (scene_door.cloud), taken within
+        DEPTH_WAIT_S on `scope`; None when none came (or no camera_info, or no TF to their frame)."""
+        from rclpy.qos import qos_profile_sensor_data
+        from sensor_msgs.msg import CameraInfo, Image
+
+        lock, got = threading.Lock(), {"K": None, "frames": []}
+
+        def on_info(msg):
+            with lock:
+                got["K"] = np.array(msg.k, float).reshape(3, 3)
+
+        def on_depth(msg):
+            if msg.encoding not in ("16UC1", "mono16", "32FC1"):
+                return
+            dtype = np.float32 if msg.encoding == "32FC1" else np.uint16
+            image = np.frombuffer(bytes(msg.data), dtype).reshape(msg.height, msg.width)
+            with lock:
+                if len(got["frames"]) < DEPTH_FRAMES:
+                    got["frames"].append((msg.header.frame_id, image.copy()))
+
+        scope.create_subscription(CameraInfo, self.cfg["scene_camera_info_topic"], on_info, qos_profile_sensor_data)
+        scope.create_subscription(Image, self.cfg["scene_depth_topic"], on_depth, qos_profile_sensor_data)
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < DEPTH_WAIT_S:
+            with lock:
+                if got["K"] is not None and len(got["frames"]) >= DEPTH_FRAMES:
+                    break
+            time.sleep(0.05)
+        with lock:
+            K, frames = got["K"], list(got["frames"])
+        if K is None or not frames:
+            return None
+        clouds = []
+        for frame, image in frames:
+            T = tf("arm_mount", frame)
+            if T is not None:
+                clouds.append(scene_door.cloud(image, K, T))
+        return np.vstack(clouds) if clouds else None
+
+    def _close_door_now(self, ctx):
+        """Right before the close plans: its door from the world state (_door_now), TF on a scope of its own closed
+        again before the plan; the mock's (scene_door.mock_door) when the mock has none. Raises EngineError."""
+        scope = self._floor_box_scope()
+        try:
+            door = self._door_now(ctx, self._tf_fn(scope.create_tf_buffer()), scope)
+        except scene_door.NoMicrowave as error:
+            if not self.mock:
+                raise EngineError(
+                    "no_microwave", f"close: {error} -- refusing; the arm did not move.", recoverable=True
+                ) from None
+            door = scene_door.mock_door()
+            self._say(f"close: {error}; the mock's microwave instead")
+        finally:
+            scope.close()
+        self._say(f"close: the door from {door['source']}: {scene_door.summary(door)}")
+        return door
+
+    @staticmethod
+    def _tf_fn(buffer):
+        """tf(target, source) -> the newest 4x4 or None, on a tf2 buffer (line_up.tf_fns' without ramms_ui_tools)."""
+        from rclpy.time import Time
+        from scipy.spatial.transform import Rotation
+
+        def tf(target, source):
+            try:
+                t = buffer.lookup_transform(target, source, Time()).transform
+            except Exception:  # noqa: BLE001 -- tf2's exceptions: none yet
+                return None
+            T = np.eye(4)
+            T[:3, :3] = Rotation.from_quat([t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w]).as_matrix()
+            T[:3, 3] = [t.translation.x, t.translation.y, t.translation.z]
+            return T
+
+        return tf
 
     @staticmethod
     def _tf_within(tf, target, source, wait_s):
@@ -717,32 +822,9 @@ class Capability(CapabilityEngine):
         ui.moving(f"{label}: the arm is moving.")
 
     def _before_grasp(self, tf_buffer):
-        """Right after the open wrote the closed door's geometry (arm_mount), before the hand closes on the handle:
-        where the chair stands in odom, next to it in the door file (floor_box.CHAIR_KEY; None without odom, so an
-        older one can't linger) for the close's floor box; then the grasp's contact thresholds."""
-        try:
-            self._save_chair_pose(tf_buffer)
-        except Exception as error:  # noqa: BLE001 -- only the close's floor box needs it: the grasp goes on
-            self.get_logger().warning(f"open: chair pose not saved for the close: {error!r}")
+        """Right after the open wrote the closed door's geometry, before the hand closes on the handle: the grasp's
+        contact thresholds."""
         self._contact.raise_to(self.cfg["open_contact_thresholds"])
-
-    @staticmethod
-    def _save_chair_pose(tf_buffer):
-        from rclpy.time import Time
-
-        try:
-            t = tf_buffer.lookup_transform("odom", "base_link", Time()).transform
-        except Exception:  # noqa: BLE001 -- tf2's exceptions: no odom
-            pose = None
-        else:
-            q = t.rotation
-            yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
-            pose = [t.translation.x, t.translation.y, yaw]
-        dc.save_door_geometry(chair_in_odom=pose)  # floor_box.CHAIR_KEY (floor_box needs ramms_ui_tools)
-        where = (
-            "none (no odom TF)" if pose is None else f"({pose[0]:.3f}, {pose[1]:.3f}, {math.degrees(pose[2]):.1f} deg)"
-        )
-        dc.say(f"open: the chair in odom at the grasp: {where}")
 
     def _mock_outcome(self, action_id):
         """mock_fail_repeat's own cycle (box_opening's convention): this action_id's next MOCK_FAILURE_CYCLE entry,
@@ -803,9 +885,9 @@ class Capability(CapabilityEngine):
             note = ""
         elif action_id == "open":
             # the camera's subscriptions and tf buffer are this action's: the engine destroys them when it ends.
-            # Only the open looks at the door: the close plans from the door file, and its plan search runs about
-            # twice as long with the camera's callbacks sharing the interpreter (12-08, snorlax), so it has none
-            # and its run log no frames
+            # Only the open looks with the wrist camera: the close reads the microwave from the world state, and its
+            # plan search runs about twice as long with the camera's callbacks sharing the interpreter (12-08,
+            # snorlax), so it has none and its run log no frames
             camera = WristCamera(
                 self,
                 self.cfg["color_topic"],
@@ -895,8 +977,9 @@ class Capability(CapabilityEngine):
                     settings.get("holding"), self.world_state_snapshot, self.arm.get_state()
                 )
                 self._say(f"close: {'holding a container' if settings['holding'] else 'an empty hand'} ({why})")
-                # no camera dependency (dc.DOOR_FILE, a prior open's geometry; the view pose's joints with
-                # from_view_pose): runs the same in mock as for real, exactly where a real close would
+                # where the door is: the microwave in the orchestrator's world state, read now, before anything
+                # moves (the mock's own microwave without one)
+                door = self._close_door_now(ctx)
                 at_view = bool(params.get("from_view_pose", False)) and not settings["holding"]
                 stop = open_door.close_view_step(self.arm, execute) if at_view else ""
                 if stop:  # a dry run away from the view pose: nothing planned or commanded
@@ -913,6 +996,7 @@ class Capability(CapabilityEngine):
                         mock=self.mock,
                         pushing=lambda: self._contact.during(self.cfg["close_contact_thresholds"]),
                         view=getattr(self, "_view", None),  # the UI's planning view (close_view), if one is up
+                        door=door,
                         # planned from the view pose either way (from home the way above the door runs into joint
                         # limits), reached from where the arm is
                         plan_from=None if at_view or open_door.VIEW_JOINTS_DEG is None else open_door.view_joints(),

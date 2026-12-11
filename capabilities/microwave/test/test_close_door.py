@@ -3,9 +3,7 @@
 make test-arm ARGS=capabilities/microwave/test/test_close_door.py
 """
 
-import json
 import os
-import time
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -214,15 +212,13 @@ def test_a_non_finite_force_stops_the_stream(fk):
 
 def test_the_gripper_closes_with_the_reach_above_the_door(fk, tmp_path, monkeypatch):
     """No gripper call of its own while the arm stands still: the reach above the door carries the gripper's target."""
-    monkeypatch.setattr(cd.dc, "DOOR_FILE", tmp_path / "door.json")
     monkeypatch.setattr(cd.dc, "RUNS_DIR", tmp_path / "runs")
-    cd.dc.DOOR_FILE.write_text(json.dumps(DOOR))
     arm = FakeArm(fk)
     arm.calls = []
     arm.get_state = lambda: {"position": arm.q, "ee_pos": np.r_[fk.pose(arm.q)], "gripper_pos": 1.0}
     arm.gripper = lambda *a, **kw: arm.calls.append(("gripper", a, kw)) or True
     arm.go_to_joint_configs = lambda targets, label, **kw: arm.calls.append(("reach", label, kw)) or True
-    assert cd.run(arm, fk, True, mock=True)  # mock: it ends once above the door
+    assert cd.run(arm, fk, True, mock=True, door=DOOR)  # mock: it ends once above the door
     assert arm.calls == [("reach", "close: above the door", {"gripper": _MOVING_GRIP})]
 
 
@@ -230,9 +226,7 @@ def _reach(fk, tmp_path, monkeypatch, answer, q0=None, **run_kw):
     """What cd.run's reach above the door asks of an arm with a planner, for a door open 90 deg: `answer(start,
     goal, plan)` is the planner's Plan to the joints asked (`plan`: the close's own, from VIEW). `q0`: where the arm
     starts (default VIEW). The calls, in order."""
-    monkeypatch.setattr(cd.dc, "DOOR_FILE", tmp_path / "door.json")
     monkeypatch.setattr(cd.dc, "RUNS_DIR", tmp_path / "runs")
-    cd.dc.DOOR_FILE.write_text(json.dumps(DOOR))
     arm = FakeArm(fk)
     arm.calls = []
     plan = cd.plan(fk, cd.door_frame(DOOR), VIEW)
@@ -257,7 +251,7 @@ def _reach(fk, tmp_path, monkeypatch, answer, q0=None, **run_kw):
     arm.execute_joint_trajectory = execute
     if q0 is not None:
         arm.q = np.asarray(q0, float)
-    assert cd.run(arm, fk, True, mock=True, **run_kw)  # mock: it ends once above the door
+    assert cd.run(arm, fk, True, mock=True, door=DOOR, **run_kw)  # mock: it ends once above the door
     return arm.calls, plan
 
 
@@ -426,14 +420,6 @@ def test_holding_plans_the_container_level(fk, door, deg, start):
     assert np.linalg.norm(end[:2] - fk.pose(start)[0][:2]) < 0.01 and cd.carry_tilt_deg(fk.pose(back[-1])[1]) < 0.5
 
 
-def test_the_close_says_how_old_its_door_file_is():
-    door = {**DOOR_1209, "updated": "2026-12-09 06:29:50"}
-    at = time.mktime(time.strptime("2026-12-09 17:43:02", "%Y-%m-%d %H:%M:%S"))
-    assert cd.door_file_age(door, at) == "door file from 2026-12-09 06:29:50, 11.2 h ago"
-    assert cd.door_file_age(door, at - 11 * 3600) == "door file from 2026-12-09 06:29:50, 13 min ago"
-    assert cd.door_file_age(DOOR_1209) == ""
-
-
 def test_the_wall_stands_beside_the_microwave_on_its_hinge_side():
     df = cd.door_frame(DOOR_1209)
     (c, half, yaw), body = cd.wall_box(df), cd.boxes(df, 0.0)[2]
@@ -538,9 +524,7 @@ def test_holding_now_reads_the_goal_then_the_world_state_then_the_hand(fk):
 def test_holding_runs_the_levelled_way_exactly_and_leaves_the_gripper(fk, tmp_path, monkeypatch):
     """Holding: the way above the door runs as checked (one timed joint trajectory through its knots), not as
     cuRobo's one move or its own way between knots; the gripper is left as it is."""
-    monkeypatch.setattr(cd.dc, "DOOR_FILE", tmp_path / "door.json")
     monkeypatch.setattr(cd.dc, "RUNS_DIR", tmp_path / "runs")
-    cd.dc.DOOR_FILE.write_text(json.dumps(DOOR_1209))
     arm = FakeArm(fk)
     arm.q, arm.calls = CARRY.copy(), []
     arm.get_state = lambda: {"position": arm.q, "ee_pos": np.r_[fk.pose(arm.q)], "gripper_pos": 0.97}
@@ -557,7 +541,8 @@ def test_holding_runs_the_levelled_way_exactly_and_leaves_the_gripper(fk, tmp_pa
         return SimpleNamespace(error_code=0, error_string="")
 
     arm.execute_joint_trajectory = execute
-    assert cd.run(arm, fk, True, mock=True, plan_from=VIEW)  # holding from the arm's state: planned from here
+    # holding: planned from the arm's state, whatever plan_from says
+    assert cd.run(arm, fk, True, mock=True, plan_from=VIEW, door=DOOR_1209)
     assert arm.calls == [("run", None)]
     p = cd.plan(fk, cd.door_frame(DOOR_1209), CARRY, holding=True)
     np.testing.assert_allclose(sent[0][0][1], CARRY, atol=1e-9)

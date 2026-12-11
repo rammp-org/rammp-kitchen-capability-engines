@@ -90,6 +90,7 @@ def node(scope, mock_fail_repeat=1, allow_execute=True):
     n.cfg = {"allow_execute": allow_execute, "mock_fail_repeat": mock_fail_repeat}
     n._mock_attempts = {}
     n._fk = Mock()  # the arm model close_door plans on
+    n._close_door_now = Mock(return_value={})  # the close's door, from the world state (node._door_now)
     n._contact = Mock()  # the driver's contact thresholds: nothing to ask in the mock
     n._said = []
     n.get_logger = Mock(return_value=Mock())
