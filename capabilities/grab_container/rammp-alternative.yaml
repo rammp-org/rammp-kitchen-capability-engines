@@ -21,8 +21,13 @@ container:
   # args replace the CMD and the node never starts. Run the node's executable
   # (`ros2 run`), never `ros2 launch`, which rejects them.
   command: ["ros2", "run", "grab_container", "grab_container_node"]
-  # The ring detector's YOLO runs on the GPU (the mock has none and needs none).
-  gpus: all
+  volumes:
+    # The ring detector's TensorRT engine, built once per robot and kept across restarts (model_engine_dir).
+    - /config/grab_container:/config/grab_container
+  # The GPU for the ring detector, through JetPack's NVIDIA runtime, not --gpus (on snorlax `gpus: all` fails
+  # at start: "invoking the NVIDIA Container Runtime Hook directly ... is not supported"). The mock has none
+  # and needs none.
+  runtime: nvidia
 # Defaults for every value a deployment may change per robot or from the sheppy
 # TUI; a profile can override only keys listed here. Hosts, ports and file
 # paths go here too, never hard-coded in the node.
@@ -39,6 +44,9 @@ params:
   ui_line_up_style: floor_box
   # The YOLO segmentation weights with the ring's `grabber` class (in the image: models/README.md).
   model_path: /module_ws/install/grab_container/share/grab_container/models/food_container_brim_seg.pt
+  # The detector runs the TensorRT engine built from those weights into this directory (the volume above; by
+  # the node on its first start there, about 6 minutes, torch meanwhile), else the weights on torch. "" = torch.
+  model_engine_dir: /config/grab_container/engines
   # Wrist camera (the flatbot's OAK-D); depth must be aligned to colour. camera_frame "" = the
   # colour image's frame_id.
   color_topic: /wrist_camera/color/image_raw

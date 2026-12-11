@@ -59,10 +59,12 @@ MAX_LEAD_M = 0.04  # the target never leads the tool by more than this
 JOY_TIMEOUT_S = 0.25
 JOY_TOPIC = "/rammp/joystick/xy_twist"
 # where the lid may go
-HAND_RAISE_M = 0.06  # the hand over the lift's top while carried
-HAND_BOX_M = 0.35  # the target within this of the lift's top, in x and y
-HAND_MIN_REACH_M = 0.30  # ... and at least this far from the arm's base axis
-HAND_CARRY_MAX_S = 300.0  # no Place here within this: the lid goes back on the box
+HAND_RAISE_M = 0.0  # the hand at the lift's top's height while carried (the owner, 12-10: never higher than the lift)
+HAND_BOX_M = float("inf")  # (the owner, 12-10: the person moves the arm anywhere: no box round the lift's top)
+HAND_MIN_REACH_M = 0.0  # ... and no floor on how near the arm's base axis
+# no time limit on the person's carry (the owner, 12-10: where the lid goes is never the run's failure): it ends on
+# Place here or a stop
+HAND_CARRY_MAX_S = float("inf")
 PATH_STEP_M = 0.01
 GO_WAIT_S = 15.0  # the engine's go (the chair in SHARED) within this, or no carry
 # The set-down at the user's spot, gentler than the planned one's (SETDOWN_PAST_M 8 mm, PLACE_TOUCH_SPEED): snorlax
@@ -272,7 +274,8 @@ def _carry_child(conn, p0_tool, limits=None):
             except Exception:  # noqa: BLE001 -- shutting down
                 return
 
-    threading.Thread(target=spin, daemon=True).start()
+    spinner = threading.Thread(target=spin, daemon=True)
+    spinner.start()
 
     def call(cli, req, timeout_s):
         if not cli.wait_for_service(timeout_sec=timeout_s):
@@ -374,11 +377,27 @@ def _carry_child(conn, p0_tool, limits=None):
         except (EOFError, OSError, BrokenPipeError):
             pass
         spinning["on"] = False
+        # the spin let go of the executor before the node and rclpy go: torn down under a spin_once, rclcpp
+        # aborted ("terminate called without an active exception", 12-10 20:00), and the crash dump that
+        # followed held the child, and with it the run's exit, past DONE until Stop
+        spinner.join(1.0)
         try:
             node.destroy_node()
             rclpy.shutdown()
         except Exception:  # noqa: BLE001
             pass
+
+
+def _end_child(proc, wait_s=2.0):
+    """The carry's process gone before the run goes on: `wait_s` for it to end of itself, then terminate(), then
+    kill(). One still there holds the run's exit: multiprocessing joins every child at exit, with no time limit
+    (12-10 20:01: a child dumping its crash held DONE until Stop, and the run ended CANCELLED)."""
+    proc.join(timeout=wait_s)
+    for end in (proc.terminate, proc.kill):
+        if not proc.is_alive():
+            return
+        end()
+        proc.join(timeout=1.0)
 
 
 def carry_by_hand(ctx, ear, out=None):
@@ -435,9 +454,7 @@ def carry_by_hand(ctx, ear, out=None):
                 if here.poll(0.05):
                     result = here.recv()
                     break
-        proc.join(timeout=2.0)
-        if proc.is_alive():
-            proc.terminate()
+        _end_child(proc)
     _kind, placed, why, path, worst, held_off = result
     log.info(
         "[hand_carry] %s, %d path points, worst tick %.0f ms%s"

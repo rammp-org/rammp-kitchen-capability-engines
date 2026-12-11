@@ -3,6 +3,7 @@ item a look takes, the guide following the chair by odometry, and every frame dr
 
 import math
 import pickle
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -114,6 +115,9 @@ def test_guide_follows_odometry_and_parks_at_the_goal():
         g.measured(G.Look(face, TOP_Z, (*item, TOP_Z + 0.03)), odom["P"])
     v = g.view()
     assert v.parking.state != PARKED and v.target_px and v.live_px
+    # a task with no "anyway" (box opening: Open only once lined up) never offers one
+    assert G.sentence(v.parking, G.GRAB)[0].endswith(" Or press Grab anyway.")
+    assert "Or press" not in G.sentence(v.parking, replace(G.GRAB, anyway=""))[0]
     goal = g.goal_W
     seen = goal.inverse().points([item])[0]
     assert seen == pytest.approx(g.sweet_base, abs=1e-6)
@@ -176,6 +180,16 @@ def test_once_the_chair_is_still_the_table_is_taken_again():
     assert not g.wants_looks
     (x, _, _), it = g.fixed
     assert x == pytest.approx(1.4 - 0.03) and it[0] == pytest.approx(1.75 - 0.03)  # the 3 cm, now in the fix
+
+
+def test_a_zone_is_cut_at_the_tables_front_edge_on_the_chairs_side():
+    import numpy as np
+
+    zone = [[0.2, -0.3, 0.7], [0.9, -0.3, 0.7], [0.9, 0.3, 0.7], [0.2, 0.3, 0.7]]
+    cut = G.clip_beyond(zone, (0.5, -1.0), (0.5, 1.0))  # the table's edge across x = 0.5, the chair at the origin
+    assert len(cut) == 4 and np.allclose(sorted(set(np.round(cut[:, 0], 6))), [0.5, 0.9])
+    assert np.allclose(cut[:, 2], 0.7)  # the table's height kept
+    assert len(G.clip_beyond(zone, (1.0, -1.0), (1.0, 1.0))) == 0  # all of it in front of the edge: nothing
 
 
 # -- the floor-box view (floor_box.py, ui_line_up_style floor_box)

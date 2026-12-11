@@ -99,7 +99,7 @@ PARAMS = {
     "handle_source": "model",
     "sam3_service": "/perception/sam3/detect",
     # handle_source "model": its weights ("": those installed with the package), and where its TensorRT engine is
-    # kept (`ros2 run microwave build_handle_engine` builds it, once per robot; "" or none built: torch)
+    # kept (the node builds it the first time it starts on a robot, torch meanwhile; "": torch)
     "handle_model_path": "",
     "handle_engine_dir": handle_model.ENGINE_DIR,
     # the robot's arm presets, the arm driver's own file (ROS params format): its presets.home is where the open's
@@ -383,7 +383,7 @@ class Capability(CapabilityEngine):
         """Load the handle model at start, not on the first open's first look (it waits for this one, LOCK)."""
         log = self.get_logger()
         try:
-            handle_model.warm(log.info)
+            handle_model.start(log.info)
         except Exception as e:  # noqa: BLE001 -- the open says so too, and takes the handle from SAM 3
             log.warning(f"handle model: not loaded ({e}): the open takes the handle from SAM 3")
 
