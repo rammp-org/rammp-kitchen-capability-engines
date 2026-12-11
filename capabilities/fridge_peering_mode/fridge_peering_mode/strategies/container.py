@@ -1596,7 +1596,11 @@ class ContainerStrategy:
                     "clear_m": clear_m,
                 }
             )
-            if body is None and dyaw == 0.0:
+            # Early exit: stop as soon as a clean, non-singular, wall-clear, MoveGuard-approved
+            # angle is found (avoids spending ~7 s running PyBullet on all 7 angles).
+            if (body is None and dyaw == 0.0) or (
+                body is not None and j6_deg >= min_wrist_deg and wall_m >= 0.0
+            ):
                 break
 
         if not cands:

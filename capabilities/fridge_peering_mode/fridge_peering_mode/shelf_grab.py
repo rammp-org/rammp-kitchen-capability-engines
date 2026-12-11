@@ -1083,7 +1083,7 @@ def _predict_can_stream_segment(urdf_xml, q_start, p0, R0, p1, R1, n_steps: int 
     return np.asarray(qs, dtype=float)
 
 
-DIRECT_YAW_OFFSETS_DEG = (0.0, 10.0, -10.0, 20.0, -20.0, 30.0, -30.0)
+DIRECT_YAW_OFFSETS_DEG = (0.0, -10.0, 10.0, -20.0, 20.0, -30.0, 30.0)
 
 
 def _fridge_wall_clearance(front, cfg, p_level, p_grasp, half_w: float = 0.055) -> float:
@@ -1239,8 +1239,12 @@ def _direct_can_stream(
                 "clear_m": clear_m,
             }
         )
-        # Fast path when there is no guard/IK (dry-run or mock test): 0 deg is immediately fine
-        if body is None and dyaw == 0.0:
+        # Early exit: stop as soon as we find a clean, non-singular, wall-clear, MoveGuard-approved
+        # angle (MoveGuard already enforces person >= 10 cm, forearm >= 4.5 cm, seat >= 1 cm).
+        # Avoids spending ~7 s evaluating all 7 angles through PyBullet once a good one is found.
+        if (body is None and dyaw == 0.0) or (
+            body is not None and j6_deg >= min_wrist_deg and wall_m >= 0.0
+        ):
             break
 
     if not cands:
