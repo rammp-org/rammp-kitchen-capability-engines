@@ -852,20 +852,14 @@ class Capability(CapabilityEngine):
 
     def availability(self, instance_id, world_state):
         """The UI is offered only the one-press actions (UI_ACTIONS); `open` / `close` stay callable directly (their
-        params need setting: from the UI they would only dry-run). Gated (not omitted -- still applies to this
-        object) on the door's own opened state, written by execute() below on a real success: open_door refused
-        once it's already open, close_door refused while it isn't -- unknown (never touched) counts as closed,
-        matching a microwave that starts shut (box_opening's own gate, same pattern)."""
-        offered = [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
-        opened = ((world_state.get("objects") or {}).get(instance_id) or {}).get("opened") is True
-        action_of = {"open_door": "open", "close_door": "close"}
-        out = []
-        for a in offered:
-            wants_open = action_of[a.action_id] == "open"
-            why = "the microwave door is already open" if wants_open and opened else ""
-            why = why or ("the microwave door is already closed" if not wants_open and not opened else "")
-            out.append(ActionAvailability(action_id=a.action_id, available=not why, reason=why))
-        return out
+        params need setting: from the UI they would only dry-run). Both are always offered, whatever the world state
+        says about the door (12-11, the user: not stateful): a door opened by hand, or an orchestrator restarted
+        since the open, must still be closable. The open and the close each look at the microwave themselves."""
+        return [
+            ActionAvailability(action_id=a.action_id, available=True, reason="")
+            for a in super().availability(instance_id, world_state)
+            if a.action_id in UI_ACTIONS
+        ]
 
     def execute(self, action_id, params, ctx):
         if action_id in UI_ACTIONS:

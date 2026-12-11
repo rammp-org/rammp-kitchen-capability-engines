@@ -173,7 +173,7 @@ and the action ends at once, without waiting for Done. Every wait is bounded: Do
 most `NOTICE_TIMEOUT_S` (60 s; the result stands either way), a retry question at most `PROMPT_TIMEOUT_S` (600 s; then
 the refusal is returned as it is). An orchestrator cancel shows nothing more, whatever the run raises: the
 orchestrator has taken the UI back. A panel is re-sent only if the bridge dropped it. The UI is offered only the UI
-actions (`availability`); the direct `open` / `close` dry-run/execute API is unchanged.
+actions (`availability`), both always, whatever the world state says about the door; the direct `open` / `close` dry-run/execute API is unchanged.
 
 The engine uses the direct UI bridge API (`ctx.update_user_panel()` / `ctx.poll_ui_event()`; README, "UI (`ctx`)"),
 including the orchestrator-pushed execution token. `ui_bridge_node_name` (default `ui_bridge_node`) selects the bridge. No UI session means no panel; a

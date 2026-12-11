@@ -1,4 +1,5 @@
-"""Offline tests of microwave's availability() opened-state gate: no ROS or hardware, the node's own availability()
+"""Offline tests of microwave's availability() offered actions (always both):
+no ROS or hardware, the node's own availability()
 loaded with `ast` against capability_engine's real default availability() (perception_classes filtering), as
 grab_container's test_grab_container_ui_flow.py does for its gripper-holding gate.
 
@@ -78,29 +79,10 @@ def _world(opened=None):
     return {"objects": objects}
 
 
-def test_a_never_touched_microwave_offers_only_open(scope):
+@pytest.mark.parametrize("opened", [None, True, False])
+def test_open_and_close_are_always_offered_whatever_the_world_state_says(scope, opened):
+    """Not stateful (12-11, the user): a door opened by hand, or an orchestrator restarted since the open, must still
+    be closable, and an open door may be opened again."""
     node = _node(scope)
-    offered = {a.action_id: a.available for a in node.availability("obj", {"objects": {}})}
-    assert offered == {"open_door": True, "close_door": False}
-
-
-def test_once_opened_close_is_offered_and_open_is_refused(scope):
-    node = _node(scope)
-    offered = {a.action_id: (a.available, a.reason) for a in node.availability("obj", _world(opened=True))}
-    assert offered["open_door"] == (False, "the microwave door is already open")
-    assert offered["close_door"][0] is True and offered["close_door"][1] == ""
-
-
-def test_once_closed_again_open_is_offered_and_close_is_refused(scope):
-    node = _node(scope)
-    offered = {a.action_id: (a.available, a.reason) for a in node.availability("obj", _world(opened=False))}
-    assert offered["open_door"] == (True, "")
-    assert offered["close_door"] == (False, "the microwave door is already closed")
-
-
-def test_both_actions_are_still_offered_not_omitted(scope):
-    """Refused (available=False with a reason), not left out of the list entirely -- still applies to this
-    object, box_opening's own pattern (the UI shows the button, greyed out, not hidden)."""
-    node = _node(scope)
-    offered = node.availability("obj", _world(opened=True))
-    assert {a.action_id for a in offered} == {"open_door", "close_door"}
+    offered = {a.action_id: (a.available, a.reason) for a in node.availability("obj", _world(opened=opened))}
+    assert offered == {"open_door": (True, ""), "close_door": (True, "")}
