@@ -349,7 +349,7 @@ def holding_now(setting, world_state, state):
     if setting:
         return True, "the goal says holding"
     if setting is None:
-        return False, "an empty hand (the default; the goal's holding: true for a container)"
+        return False, "the default; the goal's holding: true for a container"
     return False, "the goal says empty"
 
 
