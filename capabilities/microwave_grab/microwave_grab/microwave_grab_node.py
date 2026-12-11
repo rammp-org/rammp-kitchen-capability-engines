@@ -291,7 +291,8 @@ PARAMS = {
     "reach_in": 0.30,
     # the gripper's opening for the reach in (0 = fully open .. 1 closed)
     "grip_open": 0.0,
-    # Pick up from microwave (manual_pick.py): the driver lines the open hand up with the brim. Its ready pose (rad):
+    # Manual Pick From Microwave (manual_pick.py): the driver lines the open hand up with the brim.
+    # Its ready pose (rad):
     # the open hand out in front of the chair at the brim's height, as set on gen_1_5 on 2026-12-10 (tool at
     # 0.83, -0.19, 0.33 m in arm_mount)
     "manual_pick_joints": [0.1624, 0.2947, -2.7847, -1.4292, -2.5210, -0.6276, 2.4066],
@@ -351,13 +352,13 @@ MICROWAVE_CLASSES = ["microwave"]
 BRIM_DETECTOR = "brim_yolo"  # the wrist's container detector, whatever container_detector says (PARAMS)
 
 UI_ACTIONS = {
-    "pick_from_microwave": ("take_out", "Pick from microwave", {"execute": True}, MICROWAVE_CLASSES),
+    "pick_from_microwave": ("take_out", "Pick From Microwave", {"execute": True}, MICROWAVE_CLASSES),
     # the driver lines the open hand up with the brim (manual_pick.py): pick_ready, then pick_close
-    "manual_pick_from_microwave": ("pick_close", "Pick up from microwave", {"execute": True}, MICROWAVE_CLASSES),
+    "manual_pick_from_microwave": ("pick_close", "Manual Pick From Microwave", {"execute": True}, MICROWAVE_CLASSES),
 }
 UI_TITLE = {
-    "pick_from_microwave": "Pick from microwave",
-    "manual_pick_from_microwave": "Pick up from microwave",
+    "pick_from_microwave": "Pick From Microwave",
+    "manual_pick_from_microwave": "Manual Pick From Microwave",
 }
 UI_MOVING = {
     "pick_from_microwave": "Grabbing the tupperware: the arm is moving.",
@@ -714,7 +715,7 @@ class Capability(CapabilityEngine):
             return result
 
     def _manual_pick_ui(self, ui, ctx, ui_id):
-        """Pick up from microwave: "Path is clear?", pick_ready, "line up, then tap Grab", pick_close, Done."""
+        """Manual Pick From Microwave: "Path is clear?", pick_ready, "line up, then tap Grab", pick_close, Done."""
         title = UI_TITLE[ui_id]
         checked = self._pick_back_up(ui, ctx)  # None: not checked; True: the person tapped Reach out on the floor box
         if checked is not True:
@@ -892,7 +893,7 @@ class Capability(CapabilityEngine):
         """`message` with `button` and Stop, until `button` is tapped. Stop cancels the action (RunUI raises); no UI,
         or no tap in PROMPT_TIMEOUT_S, fails it, saying what the arm was `left` like."""
         if not ui.send(message, [button, STOP]):
-            raise EngineError("no_ui", f"Pick up from microwave needs the touchscreen. {left}", recoverable=True)
+            raise EngineError("no_ui", f"Manual Pick From Microwave needs the touchscreen. {left}", recoverable=True)
         start = time.monotonic()
         while time.monotonic() - start < PROMPT_TIMEOUT_S:
             ctx.progress("wait", pct, f"waiting for {button['label']} on the UI", pausable=False)
@@ -904,7 +905,7 @@ class Capability(CapabilityEngine):
         )
 
     def availability(self, instance_id, world_state):
-        """Offer pick_from_microwave on a microwave tap. `place` / `take_out` remain direct actions only."""
+        """Offer Pick From Microwave and its manual version on a microwave tap (place, take_out: direct only)."""
         return [a for a in super().availability(instance_id, world_state) if a.action_id in UI_ACTIONS]
 
     def _execute_behavior(self, action_id, params, ctx):

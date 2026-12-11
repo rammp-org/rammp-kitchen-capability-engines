@@ -56,7 +56,7 @@ ENV YOLO_AUTOINSTALL=false YOLO_OFFLINE=true YOLO_CONFIG_DIR=/tmp/ultralytics
 # image to points 52 ms on 11 cores against 2 ms. Only dense products far larger than any here gain from threads.
 ENV OPENBLAS_NUM_THREADS=1
 
-# ramms_ui_tools (rammp-org/ramms-demo-ui-tools, pinned, as the microwave's): the floor box Pick up from microwave
+# ramms_ui_tools (rammp-org/ramms-demo-ui-tools, pinned, as the microwave's): the floor box Manual Pick From Microwave
 # shows while the chair backs up (back_up.py). Its own dependencies are already here (numpy, OpenCV, Pillow), so none
 # are installed with it
 RUN pip install --no-cache-dir --no-deps \
