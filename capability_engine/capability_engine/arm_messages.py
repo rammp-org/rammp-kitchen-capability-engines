@@ -307,6 +307,17 @@ def _joint_trajectory(plan):
     return traj
 
 
+def _seed_trajectory(seed_traj):
+    """A positions-only JointTrajectory for PlanToJoints / PlanToPose `seed_traj`."""
+    if isinstance(seed_traj, JointTrajectory):
+        return seed_traj
+    rows = seed_traj.q if hasattr(seed_traj, "q") else seed_traj
+    traj = JointTrajectory(joint_names=list(JOINTS))
+    for row in rows:
+        traj.points.append(JointTrajectoryPoint(positions=[float(x) for x in row]))
+    return traj
+
+
 def _setpoint(channel, value):
     """`value` as the message on /setpoint/<channel> (see SETPOINTS), or None when it is not
     of that channel's shape."""
