@@ -61,7 +61,7 @@ params). Pick From Microwave runs the whole grab with fixed params under `capabi
 
 | Action id                    | Button        | Offered on a tap of        | Runs                                                                                              |
 | ---------------------------- | ------------- | -------------------------- | ------------------------------------------------------------------------------------------------- |
-| `pick_from_microwave`        | "Grab"        | the microwave: `microwave` | `take_out` `{"execute": true}`                                                                    |
+| `pick_from_microwave`        | "Grab"        | not offered (direct only)  | `take_out` `{"execute": true}`                                                                    |
 | `manual_pick_from_microwave` | "Manual Grab" | the microwave: `microwave` | `pick_close` `{"execute": true}`: the driver lines the open hand up with the brim, then taps Grab |
 
 The capability's `perception_classes` is `["microwave"]`, the scene segmenter's class: the oven is always in the scene
