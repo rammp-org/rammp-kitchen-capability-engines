@@ -16,6 +16,8 @@ BUTTON = {"open": "Open Fridge", "close": "Close Fridge Door"}
 HOLDING = "The hand may still be holding the handle."
 HOLDING_TODO = "Have the site operator secure the door and check the grip and arm before any release or movement."
 DROVE = "The wheelchair has already moved."
+# close_base shut the door, but the arm stopped short of home (base_close: a failed back-off or move home)
+ARM_NOT_HOME = "The arm stopped before it got home. Check it is clear before the next task."
 DROVE_TODO = "Check where the wheelchair is. Verify the arm is clear before returning to the surveyed mark."
 STOPPED_OPEN = HOLDING_TODO
 

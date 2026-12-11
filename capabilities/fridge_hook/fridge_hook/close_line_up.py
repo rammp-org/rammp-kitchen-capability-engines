@@ -18,7 +18,10 @@ sweep.
   off, where the first look from the open's park had it within 3 cm and 1 deg of the twin's truth; a second look then
   moved the box by up to 17 cm, in the twin on 12-10.
 - The goal: base_link where arm_mount sees the fridge as the target has it. The box on the floor is the chair's
-  footprint there, grown by the tolerance; "parked" is ParkModel's (the chair inside the tolerance, settled).
+  footprint there, grown by the tolerance, and the words steer to it. "Parked" is wider: anywhere close_base planned
+  on the bench (PlannedRegion, REGION_FILE: the same sweeps, every bench position round the fridge as the chair sees
+  it planned), settled. A chair the box would call a few cm off is not sent on (12-10 robot: the guide asked for
+  more precision than close_base needs).
 - On screen (ramms_ui_tools' floor box): the scene camera with the box on the floor, yellow (green once parked), a map
   of it in a corner, and the next move in words. The person presses Close the door (or Close anyway at any time).
 
@@ -27,10 +30,12 @@ Nothing here moves the arm or the chair: close_base looks again and plans from w
 
 from __future__ import annotations
 
+import json
 import math
 import threading
 import time
 from dataclasses import dataclass, replace
+from pathlib import Path
 
 import numpy as np
 from capability_engine import Cancelled
@@ -82,6 +87,18 @@ TARGETS = {
 # (odometry drifts 2-4 cm over a 0.5 m drive, the microwave's guide 12-09; the look's plane choice is worse, above)
 RELOOK = False
 FACE_DEPTH_M = 0.6  # the fridge drawn this deep behind its front on the map
+# Parked: where close_base planned. REGION_FILE: one row per 12-10 bench chair position (the line-up sweeps, 703 empty
+# and 717 holding, the twin's door at the robot's height, 3 cm handle clearance holding): the fridge as close_base's
+# look saw it (FridgeAt's x, y, yaw_deg) and whether it planned. The chair is in once every bench position within
+# REGION_MARGIN of the fridge as it sees it now planned, with positions on both sides of it on every axis within
+# REGION_HULL (nothing past the sweep's edge). Once in, it stays in while a point REGION_STAY nearer the target is.
+REGION_FILE = Path(__file__).with_name("close_line_up_region.jsonl")
+REGION_MARGIN = (0.05, 0.05, 4.0)  # m, m, deg: one bench step (5 cm, 4 deg) round the fridge as seen
+REGION_HULL = (0.051, 0.051, 4.1)
+REGION_STAY = (0.02, 0.02, 2.0)
+# A new TF buffer (the press's scene camera, made at the press) has no odom -> base_link until the next /tf (5 Hz on
+# gen_1_5): the guide waits this long for it (12-10 robot: it refused "no odometry" at once, and the close then drove)
+ODOM_WAIT_S = 3.0
 FEED_HZ = 10.0
 LOOP_S = 0.05
 PANEL_MIN_S = 1.5
@@ -143,18 +160,107 @@ def look(frame):
     return base_close.find_door(base_close.fit_planes(points, T[:3, 3]))
 
 
+# ---------------------------------------------------------------------------- where close_base planned
+
+
+class Planned:
+    """The bench positions for one hand (REGION_FILE): the fridge as the look saw it (N x 3: x m, y m, yaw deg) and
+    whether close_base planned there."""
+
+    def __init__(self, seen, planned):
+        self.seen = np.asarray(seen, float).reshape(-1, 3)
+        self.planned = np.asarray(planned, bool).reshape(-1)
+
+    @classmethod
+    def load(cls, holding: bool, path: Path = REGION_FILE) -> Planned:
+        rows = [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
+        rows = [r for r in rows if bool(r["holding"]) == bool(holding)]
+        if not rows:
+            raise ValueError(f"{path}: no bench positions {'holding' if holding else 'empty'}")
+        return cls([(r["x"], r["y"], r["yaw_deg"]) for r in rows], [r["planned"] for r in rows])
+
+    def good(self, q) -> bool:
+        """Every bench position within REGION_MARGIN of `q` (x, y, yaw deg) planned, and bench positions on both
+        sides of it on every axis within REGION_HULL."""
+        d = self.seen - np.asarray(q, float)
+        near = np.all(np.abs(d) <= np.asarray(REGION_MARGIN) + 1e-6, axis=1)
+        if not near.any() or not self.planned[near].all():
+            return False
+        hull = d[np.all(np.abs(d) <= np.asarray(REGION_HULL), axis=1)]
+        return all((hull[:, k] <= 1e-6).any() and (hull[:, k] >= -1e-6).any() for k in range(3))
+
+
+@dataclass(frozen=True)
+class RegionFix:
+    """PlannedRegion's answer for one chair pose: what ParkModel(region=...) reads (as the microwave's BoxFix)."""
+
+    inside: bool
+    goal: Pose2D  # base_link's goal in W: the target
+    tolerance: Tolerance  # the words'
+    box: ParkBox  # in W
+    seen: FridgeAt  # the fridge as the chair at this pose sees it
+
+
+class PlannedRegion:
+    """Where close_base planned, as ParkModel's region (ramms_ui_tools.placement.RegionSpot's interface, as the
+    microwave's BoxSpot): the goal and the box at the target, the words with the tolerance; inside means the fridge as
+    the chair sees it is where the bench planned (Planned.good), with REGION_STAY's hysteresis."""
+
+    def __init__(self, planned: Planned, target: FridgeAt, T_base_arm, tolerance: Tolerance):
+        self.planned, self.target, self.T_base_arm, self.tolerance = planned, target, T_base_arm, tolerance
+        self.inside = False
+
+    def reset(self) -> None:
+        self.inside = False
+
+    def default_goal(self, face: Face) -> Pose2D:
+        return goal_for(face, self.target, self.T_base_arm)
+
+    def box(self, face: Face) -> ParkBox:
+        return floor_box(self.default_goal(face), self.tolerance)
+
+    def good(self, seen: FridgeAt) -> bool:
+        q = np.array([seen.x, seen.y, seen.yaw_deg])
+        if self.planned.good(q):
+            return True
+        if not self.inside:
+            return False
+        t = np.array([self.target.x, self.target.y, self.target.yaw_deg])
+        return self.planned.good(q + np.clip(t - q, -np.asarray(REGION_STAY), REGION_STAY))
+
+    def fix(self, pose: Pose2D, face: Face) -> RegionFix:
+        seen = fridge_seen(face, pose, self.T_base_arm)
+        self.inside = self.good(seen)
+        return RegionFix(self.inside, self.default_goal(face), self.tolerance, self.box(face), seen)
+
+
 # ---------------------------------------------------------------------------- the target
 
 
 class Target:
-    """The fridge's face and the chair's goal in odom, fixed by one fix; then the words from the chair's odometry."""
+    """The fridge's face and the chair's goal in odom, fixed by one fix; then the words from the chair's odometry.
+    `planned`: where close_base planned (Planned; None: parked is inside the tolerance only)."""
 
-    def __init__(self, face: Face, target: FridgeAt, T_base_arm, tolerance: Tolerance, clock=time.monotonic):
+    def __init__(
+        self,
+        face: Face,
+        target: FridgeAt,
+        T_base_arm,
+        tolerance: Tolerance,
+        clock=time.monotonic,
+        planned: Planned | None = None,
+    ):
         self.face, self.clock = face, clock
         self.goal = goal_for(face, target, T_base_arm)
         self.box = floor_box(self.goal, tolerance)
+        region = None if planned is None else PlannedRegion(planned, target, T_base_arm, tolerance)
         self.model = ParkModel(
-            spot_for(face, self.goal, tolerance, FOOTPRINT), face, FOOTPRINT, task="close the door", settle_s=0.6
+            spot_for(face, self.goal, tolerance, FOOTPRINT),
+            face,
+            FOOTPRINT,
+            region=region,
+            task="close the door",
+            settle_s=0.6,
         )
 
     def update(self, pose: Pose2D | None) -> Parking:
@@ -168,8 +274,9 @@ class Target:
 class Guide:
     """The looks, the fix in odom and the target, without ROS: `odom()` gives base_link in odom now (or None)."""
 
-    def __init__(self, target: FridgeAt, T_base_arm, tolerance: Tolerance, odom, clock=time.monotonic):
+    def __init__(self, target: FridgeAt, T_base_arm, tolerance: Tolerance, odom, clock=time.monotonic, planned=None):
         self.fridge, self.T_base_arm, self.tolerance, self.clock = target, T_base_arm, tolerance, clock
+        self.planned = planned  # Planned: where close_base planned, for this hand (None: the tolerance only)
         # placed by a fix only (two looks that agree), not the first look as the open's guide (#220): one scene look
         # can take the fridge's inside wall for the door (12-10 twin: 15 deg where two agreeing looks gave 8), and
         # the box then jumped 13 cm when the fix came
@@ -183,7 +290,7 @@ class Guide:
         self.tracker.add(front_of(door).moved(_pose(self.T_base_arm)), P)
         face = self.tracker.face_W
         if face is not None and (self.target is None or face is not self.target.face):
-            self.target = Target(face, self.fridge, self.T_base_arm, self.tolerance, self.clock)
+            self.target = Target(face, self.fridge, self.T_base_arm, self.tolerance, self.clock, self.planned)
 
     def wants_looks(self) -> bool:
         return self.tracker.wants_looks
@@ -249,6 +356,17 @@ def words(parking: Parking, n_looks: int, n_found: int) -> tuple[str, tuple]:
     return _box.sentence(parking, BUTTON_CLOSE, BUTTON_ANYWAY)
 
 
+def wait_for_odom(odom, checkpoint, wait_s: float = ODOM_WAIT_S, clock=time.monotonic, sleep=time.sleep):
+    """Until `odom()` has base_link in odom (the press's new TF buffer gets it with the next /tf), at most `wait_s`;
+    `checkpoint()` between tries (a Stop). Raises RuntimeError without it."""
+    t0 = clock()
+    while odom() is None:
+        if clock() - t0 >= wait_s:
+            raise RuntimeError(f"close line-up: no odometry (odom -> base_link) in {wait_s:.0f} s")
+        checkpoint()
+        sleep(LOOP_S)
+
+
 def run(
     engine,
     ctx,
@@ -267,13 +385,17 @@ def run(
 
     target = target or TARGETS[bool(holding)]
     tf, odom = tf_fns(camera.tf_buffer)
-    if odom() is None:
-        raise RuntimeError("close line-up: no odometry (odom -> base_link)")
+    wait_for_odom(odom, ctx.checkpoint)
     T_base_arm = tf("base_link", camera.base_frame)
     if T_base_arm is None:
         log(f"close line-up: no TF base_link <- {camera.base_frame}: gen_1_5's {T_BASE_ARM_GEN15}")
         T_base_arm = _T(*T_BASE_ARM_GEN15)
-    g = Guide(target, T_base_arm, tolerance, odom)
+    try:
+        planned = Planned.load(holding)
+    except (OSError, ValueError, KeyError) as error:
+        log(f"close line-up: no bench region ({error!r}): parked is inside the box only")
+        planned = None
+    g = Guide(target, T_base_arm, tolerance, odom, planned=planned)
     lock = threading.Lock()
     state = {"parking": None, "K": None}
     feed = uiros.overlay_feed(ctx, hz=FEED_HZ, logger=engine.get_logger())
@@ -339,14 +461,19 @@ def run(
                 )
             if ui._wait({"close"}, LOOP_S) == "close":  # Stop raises (ui's own cancel)
                 parked = p.state == PARKED
-                off = p.offset
+                off, seen = p.offset, getattr(p.zone, "seen", None)
                 log(
                     f"close line-up: Close pressed, {'parked' if parked else 'NOT parked (close anyway)'}"
                     + (
                         ""
                         if off is None
                         else f", {off.ahead * 100:+.1f} cm ahead, {off.left * 100:+.1f} cm left, "
-                        f"{math.degrees(off.yaw):+.1f} deg"
+                        f"{math.degrees(off.yaw):+.1f} deg off the box's middle"
+                    )
+                    + (
+                        ""
+                        if seen is None
+                        else f"; the fridge seen at ({seen.x:.3f}, {seen.y:.3f}, {seen.yaw_deg:.1f} deg)"
                     )
                 )
                 return parked

@@ -387,6 +387,8 @@ UI_MOVING_HOLDING = {
     "close_base": "Closing the fridge door with the container in the hand. The arm and the wheelchair are moving.",
 }
 UI_DONE = {"open": "Fridge door opened.", "close": "Fridge door closed.", "close_base": "Fridge door closed."}
+# close_base's report["home"] when the door shut but the arm stopped before home: the done notice says so
+UI_ARM_STOPPED = ("stopped on the way home", "not taken: the arm stopped")
 UI_NOT_MOVED = {
     "open": "Mock: fridge door opened. No arm motion.",
     "close": "Mock: fridge door closed. No arm motion.",
@@ -399,7 +401,8 @@ UI_WHAT = {
     "close_base": "close the fridge",
     "go_to_start": "move to the fridge",
 }
-# close_base's `why` when the door seated (the hand met it, or its line ended): any other end is shown as a failure
+# close_base's `why` when the door seated (the hand met it, or its line ended: base_close.SEATED_ENDS), for a result
+# without "seated" (base_close.seated: a force stop or a stall at the seat too): any other end is shown as a failure
 CLOSE_BASE_SEATED = ("contact", "line end")
 # A failed goal on the UI: its own reason in plain words, what state it leaves things in and what to do (ui_text; the
 # full message stays in the log)
@@ -910,6 +913,8 @@ class Capability(CapabilityEngine):
             # mock: nothing moved (go_to_start dry-runs there). On hardware a go_to_start already at the pose doesn't
             # execute, and is done all the same
             done = UI_NOT_MOVED[action_id] if self.mock else UI_DONE[action_id]
+            if action_id == "close_base" and str(result.get("home", "")).startswith(UI_ARM_STOPPED):
+                done = f"{done} {ui_text.ARM_NOT_HOME}"
             ui.notice(done, timeout_s=constants.UI_NOTICE_TIMEOUT_S)
             return result
 
@@ -998,11 +1003,14 @@ class Capability(CapabilityEngine):
         ui.moving(self._ui_moving)
 
     def _ui_close_base(self, params, ctx, scene=None):
-        """close_base on its UI button: as the direct goal, but an executed close that ended anywhere other than on
-        the seated door (CLOSE_BASE_SEATED) is a failure here, where the direct goal reports it in its result."""
+        """close_base on its UI button: as the direct goal, but an executed close that didn't end on the shut door
+        (its result's "seated", base_close.seated) is a failure here, where the direct goal reports it in its result.
+        A seated close whose arm stopped on its way home is done: the door is shut (the done notice says where the
+        arm is)."""
         result = self._close_base(dict(params), ctx, scene=scene)
         why = str(result.get("why", ""))
-        if result.get("executed") and not why.startswith(CLOSE_BASE_SEATED):
+        seated = result.get("seated", why.startswith(CLOSE_BASE_SEATED))
+        if result.get("executed") and not seated:
             raise EngineError(
                 "stopped",
                 f"the close with the wheelchair ended early ({why}) -- the base is stopped and the arm holds where it "

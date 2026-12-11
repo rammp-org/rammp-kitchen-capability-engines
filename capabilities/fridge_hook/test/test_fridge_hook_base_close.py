@@ -514,8 +514,9 @@ def test_stopped_with_the_base_still_the_hand_holds_still_on_the_arm():
 class _Arm:
     """Records what the planner's world held around each planned move."""
 
-    def __init__(self, reach_ok=True, back_off_ok=True):
+    def __init__(self, reach_ok=True, back_off_ok=True, home=True):
         self.events, self.reach_ok, self.back_off_ok, self.speeds = [], reach_ok, back_off_ok, {}
+        self.home = home  # go_to_preset's answer, or an exception it raises
 
     def joint_states(self):
         return types.SimpleNamespace(position=np.zeros(7))
@@ -542,11 +543,14 @@ class _Arm:
     def go_to_preset(self, *args, **kwargs):
         self.events.append("home")
         self.speeds["home"] = kwargs.get("speed_scale")
-        return True
+        if isinstance(self.home, Exception):
+            raise self.home
+        return self.home
 
 
-def _run(monkeypatch, tmp_path, door, arm, container=False, backed_off=False, view=None):
-    """bc.run executed on `door`, its look, planning checks and push replaced; the node's own PlannerWorld."""
+def _run(monkeypatch, tmp_path, door, arm, container=False, backed_off=False, view=None, why="line end", gap=None):
+    """bc.run executed on `door`, its look, planning checks and push replaced; the node's own PlannerWorld. The push
+    ends on `why` with the hand `gap` m short of the seat (None: where it started)."""
     from fridge_hook import base_drive, motion
     from fridge_hook._door import common as dc
     from fridge_hook.world import PlannerWorld
@@ -557,9 +561,10 @@ def _run(monkeypatch, tmp_path, door, arm, container=False, backed_off=False, vi
 
     def push(arm_, base, close, paused):
         arm.events.append("push")
-        close.trace.append((0.0,) * 22)
+        s = 0.0 if gap is None else close.L_seat + bc.SEAT_M - gap
+        close.trace.append((0.0, s) + (0.0,) * 20)
         close.backed_off = backed_off
-        return "line end"
+        return why
 
     monkeypatch.setattr(dc, "RUNS_DIR", tmp_path)
     monkeypatch.setattr(base_drive, "check", lambda base, arm_: None)
@@ -776,3 +781,55 @@ def test_holding_each_turn_of_the_hand_is_an_option_of_the_planning_view(monkeyp
         ("route", 24 + 2, True),  # the planned reach-round's tool points, then the push line
     ]
     assert events[3].startswith("close_base holding the container: the hand turned +15 deg")
+
+
+@pytest.mark.parametrize(
+    "why, gap, want",
+    [
+        ("contact 9.1 N", 0.30, True),  # contact, anywhere (with the container only near the seat: Close)
+        ("line end", -0.05, True),
+        ("contact 9.1 N, then force 31.0 N", 0.0, True),
+        ("force 31.0 N", 0.02, True),  # the shut door stopped the hand before contact counted
+        ("no progress at 52.0 cm", 0.0, True),
+        ("force 31.0 N", 0.30, False),  # a knock well before the seat: the door is still open
+        ("no progress at 12.0 cm", 0.30, False),
+        ("tracking error 6.0 cm", 0.0, False),
+        ("the base did not move in 6 s", 0.0, False),
+        ("stale arm state", 0.0, False),
+    ],
+)
+def test_seated_is_the_door_shut_where_the_push_ended(why, gap, want):
+    assert bc.seated(why, gap) is want
+
+
+def test_a_force_stop_at_the_seat_is_seated_and_goes_home(monkeypatch, tmp_path, door):
+    arm = _Arm()
+    report = _run(monkeypatch, tmp_path, door, arm, why="force 31.0 N", gap=0.01)
+    assert report["seated"] and report["seat_gap_m"] == pytest.approx(0.01)
+    assert "home" in arm.events and "home" not in report
+
+
+@pytest.mark.parametrize("home", [False, "arm error"])
+def test_a_seated_close_whose_arm_stops_on_the_way_home_is_still_done(monkeypatch, tmp_path, door, home):
+    """12-10 robot: the door shut, the move home ended early, and the UI said the fridge wasn't closed."""
+    from capability_engine.driver_state import Refused as ArmRefused
+
+    arm = _Arm(home=ArmRefused("go_to_preset home ended ABORTED") if home == "arm error" else home)
+    report = _run(monkeypatch, tmp_path, door, arm, backed_off=True)
+    assert report["seated"] and report["home"].startswith("stopped on the way home")
+    assert json.loads(json.dumps(report)) == report
+
+
+def test_a_close_that_did_not_seat_still_fails_when_the_arm_stops_on_the_way_home(monkeypatch, tmp_path, door):
+    from fridge_hook._door import common as dc
+
+    arm = _Arm(home=False)
+    with pytest.raises(dc.Refused, match="on the way home"):
+        _run(monkeypatch, tmp_path, door, arm, backed_off=True, why="no progress at 10.0 cm", gap=0.3)
+
+
+def test_a_seated_close_whose_back_off_fails_stays_put_and_is_done(monkeypatch, tmp_path, door):
+    arm = _Arm(back_off_ok=False)
+    report = _run(monkeypatch, tmp_path, door, arm, why="force 31.0 N", gap=0.0)
+    assert report["seated"] and "home" not in arm.events
+    assert report["home"].startswith("not taken: the arm stopped backing off")

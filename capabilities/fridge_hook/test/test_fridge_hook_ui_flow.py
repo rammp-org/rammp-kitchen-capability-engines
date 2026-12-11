@@ -43,6 +43,7 @@ ui_text = _ui_text()
 UI_NAMES = {
     "UI_START_SPEED",
     "CLOSE_BASE_SEATED",
+    "UI_ARM_STOPPED",
     "UI_ACTIONS",
     "UI_TITLE",
     "UI_MOVING",
@@ -543,6 +544,40 @@ def test_the_close_reports_done_when_the_door_seats(why):
     assert moving["message"] == "Closing the fridge door. The arm and the wheelchair are moving."
     assert moving["buttons"] == [STOP]
     assert done["message"] == "Fridge door closed." and done["buttons"] == [DONE]
+
+
+def test_a_close_that_shut_the_door_on_a_force_stop_or_a_stall_is_done():
+    """12-10 robot: the door shut and the UI said it hadn't. close_base's "seated" (base_close.seated: a force stop or
+    a stall at the seat) decides, not the why's first word."""
+    f = Flow()
+    result = {"executed": True, "why": "no progress at 52.0 cm", "seated": True, "seat_gap_m": 0.004}
+    f.node._close_base = Mock(return_value=result)
+    assert f.press("close_door") == result
+    assert f.ctx.sent[-1]["message"] == "Fridge door closed." and f.ctx.sent[-1]["buttons"] == [DONE]
+
+
+def test_a_seated_close_whose_arm_stopped_short_of_home_is_done_and_says_so():
+    f = Flow()
+    home = "stopped on the way home (go_to_preset home ended ABORTED); the arm stays where it stopped"
+    result = {"executed": True, "why": "contact 14.0 N", "seated": True, "home": home}
+    f.node._close_base = Mock(return_value=result)
+    assert f.press("close_door") == result
+    done = f.ctx.sent[-1]
+    assert done["message"] == f"Fridge door closed. {ui_text.ARM_NOT_HOME}" and done["buttons"] == [DONE]
+
+
+def test_a_close_that_ended_on_contact_but_not_seated_fails():
+    f = Flow()
+    f.node._close_base = Mock(return_value={"executed": True, "why": "force 31.0 N", "seated": False})
+    with pytest.raises(EngineError):
+        f.press("close_door")
+    assert f.ctx.sent[-1]["title"] == "Couldn't close the fridge"
+
+
+def test_the_nodes_seated_whys_are_close_bases():
+    from fridge_hook import base_close
+
+    assert load(NODE, {"CLOSE_BASE_SEATED"})["CLOSE_BASE_SEATED"] == base_close.SEATED_ENDS
 
 
 def test_the_close_fails_without_retry_if_the_door_does_not_seat():

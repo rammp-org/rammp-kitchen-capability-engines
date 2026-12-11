@@ -265,3 +265,117 @@ def test_the_close_line_up_is_on_by_default():
     package = Path(C.__file__).resolve().parents[1]  # capabilities/fridge_hook
     assert '"ui_close_line_up": True,' in (package / "fridge_hook/node.py").read_text()
     assert yaml.safe_load((package / "rammp-alternative.yaml").read_text())["params"]["ui_close_line_up"] is True
+
+
+# ---------------------------------------------------------------------------- parked where close_base planned
+
+
+def _region_chair(holding, tolerance):
+    chair = Chair(Pose2D(0.0, 0.0, 0.3), holding)
+    chair.guide = C.Guide(
+        C.TARGETS[holding],
+        T_BASE_ARM,
+        tolerance,
+        odom=lambda: chair.pose,
+        clock=lambda: chair.t,
+        planned=C.Planned.load(holding),
+    )
+    chair.look()
+    return chair
+
+
+def _seen_offsets(step=0.01, reach=0.25, yaws=(-8.0, -4.0, 0.0, 4.0, 8.0)):
+    r = np.arange(-reach, reach + 1e-9, step)
+    return ((dx, dy, dw) for dw in yaws for dx in r for dy in r)
+
+
+@pytest.mark.parametrize("holding", [False, True])
+def test_the_bench_region_holds_each_target_and_ends_at_the_sweep(holding):
+    planned = C.Planned.load(holding)
+    t = C.TARGETS[holding]
+    assert len(planned.planned) > 600 and 200 < planned.planned.sum() < len(planned.planned)
+    assert planned.good((t.x, t.y, t.yaw_deg))
+    assert not planned.good((t.x + 0.6, t.y, t.yaw_deg))  # past the sweep: nothing known there
+    assert not planned.good((t.x, t.y, t.yaw_deg + 30.0))
+
+
+@pytest.mark.parametrize("holding", [False, True])
+def test_parked_off_the_box_where_close_base_planned_and_not_where_it_refused(holding):
+    """12-10 robot: the guide wanted the chair exact. Parked is wherever the bench planned round the fridge as the
+    chair sees it, not only inside the box the words steer to."""
+    tol = Tolerance(along=0.05, across=0.05, yaw_deg=4.0)
+    chair = _region_chair(holding, tol)
+    target, face = chair.guide.target, chair.guide.target.face
+    planned, t = chair.guide.planned, C.TARGETS[holding]
+    from ramms_ui_tools.parking import offset
+
+    off_box = refused = None
+    for dx, dy, dw in _seen_offsets():
+        seen = C.FridgeAt(t.x + dx, t.y + dy, t.yaw_deg + dw)
+        pose = C.goal_for(face, seen, T_BASE_ARM)
+        out_of_box = tol.ratio(offset(pose, target.goal, C.FOOTPRINT)) > 1.5
+        good = planned.good((seen.x, seen.y, seen.yaw_deg))
+        if out_of_box and good and off_box is None:
+            off_box = pose
+        if (
+            not good
+            and refused is None
+            and np.any(
+                planned.planned[np.all(np.abs(planned.seen - [seen.x, seen.y, seen.yaw_deg]) <= [0.03, 0.03, 2.0], 1)]
+                == False  # noqa: E712 -- a refused bench position right there
+            )
+        ):
+            refused = pose
+    assert off_box is not None and refused is not None
+    chair.pose = off_box
+    p = chair.wait()
+    assert p.state == PARKED and p.zone.inside
+    text, _ = C.words(p, 1, 1)
+    assert text == "Parked at the fridge. Press Close the door."
+    chair.pose = refused
+    assert chair.wait().state != PARKED
+
+
+def test_once_in_the_region_a_little_past_its_edge_is_still_in():
+    holding = False
+    planned, t = C.Planned.load(holding), C.TARGETS[holding]
+    region = C.PlannedRegion(planned, t, T_BASE_ARM, TOL)
+    # out from the target along x until the bench stops planning: the first point out
+    for dx in np.arange(0.0, 0.4, 0.005):
+        q = C.FridgeAt(t.x + dx, t.y, t.yaw_deg)
+        if not planned.good((q.x, q.y, q.yaw_deg)):
+            break
+    assert dx > 0.05
+    region.inside = False
+    assert not region.good(q)  # coming in: not yet
+    region.inside = True
+    assert region.good(q)  # already in: within REGION_STAY of a point that is
+    far = C.FridgeAt(q.x + 0.05, q.y, q.yaw_deg)
+    assert not region.good(far)
+
+
+def test_the_guide_waits_for_odometry_from_a_new_tf_buffer():
+    """12-10 robot: the press's new TF buffer had no odom -> base_link yet, and the guide refused at once."""
+    now = [0.0]
+    answers = iter([None, None, None, Pose2D(0.0, 0.0, 0.0)])
+    checks = []
+    C.wait_for_odom(
+        lambda: next(answers),
+        lambda: checks.append(1),
+        clock=lambda: now[0],
+        sleep=lambda s: now.__setitem__(0, now[0] + s),
+    )
+    assert len(checks) == 3 and now[0] < C.ODOM_WAIT_S
+    now[0] = 0.0
+    with pytest.raises(RuntimeError, match="no odometry"):
+        C.wait_for_odom(
+            lambda: None, lambda: None, clock=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s)
+        )
+    assert now[0] >= C.ODOM_WAIT_S
+
+
+def test_the_region_file_ships_with_the_package():
+    import pathlib
+
+    setup = (pathlib.Path(C.__file__).resolve().parents[1] / "setup.py").read_text()
+    assert C.REGION_FILE.name in setup and C.REGION_FILE.exists()

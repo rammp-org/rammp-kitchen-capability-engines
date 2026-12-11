@@ -6,8 +6,16 @@ setup(
     name=package_name,
     version="0.1.0",
     packages=[package_name, f"{package_name}._door"],
-    # the handle model door_normal fits; the hook's plan library (plan_library)
-    package_data={package_name: ["RAMMP.Fridge.Handle5.STL", "hook_library.jsonl", "close_library.jsonl"]},
+    # the handle model door_normal fits; the hook's plan library (plan_library); where close_base planned on the bench
+    # (close_line_up's parked region)
+    package_data={
+        package_name: [
+            "RAMMP.Fridge.Handle5.STL",
+            "hook_library.jsonl",
+            "close_library.jsonl",
+            "close_line_up_region.jsonl",
+        ]
+    },
     data_files=[
         ("share/ament_index/resource_index/packages", [f"resource/{package_name}"]),
         (f"share/{package_name}", ["package.xml", "rammp-alternative.yaml"]),

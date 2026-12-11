@@ -102,6 +102,12 @@ V_BACK = 0.08  # m/s, that back-off
 # for one; the force stop still guards the whole line.
 HOLD_CONTACT_WITHIN_M = 0.15
 HOLD_MAX_S = 8.0  # the hand holds its room position after contact at most this long (the base finishing its ramp)
+# The push's ends on the seated door: the hand met it (contact) or its line ran out past the seat (line end). A force
+# stop, or a stall (no progress), within SEATED_WITHIN_M of the seat is the door shut as well: the hand stopped where
+# the shut door stops it, before contact counted (the 12-10 robot close shut the door and the UI said it hadn't).
+SEATED_ENDS = ("contact", "line end")
+SEATED_NEAR = ("force", "no progress")
+SEATED_WITHIN_M = HOLD_CONTACT_WITHIN_M
 SETTLE_S = 0.5  # zero joint velocities on the impedance before the line is anchored
 
 DT = 0.01  # the loop's period; the controller steps by the time each tick actually took (12-08: 48 Hz), up to DT_MAX
@@ -1023,6 +1029,14 @@ class Close:
         return qd, cmd
 
 
+def seated(why, seat_gap_m):
+    """Whether the push ended on the shut door: SEATED_ENDS anywhere (contact counts only near the seat with the
+    container, Close.contact_within), SEATED_NEAR within SEATED_WITHIN_M of the seat. `seat_gap_m`: how far short of
+    the seat the hand stopped (negative: past it)."""
+    why = str(why or "")
+    return why.startswith(SEATED_ENDS) or (why.startswith(SEATED_NEAR) and seat_gap_m <= SEATED_WITHIN_M)
+
+
 TRACE_HEADER = (
     "t,s,s_cmd,force,base_s,base_v_est,est_x,est_y,est_yaw,odom_x,odom_y,odom_yaw,base_cmd,"
     "x,y,z,tx,ty,tz,lin_x,lin_y,lin_z"
@@ -1202,6 +1216,24 @@ class _NoView:
 NO_VIEW = _NoView()
 
 
+def _go_home(arm, fk, world, door, close, arm_speed):
+    """After the push: off the handle first, from BACK_OFF_M off the door on out to HOME_CLEAR_M straight back along
+    the line, then the home preset with the shut door and its handle in the planner. Returns the report's "home" when
+    the arm doesn't go (None: it went); raises dc.Refused (or the arm's ArmError) if the arm stops on the way."""
+    from fridge_hook._door import common as dc
+
+    pos, quat = fk.pose(np.asarray(arm.joint_states().position, float))
+    mount_rot, _ = close.mount_pose()
+    clear = pos - (HOME_CLEAR_M - BACK_OFF_M) * (mount_rot.T @ close.u_o)
+    if not arm.go_to_ee_pose(clear, quat, speed_scale=arm_speed):
+        # not swung home from beside the handle: the door is shut, the arm stays where it is
+        return "not taken: the hand couldn't back clear of the handle; the arm stays"
+    world.push([shut_door_box(door, close)], "close_base: home, round the shut door and its handle")
+    if not arm.go_to_preset("home", speed_scale=arm_speed):
+        raise dc.Refused("the arm stopped on the way home")
+    return None
+
+
 def run(
     node,
     ctx,
@@ -1225,6 +1257,7 @@ def run(
     `view`: the UI's planning view (close_view; None: none), shown the look and every route checked; it hears the
     steps through the lines said (dc.say, "close_base: ...")."""
     # Keep the geometry and controller importable without the driver or ROS.
+    from capability_engine import ArmError
     from capability_engine.arm import HOLD_FIXED, PoseTarget
 
     from fridge_hook._door import common as dc
@@ -1423,6 +1456,8 @@ def run(
             report["base_travel_m"] = close.trace[-1][4]
             report["base_stop"] = close.base_stop
             report["backed_off"] = close.backed_off
+            report["seat_gap_m"] = round(close.L_seat + SEAT_M - close.trace[-1][1], 4)
+            report["seated"] = seated(why, report["seat_gap_m"])
             go_home = home and why.startswith(("contact", "force", "line end", "no progress"))
             if go_home and not close.backed_off:  # a push that ended without its own back-off off the door
                 ctx.checkpoint()
@@ -1430,24 +1465,31 @@ def run(
                 mount_rot, _ = close.mount_pose()
                 back = pos - BACK_OFF_M * (mount_rot.T @ close.u_o)
                 hold = {"orientation_hold": HOLD_FIXED} if container else {}  # the container stays upright
-                if not arm.go_to_ee_pose(back, quat, speed_scale=arm_speed, **hold):
-                    raise dc.Refused("the arm stopped during the back-off")
+                try:
+                    if not arm.go_to_ee_pose(back, quat, speed_scale=arm_speed, **hold):
+                        raise dc.Refused("the arm stopped during the back-off")
+                except (dc.Refused, ArmError) as e:
+                    if not report["seated"]:
+                        raise
+                    dc.say(f"close_base: the door is shut, but the arm stopped backing off it: {e}")
+                    report["home"] = f"not taken: the arm stopped backing off the shut door ({e}); it stays there"
+                    go_home = False
         if go_home and container:
             report["home"] = "not taken: the container is in the hand (a joint move would tip it); the arm stays"
         elif go_home:
             ctx.checkpoint()
             dc.say("close_base: moving the arm back home")
-            # off the handle first: from BACK_OFF_M off the door on out to HOME_CLEAR_M, straight back along the line
-            pos, quat = fk.pose(np.asarray(arm.joint_states().position, float))
-            mount_rot, _ = close.mount_pose()
-            clear = pos - (HOME_CLEAR_M - BACK_OFF_M) * (mount_rot.T @ close.u_o)
-            if not arm.go_to_ee_pose(clear, quat, speed_scale=arm_speed):
-                # not swung home from beside the handle: the door is shut, the arm stays where it is
-                report["home"] = "not taken: the hand couldn't back clear of the handle; the arm stays"
-            else:
-                world.push([shut_door_box(door, close)], "close_base: home, round the shut door and its handle")
-                if not arm.go_to_preset("home", speed_scale=arm_speed):
-                    raise dc.Refused("the arm stopped on the way home")
+            try:
+                note = _go_home(arm, fk, world, door, close, arm_speed)
+                if note:
+                    report["home"] = note
+            except (dc.Refused, ArmError) as e:
+                if not report["seated"]:
+                    raise
+                # the door is shut: the close did its job; the arm stopped where the move home left it (12-10 robot:
+                # the move home ended early and the UI said the fridge wasn't closed)
+                dc.say(f"close_base: the door is shut, but the arm stopped on the way home: {e}")
+                report["home"] = f"stopped on the way home ({e}); the arm stays where it stopped"
         ctx.progress("close_base", 100.0, why)
         return report
     except Exception as error:
