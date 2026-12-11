@@ -72,6 +72,7 @@ def test_a_failed_build_keeps_the_weights_serving(stack):
     net, log = {"model": model}, Mock()
     lid_net._switch_to_engine(net, stack.weights, stack.engines, log)
     assert net["model"] is model and "staying on torch" in log.call_args.args[0]
+    assert not list(stack.engines.glob("*.engine"))  # not loaded again at the next start: rebuilt
 
 
 def test_an_engine_that_does_not_load_or_no_tensorrt_or_no_directory_means_torch(stack, monkeypatch):

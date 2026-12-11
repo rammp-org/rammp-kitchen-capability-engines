@@ -25,7 +25,9 @@ brim_engine = module("grab_container_brim_engine", CAPABILITIES / "grab_containe
 
 @pytest.fixture
 def stack(monkeypatch, tmp_path):
-    """Stand-in tensorrt and ultralytics, weights on disk, an empty engine directory."""
+    """Stand-in tensorrt and ultralytics, weights on disk, an empty engine directory. `broken`: files that do not
+    predict."""
+    broken = set()
 
     def yolo(path, task=None):
         model = Mock(path=path, task=task)
@@ -36,6 +38,8 @@ def stack(monkeypatch, tmp_path):
             return str(exported)
 
         model.export.side_effect = export
+        if Path(path).suffix in broken:
+            model.predict.side_effect = RuntimeError("built for another GPU")
         return model
 
     ultralytics = SimpleNamespace(__version__="8.4.174", YOLO=Mock(side_effect=yolo))
@@ -43,7 +47,7 @@ def stack(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "ultralytics", ultralytics)
     weights = tmp_path / "brim.pt"
     weights.write_bytes(b"weights v2")
-    return SimpleNamespace(weights=weights, engines=tmp_path / "engines")
+    return SimpleNamespace(weights=weights, engines=tmp_path / "engines", broken=broken)
 
 
 def test_engine_name_follows_the_weights_and_the_tensorrt_version(stack, monkeypatch):
@@ -89,3 +93,19 @@ def test_no_tensorrt_or_no_engine_directory_means_torch_and_nothing_to_build(sta
     assert brim_engine.load(stack.weights, stack.engines, log).path == str(stack.weights)
     assert any("no TensorRT" in call.args[0] for call in log.call_args_list)
     assert brim_engine.missing(stack.weights, stack.engines) is None
+
+
+def test_an_engine_that_builds_but_does_not_load_is_removed_and_the_weights_keep_running(stack):
+    from grab_container.node import Capability
+
+    stack.broken.add(".engine")
+    log = Mock()
+    node = SimpleNamespace(
+        cfg={"model_path": str(stack.weights), "model_engine_dir": str(stack.engines)},
+        model="the weights on torch",
+        get_logger=lambda: SimpleNamespace(info=log),
+    )
+    node._warmed = lambda model: Capability._warmed(node, model)
+    Capability._build_engine(node)
+    assert node.model == "the weights on torch" and "staying on torch" in log.call_args.args[0]
+    assert not list(stack.engines.glob("*.engine"))  # not loaded again at the next start: rebuilt

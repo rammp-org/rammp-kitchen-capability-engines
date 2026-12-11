@@ -144,6 +144,8 @@ def _switch_to_engine(net, path, engine_dir, log):
     try:
         engine = _loaded(build_engine(path, engine_dir, log))
     except Exception as e:  # noqa: BLE001 - no room on the disk, ...: the weights on torch keep serving
+        # one that was built and does not run must not be the next start's
+        engine_path(engine_dir, path).unlink(missing_ok=True)
         log("lid net: building the engine failed, staying on torch: %s" % e)
         return
     net["model"] = engine
