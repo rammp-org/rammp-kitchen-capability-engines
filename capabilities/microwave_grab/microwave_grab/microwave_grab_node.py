@@ -2162,7 +2162,8 @@ class Capability(CapabilityEngine):
         while time.monotonic() < guide.deadline:
             wait = cfg["timeout_s"] if initial else min(cfg["timeout_s"], guide.fit_wait)
             fit_started = time.monotonic()
-            loc, fault, waiting = locate(camera, frames if initial else 1, wait)
+            # the floor box only needs a first picture: one frame (a press takes the full fit before anything moves)
+            loc, fault, waiting = locate(camera, 1 if floor_box or not initial else frames, wait)
             if loc is not None:
                 new_stamp = loc.get("scene", {}).get("stamp")
                 if new_stamp is not None and stamp is not None and new_stamp <= stamp:
@@ -2180,10 +2181,10 @@ class Capability(CapabilityEngine):
             pose = tuple(record["pose"].values())
             steady_since = min(guide.anchor[0], fit_started) if guide.anchor else fit_started
             still = stillness.still_since(now, steady_since)
-            if initial and record["inside"] and still:
+            if initial and record["inside"] and still and not floor_box:
                 self._save("last_dock.json", record)
                 return loc, record
-            if floor_box and not record["inside"]:
+            if floor_box:
                 done = self._dock_floor_box(ctx, log, ui, camera, topics, loc, stillness, frames)
                 if done is not None:
                     return done
@@ -2254,7 +2255,7 @@ class Capability(CapabilityEngine):
         log(f"dock line-up: the floor box, steering the opening to {list(spot.target)} in {bounds}")
         self._drive_by_hand(log)
 
-        def confirm():
+        def confirm(anyway=False):
             started = time.monotonic()
             # without odometry, stillness from the fits: several agreeing fits over a set time (the text guide's)
             no_odometry = not stillness.available(started)
@@ -2280,6 +2281,11 @@ class Capability(CapabilityEngine):
             still = stillness.still_since(now, started) if stillness.available(now) else no_odometry
             record = self._check_dock(final["fit"], log, refuse=False, persist=False)
             pose = np.round(list(record["pose"].values()), 3).tolist()
+            if anyway:  # the person's call: the take-out's own planning and clearance checks decide from here
+                record["anyway"] = True
+                log(f"dock line-up: taking out anyway, the opening at {pose} (inside the zone {record['inside']})")
+                self._save("last_dock.json", record)
+                return (final, record), None, None
             if record["inside"] and still:
                 log(f"dock line-up: confirmed, the opening at {pose}")
                 self._save("last_dock.json", record)

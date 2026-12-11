@@ -52,15 +52,21 @@ shows where to park** (`dock_line_up.py`, `ui_line_up`, on by default). It is
 ramms_ui_tools' floor box, as the microwave opener's line-up and the manual
 pick's back-up use: the scene camera with a yellow box on the floor where the
 chair should stand, a map from above, and the moves in words. The opening is
-fixed in odom from the first fit; after that only the chair's odometry moves
+fixed in odom from a one-frame first fit (the box shows about 3 s after the
+press, not after a 3-frame fit); after that only the chair's odometry moves
 the chair against the box, so the picture follows the driving without waiting
-for SAM3. The box steers the opening to the capability's own target, 0.955 m ahead
-and 10 cm right of arm_mount, square (`dock_zone.TARGET`), and is as large as the zone allows
-around it (80 % of the closest bound per axis), so a chair in the box is in
-the zone. Parked, the panel offers **Take out**; a press takes a fresh fit,
-and the take-out goes on only if that fit is inside the zone with the chair
-still. Otherwise the box is fixed again from the fresh fit and the guide goes
-on. It gives up after `line_up_timeout_s` (300 s) with nothing moved.
+for SAM3. The words steer the opening to the capability's own target, 0.955 m
+ahead and 10 cm right of arm_mount, square (`dock_zone.TARGET`), but parked
+means anywhere in the zone the take-out planned from in the twin
+(`dock_zone.ZONE`: 0.925–1.0 m ahead, 5–25 cm right, ±5°; ParkModel's
+region, as the fridge open's), and the box drawn covers that zone. Parked, the
+panel offers **Take out**: a press takes a fresh 3-frame fit, and the take-out
+goes on if that fit is inside the zone with the chair still; otherwise the box
+is fixed again from the fresh fit and the guide goes on. Not parked, the same
+button reads **Take out anyway**, as the other guides' "Open anyway": a press
+takes the fresh fit and goes on wherever the chair is, and the take-out's own
+planning and clearance checks refuse before moving if it can't be done from
+there. It gives up after `line_up_timeout_s` (300 s) with nothing moved.
 
 **The joystick drives while it shows.** The engine declares the base and asks
 for its manual mode (`self.base.request_mode("manual")`) before the box shows,

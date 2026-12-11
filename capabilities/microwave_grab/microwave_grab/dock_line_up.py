@@ -7,10 +7,12 @@ manual pick's back-up, back_up.py): the scene camera with a yellow box on the fl
 top-down map of it, and the moves in words. From then on only the chair's odometry moves the chair against the box,
 so nothing jumps while the person drives.
 
-The box is the chair's goal: the chair placed so the opening sits at `target` (by default the zone's centre), drawn as
-large as the zone allows around it (the closest bound per axis, shrunk by MARGIN), so a chair inside the box is inside
-the zone. When it is, the panel offers Take out. A press takes a fresh scene fit; the take-out goes on only if that fit
-is inside the zone too. Otherwise the opening is fixed again from the fresh fit (odometry drifts) and the guide goes on.
+The words steer to `target` (dock_zone.TARGET), but lined up means anywhere in the zone the take-out planned from in
+the twin (dock_zone.ZONE, ZoneRegion: ParkModel's region, as the fridge open's), not a box round one spot. The box
+drawn covers that zone. Parked, the panel offers Take out: a press takes a fresh scene fit, and the take-out goes on
+if that fit is inside the zone too; otherwise the opening is fixed again from it (odometry drifts) and the guide goes
+on. Not parked, it offers Take out anyway, as the other guides do: the take-out goes on from a fresh fit wherever the
+chair is, and its own planning and clearance checks refuse before moving if it can't be done from there.
 
 Nothing here moves the arm. The joystick drives: the node asks the base for its manual mode before the box shows.
 """
@@ -20,7 +22,7 @@ from __future__ import annotations
 import math
 import threading
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import numpy as np
 from ramms_ui_tools.lineup import box_sentence, box_zone, floorbox_overlay
@@ -28,12 +30,14 @@ from ramms_ui_tools.parking import NO_POSE, PARKED, Face, ParkBox, Parking, Park
 from ramms_ui_tools.placement import Slack, grown_box
 
 from . import dock_zone
-from .back_up import _T, FACE_DEPTH_M, FACE_WIDTH_M, FOOTPRINT, _pose, spot_for
+from .back_up import _T, FACE_DEPTH_M, FACE_WIDTH_M, FOOTPRINT, _pose
 
 APPLIANCE = "microwave"
 BUTTON = "Take out"
+ANYWAY = "Take out anyway"  # the same button while not parked (the other guides' "Open anyway", "Grab anyway")
 BUTTON_ID = "dock_take_out"  # not dock_guide.CONFIRM: _PhaseCtx swallows that one for the text guide
-MARGIN = 0.8  # the box's half-widths: this share of the target's distance to the zone's closest bound per axis
+WORDS = Tolerance(along=0.03, across=0.05, yaw_deg=4.0)  # the words' "close enough" round the target (not the zone)
+EXIT = (0.01, 0.01, 1.0)  # once inside, the zone grows this much (m, m, deg) before the chair counts as out again
 FEED_HZ = 10.0
 LOOP_S = 0.05
 PANEL_MIN_S = 1.5
@@ -57,10 +61,43 @@ def target_pose(bounds, target=None, warn=None):
     return pose
 
 
-def tolerance_for(bounds, target) -> Tolerance:
-    """The box's half-widths around `target`: along the microwave's heading (depth), across it (lateral), yaw."""
-    half = [MARGIN * min(v - lo, hi - v) for v, (lo, hi) in zip(target, bounds, strict=True)]
-    return Tolerance(along=half[0], across=half[1], yaw_deg=half[2])
+def zone_slack(bounds, target) -> Slack:
+    """The chair's moves from its goal that keep the opening in the zone (arm_mount is turned like base_link): ahead
+    brings the opening nearer, left moves it right, turning left turns it right."""
+    (d0, d1), (l0, l1), (y0, y1) = bounds
+    d, lat, yaw = target
+    return Slack(ahead=(d - d1, d - d0), left=(lat - l1, lat - l0), yaw=(yaw - y1, yaw - y0))
+
+
+@dataclass(frozen=True)
+class ZoneFix:
+    """ZoneRegion's answer for one chair pose: what ParkModel(region=...) reads."""
+
+    inside: bool
+    goal: Pose2D  # base_link's goal in odom: the opening at the target
+    tolerance: Tolerance  # the words'
+    box: ParkBox  # in odom
+
+
+class ZoneRegion:
+    """The dock zone as ParkModel's region (ramms_ui_tools.placement.RegionSpot's interface): inside when the opening,
+    seen from the chair, is in the zone, with EXIT's hysteresis. Reads the spot live, so a re-fix moves it."""
+
+    def __init__(self, spot: DockSpot):
+        self.spot = spot
+        self.inside = False
+
+    def default_goal(self, face: Face) -> Pose2D:
+        return self.spot.goal
+
+    def box(self, face: Face) -> ParkBox:
+        return self.spot.box
+
+    def fix(self, pose: Pose2D, face: Face) -> ZoneFix:
+        grow = EXIT if self.inside else (0.0, 0.0, 0.0)
+        bounds = [(lo - g, hi + g) for (lo, hi), g in zip(self.spot.bounds, grow, strict=True)]
+        self.inside = bool(dock_zone.assess(self.spot.opening_pose(pose), bounds)["inside"])
+        return ZoneFix(self.inside, self.spot.goal, WORDS, self.spot.box)
 
 
 class DockSpot:
@@ -73,7 +110,7 @@ class DockSpot:
         self.target = target_pose(self.bounds, target, warn)
         self.T_base_arm = np.asarray(T_base_arm, float)
         self.clock = clock
-        self.tolerance = tolerance_for(self.bounds, self.target)
+        self.tolerance = WORDS
         self.refix(fit, T_odom_arm)
 
     def refix(self, fit, T_odom_arm):
@@ -88,19 +125,9 @@ class DockSpot:
         T_arm_goal_opening = _T(d, lat, math.radians(yaw_deg))
         T_odom_goal_arm = self.T_odom_opening @ np.linalg.inv(T_arm_goal_opening)
         self.goal = _pose(T_odom_goal_arm @ np.linalg.inv(self.T_base_arm))  # base_link
-        tol = self.tolerance
-        self.box = ParkBox(
-            self.goal,
-            grown_box(
-                FOOTPRINT,
-                Slack(
-                    ahead=(-tol.along, tol.along),
-                    left=(-tol.across, tol.across),
-                    yaw=(-tol.yaw_deg, tol.yaw_deg),
-                ),
-            ),
-        )
-        self.model = ParkModel(spot_for(face, self.goal, tol), face, FOOTPRINT, task="take out", settle_s=0.6)
+        self.box = ParkBox(self.goal, grown_box(FOOTPRINT, zone_slack(self.bounds, self.target)))
+        self.region = ZoneRegion(self)
+        self.model = ParkModel(None, face, FOOTPRINT, region=self.region, task="take out", settle_s=0.6)
 
     def opening_pose(self, chair: Pose2D):
         """The opening's (depth_m, lateral_m, yaw_deg) in arm_mount with the chair (base_link) at `chair` in odom."""
@@ -147,10 +174,11 @@ def tf_fns(buffer):
 
 
 def run(engine, ctx, ui, tf, odom, spot: DockSpot, cfg, color_topic, timeout_s: float, confirm, log):
-    """The floor box on the UI until a press of Take out is confirmed; returns confirm()'s answer.
+    """The floor box on the UI until a press of Take out (or Take out anyway) is confirmed; returns confirm()'s answer.
 
-    `confirm()`: a fresh scene fit, called on a press with the chair parked: returns (done, fit, T_odom_arm) --
-    done: the take-out goes on with what it returns; otherwise the opening is fixed again from `fit` (None: kept).
+    `confirm(anyway)`: a fresh scene fit, called on a press (anyway: the chair not parked): returns
+    (done, fit, T_odom_arm) -- done: the take-out goes on with what it returns; otherwise the opening is fixed again
+    from `fit` (None: kept).
     Raises Cancelled on Stop (ui), TimeoutError past `timeout_s`, NoUI without a UI session."""
     from ramms_ui_tools import ros as uiros
     from rclpy.qos import qos_profile_sensor_data
@@ -179,8 +207,8 @@ def run(engine, ctx, ui, tf, odom, spot: DockSpot, cfg, color_topic, timeout_s: 
         return floorbox_overlay(p, zone, appliance=APPLIANCE, button=BUTTON, message=message)
 
     def panel(text, parked):
-        buttons = [{"button_id": BUTTON_ID, "label": BUTTON}] if parked else []
-        return ui.send(text, [*buttons, {"button_id": "stop", "label": "Stop"}])
+        go = {"button_id": BUTTON_ID, "label": BUTTON if parked else ANYWAY}
+        return ui.send(text, [go, {"button_id": "stop", "label": "Stop"}])
 
     feed.set_overlay(frame)
     feed.start()
@@ -199,7 +227,7 @@ def run(engine, ctx, ui, tf, odom, spot: DockSpot, cfg, color_topic, timeout_s: 
             p = spot.update(chair)
             with lock:
                 state["parking"] = p
-            text, key = box_sentence(p, APPLIANCE, BUTTON)
+            text, key = box_sentence(p, APPLIANCE, BUTTON, ANYWAY)
             if key != said and now - said_at >= PANEL_MIN_S:
                 shown = panel(text, p.state == PARKED)
                 if not shown and said is None:  # no UI session: nobody to drive by the box, refuse now
@@ -209,15 +237,14 @@ def run(engine, ctx, ui, tf, odom, spot: DockSpot, cfg, color_topic, timeout_s: 
                 log(f"dock line-up: {p.state}, the opening at {pose} (target {list(spot.target)})")
             if ui._wait({BUTTON_ID}, LOOP_S) != BUTTON_ID:  # Stop raises (ui's own cancel)
                 continue
-            if p.state != PARKED:  # a stale button: the chair has left the box since
-                said = None
-                continue
-            log(f"dock line-up: {BUTTON} pressed, the opening predicted at {list(spot.opening_pose(chair))}")
+            anyway = p.state != PARKED
+            where = None if chair is None else np.round(spot.opening_pose(chair), 3).tolist()
+            log(f"dock line-up: {ANYWAY if anyway else BUTTON} pressed, the opening predicted at {where}")
             with lock:
                 state["message"] = CHECKING
             ui.send(CHECKING, [{"button_id": "stop", "label": "Stop"}])
             try:
-                done, fit, T_odom_arm = confirm()
+                done, fit, T_odom_arm = confirm(anyway)
             finally:
                 with lock:
                     state["message"] = ""
