@@ -10,7 +10,8 @@ mounted directory) and reused after, as microwave_grab's brim model and the perc
 carries the weights' hash, the input size and the TensorRT and Ultralytics versions: new weights or a new image never
 load a stale engine, they run on torch until the engine is rebuilt.
 
-Build it ahead of a run, in the capability's container:
+The node builds it itself the first time it starts on a robot (start); to build it ahead, in the capability's
+container:
     ros2 run microwave build_handle_engine
 """
 
@@ -65,6 +66,15 @@ def build(weights, engine_dir, log=print):
         link.symlink_to(Path(weights).resolve())
         log(f"building {out.name}: takes a few minutes")
         exported = YOLO(str(link), task="segment").export(format="engine", imgsz=list(IMGSZ), half=True, device=0)
+        # run once before it is published: a look finds the engine by its name, so the file there must run
+        YOLO(exported, task="segment").predict(
+            np.zeros((400, 640, 3), np.uint8),
+            imgsz=list(IMGSZ),
+            conf=CONF,
+            retina_masks=True,
+            rect=False,
+            verbose=False,
+        )
         os.replace(exported, out)  # in one step: a node never loads a half-written engine
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -96,7 +106,7 @@ def load(log=print):
                 if engine.is_file():
                     path = engine
                 else:
-                    log(f"handle model: no engine {engine}, running the weights on torch (build_handle_engine)")
+                    log(f"handle model: no engine {engine} yet, running the weights on torch")
         if path not in _MODELS:
             _MODELS[path] = YOLO(str(path), task="segment")  # an engine file does not say what its task is
             log(f"handle model: {path}")
@@ -153,6 +163,32 @@ def warm(log=print):
     """Load the model and run it once: the first inference is far slower than the rest (CUDA and TensorRT start up)."""
     with LOCK:
         masks(np.zeros((400, 640, 3), np.uint8), log)
+
+
+def start(log=print):
+    """The node's start: warm the model, and when this robot has no engine for it yet, build one into ENGINE_AT
+    (about 6 minutes on an AGX Orin) and switch to it. Looks meanwhile, and after a failed build, run the weights
+    on torch."""
+    warm(log)
+    if not ENGINE_AT:
+        return
+    weights = Path(WEIGHTS_PATH) if WEIGHTS_PATH else packaged_weights()
+    try:
+        engine = engine_path(ENGINE_AT, weights)
+    except ImportError:  # no TensorRT in this image: load() said so
+        return
+    if engine.is_file():
+        return
+    try:
+        build(weights, ENGINE_AT, log)
+        warm(log)  # load() takes the engine now it is there
+    except Exception as e:  # noqa: BLE001 -- no GPU, a full disk, ...: the weights on torch keep working
+        log(f"handle model: building the engine failed, staying on torch: {e}")
+        engine.unlink(missing_ok=True)  # one that was built and does not run must not be the next look's
+        return
+    with LOCK:
+        _MODELS.pop(weights, None)  # the weights on torch are not needed again
+    log(f"handle model: switched to {engine.name}")
 
 
 def main():

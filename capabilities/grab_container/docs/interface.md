@@ -349,6 +349,7 @@ passes them as a params file.
 | `ui_bridge_node_name`          | `"ui_bridge_node"`                     | The UI bridge node the panels talk to (declared by the engine)                                                                                           |
 | `allow_execute`                | `false`                                | `false`: every goal is a dry run, whatever it asks; the UI's grab is refused                                                                             |
 | `model_path`                   | the image's weights (`models/`)        | YOLO segmentation weights with the `grabber` class                                                                                                       |
+| `model_engine_dir`             | `""`                                   | The detector's TensorRT engine is read from here; none there: the node builds it (~6 min, torch meanwhile). `""` = the weights on torch                  |
 | `color_topic`                  | `"/wrist_camera/color/image_raw"`      | Colour image                                                                                                                                             |
 | `camera_info_topic`            | `"/wrist_camera/color/camera_info"`    | Its intrinsics                                                                                                                                           |
 | `depth_topic`                  | `"/wrist_camera/depth/image_rect_raw"` | Depth aligned to colour (mm)                                                                                                                             |
@@ -441,8 +442,14 @@ engine id, so each capability sends its goals under its own name.
 ## Hardware
 
 The arm and gripper (through the arm driver), the wrist camera, and the GPU for
-the detector (`gpus: all`). The detector's weights ship in the image
-(`models/`, the default `model_path`).
+the detector (`runtime: nvidia`). The detector's weights ship in the image
+(`models/`, the default `model_path`). With `model_engine_dir` set (the
+fragment's `/config/grab_container/engines`, a mounted directory) the detector
+runs as a TensorRT FP16 engine: the node builds it there the first time it
+starts on a robot (about 6 minutes on an AGX Orin, grabs run the weights on
+torch meanwhile; `ros2 run grab_container build_brim_engine` builds it ahead)
+and loads it from then on. It is the engine `microwave_grab` builds from the
+same weights, file name included.
 
 ## Alternatives
 

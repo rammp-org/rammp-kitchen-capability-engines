@@ -75,6 +75,9 @@ PARAMS = {
     "world": "world_flatbot.yaml",
     # where runs keep their logs, captures and videos; "" = ~/.ros/box_opening
     "state_dir": "",
+    # the look's lid net (perception/lid_net) runs the TensorRT engine built into this directory (by the node
+    # the first time it starts on a robot, torch meanwhile), else its weights on torch; "" = torch
+    "lid_engine_dir": "",
     # a video of both cameras from the grip to the set-down: for attended data collection
     "video": False,
     "viz": False,
@@ -1648,7 +1651,7 @@ class Capability(CapabilityEngine):
             # (perception/lid_net): a run's own process would spend 9-20 s loading it
             from box_opening.perception import lid_net
 
-            lid_net.serve(self.get_logger().info)
+            lid_net.serve(self.get_logger().info, engine_dir=self._param("lid_engine_dir"))
         self.get_logger().info(
             "allow_execute is on: open_box moves the arm"
             if self._allowed()
