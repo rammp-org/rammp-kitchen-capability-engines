@@ -3108,10 +3108,13 @@ class ApproachViews:
                         sample = io.stick()
                         tk = d.tick(step_dt, sample, base.profile(), *got)
                         last = now
-                        base.drive(tk.v)
+                        v_cmd = tk.v
+                        if unfolding and v_cmd > 0.0:
+                            v_cmd = min(v_cmd, ap.UNFOLD_DRIVE_MAX_MPS)
+                        base.drive(v_cmd)
                         utk = None
                         if unfold is not None and arm_stream is not None:
-                            utk = unfold.tick(step_dt, got[0], tk.v, q)
+                            utk = unfold.tick(step_dt, got[0], v_cmd, q)
                             self._last_unfold_u = utk.u
                             if utk.why:
                                 arm_stream.send(np.zeros(len(q), dtype=float))
@@ -3177,7 +3180,7 @@ class ApproachViews:
                             )
                             log.info(
                                 f"approach: the drive-in: chair {tk.b * 100:.1f} cm in (stop "
-                                f"{d.b_ready * 100:.1f}), commanded {tk.v:.3f} m/s, measured "
+                                f"{d.b_ready * 100:.1f}), commanded {v_cmd:.3f} m/s, measured "
                                 f"{d.v_meas:.3f} m/s, odometry {got[1] * 1000:.0f} ms old"
                                 f"{unfold_msg}"
                             )

@@ -535,6 +535,7 @@ def ride_check(
 UNFOLD_FRAC = 0.75  # finish unfolding over the first 75% of the drive-in (while in open space)
 UNFOLD_MIN_SPAN_M = 0.12  # minimum chair travel span (m) mapped to full unfold
 UNFOLD_LAG_BAND = 0.15  # safety band (±u) checked around nominal u(b) for filter lag/lead
+UNFOLD_DRIVE_MAX_MPS = 0.12  # cap forward chair speed while unfolding so user can't outrun the arm
 UNFOLD_JOINT_VEL_RAD_S = 0.45  # uniform joint speed ceiling during velocity-coupled unfold
 UNFOLD_JOINT_ACC_RAD_S2 = 1.00  # smooth joint acceleration limit (shields arm from Hall pulses)
 UNFOLD_REF_HEADROOM = 0.80  # cap reference phase rate below max_joint_vel so KP has catch-up margin
