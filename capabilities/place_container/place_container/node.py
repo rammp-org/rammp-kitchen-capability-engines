@@ -575,7 +575,7 @@ class Capability(CapabilityEngine):
         Action("reset", "Back to the start position", params_schema=RESET),
         # the UI's manual place (manual_place.py): "Path is clear?", table_get_ready, "drive it over the spot",
         # table_set_down
-        Action("manual_place_on_table", "Manual Place on Table"),
+        Action("manual_place_on_table", "Manual Place"),
         Action("table_get_ready", "Hold the container out in front, over the table's height", params_schema=EXECUTE),
         Action("table_set_down", "From there, straight down until it stands, then let go", params_schema=EXECUTE),
     ]
@@ -1634,7 +1634,7 @@ class Capability(CapabilityEngine):
         from capability_ui import STOP
 
         if not run_ui.send(message, [button, STOP]):
-            raise EngineError("no_ui", f"Manual Place on Table needs the touchscreen. {left}", recoverable=True)
+            raise EngineError("no_ui", f"Manual Place needs the touchscreen. {left}", recoverable=True)
         start = time.monotonic()
         while time.monotonic() - start < MANUAL_ASK_S:
             pctx.progress("wait", 0.0, f"waiting for {button['label']} on the UI")
