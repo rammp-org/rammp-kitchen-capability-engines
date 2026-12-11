@@ -5,7 +5,6 @@ make test-arm ARGS=capabilities/microwave/test/test_close_door.py
 
 import json
 import os
-import time
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -268,7 +267,7 @@ def test_the_gripper_closes_with_the_reach_above_the_door(fk, tmp_path, monkeypa
     arm.get_state = lambda: {"position": arm.q, "ee_pos": np.r_[fk.pose(arm.q)], "gripper_pos": 1.0}
     arm.gripper = lambda *a, **kw: arm.calls.append(("gripper", a, kw)) or True
     arm.go_to_joint_configs = lambda targets, label, **kw: arm.calls.append(("reach", label, kw)) or True
-    assert cd.run(arm, fk, True, mock=True)  # mock: it ends once above the door
+    assert cd.run(arm, fk, True, mock=True, door=DOOR)  # mock: it ends once above the door
     assert arm.calls == [("reach", "close: above the door", {"gripper": _MOVING_GRIP})]
 
 
@@ -303,7 +302,7 @@ def _reach(fk, tmp_path, monkeypatch, answer, q0=None, **run_kw):
     arm.execute_joint_trajectory = execute
     if q0 is not None:
         arm.q = np.asarray(q0, float)
-    assert cd.run(arm, fk, True, mock=True, **run_kw)  # mock: it ends once above the door
+    assert cd.run(arm, fk, True, mock=True, door=DOOR, **run_kw)  # mock: it ends once above the door
     return arm.calls, plan
 
 
@@ -633,14 +632,6 @@ def test_holding_plans_the_container_level(fk, door, deg, start):
     assert back is not None, why
     end = fk.pose(back[-1])[0]
     assert np.linalg.norm(end[:2] - fk.pose(start)[0][:2]) < 0.01 and cd.carry_tilt_deg(fk.pose(back[-1])[1]) < 0.5
-
-
-def test_the_close_says_how_old_its_door_file_is():
-    door = {**DOOR_1209, "updated": "2026-12-09 06:29:50"}
-    at = time.mktime(time.strptime("2026-12-09 17:43:02", "%Y-%m-%d %H:%M:%S"))
-    assert cd.door_file_age(door, at) == "door file from 2026-12-09 06:29:50, 11.2 h ago"
-    assert cd.door_file_age(door, at - 11 * 3600) == "door file from 2026-12-09 06:29:50, 13 min ago"
-    assert cd.door_file_age(DOOR_1209) == ""
 
 
 def test_the_wall_stands_beside_the_microwave_on_its_hinge_side():

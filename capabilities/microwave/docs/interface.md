@@ -31,7 +31,7 @@ Every open and close also logs where the chair stood relative to the microwave, 
 (`microwave/placement.py`):
 the arm base's distance out from the door at the handle, how far to the right of the handle
 (seen facing the microwave), its height and its turn from square. The open takes it from its
-detection, the close from the door file. A later step can guide the user back to a placement
+detection, the close from SAM 3's microwave body (`sam3_door`). A later step can guide the user back to a placement
 that worked.
 
 ## Contact thresholds
@@ -82,7 +82,7 @@ needs `/clear_faults` before the gripper can open.
 | `/tf`, `/tf_static`                  | `tf2_msgs/TFMessage`                           | yes           | Camera pose in `arm.frame` (hand-eye calib)                                                         |
 
 The camera subscriptions (and boxer's `box_topic`, when set) exist only while an `open` runs (the
-`close` plans from the door file and has none, so its run log has no camera frames);
+`close` looks once with SAM 3 on a scope of its own, closed before it plans, so its run log has no camera frames);
 the engine destroys them when it ends. `self.arm` subscribes to the arm driver's state topics
 the same way.
 
@@ -122,11 +122,15 @@ candidate that grazes the chair or its user gives way to the next. The way down 
 gripper's and its camera's boxes 1.5 cm clear of it (`HAND_CLEAR_M`), laid out 2-3 cm off beyond them (`HAND_PRE_M`);
 the seat goes on 8 cm past the deeper of the door file's face and the hinge pivot's (`EXT_M`, `seat_face`); an empty hand pushes 4.5-6.5 cm under the door's top (`PUSH_ZS_BELOW_TOP_M`: the door files' tops agree, their bottoms don't) with the wrist camera 2 cm or more over it (`CAMERA_ABOVE_TOP_M`; placed from the middle of 12-10's short-measured doors, the camera pushed the door in the twin); on the
 stream, a joint that would pass `QD_MAX` slows every joint by the same factor, so the hand stays on its line (12-10 on
-the arm: clipped joint by joint from a near-straight elbow, it left the way down by 4-5 cm). It needs the door file
-the open saved and the door not moved since. Before it plans, the node moves the door file by the chair's drive
-since the open took the handle (odometry: `chair_in_odom`, which the open saves at the grasp); a drive within
-odometry's own wander (under 4 cm and 5 deg) leaves it as it is. No camera looks at the open door: the microwave's
-detections are off once it is open (12-11). Its settings:
+the arm: clipped joint by joint from a near-straight elbow, it left the way down by 4-5 cm). It needs no door
+file. Right before it plans, the node asks SAM 3 (`sam3_service`) for "microwave" and, in a call of its own, for
+"microwave door" on the scene camera's colour image, and takes the door's mask out of the microwave's: the body
+(`microwave/sam3_door.py`). From the body's depth it fits the microwave's right side wall (heading and where its side
+is), the control panel's front and top, and puts the closed door there with this microwave's measured offsets, open
+the push-open's 100 deg. On the opens from 12-09 afternoon to 12-10 that put the door within 1 cm and 2.4 deg of the
+wrist-measured one; on the 12-11 closes the hand met the shut door -1.0 to +2.4 cm from it (the world state's box:
+2.2-4.2 cm). Without the side wall in view (the chair parked head-on, about 0.9 m off) the close refuses; up to 3
+looks. The offsets hold for the scene camera's calibration as it was 12-09 to 12-11. Its settings:
 
 | Setting        | Default  | Meaning                                                                            |
 | -------------- | -------- | ---------------------------------------------------------------------------------- |

@@ -154,16 +154,18 @@ def test_the_door_file_round_trips_through_json():
     assert json.loads(json.dumps(moved)) == moved
 
 
-def _node(tmp_path, monkeypatch, holding, drive, base_arm=lambda: T_BASE_ARM):
-    """The node's _floor_box, _door_moved_with_chair and _move_door_file (loaded alone, as test_ui_flow loads the
-    node) over a door file in `tmp_path`, odometry from `chair["pose"]`, base_link <- arm_mount from `base_arm()`
-    (None: not in TF yet); floor_box.run replaced: `drive(target)` is where the person parks. Returns (engine,
-    door_file, chair, ran, said, closed)."""
+def _node(monkeypatch, holding, drive, base_arm=lambda: T_BASE_ARM, look=None):
+    """The node's _floor_box (loaded alone, as test_ui_flow loads the node): SAM 3's door `look()` (default: DOOR
+    without its chair pose; raising sam3_door.NoMicrowave: none), odometry from `chair["pose"]`, base_link <- arm_mount
+    from `base_arm()` (None: not in TF yet); floor_box.run replaced: `drive(target)` is where the person parks.
+    Returns (engine, chair, ran, said, closed)."""
     import ast
     from pathlib import Path
     from types import SimpleNamespace
 
-    names = {"_floor_box", "_door_moved_with_chair", "_move_door_file", "_tf_within"}
+    from microwave import sam3_door
+
+    names = {"_floor_box", "_tf_within"}
     node = Path(__file__).resolve().parents[1] / "microwave" / "node.py"
     tree = ast.parse(node.read_text())
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Capability")
@@ -173,8 +175,6 @@ def _node(tmp_path, monkeypatch, holding, drive, base_arm=lambda: T_BASE_ARM):
         def __init__(self, code, message, recoverable=False):
             super().__init__(message)
 
-    door_file = tmp_path / "door.json"
-    door_file.write_text(json.dumps(DOOR))
     scope = {
         "__name__": "microwave.node",
         "__package__": "microwave",
@@ -183,7 +183,7 @@ def _node(tmp_path, monkeypatch, holding, drive, base_arm=lambda: T_BASE_ARM):
         "time": __import__("time"),
         "np": np,
         "ODOM_WAIT_S": 0.5,
-        "dc": SimpleNamespace(DOOR_FILE=door_file),
+        "sam3_door": sam3_door,
         "close_door": SimpleNamespace(holding_now=lambda setting, ws, state: (holding, "test")),
         "EngineError": EngineError,
         "Cancelled": type("Cancelled", (Exception,), {}),
@@ -208,6 +208,10 @@ def _node(tmp_path, monkeypatch, holding, drive, base_arm=lambda: T_BASE_ARM):
         chair["pose"] = drive(target)  # the person drives there and presses Close the door
         return True
 
+    def sam3(ctx, scope_):
+        assert live["open"], "SAM 3's look after its scope closed"
+        return look() if look else {k: v for k, v in DOOR.items() if k != C.CHAIR_KEY}
+
     monkeypatch.setattr(L, "tf_fns", tf_fns)
     monkeypatch.setattr(F, "run", run)
     said = []
@@ -217,11 +221,11 @@ def _node(tmp_path, monkeypatch, holding, drive, base_arm=lambda: T_BASE_ARM):
     engine.world_state_snapshot = {}
     engine.arm = SimpleNamespace(get_state=lambda: {})
     engine._say = said.append
-    engine._tf_fn = lambda buffer: tf_fns(buffer)[0]
+    engine._sam3_door = sam3
     engine._floor_box_scope = lambda: SimpleNamespace(
         create_tf_buffer=lambda: live.update(open=True), close=lambda: (closed.append(1), live.update(open=False))
     )
-    return engine, door_file, chair, ran, said, closed
+    return engine, chair, ran, said, closed
 
 
 def _press(engine):
@@ -229,36 +233,28 @@ def _press(engine):
 
     ui, ctx = SimpleNamespace(hide_overlay=lambda: None, user_stopped=False), SimpleNamespace(checkpoint=lambda: None)
     engine._floor_box(ctx, ui, close=True, params={})
-    engine._door_moved_with_chair(ctx)  # as execute does, right before the close plans
 
 
 @needs_ui
 @pytest.mark.parametrize("holding", [False, True])
-def test_the_node_guides_this_hand_and_moves_the_door_file(tmp_path, monkeypatch, holding):
-    """The floor box runs with this hand's goal and tolerance; the person drives to the goal and presses Close the
-    door; the door file is rewritten by the drive since the grasp, which puts the arm base at this hand's target
-    placement."""
-    engine, door_file, _, ran, said, closed = _node(tmp_path, monkeypatch, holding, lambda target: target.goal)
+def test_the_node_guides_this_hand_from_sam3s_door_and_the_chair_now(monkeypatch, holding):
+    """The floor box runs with this hand's goal and tolerance, placed from the door SAM 3's look gives and the chair's
+    pose in odom at that moment (no door file); its subscriptions are off when it ends."""
+    engine, _, ran, said, closed = _node(monkeypatch, holding, lambda target: target.goal)
     _press(engine)
     placement = C.close_placement()
     assert ran["button"] == F.BUTTON_CLOSE and ran["action"] == "close"
     assert ran["tol"] == C.tolerance(placement, holding)
-    want = placement[C.mode(holding)]["chair_in_microwave"]
-    moved = json.loads(door_file.read_text())
-    goal = C.goal(DOOR, holding, T_BASE_ARM, placement)
-    if C.drove(C.drive(DOOR, goal.matrix(), T_BASE_ARM)):
-        assert _chair(moved) == pytest.approx((want["out_m"], want["right_m"], want["yaw_deg"]), abs=2e-3)
-    else:  # this hand's goal is within odometry's wander of the grasp: the door file stays
-        assert moved == DOOR
-    assert any("drove" in s for s in said) and any(C.mode(holding) in s for s in said)
-    assert closed  # the floor box's subscriptions are off before the close plans
+    goal = C.goal(DOOR, holding, T_BASE_ARM, placement)  # DOOR's chair_in_odom is the chair's pose at the look
+    assert (ran["goal"].x, ran["goal"].y, ran["goal"].yaw) == pytest.approx((goal.x, goal.y, goal.yaw))
+    assert any(C.mode(holding) in s for s in said)
+    assert closed
 
 
 @needs_ui
-def test_the_box_waits_for_the_arm_mount_in_tf(tmp_path, monkeypatch):
-    """The close's TF buffer is made just before the box: base_link <- arm_mount comes a few reads later. The goal and
-    the door file's move use that transform, not gen_1_5's numbers (here a chair whose arm sits 44 cm further
-    forward, as flatbot's config)."""
+def test_the_box_waits_for_the_arm_mount_in_tf(monkeypatch):
+    """The close's TF buffer is made just before the box: base_link <- arm_mount comes a few reads later. The goal uses
+    that transform, not gen_1_5's numbers (here a chair whose arm sits 44 cm further forward, as flatbot's config)."""
     flat = L._T(L.T_BASE_ARM_GEN15[0] + 0.44, *L.T_BASE_ARM_GEN15[1:])
     reads = []
 
@@ -266,58 +262,32 @@ def test_the_box_waits_for_the_arm_mount_in_tf(tmp_path, monkeypatch):
         reads.append(1)
         return flat if len(reads) > 3 else None
 
-    engine, door_file, chair, ran, _, _ = _node(tmp_path, monkeypatch, False, lambda target: target.goal, late)
+    engine, _, ran, _, _ = _node(monkeypatch, False, lambda target: target.goal, late)
     _press(engine)
     goal = C.goal(DOOR, False, flat)
     assert (ran["goal"].x, ran["goal"].y, ran["goal"].yaw) == pytest.approx((goal.x, goal.y, goal.yaw))
-    if C.drove(C.drive(DOOR, goal.matrix(), flat)):
-        moved = json.loads(door_file.read_text())
-        assert np.allclose(
-            moved["closed_handle"], C.after_drive(DOOR, chair["pose"].matrix(), flat)[0]["closed_handle"]
-        )
 
 
 @needs_ui
-def test_no_arm_mount_in_tf_means_no_box_and_the_door_file_kept(tmp_path, monkeypatch):
-    """No base_link <- arm_mount within the wait: no box (never gen_1_5's numbers on an unknown chair), and the close
-    refuses: the door file can't be moved by the drive without it."""
-    engine, door_file, _, ran, said, closed = _node(
-        tmp_path, monkeypatch, True, lambda target: target.goal, lambda: None
-    )
-    with pytest.raises(Exception, match="arm_mount"):  # nor is the door file moved: the close refuses
-        _press(engine)
-    assert not ran and json.loads(door_file.read_text()) == DOOR
-    assert any("arm_mount" in s for s in said) and closed
-
-
-def _wander(pose, dx, dy, dyaw_deg):
-    return Pose2D(pose.x + dx, pose.y + dy, pose.yaw + math.radians(dyaw_deg))
-
-
-@needs_ui
-@pytest.mark.parametrize("wander", [(0.0, 0.0, 0.0), (0.02, -0.02, 4.5), (-0.03, 0.01, -4.0)])
-def test_odometry_wander_with_the_chair_still_moves_nothing(tmp_path, monkeypatch, wander):
-    """The person presses Close the door without driving; odometry wanders as it does with the chair still (12-10's
-    bags: up to ~5 deg and 4 cm): the door file stays exactly as the open wrote it."""
-    still = lambda _target: _wander(Pose2D(*DOOR["chair_in_odom"]), *wander)  # noqa: E731
-    engine, door_file, _, ran, said, closed = _node(tmp_path, monkeypatch, True, still)
+def test_no_arm_mount_in_tf_means_no_box(monkeypatch):
+    """No base_link <- arm_mount within the wait: no box (never gen_1_5's numbers on an unknown chair); the close goes
+    on and looks again before it plans."""
+    engine, _, ran, said, closed = _node(monkeypatch, True, lambda target: target.goal, lambda: None)
     _press(engine)
-    assert ran and json.loads(door_file.read_text()) == DOOR
-    assert any("wander" in s for s in said) and closed
+    assert not ran and any("arm_mount" in s for s in said) and closed
 
 
 @needs_ui
-@pytest.mark.parametrize("holding", [False, True])
-def test_a_real_drive_moves_the_door_file(tmp_path, monkeypatch, holding):
-    """The chair drove 12 cm and turned 8 deg since the grasp: the door file moves with it."""
-    drove = lambda _target: _wander(Pose2D(*DOOR["chair_in_odom"]), 0.12, 0.0, 8.0)  # noqa: E731
-    engine, door_file, chair, _, said, _ = _node(tmp_path, monkeypatch, holding, drove)
+def test_no_microwave_from_sam3_means_no_box(monkeypatch):
+    """SAM 3's look finds no body to measure (here: no right side wall in view): no box, said; the close goes on."""
+    from microwave import sam3_door
+
+    def none():
+        raise sam3_door.NoMicrowave("the microwave's right side wall isn't in the scene camera's view")
+
+    engine, _, ran, said, closed = _node(monkeypatch, False, lambda target: target.goal, look=none)
     _press(engine)
-    moved = json.loads(door_file.read_text())
-    want = C.after_drive(DOOR, chair["pose"].matrix(), T_BASE_ARM)[0]
-    assert np.allclose(moved["closed_handle"], want["closed_handle"], atol=1e-4)
-    assert moved["closed_handle"] != DOOR["closed_handle"]
-    assert any("moved with it" in s for s in said)
+    assert not ran and any("right side wall" in s for s in said) and closed
 
 
 def test_odometry_wander_is_not_a_drive():
@@ -339,4 +309,4 @@ def test_only_a_no_plan_refusal_brings_the_box():
     assert len(no_plan) == 2  # the search's own, and the door too small to push on
     assert C.plan_refused(no_plan[-1].replace("{worst}", "the hand would reach the door first (12x)"))
     assert not C.plan_refused(no_plan[0])  # "door too small": no drive changes that
-    assert not C.plan_refused("need /tmp/door_common/door.json -- refusing.")
+    assert not C.plan_refused("no door to close -- refusing.")

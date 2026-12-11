@@ -3,17 +3,14 @@
 Where the chair stands decides whether the close plans, and the good places differ with the hand: an empty hand reaches
 over the open door from the open's view pose; a hand carrying the container microwave_grab took out keeps it level,
 which needs the microwave nearer and further right (config/close_placement.json: a target and its tolerance for each,
-from the close's own planner run over a grid of placements, data/mw_close_level/feasible_1210). The open's grasp spot
-(the door file's chair_in_odom) can be outside the empty hand's region: the open's own target is only 2.5-5 cm inside
-its edge, and the open accepts a chair 8 cm across from that.
+from the close's own planner run over a grid of placements, data/mw_close_level/feasible_1210).
 
-So the goal is this hand's target, put in odom through the door file and the chair's pose at the grasp (`goal`). When
-the person presses Close the door (or Close anyway), the door file is moved by how far the chair drove since the grasp
-(`after_drive`), and the close plans on that as before.
+So the goal is this hand's target, put in odom through the door SAM 3's microwave body gives when the box comes up
+(sam3_door) and the chair's pose in odom then (CHAIR_KEY, `goal`). When the person presses Close the door (or Close
+anyway), the node looks again and the close plans on that door, from where the chair stopped.
 
-Odometry can't see small drives: with the chair still it wanders by degrees (`STILL_YAW_DEG`), which moved through the
-door file would put the handle centimetres off. So a drive within that noise leaves the door file as the open wrote it
-(`drove`). A close that still finds no plan from where the chair stands (`plan_refused`) says the box comes again.
+A close that still finds no plan from where the chair stands (`plan_refused`) says the box comes again.
+(`after_drive` and `drove` moved a door file by the chair's odometry: the close no longer uses them.)
 
 Nothing here moves the arm or the chair. Needs ramms_ui_tools (floor_box, line_up) only for `tolerance` and `goal`.
 """

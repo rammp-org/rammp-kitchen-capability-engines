@@ -8,11 +8,10 @@ only the chair's wheel odometry moves the box on screen: nothing is measured aga
 presses Open the door (or Open anyway) when parked.
 
 The close (`close_target`, node param `ui_close_line_up`) shows the same box at the goal for this hand
-(close_line_up.goal: empty, or holding the container; config/close_placement.json), placed from the door file (in
-arm_mount as the open saw it) and the chair's pose in odom when the open took the handle (CHAIR_KEY in the door file).
-Nothing is measured for it; the person presses Close the door (or Close anyway), and the node then moves the door file
-by the chair's drive since the grasp (node._move_door_file, close_line_up.after_drive), so the close plans on the door
-where it is from where the chair stopped.
+(close_line_up.goal: empty, or holding the container; config/close_placement.json), placed from the door SAM 3's
+microwave body puts where the microwave is when the box comes up (sam3_door, arm_mount) and the chair's pose in odom
+then (CHAIR_KEY). The person presses Close the door (or Close anyway), and the node looks again right before the close
+plans, from where the chair stopped.
 
 Where the measurement comes from (try both):
 - scene (`scene_target`), before the arm moves: odom3d's tracked 3D box (/perception/object_detections), which can't
