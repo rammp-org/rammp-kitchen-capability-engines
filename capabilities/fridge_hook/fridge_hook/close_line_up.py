@@ -87,8 +87,9 @@ TARGETS = {
 # (odometry drifts 2-4 cm over a 0.5 m drive, the microwave's guide 12-09; the look's plane choice is worse, above)
 RELOOK = False
 FACE_DEPTH_M = 0.6  # the fridge drawn this deep behind its front on the map
-# Parked: where close_base planned. REGION_FILE: one row per 12-10 bench chair position (the line-up sweeps, 703 empty
-# and 614 holding, the twin's door at the robot's height; holding with the robot's handle band and 3 cm clearance): the
+# Parked: where close_base planned. REGION_FILE: one row per 12-10 bench chair position (the line-up sweeps and 240
+# random checks, 823 empty and 846 holding, the twin's door at the robot's height; holding with the robot's handle band
+# and 3 cm clearance): the
 # fridge as close_base's look saw it (FridgeAt's x, y, yaw_deg) and whether it planned. The chair is in once every bench
 # position within
 # REGION_MARGIN of the fridge as it sees it now planned, with positions on both sides of it on every axis within

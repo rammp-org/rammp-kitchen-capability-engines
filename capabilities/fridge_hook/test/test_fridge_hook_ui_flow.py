@@ -682,7 +682,6 @@ def test_no_ui_session():
 
 
 # -- the closes and the container in the hand (UI_ACTIONS' note) ---------------------------------------------------
-HOLDING_MOVING = "Closing the fridge door with the container in the hand. The arm and the wheelchair are moving."
 
 
 def test_an_empty_hand_closes_with_close_base():
@@ -695,16 +694,23 @@ def test_an_empty_hand_closes_with_close_base():
     assert f.ctx.messages()[0] == "Closing the fridge door. The arm and the wheelchair are moving."
 
 
-def test_holding_the_container_the_button_runs_close_bases_level_close():
-    f = Flow()
-    f.gripper = HOLDING
-    f.node.world_state_snapshot = {"gripper": {"holding": "tupperware_1"}}  # the world state decides
-    result = {"executed": True, "why": "contact"}
-    f.node._close_base = Mock(return_value=result)  # it reads the gripper itself: holding, its level close
+@pytest.mark.parametrize("mock", [False, True])
+@pytest.mark.parametrize(
+    "gripper, held", [(HOLDING, "tupperware_1"), (HOLDING, None), (EMPTY, "tupperware_1"), (None, None)]
+)
+def test_the_close_button_always_runs_the_empty_hand_close(gripper, held, mock):
+    # 12-10 10 pm: an open left the fingers shut on nothing (0.983) and the close planned a container; since then the
+    # close never reads the gripper or the world state
+    f = Flow(mock=mock)
+    f.gripper = gripper
+    f.node.world_state_snapshot = {"gripper": {"holding": held}}
+    result = {"executed": False, "mock": True} if mock else {"executed": True, "why": "contact"}
+    f.node._close_base = Mock(return_value=result)
     assert f.press("close_door") == result
     assert f.calls == []  # never the flick (`close`): that is a direct goal only
     f.node._close_base.assert_called_once_with({"execute": True}, f.ctx, scene=ANY, taps=ANY)
-    assert f.ctx.messages() == [HOLDING_MOVING, "Fridge door closed."]
+    assert f.ctx.messages()[0] == "Closing the fridge door. The arm and the wheelchair are moving."
+    assert not f.node.log.warning.called
 
 
 def test_the_close_is_told_what_the_world_state_says_the_gripper_holds():
@@ -762,56 +768,6 @@ def test_an_executed_open_keeps_its_reference_from_the_scene_camera():
     scope["relocalize"] = types.SimpleNamespace(capture_reference=kept.append)
     assert f.node.execute("open", {"execute": True}, f.ctx)["executed"] is True
     assert kept == [("scene camera", "/scene_camera/color/image_raw")]
-
-
-def test_the_world_state_decides_when_the_gripper_disagrees():
-    # 12-10 10 pm: an open left the fingers shut on nothing (0.983) and the close took it for the container
-    f = Flow()
-    f.node._close_base = Mock(return_value={"executed": True, "why": "contact"})
-    f.gripper = HOLDING
-    f.node.world_state_snapshot = {"gripper": {"holding": None}}
-    f.press("close_door")
-    assert "the world state decides" in f.node.log.warning.call_args.args[0]
-    assert f.ctx.messages()[0] == "Closing the fridge door. The arm and the wheelchair are moving."
-    f = Flow()
-    f.node._close_base = Mock(return_value={"executed": True, "why": "contact"})
-    f.node.world_state_snapshot = {"gripper": {"holding": "tupperware_1"}}  # the fingers read open
-    f.press("close_door")
-    assert "the world state decides" in f.node.log.warning.call_args.args[0]
-    assert f.ctx.messages()[0] == HOLDING_MOVING
-
-
-def test_mock_takes_the_container_from_the_world_state():
-    f = Flow(mock=True)
-    f.gripper = None  # the mock never reads the gripper
-    f.node.world_state_snapshot = {"gripper": {"holding": "tupperware_1"}}
-    f.node._close_base = Mock(return_value={"executed": False, "mock": True})
-    f.press("close_door")
-    assert f.node._close_base.called and f.calls == []
-    assert f.ctx.messages() == [HOLDING_MOVING, "Mock: fridge door closed. No arm or wheelchair motion."]
-
-
-def test_a_gripper_that_cant_be_read_leaves_it_to_the_world_state():
-    f = Flow()
-    f.gripper = None
-    f.node._close_base = Mock(return_value={"executed": True, "why": "contact"})
-    f.press("close_door")
-    assert f.node._close_base.called and f.calls == []
-    assert "can't be read" in f.node.log.warning.call_args.args[0]
-    assert f.ctx.messages()[0] == "Closing the fridge door. The arm and the wheelchair are moving."
-
-
-def test_a_cancel_while_the_gripper_is_read_ends_the_close_cancelled():
-    f = Flow()
-    f.node._close_base = Mock()
-
-    def cancelled_while_waiting():  # self.arm's state read raises the engine's Cancelled once the goal is cancelled
-        raise Cancelled()
-
-    f.node.arm = types.SimpleNamespace(gripper_state=cancelled_while_waiting)
-    with pytest.raises(Cancelled):
-        f.press("close_door")
-    assert f.calls == [] and not f.node._close_base.called
 
 
 def test_an_open_never_reads_the_gripper():
@@ -1233,7 +1189,7 @@ def test_the_line_up_is_armed_only_for_a_ui_open_someone_can_answer(button, sess
     "session, on, gripper, parks",
     [
         (True, True, EMPTY, [False]),  # the floor box first, at the empty close's target
-        (True, True, HOLDING, [True]),  # ... at the holding close's
+        (True, True, HOLDING, [False]),  # the gripper closed: still the empty close's (never read)
         (False, True, EMPTY, []),  # no UI session: no one could press Close the door
         (True, False, EMPTY, []),  # ui_close_line_up off (on by default)
     ],
@@ -1255,7 +1211,9 @@ def test_the_close_line_up_runs_before_close_base_with_the_hands_target(session,
     assert order == [*(("line_up", h) for h in parks), ("close_base",)]
 
 
-@pytest.mark.parametrize("gripper, moving", [(EMPTY, "Closing the fridge door."), (HOLDING, HOLDING_MOVING)])
+@pytest.mark.parametrize(
+    "gripper, moving", [(EMPTY, "Closing the fridge door."), (HOLDING, "Closing the fridge door.")]
+)
 def test_a_lined_up_close_that_seats_the_door_ends_the_press_done(gripper, moving):
     """The whole press with the line-up on: the floor box, close_base seating the door, then "Fridge door closed."
     with Done, and the press returns close_base's result (the goal succeeds with it as its JSON payload)."""

@@ -194,8 +194,8 @@ it stopped, in its log and in the action's error (`close_stop` in the payload):
   The door file records that, so a close sent again has nothing to push and
   refuses at once.
 
-`close_base` takes holding from the orchestrator's world state instead (below).
-Holding the container, it keeps the
+`close_base`'s holding close (unused by the button, below): holding the
+container, it keeps the
 hand's tilt all the way (`HOLD_LEVEL`), so the container stays upright. The
 hand is only turned about vertical, smallest turn first. Turns where the hand
 meets the door before the container are tried first; otherwise the container
@@ -240,13 +240,13 @@ top. At 3 cm the push starts at z 0.70–0.71 m. If the handle or the chair's
 height changes, update both constants.
 
 **Close Fridge Door** is the one close button, and it moves the arm and the
-wheelchair base together. It runs `close_base`: with an empty hand, the 12-02
-close; with the container, its level close. Whether the hand holds the
-container comes from the orchestrator's world state (`gripper.holding`, which
-grab_container and box_opening write and microwave_place and go_home clear).
-The gripper's reading is only logged against it: on 12-10 an open ended with
-the fingers shut on nothing, and the close, going by the gripper, planned a
-container that wasn't there and refused. Until
+wheelchair base together. It runs `close_base`, always as the empty-hand close
+(the 12-02 close), and the line-up guides to the empty hand's target. Neither
+the gripper nor the orchestrator's world state is read: on 12-10 an open ended
+with the fingers shut on nothing, and the close, going by the gripper, planned
+a container that wasn't there and refused; and the world state's
+`gripper.holding` isn't kept (microwave_grab doesn't write it, place_container
+doesn't clear it). The holding close stays in `base_close`, unused. Until
 12-09 the button ran the flick (`close`) while holding. Offline at the 12-09
 door's height, both with the 3 cm handle clearance and the chair not moved, the
 flick planned from 35 of 216 chair positions and 1 of 13 recorded parks;
@@ -254,11 +254,7 @@ flick planned from 35 of 216 chair positions and 1 of 13 recorded parks;
 the flick's 19.7 s and 35.8 s (wall time of the whole search). They cover different positions: 13 plan with
 both, and the flick reaches more of the far side, where `close_base` finds no
 push start (`data/close_speed/runs/close_robot`). The flick stays available as
-a direct goal and still picks its strategy by the gripper. Two gaps in the
-world state matter for `close_base`: microwave_grab doesn't write
-`gripper.holding`, so a container taken from the microwave is closed on as an
-empty hand, and place_container doesn't clear it, so after a put-down there the
-close keeps the container's clearances. A close's result has `close_strategy`
+a direct goal and still picks its strategy by the gripper. A close's result has `close_strategy`
 (`flick` or `push`). As before, a close writes nothing to the world state: the
 door's seal isn't measured, and the close never touches the gripper.
 
@@ -281,10 +277,13 @@ wherever `close_base` planned on the bench, not only inside the box: every
 bench position within 5 cm and 4° of the fridge as the chair sees it must have
 planned, with bench positions on both sides of it on every axis
 (`close_line_up.PlannedRegion`, the sweeps in `close_line_up_region.jsonl`).
-That accepts about 3.3 times as many places as the box empty-handed. Holding
-it accepts 0.8 times as many, because the box reaches turns the bench never
-checked and the region doesn't. None of the region's places is a refused bench
-position. Once parked, the chair stays parked while a point 2 cm and 2°
+That accepts about 3.3 times as many places as the box empty-handed (2.1 times
+holding). None of the region's places is a refused bench position. Checked on
+240 random places the region accepted, benched afresh: empty, 105 of 106
+planned, the one refusal cuRobo's own post-check, which planned 4 of 4 times
+when benched again (`base_close.reach_round` now plans it once more); holding,
+101 of 103, the 2 refusals pushes meeting the door 8 cm from the hinge. Those
+benches are in the region too. Once parked, the chair stays parked while a point 2 cm and 2°
 nearer the target still is. The person presses **Close the door**, or **Close
 anyway** at any time; `close_base` then looks and plans from wherever the chair
 is. After 3 looks that found no open door, the panel says the camera can't see
@@ -311,9 +310,9 @@ planned on the bench, on the 12-09 door with the merged code: 462 of 703 chair
 positions planned empty-handed, 219 of 605 holding. The tolerance is one per
 hand (`close_line_up_tolerance_empty` and `_holding`: along, across, yaw). Every
 bench position inside it planned: 80 of 80 inside ±10 cm, ±12 cm, ±8° empty,
-and 30 of 30 inside ±8 cm, ±10 cm, ±8° holding. The holding sweep only reaches
-about 3° past the holding target's turn on one side, so the holding box goes
-past the data there, and the parked region stops at the data's edge. The three
+and 30 of 30 inside ±8 cm, ±10 cm, ±8° holding. The bench is the twin's door at the 12-09
+door's height, not the robot's fridge: on 12-10 at 10 pm the holding close
+refused on the robot from a place the bench plans from. The three
 12-10
 hardware `close_base` runs that reached the door had the chair within 10 cm and
 8° of the empty target; the two that refused had it 25 cm too close.

@@ -323,13 +323,13 @@ def test_stop_while_the_arm_moves_cancels_the_run_and_says_stopped(clock):
     assert clock.t < 1.0  # ended at Done
 
 
-def test_holding_the_container_the_close_button_runs_close_bases_level_close(clock):
+def test_holding_the_container_the_close_button_still_runs_the_empty_hand_close(clock):
     cap, ctx = engine(SEATED), Ctx(clock, ["done"])
     cap.gripper = HOLDING
-    cap.world_state_snapshot = {"gripper": {"holding": "tupperware_1"}}  # the world state decides
+    cap.world_state_snapshot = {"gripper": {"holding": "tupperware_1"}}  # neither is read
     assert press(cap, "close_door", ctx) == SEATED
     assert cap.calls == [CLOSE_CALL]  # never the flick (`close`): a direct goal only
-    assert messages(ctx) == [fridge_node.UI_MOVING_HOLDING["close_base"], "Fridge door closed."]
+    assert messages(ctx) == [fridge_node.UI_MOVING["close_base"], "Fridge door closed."]
 
 
 def test_an_empty_hand_the_close_button_runs_close_base(clock):
