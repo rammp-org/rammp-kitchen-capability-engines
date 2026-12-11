@@ -201,7 +201,7 @@ def home_node(went, last_error=""):
     plan = SimpleNamespace(
         Refused=Refused, Model=lambda *a: "model", explain_failure=lambda error, legs: f"{legs[0]}: {error}"
     )
-    scope = load(NODE, [], ["_act", "_home"], plan=plan, EngineError=EngineError, ArmError=RuntimeError)
+    scope = load(NODE, [], ["_act", "_home", "_speed"], plan=plan, EngineError=EngineError, ArmError=RuntimeError)
     node = scope["Capability"].__new__(scope["Capability"])
     node.cfg = {
         "allow_execute": True,
@@ -210,6 +210,7 @@ def home_node(went, last_error=""):
         "tip_past_tool": 0.06,
         "pitch_deg": 5.0,
         "go_to_speed_scale": 0.6,
+        "speed_up": 1.5,
     }
     node.mock = False
     node.get_logger = lambda: SimpleNamespace(info=lambda *a: None, warning=lambda *a: None)
@@ -228,7 +229,7 @@ CTX = SimpleNamespace(progress=lambda *a, **k: None)
 def test_place_here_ends_at_home_by_way_of_the_start():
     node, calls, _ = home_node(True)
     result = node._act("place_here", {"x": 0.8, "y": 0.0, "table_z": 0.2}, CTX)
-    assert calls == ["place", "start", ("home", 0.6)]
+    assert calls == ["place", "start", ("home", pytest.approx(0.9))]
     assert result == {"executed": True}
 
 
@@ -257,4 +258,4 @@ def test_a_level_carry_is_brought_back_before_home_whatever_the_return_mode():
     node, calls, _ = home_node(True)
     node.cfg["return_mode"] = "blended"
     node._act("place_here", {"x": 0.8, "y": 0.0, "table_z": 0.2}, CTX)
-    assert calls == ["place", "start", ("home", 0.6)]
+    assert calls == ["place", "start", ("home", pytest.approx(0.9))]

@@ -9,6 +9,7 @@ a plan for every spot, from that start. A tap where the arm can't place takes th
 
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import rammp_arm
@@ -51,6 +52,7 @@ class PlaceMug(Capability):
     ENGINE_ID = "place_mug"
     display_name = "Place drink"
     ITEM = "drink"
+    SPEED_UP = 1.0
     actions = [Action("place_mug", "Place Drink on Table")]
 
     def __init__(self, **node_kwargs):
@@ -217,7 +219,13 @@ class PlaceMug(Capability):
         return super()._lower_and_let_go(model, spot, table_z, q_now, descent, info, ctx, log, up_tool=up_tool)
 
     def _as_run(self, model, chair, p, up, table_z, speed, log):
-        """The carry and the approach as one motion that doesn't stop on the way."""
+        """The carry and the approach as one motion that doesn't stop on the way, and the line down as far under the
+        table as the hand may come, so that its command still goes well past the hand there: the touch is read by it."""
+        try:
+            down = mug_path.further_down(model, chair, p.descent, lower.UNDER_TABLE)
+            p = SimpleNamespace(**{**vars(p), "descent": down})  # a copy: `p` may be run again
+        except plan.Refused as e:
+            log(f"the arm can't go further down than the plan's line here ({e})")
         before = p.carry[0][-1] + (p.appr[0][-1] if p.appr is not None else 0.0)
         try:
             p = mug_path.chained(model, chair, p, up, table_z, speed, float(self.mug["mug_carry_speed"]))
