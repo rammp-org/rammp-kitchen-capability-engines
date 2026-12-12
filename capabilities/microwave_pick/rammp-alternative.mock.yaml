@@ -1,0 +1,28 @@
+# The mock: the real alternative's exact interface, no hardware. Other teams
+# develop against it, the all-mock profile runs on it, and CI smoke-tests it.
+# check_capabilities.py rejects a mock whose topics differ from the real one.
+id: microwave_pick_mock
+tier: experimental
+kind: docker
+container:
+  image: ghcr.io/rammp-org/rammp-kitchen-capability-engines/microwave_pick:dev
+  network_mode: host
+  ipc: host
+  command: ["/module_ws/install/microwave_pick/lib/microwave_pick/microwave_pick_node"]
+params:
+  mock: true
+  ui_bridge_node_name: ui_bridge_node
+publishes: [/microwave_pick/status]
+subscribes:
+  - /tf
+  - /tf_static
+  - /scene_camera/color/image_raw
+  - /scene_camera/depth/image_rect_raw
+  - /scene_camera/color/camera_info
+  - /wrist_camera/color/image_raw
+  - /base/odom
+  - /joint_states
+  - /ee_state
+  - /gripper_state
+  - /diagnostics
+  - /arm/robot_description
